@@ -20,6 +20,10 @@
 //!    unmodded behind a co-op launcher;
 //! 5. waits for the game to exit.
 //!
+//! Between steps 2 and 3 it updates itself and the DLL from the latest signed release, when this
+//! build carries a release key (`update.rs`; `--no-update` skips it, `--update-only` updates and exits). A failed or unreachable
+//! update never stops the start: the installed build runs.
+//!
 //! `--check` stops after step 2: it finds the game, checks its version and that it is not running,
 //! writes what it found to the log and exits without starting anything. Exit code 0 means a start
 //! would go ahead; a failed check exits 1 with the reason in the log and shows no message box.
@@ -30,6 +34,8 @@
 //!
 //! Windows-only; nothing here is host-testable beyond the two pure helpers at the bottom.
 #![windows_subsystem = "windows"]
+
+mod update;
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io::Write;
@@ -67,7 +73,7 @@ const MOD_DLL: &str = "unseamless_coop.dll";
 /// The game version this build's addresses are for (docs/PORT-2.7.2.0.md). Any other executable
 /// is refused: the mod's byte guards would stop most hooks anyway, but there is no reason to load
 /// version-specific code into a game it was not made for.
-const SUPPORTED_GAME_VERSION: [u16; 4] = [2, 7, 2, 0];
+const SUPPORTED_GAME_VERSION: [u16; 4] = update::GAME_VERSION;
 /// How long the DLL load may take. It includes the game process's own start-up (its imports are
 /// loaded on the thread that runs first, which is ours).
 const LOAD_TIMEOUT_MS: u32 = 120_000;
@@ -76,7 +82,13 @@ fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (game_arg, forwarded) = split_args(&args);
     let check_only = forwarded.iter().any(|a| a == "--check");
-    let forwarded: Vec<OsString> = forwarded.into_iter().filter(|a| a != "--check").collect();
+    let no_update = forwarded.iter().any(|a| a == "--no-update");
+    // Update, then exit without starting the game (tests, and a friend's "just update" shortcut).
+    let update_only = forwarded.iter().any(|a| a == "--update-only");
+    // Set by a launcher that has just replaced itself and started this one: no second check.
+    let just_updated = forwarded.iter().any(|a| a == "--updated");
+    let forwarded: Vec<OsString> =
+        forwarded.into_iter().filter(|a| a != "--check" && a != "--no-update" && a != "--updated" && a != "--update-only").collect();
     // A check must never wait on a message box: its failures go to the log and the exit code.
     QUIET.store(check_only, Ordering::Relaxed);
 
@@ -131,6 +143,38 @@ fn main() {
 
     if check_only {
         log.line("check only: everything is in place; the game was not started");
+        return;
+    }
+
+    // Self-update (see update.rs). Never a reason not to play.
+    let own_exe = std::env::current_exe().unwrap_or_else(|_| dir.join("unseamless_launcher.exe"));
+    update::clean_old(&own_exe);
+    if !no_update && !just_updated {
+        match update::check_and_apply(&dir, &own_exe, &|line| log.line(line)) {
+            Ok(update::Outcome::NotConfigured) => log.line("update: off (this build has no release key)"),
+            Ok(update::Outcome::Unreachable(why)) => log.line(&format!("update: no release reachable ({why}); starting the installed build")),
+            Ok(update::Outcome::UpToDate(label)) => log.line(&format!("update: up to date ({label})")),
+            Ok(update::Outcome::WrongGame(why)) => log.line(&format!("update: not installed, {why}")),
+            Ok(update::Outcome::Updated { label, relaunch }) => {
+                log.line(&format!("update: now on {label}"));
+                if relaunch {
+                    // The launcher itself was replaced: hand over to the new one, which starts the game.
+                    let mut command = std::process::Command::new(&own_exe);
+                    command.args(&args).arg("--updated");
+                    match command.spawn() {
+                        Ok(_) => {
+                            log.line("update: started the new launcher");
+                            return;
+                        }
+                        Err(e) => log.line(&format!("update: could not start the new launcher ({e}); this one carries on")),
+                    }
+                }
+            }
+            Err(why) => log.line(&format!("update FAILED: {why}; starting the installed build")),
+        }
+    }
+    if update_only {
+        log.line("update only: the game was not started");
         return;
     }
 
@@ -417,9 +461,7 @@ fn file_version(path: &Path) -> Option<[u16; 4]> {
     }
 }
 
-fn version_text(v: [u16; 4]) -> String {
-    format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3])
-}
+use update::version_text;
 
 /// Is a process with this executable name running?
 fn process_running(exe: &str) -> bool {

@@ -28,6 +28,9 @@ if (Get-Process unseamless_launcher -ErrorAction SilentlyContinue) { throw 'a la
 
 New-Item -ItemType Directory -Force (Join-Path $run 'unseamless-coop') | Out-Null
 Copy-Item (Join-Path $release 'unseamless_coop.dll'), (Join-Path $release 'unseamless_launcher.exe') $run -Force
+# This folder runs local builds: mark it as newer than any release, so its launcher never replaces
+# them with a published build (the largest serial a TOML integer holds).
+[IO.File]::WriteAllText((Join-Path $run 'unseamless-coop\update-state.toml'), "serial = 9223372036854775807`nlabel = `"local test build`"`n", (New-Object Text.UTF8Encoding($false)))
 
 $config = Join-Path $run 'unseamless-coop\unseamless_coop.toml'
 if (-not (Test-Path $config)) {

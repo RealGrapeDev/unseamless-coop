@@ -16,13 +16,24 @@ path = "src/main.rs"
 name = "unseamless_launcher"
 path = "src/standalone.rs"
 
+[[bin]]
+# Signs builds for the standalone launcher's self-update (release owner's PC only; see src/release.rs).
+name = "unseamless_release"
+path = "src/release.rs"
+
 [dependencies]
 # Shares the launch-marker constant so the guard in the cdylib can't drift from the launcher.
 unseamless-core = { path = "../unseamless-core" }
+# Self-update (src/update.rs): the signed release description, and SHA-256 of what it lists.
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+sha2 = "0.10"
 # The message box for both launchers; the rest is the standalone launcher's process start, DLL load,
 # game lookup (Steam registry key) and version check.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",

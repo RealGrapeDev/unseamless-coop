@@ -373,6 +373,9 @@ checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
 name = "launcher"
 version = "0.12.0"
 dependencies = [
+ "serde",
+ "sha2",
+ "toml",
  "unseamless-core",
  "windows 0.62.2",
 ]
