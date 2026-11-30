@@ -1,3 +1,10 @@
 [toolchain]
-channel = "stable"
-targets = ["x86_64-pc-windows-gnu"]
+# Pinned on purpose. A floating channel ("stable") makes rustup update the whole toolchain, for
+# every project on the machine that uses it, as a side effect of any cargo or rustup command run
+# in this folder. Bump the version deliberately.
+channel = "1.98.1"
+# This fork builds on Windows with the MSVC target (the host's own). Upstream cross-compiled from
+# Linux with `x86_64-pc-windows-gnu`; that still works with `rustup target add
+# x86_64-pc-windows-gnu` and `--target x86_64-pc-windows-gnu` (crates/unseamless-coop/build.rs
+# keeps the mingw link recipe for it).
+targets = ["x86_64-pc-windows-msvc"]

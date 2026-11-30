@@ -5,6 +5,13 @@ uncommitted changes. Durable findings live in the linked docs.
 
 Last updated: **2026-08-23** (CachyOS evaluation tooling staged for faster join-wait work).
 
+> **Fork state (Windows, game 2.7.2.0), 2026-11-30.** The project is ported to 2.7.2.0 statically
+> and builds on Windows; nothing has run in the game yet. The record is
+> [PORT-2.7.2.0.md](PORT-2.7.2.0.md). Fork next: (1) a solo in-game check, once a way to load the
+> mod that leaves the owner's game folder alone is agreed; (2) then the join-wait work below,
+> starting with a real joiner (one `Host`, one `Client`) on the now-solved connection instead of
+> two hosts. Everything below is upstream's state as of 2026-08-23, with 2.6.2.0 addresses.
+
 ## Now
 
 - **Rungs 1, 2, and 4 plus the Steam P2P transport are shipped and two-machine-proven.** Password-keyed

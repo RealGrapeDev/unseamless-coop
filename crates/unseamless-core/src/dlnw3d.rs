@@ -1,10 +1,10 @@
 //! Framing for the game's own **DLNW3D connect protocol** — the per-connection handshake messages the
-//! game's pump (`0x1424007e0`) dispatches by `buf[0]` = type (1..8). This is the *game's* wire format
+//! game's pump (`0x142404790`) dispatches by `buf[0]` = type (1..8). This is the *game's* wire format
 //! (distinct from our side-channel [`crate::protocol`]), reverse-engineered from a live ERSC capture
 //! (docs/ERSC-LIVE-CAPTURE-FINDINGS.md > "★ The DLNW3D connect protocol").
 //!
 //! We only need to *produce* one message: **type 5**, the handshake-completion message. It carries a Steam
-//! session **auth ticket** the host validates (`0x142402ee0` / `BeginAuthSession`) to set the peer member's
+//! session **auth ticket** the host validates (`0x142406e90` / `BeginAuthSession`) to set the peer member's
 //! `+0x152=1` and complete the co-op handshake (`players` → 2). Everything up to a persistent, endpoint-wired
 //! joiner member already works; this message is the final mile (docs/STATE.md > Next (b)).
 //!
@@ -22,7 +22,7 @@
 //! hands this plaintext message to the live `FsdpConnection`, which owns route and transport encoding.
 
 /// DLNW3D connect-message type discriminant (`buf[0]`). Only [`Type::HandshakeComplete`] (5) is produced by
-/// the mod; the rest are named for legibility against the charted 8-type jump table (`0x1424009f8`).
+/// the mod; the rest are named for legibility against the charted 8-type jump table (`0x1424049a8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Type {

@@ -1,5 +1,5 @@
 //! Co-op save isolation: redirect the game's save file from vanilla `ER0000.sl2` to `ER0000.<ext>`
-//! (default `co2`) by detouring `kernel32!CreateFileW` and rewriting the path argument. ERSC does
+//! (default `uco`; ERSC's own is `co2`) by detouring `kernel32!CreateFileW` and rewriting the path argument. ERSC does
 //! the same so a character's co-op progress and single-player progress live in two independent
 //! files; for us it is **safety-critical** — the failure mode is corrupting the player's vanilla
 //! save. The decision/transform is the host-tested [`unseamless_core::saves`]; this file is the thin,

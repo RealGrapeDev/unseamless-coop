@@ -38,6 +38,7 @@ mod guard;
 // overlay; the engine itself is `unseamless_core::guide`, driven by `features::rig_guide`.
 #[cfg(debug_assertions)]
 mod guide_log;
+mod heapcheck;
 mod hook;
 mod input;
 mod logbuf;

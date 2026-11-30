@@ -191,7 +191,7 @@ type GetAuthTicketFn = unsafe extern "C" fn(*mut c_void, *mut u8, i32, *mut u32)
 const AUTH_TICKET_MAX: usize = 1024;
 
 /// Fetch a Steam **session auth ticket** for peer-to-peer auth — the joiner's DLNW3D **type-5** payload that
-/// the host validates via `BeginAuthSession` (`0x142402ee0`) to set `member+0x152=1` and complete the
+/// the host validates via `BeginAuthSession` (`0x142406e90`) to set `member+0x152=1` and complete the
 /// handshake (see docs/STATE.md > Next (b)). Returns the raw ticket bytes (a legal type-5 blob), or `None`
 /// if Steam / the export isn't resolvable yet.
 ///

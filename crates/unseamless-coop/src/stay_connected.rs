@@ -3,13 +3,13 @@
 //! flag — the core "seamless" behavior, per `docs/SESSION-LIFECYCLE-FINDINGS.md`.
 //!
 //! ## The chokepoint (charted, static — see the findings doc for the full map)
-//! All game-driven session leaves converge on one primitive: `leave_session = 0x140cae730`, the
+//! All game-driven session leaves converge on one primitive: `leave_session = 0x140cb1560`, the
 //! sole out-of-line writer of `lobby_state = OnLeaveSession(7)` (24 external callers + the session
 //! update task), plus exactly one **inlined twin** of its body inside the CSSessionManager update
-//! task (`update_step = 0x140cafd10`; inline entry `0x140cb0840`, its `lobby_state = 7` write at
-//! `0x140cb08bc`, join point `0x140cb08f7`). Gating those two sites suppresses every game-driven
+//! task (`update_step = 0x140cb2b40`; inline entry `0x140cb3670`, its `lobby_state = 7` write at
+//! `0x140cb36ec`, join point `0x140cb3727`). Gating those two sites suppresses every game-driven
 //! leave at once; a **genuine peer drop / network loss** tears down through the async transport
-//! handler `0x1423f46d0`, which never runs either site — deliberately left alone (hard boundary:
+//! handler `0x1423f8680`, which never runs either site — deliberately left alone (hard boundary:
 //! never gate that teardown handler; by the time it runs, teardown is committed and its cleanup is
 //! load-bearing).
 //!
@@ -23,10 +23,10 @@
 //!   relocated original; armed → return without running it, mirroring the function's own
 //!   guard-path "return, do nothing" exits *ahead of* the deferred-leave latch (`[this+0x20]`), so
 //!   a suppressed leave is dropped, never queued (the findings doc's "gate ahead of step 3").
-//! - **Site B** (the inline twin's entry `0x140cb0840`): a `JmpToRet` hook. Disarmed → jump to the
+//! - **Site B** (the inline twin's entry `0x140cb3670`): a `JmpToRet` hook. Disarmed → jump to the
 //!   relocated original bytes; armed → clear the deferred-leave byte (the reason this path runs at
 //!   all — it is the deferred-leave executor, entered only via the `[this+0x20] != 0` gate at
-//!   `0x140cb0835`) and jump to the join point `0x140cb08f7`, exactly where the inline's own guard
+//!   `0x140cb3665`) and jump to the join point `0x140cb3727`, exactly where the inline's own guard
 //!   skips land.
 //!
 //! Both sites are byte-verified against their charted bytes before hooking, so a game update (or
@@ -58,9 +58,11 @@ use crate::feature::{Feature, Tick};
 
 /// The exe's preferred image base; the charted VAs below are documented relative to it and
 /// resolved against the live `GetModuleHandle(NULL)` base (same scheme as `session_probe`).
+/// They are ELDEN RING 2.7.2.0 addresses, carried over from the 2.6.2.0 chart by `scripts/port/`
+/// (docs/PORT-2.7.2.0.md); docs/SESSION-LIFECYCLE-FINDINGS.md still quotes the 2.6.2.0 values.
 const PREFERRED_BASE: usize = 0x1_4000_0000;
 
-/// `leave_session 0x140cae730` — the whole-session leave primitive (site A). Re-derive after a game
+/// `leave_session 0x140cb1560` — the whole-session leave primitive (site A). Re-derive after a game
 /// update per docs/SESSION-LIFECYCLE-FINDINGS.md > "Re-derivation recipes": scan the CSSessionManager
 /// method block for the `mov dword [reg+0xc], 7` immediate stores; A is the writer whose function
 /// opens with the `[G]`-null log guard then the states-{0,2,5} skip mask and a `[this+0x2c]`
@@ -69,31 +71,33 @@ const PREFERRED_BASE: usize = 0x1_4000_0000;
 /// **Single source of truth for this address** — `session_probe`'s read-only leave-session tracer
 /// references this rather than re-declaring the offset, so a game update only re-derives it here
 /// (alongside its byte-verified [`LEAVE_SESSION_PROLOGUE`] drift guard).
-pub(crate) const LEAVE_SESSION_OFFSET: usize = 0x1_40ca_e730 - PREFERRED_BASE;
+pub(crate) const LEAVE_SESSION_OFFSET: usize = 0x1_40cb_1560 - PREFERRED_BASE;
 /// The inline twin's entry inside `update_step` (site B): first instruction after the
-/// `cmp byte [r14+0x20], 0; je <join>` deferred-leave gate at `0x140cb0835`. The *other* `imm=7`
-/// store (`0x140cb08bc`) lives in this inline body. Re-derive: the second `mov [reg+0xc], 7` site,
+/// `cmp byte [r14+0x20], 0; je <join>` deferred-leave gate at `0x140cb3665`. The *other* `imm=7`
+/// store (`0x140cb36ec`) lives in this inline body. Re-derive: the second `mov [reg+0xc], 7` site,
 /// inside the 0-direct-caller update task; the inline entry is the `mov eax, [r14+0xc]` right after
 /// the `[r14+0x20]` gate.
-const LEAVE_INLINE_ENTRY_OFFSET: usize = 0x1_40cb_0840 - PREFERRED_BASE;
-/// The inline body's join point (`0x140cb08f7`) — where all six of its internal skip/finish branches
+const LEAVE_INLINE_ENTRY_OFFSET: usize = 0x1_40cb_3670 - PREFERRED_BASE;
+/// The inline body's join point (`0x140cb3727`) — where all six of its internal skip/finish branches
 /// land (verified by scanning `update_step` for branch targets: nothing jumps to the entry
-/// `0x140cb0840` itself, and every exit of the inline region targets this address). The armed site-B
+/// `0x140cb3670` itself, and every exit of the inline region targets this address). The armed site-B
 /// hook jumps here, taking exactly the path the inline's own guards take.
-const LEAVE_INLINE_JOIN_OFFSET: usize = 0x1_40cb_08f7 - PREFERRED_BASE;
+const LEAVE_INLINE_JOIN_OFFSET: usize = 0x1_40cb_3727 - PREFERRED_BASE;
 
 /// Charted entry bytes of `leave_session` (site A): `rex push rbx (40 53); sub rsp,0x20;
-/// mov rax,[rip+0x30cbd93] (= the CSSessionManager keystone G 0x143d7a4d0); mov rbx,rcx`. 15 bytes
+/// mov rax,[rip+0x30cfff3] (= the CSSessionManager keystone G 0x143d81560); mov rbx,rcx`. 15 bytes
 /// — past ilhook's 14-byte stolen window, so the verified bytes cover everything the hook
-/// relocates. The rip disp32 (`93 BD 0C 03`) is layout-specific, which is what makes this a sharp
-/// drift detector. Re-derived from a LIVE read on the rig (2026-07-04 validation pass): the
-/// original static chart dropped the leading bare REX prefix `0x40` and never matched. The live
-/// bytes self-verify via the displacement: the `mov rax` ends at `0x140cae73d`, and
-/// `0x140cae73d + 0x30cbd93 = 0x143d7a4d0` = G exactly (one byte earlier misses G by one).
+/// relocates. The rip disp32 (`F3 FF 0C 03`) is layout-specific, which is what makes this a sharp
+/// drift detector. First re-derived from a LIVE read on the rig (2026-07-04 validation pass): the
+/// original static chart dropped the leading bare REX prefix `0x40` and never matched. The
+/// bytes self-verify via the displacement: the `mov rax` ends at `0x140cb156d`, and
+/// `0x140cb156d + 0x30cfff3 = 0x143d81560` = G exactly (one byte earlier misses G by one).
+/// 2.7.2.0 port: the other eleven bytes are the 2.6.2.0 ones; only the disp32 moved (it was
+/// `93 BD 0C 03` there), read off the 2.7.2.0 executable on disk.
 const LEAVE_SESSION_PROLOGUE: [u8; 15] =
-    [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x05, 0x93, 0xBD, 0x0C, 0x03, 0x48, 0x8B];
+    [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x05, 0xF3, 0xFF, 0x0C, 0x03, 0x48, 0x8B];
 /// Charted entry bytes of the inline twin (site B), read off the pinned exe (windowed disasm at
-/// `0x140cb0840`): `mov eax,[r14+0xc]; cmp eax,1; je +0xaa (-> 0x140cb08f7); cmp eax,4`. 16 bytes,
+/// `0x140cb3670`): `mov eax,[r14+0xc]; cmp eax,1; je +0xaa (-> 0x140cb3727); cmp eax,4`. 16 bytes,
 /// covering the full stolen window; the concrete `je` rel32 (`AA 00 00 00`) pins the join-point
 /// distance, so a drifted/reshaped inline fails the check rather than hooking mid-expression.
 const LEAVE_INLINE_PROLOGUE: [u8; 16] = [
@@ -166,7 +170,7 @@ pub fn install(config: &unseamless_core::config::Config) {
     // start, required by `Retn`; site B a mid-function entry whose verified 16 bytes cover the whole
     // stolen window — nothing branches into it except the fall-through gate above it, so relocation
     // can't be jumped past). The callbacks are whole-body panic-firewalled (see `gate_*`); site B's
-    // one byte write (`[r14+0x20] = 0`) mirrors the vanilla path's own write at `0x140cb0856`.
+    // one byte write (`[r14+0x20] = 0`) mirrors the vanilla path's own write at `0x140cb3686`.
     let site_a = exe_base + LEAVE_SESSION_OFFSET;
     if charted_bytes_ok("leave_session (site A)", site_a, &LEAVE_SESSION_PROLOGUE) {
         let hook = unsafe {
@@ -302,7 +306,7 @@ fn gate_leave_session(regs: *mut Registers, ori: usize) -> usize {
 
 /// Site-B gate body (`JmpToRet` hook on the inline twin's entry). Armed → clear the deferred-leave
 /// latch (this path only runs while `[this+0x20] != 0`; leaving it set would re-fire every frame
-/// and replay the leave on disarm) and jump to the inline's own join point `0x140cb08f7` (which
+/// and replay the leave on disarm) and jump to the inline's own join point `0x140cb3727` (which
 /// opens with a `call` that clobbers rax + rflags, so the entry-state ilhook's `JmpToRet` epilog
 /// restores is irrelevant there; r14 is restored by that epilog and the join reads `[r14+…]`).
 /// Disarmed → jump into the relocated original bytes.
@@ -315,7 +319,7 @@ fn gate_leave_inline(regs: *mut Registers, ori: usize) -> usize {
             return None; // disarmed: vanilla — fall into the relocated original
         }
         // SAFETY: r14 is `update_step`'s `this` (the live CSSessionManager) at this site; the
-        // one-byte write mirrors the vanilla path's own `mov byte [r14+0x20], 0` at 0x140cb0856.
+        // one-byte write mirrors the vanilla path's own `mov byte [r14+0x20], 0` at 0x140cb3686.
         let r = unsafe { &*regs };
         if r.r14 != 0 {
             unsafe { ((r.r14 as usize + DEFERRED_LEAVE_BYTE_OFF) as *mut u8).write_volatile(0) };

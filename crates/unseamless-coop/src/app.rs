@@ -91,6 +91,11 @@ pub fn install() {
         );
     };
 
+    // `[debug] heap_check` (diagnostic): validate the process heap around feature ticks.
+    if config.debug.heap_check {
+        crate::heapcheck::enable();
+    }
+
     // Build, then register the feature set. A `false` return means `install` somehow ran twice; bail
     // without re-registering or re-dumping.
     if !register_features(cs_task, build_features(&config)) {
@@ -305,6 +310,22 @@ fn build_features(config: &unseamless_core::config::Config) -> Vec<Box<dyn Featu
     // Auto-start a co-op session (`[debug] auto_session`), or nothing when off — the headless
     // Open/Join for a machine that can't use the overlay (e.g. native-Windows hudhook DX12 crash).
     features.extend(crate::features::auto_session::feature(config));
+    // `[debug] disabled_features`: leave the named ones out entirely (never registered, never ticked).
+    let disabled = &config.debug.disabled_features;
+    if !disabled.is_empty() {
+        for name in disabled {
+            if !features.iter().any(|f| f.name() == name) {
+                log::warn!("debug.disabled_features: no feature named {name:?}; ignored");
+            }
+        }
+        features.retain(|f| {
+            let off = disabled.iter().any(|d| d == f.name());
+            if off {
+                log::info!("feature '{}' disabled by [debug] disabled_features", f.name());
+            }
+            !off
+        });
+    }
     features
 }
 
@@ -385,6 +406,17 @@ fn spawn_overlay(module: usize) {
     std::thread::spawn(move || {
         while !crate::playstate::current().frontend_ready() {
             std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        // The overlay's graphics imports are bound at first use (MSVC builds delay-load them); one
+        // that cannot be bound would raise an exception inside the renderer. Check them first and run
+        // without the overlay instead. No overlay also means no toast surface, so the log is the
+        // only place to say it.
+        if let Err(why) = crate::overlay::graphics_imports_ready(module) {
+            log::error!(
+                "overlay: not started — a graphics import cannot be bound ({why}); another mod's \
+                 graphics DLL is probably answering for the system one. The mod runs without its overlay."
+            );
+            return;
         }
         crate::overlay::install(module);
         // Suppress the game's own DirectInput reads while the overlay is open — it polls keyboard/
@@ -468,13 +500,13 @@ fn apply_boot_patches(config: &unseamless_core::config::Config) {
         // *different* signal). This patch tries the next candidate: force the game's
         // `IsEnableOnlineMode()` getter (reads the `Menu.IsEnableOnlineMode` config bool) to always
         // return true. The getter lazily initializes a cached bool and all its code paths converge on
-        //   movzx eax, byte [<cached bool 0x144588afc>]   (0F B6 05 B1 26 73 03)
+        //   movzx eax, byte [<cached bool 0x14458fb9c>]   (0F B6 05 F1 61 73 03)
         // as the single return site, so overwriting that with `mov eax,1 ; nop ; nop` forces every
         // call to report online-mode enabled regardless of the cached value. This is the cheapest
         // end-to-end test of whether `IsEnableOnlineMode` is (part of) the real item gate — flip the
         // flag on the rig and watch whether the items ungrey. A miss/ambiguous/drifted scan fails safe
         // (no-op, logged), like the patches above. Full write-up + the rig recipe and the live address
-        // to read (0x144588afc) instead of patching: docs/OFFLINE-ITEMS-FINDINGS.md.
+        // to read (0x14458fb9c) instead of patching: docs/OFFLINE-ITEMS-FINDINGS.md.
         //
         // Site note: unlike skip-intros (whose safety rests on patching *before* its boot-logo path
         // first runs), this getter is lazily initialized and may already be live when install runs.
@@ -487,9 +519,10 @@ fn apply_boot_patches(config: &unseamless_core::config::Config) {
         // "Menu.IsEnableOnlineMode" (the unique `lea rdx, [string]`); the function's return path ends
         // in a unique `movzx eax, byte [<cached bool>]`. Take that 7-byte movzx as the landmark
         // (offset 0, expect 0x0F) and overwrite it with `mov eax,1` padded with NOPs (B8 01 00 00 00
-        // 90 90). The cached-bool disp is what makes the movzx unique.
+        // 90 90). The cached-bool disp is what makes the movzx unique. (2.7.2.0 port: the disp32 was
+        // `B1 26 73 03` on 2.6.2.0; the instruction and its place in the getter are the same.)
         const IS_ENABLE_ONLINE_MODE_RET: &[pelite::pattern::Atom] =
-            pelite::pattern!("0F B6 05 B1 26 73 03");
+            pelite::pattern!("0F B6 05 F1 61 73 03");
         crate::patch::overwrite_landmark(
             "force_online_menu_mode",
             IS_ENABLE_ONLINE_MODE_RET,
@@ -501,17 +534,17 @@ fn apply_boot_patches(config: &unseamless_core::config::Config) {
 
     if config.gameplay.bypass_session_create_gate {
         // EXPERIMENTAL / UNVERIFIED rung-3 lever. A direct call to the create-session wrapper
-        // (0x140cad4c0) returns false offline and the FSM moves `lobby_state None ->
+        // (0x140cb0210) returns false offline and the FSM moves `lobby_state None ->
         // FailedToCreateSession` synchronously — even with `enable_offline_multiplayer` applied. Static
         // RE (docs/SESSION-DRIVE.md > "Why a direct create fails offline") found the create inner
-        // (0x140cb1f70) and join inner (0x140cb2470) both call a shared, Arxan-encrypted availability
-        // gate `0x140cb4b50(this)` *before* building params and bail to FailedToCreate/FailedToJoin if
+        // (0x140cb4da0) and join inner (0x140cb52a0) both call a shared, Arxan-encrypted availability
+        // gate `0x140cb7980(this)` *before* building params and bail to FailedToCreate/FailedToJoin if
         // it returns false. The gate takes only `this` and runs before `is_offline()` (which lives in
         // the params builder and only sets fields, never rejects) — which is why forcing `is_offline()`
         // false is insufficient. At the create call site the gate's bool feeds:
-        //   0x140cb202b  lea  rcx, [rsp+0x30]      (48 8D 4C 24 30)
-        //   0x140cb2030  test al, al              (84 C0)
-        //   0x140cb2032  jne  0x140cb203b         (75 07)   <- success edge; fall-through = fail
+        //   0x140cb4e5b  lea  rcx, [rsp+0x30]      (48 8D 4C 24 30)
+        //   0x140cb4e60  test al, al              (84 C0)
+        //   0x140cb4e62  jne  0x140cb4e6b         (75 07)   <- success edge; fall-through = fail
         // Flipping that `jne` (75) to an unconditional `jmp` (EB) makes create always take the success
         // path, so the gate still *runs* (its side effects, whatever they are, are preserved) but its
         // `false` verdict no longer fails the create — control proceeds to the network-session create.
@@ -525,7 +558,7 @@ fn apply_boot_patches(config: &unseamless_core::config::Config) {
         //
         // Re-derive after a game update: the create inner is the `mov [this+0xc], 1` function in the
         // CSSessionManager method block; the gate is the bool-returning call it makes right after the
-        // `lobby_state` guards and before the params builder (0x140cb20d0). Take the call + the
+        // `lobby_state` guards and before the params builder (0x140cb4f00). Take the call + the
         // following `nop; lea rcx,[rsp+0x30]; test al,al; jne rel8` as the landmark (the concrete call
         // rel32 keeps it create-specific) and flip the `75` at offset 13 to `EB`.
         const CREATE_GATE_CALLSITE: &[pelite::pattern::Atom] =
@@ -537,13 +570,13 @@ fn apply_boot_patches(config: &unseamless_core::config::Config) {
             0x75,
             &[0xEB],
         );
-        // The JOIN inner (0x140cb2470) calls the SAME availability gate 0x140cb4b50 at 0x140cb2570, with an
+        // The JOIN inner (0x140cb52a0) calls the SAME availability gate 0x140cb7980 at 0x140cb53a0, with an
         // identical `nop; lea rcx,[rsp+0x30]; test al,al; jne 07` sequence — but a join-specific call rel32
-        // (E8 DB 25 00 00 = call 0x140cb4b50 from 0x140cb2570), keeping this landmark unique to join. Flip
+        // (E8 DB 25 00 00 = call 0x140cb7980 from 0x140cb53a0), keeping this landmark unique to join. Flip
         // its `jne` (75) at offset 13 to `jmp` (EB) so the join gate's `false` no longer fails the join (the
         // joiner counterpart to the create bypass). Without this the driven join returns FailedToJoinSession
         // (rig-confirmed 2026-07-04). Re-derive: the join inner is the `mov [this+0xc], 4` function; the gate
-        // is the bool call right after the lobby_state guards, before the params builder 0x140cb20d0.
+        // is the bool call right after the lobby_state guards, before the params builder 0x140cb4f00.
         const JOIN_GATE_CALLSITE: &[pelite::pattern::Atom] =
             pelite::pattern!("E8 DB 25 00 00 90 48 8D 4C 24 30 84 C0 75 07");
         crate::patch::overwrite_landmark(
@@ -555,7 +588,7 @@ fn apply_boot_patches(config: &unseamless_core::config::Config) {
         );
         // Join blob-parse result gate. Past the availability gate, the join inner deserializes the host
         // blob and gates on the result: `call [r10+0x10]; mov [this+0x28], eax; test eax,eax; jne success`
-        // (`41 FF 52 10 89 43 28 85 C0 75 04` at 0x140cb25e1). Our synthesized host produces no real
+        // (`41 FF 52 10 89 43 28 85 C0 75 04` at 0x140cb5411). Our synthesized host produces no real
         // matchmaker blob, so the parse returns 0 and the join bails to FailedToJoinSession even with the
         // availability gate bypassed (rig-confirmed 2026-07-04). Flip the `jne` (75) at offset 9 to `jmp`
         // (EB) so the join advances to TryToJoinSession regardless — the joiner reaches the connection-setup
@@ -571,21 +604,21 @@ fn apply_boot_patches(config: &unseamless_core::config::Config) {
             0x75,
             &[0xEB],
         );
-        // NOTE: redirecting the join's registry call to the create method (slot +0x10 -> +8, 0x1423f62e0 ->
-        // 0x1423f5c00) was TESTED and does NOT help — leg B still returns a null handle from the join context
+        // NOTE: redirecting the join's registry call to the create method (slot +0x10 -> +8, 0x1423fa290 ->
+        // 0x1423f9bb0) was TESTED and does NOT help — leg B still returns a null handle from the join context
         // (the join passes r8=blob_begin where create passes r8=0, and leg B builds a *host* self-connection
         // anyway, not a connection TO the host). The only correct path for the joiner is the blob method
-        // 0x1423f62e0 creating a connection to the host from a VALID host blob — chart 0x1423fb260 /
-        // 0x1423fa1b0 (the blob format) and supply it. See docs/SESSION-DRIVE.md milestone #11.
+        // 0x1423fa290 creating a connection to the host from a VALID host blob — chart 0x1423ff210 /
+        // 0x1423fe160 (the blob format) and supply it. See docs/SESSION-DRIVE.md milestone #11.
         //
         // FORCE the joiner's connection-status poll to "connected". The session-update task's joiner branch
-        // (0x140caff11) polls the connection status: `mov edx,[r14+0x28]; mov rcx,rax; call [r8+8];
+        // (0x140cb2d41) polls the connection status: `mov edx,[r14+0x28]; mov rcx,rax; call [r8+8];
         // mov rbx,rax`, and rbx==0 => the connection is ready (falls through to the roster loop + Client
-        // transition 0x140cb0076); rbx!=0 => reset via 0x140cb3b80. Our synthesized connection returns a
+        // transition 0x140cb2ea6); rbx!=0 => reset via 0x140cb69b0. Our synthesized connection returns a
         // nonzero (not-yet-connected/error) status, so the joiner resets in ~9 frames. Flip the `mov rbx,rax`
         // (48 8B D8) to `xor rbx,rbx` (48 31 DB) so the joiner treats the connection as connected and advances
         // to Client — the analog of the host's online-availability gate bypass; world-sync then rides the
-        // proven P2P transport. Landmark = the joiner poll site (0x140caff2b..0x140caff36); the `mov rbx,rax`
+        // proven P2P transport. Landmark = the joiner poll site (0x140cb2d5b..0x140cb2d66); the `mov rbx,rax`
         // is at offset 10. Joiner-branch-only (the host takes the [G+0x24] branch), so inert on the host.
         const JOIN_POLL_RESULT: &[pelite::pattern::Atom] =
             pelite::pattern!("41 8B 56 28 48 8B C8 41 FF 50 08 48 8B D8");
@@ -658,7 +691,14 @@ fn tick(index: usize, data: &FD4TaskData) {
     };
     let tick = Tick { frame, delta: data.delta_time.time };
     if let Some(feature) = app.features.get_mut(index) {
-        feature.on_frame(tick);
+        // `[debug] heap_check`: bracket the tick with process-heap validation (see heapcheck.rs).
+        if crate::heapcheck::wanted() {
+            let clean = crate::heapcheck::before();
+            feature.on_frame(tick);
+            crate::heapcheck::after(feature.name(), clean);
+        } else {
+            feature.on_frame(tick);
+        }
     }
 }
 

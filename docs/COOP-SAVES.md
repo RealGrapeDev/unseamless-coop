@@ -208,7 +208,7 @@ All of this is **rig-only** (Linux + Proton; see [RIG-RUNBOOK.md](RIG-RUNBOOK.md
 
 ## Status / Next Steps
 
-- [x] Config surface exists: `save.file_extension` (default `co2`, validated) in
+- [x] Config surface exists: `save.file_extension` (default `uco` in this fork, validated) in
       `unseamless-core/config.rs`. No config work needed.
 - [x] Function-detour substrate: no new utility needed — reused `ilhook` (already a dep, already used by
       `input.rs`) via `hook_closure_jmp_back`.
@@ -224,9 +224,11 @@ All of this is **rig-only** (Linux + Proton; see [RIG-RUNBOOK.md](RIG-RUNBOOK.md
 - [ ] Rig: confirm Steam Cloud behavior for the co-op extension (expected: not synced).
 - [ ] README: user warning — never rename a co-op save back to `.sl2` and play online; back up the co-op
       save folder manually (no cloud backup).
-- [ ] Product decision: keep the shipped default extension at `co2` (shares the save with vanilla ERSC —
-      continuity) vs. a distinct extension (full isolation, fresh co-op character). Rig testing already
-      uses a distinct `uco` to protect the machine's real ERSC `.co2` during development.
+- [x] Product decision (fork, 2026-11-30): the built-in default extension is **`uco`**, not `co2`.
+      Upstream shipped `co2` (shares the save with vanilla ERSC — continuity). On a machine that also
+      has Seamless Co-op, that made a default, missing or malformed config read and write the player's
+      real ERSC save, so the fork defaults to full isolation. To continue an ERSC character, copy
+      `ER0000.co2` to `ER0000.uco`, or set `[save] file_extension = "co2"` on purpose.
 
 ## Sources
 

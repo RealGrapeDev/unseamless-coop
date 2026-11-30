@@ -1634,6 +1634,94 @@ fn export_bundle_to_disk(config: &Config, module: usize) {
     }
 }
 
+/// Check, by hand, that every graphics function the overlay's renderer imports can be bound right
+/// now. `Err` (naming the DLL and function) means: do not start the overlay.
+///
+/// MSVC builds delay-load `dxgi.dll`, `d3d12.dll` and `d3dcompiler_47.dll` (`build.rs` says why):
+/// the functions hudhook imports from them are bound at their first call, and a delayed import
+/// that cannot be bound raises an exception right there, inside the renderer, with nothing to
+/// catch it. So this walks our own delay-import table and does what the delay-load helper will do
+/// for each entry: load the DLL by name, look the function up. Reading the table (instead of
+/// listing the functions here) keeps the check in step with whatever hudhook imports.
+pub fn graphics_imports_ready(module: usize) -> Result<(), String> {
+    #[cfg(target_env = "msvc")]
+    {
+        if module == 0 {
+            return Err("no module handle".to_string());
+        }
+        // SAFETY: `module` is our own loaded image (the handle `DllMain` was given); every offset
+        // read comes from its own PE headers and tables, which stay mapped for the process lifetime.
+        unsafe { delayed_imports_bindable(module) }
+    }
+    #[cfg(not(target_env = "msvc"))]
+    {
+        // MinGW builds bind these at load: if we are running, they are bound.
+        let _ = module;
+        Ok(())
+    }
+}
+
+/// Walk the delay-import directory of the image at `base` (PE data directory 13, an array of
+/// 32-byte descriptors ending in an all-zero one) and try each import as the delay-load helper would.
+///
+/// # Safety
+/// `base` must be the base address of a loaded PE32+ image.
+#[cfg(target_env = "msvc")]
+unsafe fn delayed_imports_bindable(base: usize) -> Result<(), String> {
+    use std::ffi::{CStr, c_char};
+
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows::core::PCSTR;
+
+    const DELAY_IMPORT_DIRECTORY: usize = 13;
+    let u32_at = |rva: usize| unsafe { ((base + rva) as *const u32).read_unaligned() } as usize;
+    let text_at = |rva: usize| unsafe { CStr::from_ptr((base + rva) as *const c_char) };
+
+    // The optional header (PE32+) starts 24 bytes into the NT headers; its data directories at +112.
+    let directory = u32_at(0x3c) + 24 + 112 + DELAY_IMPORT_DIRECTORY * 8;
+    let mut descriptor = u32_at(directory);
+    if descriptor == 0 {
+        return Ok(()); // nothing is delay-loaded in this build
+    }
+    loop {
+        // ImgDelayDescr: attributes, DLL name, module-handle slot, IAT, name table, ...
+        let name = u32_at(descriptor + 4);
+        if name == 0 {
+            return Ok(());
+        }
+        if u32_at(descriptor) & 1 == 0 {
+            return Err("the delay-import table is in an old (non-RVA) format".to_string());
+        }
+        let dll = text_at(name);
+        let handle = unsafe { LoadLibraryA(PCSTR(dll.as_ptr().cast())) }
+            .map_err(|e| format!("{} cannot be loaded ({e})", dll.to_string_lossy()))?;
+        let mut entry = u32_at(descriptor + 16);
+        loop {
+            let thunk = unsafe { ((base + entry) as *const u64).read_unaligned() };
+            if thunk == 0 {
+                break;
+            }
+            // Top bit set: imported by ordinal. Otherwise an RVA to a 2-byte hint and the name.
+            let by_ordinal = thunk >> 63 == 1;
+            let wanted = if by_ordinal {
+                PCSTR((thunk & 0xffff) as usize as *const u8)
+            } else {
+                PCSTR((base + thunk as usize + 2) as *const u8)
+            };
+            if unsafe { GetProcAddress(handle, wanted) }.is_none() {
+                let what = if by_ordinal {
+                    format!("ordinal {}", thunk & 0xffff)
+                } else {
+                    text_at(thunk as usize + 2).to_string_lossy().into_owned()
+                };
+                return Err(format!("{} does not provide {what}", dll.to_string_lossy()));
+            }
+            entry += 8;
+        }
+        descriptor += 32;
+    }
+}
+
 /// Install the DX12 present-hook overlay. `module` is our DLL's module handle (the `SELF_MODULE`
 /// `usize`, reinterpreted as an `HINSTANCE`). Logs and returns on failure — the overlay is past the
 /// install-critical path, so a hook failure degrades (no overlay) rather than aborting the game.

@@ -10,8 +10,26 @@ license.workspace = true
 name = "start_protected_game"
 path = "src/main.rs"
 
+[[bin]]
+# Standalone launcher: starts the game where Steam installed it and loads the mod DLL from its own
+# folder. Nothing is copied into the game folder (see src/standalone.rs).
+name = "unseamless_launcher"
+path = "src/standalone.rs"
+
 [dependencies]
 # Shares the launch-marker constant so the guard in the cdylib can't drift from the launcher.
 unseamless-core = { path = "../unseamless-core" }
-# Only for surfacing errors via a message box (the launcher has no console).
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+# The message box for both launchers; the rest is the standalone launcher's process start, DLL load,
+# game lookup (Steam registry key) and version check.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

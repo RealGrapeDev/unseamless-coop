@@ -1,7 +1,7 @@
 //! Co-op save-file isolation: decide whether a file path is a vanilla Elden Ring save and, if so,
 //! what the co-op path should be. Pure and host-tested — the cdylib hooks `CreateFileW` and asks
-//! this module per open, so the game's saves land in `ER0000.<ext>` (default `co2`) instead of the
-//! vanilla `ER0000.sl2`, fully isolated from a player's single-player progress. See
+//! this module per open, so the game's saves land in `ER0000.<ext>` (default `uco`; ERSC's own is
+//! `co2`) instead of the vanilla `ER0000.sl2`, fully isolated from a player's single-player progress. See
 //! [`docs/COOP-SAVES.md`](../../../docs/COOP-SAVES.md).
 //!
 //! The only thing that distinguishes a vanilla save from a co-op save is the extension — same

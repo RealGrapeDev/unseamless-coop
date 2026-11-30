@@ -20,8 +20,10 @@ unseamless-core = { path = "../unseamless-core" }
 
 # FromSoftware reverse-engineering SDK (vswarte/fromsoftware-rs). Pin both crates to the
 # EXACT SAME commit the struct layouts were read against — mixing revisions is silent UB.
-eldenring = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "8c67a84f394bd58efdb06a5be47f988e0c1a9995" }
-fromsoftware-shared = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "8c67a84f394bd58efdb06a5be47f988e0c1a9995" }
+# 57023153 (2026-10-24) is the revision whose address tables and layouts are for ELDEN RING
+# 2.7.2.0; the project was charted on 8c67a84 (2.6.2.0). See docs/PORT-2.7.2.0.md.
+eldenring = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "57023153d786c4b13fe95d9170e6dcd9d35093ea" }
+fromsoftware-shared = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "57023153d786c4b13fe95d9170e6dcd9d35093ea" }
 
 windows = { version = "0.62", features = [
     "Win32_Foundation",

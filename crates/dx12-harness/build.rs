@@ -1,7 +1,8 @@
 //! Statically link the mingw C++/GCC runtime into the harness *exe*, so it has no `libstdc++-6.dll`
 //! dependency — a native Windows box (and a plain Windows VM) lacks one just like the game's Wine
 //! prefix does, and LoadLibrary/exe-load would otherwise fail. hudhook's imgui-sys is C++ and always
-//! compiled in, so this is unconditional.
+//! compiled in, so this applies to every MinGW build. (MSVC builds skip it: the static runtime
+//! comes from `-C target-feature=+crt-static` in `.cargo/config.toml`.)
 //!
 //! This is the cdylib's `build.rs` recipe (crates/unseamless-coop/build.rs) re-pointed at a `bin`:
 //! the only change is `rustc-link-arg-bins` instead of `rustc-link-arg-cdylib`. The same
@@ -12,6 +13,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     emit_build_id();
+
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu") {
+        return;
+    }
 
     // Link args land at the END of the command (after imgui-sys's `cimgui.a`), so the static runtime
     // archives that resolve its C++ symbols come after the objects that use them (ld ordering).

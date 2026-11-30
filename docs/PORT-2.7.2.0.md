@@ -1,0 +1,234 @@
+# Port to ELDEN RING 2.7.2.0
+
+The project was charted on game version **2.6.2.0**. This fork moves it to **2.7.2.0** (app
+version 1.17.2) and builds it on Windows. This is the record: what changed, how each game address
+was carried over, what backs it, and what is still open.
+
+Last updated: **2026-11-30**.
+
+## Status
+
+| What | State | How we know |
+|---|---|---|
+| Every game address the code uses is a 2.7.2.0 address | Done | `scripts/port/check-source.cjs` against the 2.7.2.0 executable: 0 failures |
+| Byte guards (`*_PROLOGUE`, 15) | All match | same check: the bytes charted on 2.6.2.0 are at the new addresses |
+| Boot-patch patterns (`pelite::pattern!`, 7) | Each matches exactly once | same check |
+| Builds on Windows (MSVC), whole workspace, release | Done | `cargo build --release`, `cargo clippy --release -- -D warnings`: clean |
+| Unit tests | Pass | `cargo test --workspace`: 459 core + 3 |
+| Standalone launcher (`unseamless_launcher.exe`) | Built; its `--check` passes | finds the game through Steam, accepts 2.7.2.0; **has never started the game** |
+| Runs in the game on 2.7.2.0 | **Yes, solo** (one crash on quit, not reproduced in 3 more runs) | live runs 2026-11-30 (below) |
+
+### First live start (2026-11-30, solo, overlay off)
+
+Through `run\unseamless_launcher.exe`. Two launcher bugs found and fixed on the way: the graphics
+imports had to be delay-loaded (error 127, a third-party `DXGI.dll` in the game folder answers for
+the system one), and a module-listing double-check wrongly failed a good load. Then:
+
+- the mod loaded, read its config, redirected the saves (`ER0000.sl2 -> ER0000.uco`), applied both
+  boot patches on 2.7.2.0 (intro skip, offline multiplayer), found Steam (networking, matchmaking)
+  and registered all 16 features; the only warning was the game displacing the crash filter;
+- the owner created a new character: it was saved to `ER0000.uco`; all 10 existing save files
+  stayed byte-identical, and the game folder listing was identical before and after;
+- **on quitting, the game crashed** with heap corruption in `ntdll.dll` (`0xc0000374`, offset
+  `0x112fc5`), after the save was written. That crash signature had not occurred on this PC in the
+  previous 30 days. The crash dump (`scripts/win/minidump-stack.cjs`) shows the game's own
+  shutdown code taking a lock (`0x141ed9770`, its EnterCriticalSection wrapper) when ntdll found the
+  heap already damaged; no mod code on that stack.
+
+Three more runs the same day (each: into the world, walk, quit to desktop): run 2 with every
+feature that changes game data off (`[debug] disabled_features`, both boot patches off), run 3 with
+the boot patches and the session/world features back on, run 4 with **everything on, as in run
+1**, plus `[debug] heap_check` (`crates/unseamless-coop/src/heapcheck.rs`: `HeapValidate` on the
+process heap before and after feature ticks; ~9000 validations, average 1 ms). **None crashed**, and
+in run 4 the heap stayed clean throughout. So the run-1 crash did not reproduce with identical
+settings; what was different in run 1 is that it was the very first start (character creation, a
+new `ER0000.uco`). Status: not reproduced, cause unknown. If it comes back, switch `heap_check` on
+for that run; the crash dump reader works on any new dump in `%LOCALAPPDATA%\CrashDumps`.
+| Struct field offsets in `session_probe.rs` | **Assumed unchanged** | indirect evidence only, see "What is assumed" |
+| Design docs (`docs/*.md`) | Still quote 2.6.2.0 addresses | use [PORT-2.7.2.0-ADDRESSES.md](PORT-2.7.2.0-ADDRESSES.md) to translate |
+
+Static analysis and a clean build are not a game test. The first in-game run is still to do.
+
+## What changed in the project
+
+- **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were
+  rewritten from 2.6.2.0 to 2.7.2.0 by `scripts/port/translate.cjs`. It was run once; the stamp
+  file `scripts/port/TRANSLATED-2.7.2.0` stops a second run (an old address can equal another
+  address's new value, so a second pass would corrupt the sources).
+- **Two byte sequences with a data displacement inside** were updated by hand:
+  `LEAVE_SESSION_PROLOGUE` (stay_connected.rs) and the `IsEnableOnlineMode` pattern (app.rs). In
+  both, only the 4 displacement bytes differ from 2.6.2.0.
+- **Game library.** `eldenring` / `fromsoftware-shared` moved from `8c67a84` (2.6.2.0) to
+  `57023153` (2026-10-24), the revision with the 2.7.2.0 address tables and struct layouts.
+  `Cargo.lock` was updated for that library's dependency subtree only. No code change was needed:
+  the mod compiles against it as is.
+- **Windows build.** Default target `x86_64-pc-windows-msvc` with a static C/C++ runtime
+  (`.cargo/config.toml`); the toolchain is pinned to `1.98.1` (`rust-toolchain.toml`); the two
+  `build.rs` files keep the MinGW link recipe for `x86_64-pc-windows-gnu` only.
+- **Tools.** `scripts/port/` (Node, no dependencies), described below.
+- **Standalone launcher** (`crates/launcher/src/standalone.rs`, built as `unseamless_launcher.exe`).
+  The drop-in install copies `dinput8.dll` into the game folder and replaces the game's
+  `start_protected_game.exe`; with our DLL left there, every other way of starting the game is
+  closed by the DLL's own launch guard. The standalone launcher changes nothing in the game folder:
+  it sits next to `unseamless_coop.dll`, finds the game through Steam (or `--game <path>`), refuses
+  any version but 2.7.2.0 and a second running copy, starts `eldenring.exe` suspended with the
+  launch marker and Steam app id, loads the DLL with a remote `LoadLibraryW`, and only then lets
+  the game run. The mod anchors its config and logs to the DLL's folder, so they stay out of the
+  game folder too. `--check` does everything up to the start and starts nothing.
+- **Default save extension is `uco`, not `co2`** (`DEFAULT_SAVE_EXTENSION`, unseamless-core). A
+  default, missing or malformed config used to mean `co2`, which is Seamless Co-op's own save file;
+  on a PC with Seamless that is the player's real co-op character. See docs/COOP-SAVES.md.
+- **Local test folder.** `scripts/win/stage-run.ps1` stages `run\` (git-ignored) from the release
+  build, writes a first-run config if none exists, checks it with the mod's parser
+  (`cargo run -p unseamless-core --example check_config -- <file>`) and runs the launcher's
+  `--check`. It starts nothing.
+
+One 2.6.2.0 address was not carried over: `0x143d855c8`, named in two comments only (tagged there).
+Short names such as `d560`, `fcdd0` or `84a0` in hook labels and constant names are the docs'
+nicknames from the 2.6.2.0 addresses; they were left as names.
+
+## How the addresses were carried over
+
+No 2.6.2.0 executable was available, so nothing was compared byte for byte across versions.
+The map was built from the 2.7.2.0 executable alone, plus what the project already knew.
+
+1. **Function starts must land on function starts.** Between two builds, code that did not change
+   only moves, and neighbours move by the same amount. The 2.7.2.0 function table (`.pdata`) lists
+   every function start. `map-addresses.cjs` walks the 826 addresses the code and docs name, in
+   order, and picks for each the shift that keeps the most charted function starts on real
+   function starts while changing as rarely as possible. The game library's own address tables
+   for both versions are fixed points along the way.
+2. **Calls between charted functions.** Small leaf functions have no `.pdata` entry. So the
+   functions step 1 is sure about are read in the new build, and a charted address that one of
+   them calls at the predicted place counts as evidence too. This settled the one tricky stretch
+   (`0x14203f240..0x14203f850`): the pump still calls the holder API there, which still jumps to
+   the dequeue function, exactly as the docs describe.
+3. **Vtables by class name.** Old vtable addresses that land together on new RTTI vtables are
+   fixed points for read-only data. Every vtable the code uses landed on the class the docs name
+   (`SteamConnection@DLNW3D`, `FsdpConnection@DLNW3D`, `SessionMemberSteam@DLNR3D`, ...).
+4. **Data by the code that touches it.** Data has no table to line up against. Each data address
+   the code uses was read out of a function the map had already pinned
+   (`scripts/port/anchors-2.7.2.0.json` says which, per address). Import slots were matched by
+   import name.
+5. **The byte guards.** The `*_PROLOGUE` arrays in the source are bytes captured from 2.6.2.0. All
+   15 are at the mapped addresses in 2.7.2.0. This is the one direct, byte-level check across the
+   two versions, and it covers all three code blocks the mod hooks.
+
+## What the map found
+
+Code moved in blocks (old address range, shift):
+
+| 2.6.2.0 range | Shift | What lives there |
+|---|---|---|
+| `0x140c901af..0x140cadd40` | +0x2d50 | CSSessionManager methods up to the create wrapper |
+| `0x140cae640..0x140cc54d0` | +0x2e30 | join wrapper, `leave_session`, `update_step`, host transition, roster add |
+| `0x140d77bec..0x14203f1f0` | +0x3560 | host validity gate, allocator, heap creator, endpoint set, wrapper init |
+| `0x14203f240..0x14203f850` | +0x35a0 | holder API, endpoint receive |
+| `0x1423f18a0..0x14269c210` | +0x3fb0 | all DLNR3D session and DLNW3D transport code |
+
+Read-only data: DLNR3D vtables +0x5560, DLNW3D vtables +0x5580. Data shifts differ per region
+(+0x7070 to +0x7130; the import table +0x8000), which is why each one was pinned separately.
+
+What changed in the game next to our code:
+
+- **About 0xe0 bytes of new code among CSSessionManager's small accessors**, between old
+  `0x140cadd40` and `0x140cae640`. None of our addresses is inside it. Worth a look when a session
+  misbehaves: something in the session manager's interface grew in 2.7.
+- **One new 0x40-byte function in the holder-API cluster**, between old `0x14203f1f0` and
+  `0x14203f240`.
+- **No insertion or removal anywhere in `0x1423f18a0..0x14269c210`**, as far as 409 charted
+  addresses spread over that range can tell: the session and transport code only moved.
+
+Full table: [PORT-2.7.2.0-ADDRESSES.md](PORT-2.7.2.0-ADDRESSES.md) (826 addresses; 774 carried
+over, 52 doc-only addresses not).
+
+## What is assumed
+
+`session_probe.rs` reads and writes about 100 struct fields by raw offset (`member+0x130`,
+`container+0x708`, `session+0x3cc`, ...). They were **not re-derived**. The grounds for leaving them:
+
+- the whole session/transport code range moved as one block with nothing inserted or removed;
+- the vtables of every DLNR3D/DLNW3D class kept their size and spacing;
+- the byte guards, which include field offsets, match;
+- a spot-check found the documented offsets still present in the functions that use them
+  (`+0x7c0` in the veto method, `+0x130/+0x148/+0x152` in the pump, `+0x708` in the establish
+  handler, `+0x138` in the registrar, `+0x78`/`0x140` in the connection creator).
+
+That is good evidence, not proof. Outside the session code the mod has no raw offsets: everything
+else goes through the game library's typed fields, which are the 2.7.2.0 layouts at this revision.
+
+## Re-running the checks
+
+```
+node scripts/port/check-source.cjs "<path>\ELDEN RING\Game\eldenring.exe"
+```
+
+Reads the sources as they are and checks every guard, pattern, address constant and import slot
+against that executable. Exit code 1 on any failure. **Run it after every game update.** The game
+file is only read.
+
+To rebuild the map itself (needs the game library's two `rva_ww.rs` tables, taken from cargo's
+local git copy into `re-output/`, which is git-ignored):
+
+```
+node scripts/port/map-addresses.cjs <exe> re-output/sdk-rva-ww-2.6.2.0.rs re-output/sdk-rva-ww-2.7.2.0.rs --docs --anchors scripts/port/anchors-2.7.2.0.json --out re-output/address-map.json
+node scripts/port/verify-map.cjs <exe> re-output/address-map.json --out re-output/address-verify.json
+node scripts/port/make-table.cjs re-output/address-verify.json docs/PORT-2.7.2.0-ADDRESSES.md
+```
+
+`map-addresses.cjs` reads old addresses from the sources, so on the translated tree it would treat
+2.7.2.0 addresses as old ones. Rebuild the map from the commit before the translation.
+
+Other tools: `peek.cjs` (a few bytes, and the calls in them, at an address), `fn-refs.cjs` (what a
+function calls and references), `probe-shift.cjs` / `shift-candidates.cjs` (settle one address by
+hand), `inventory.cjs`, `lock-coverage.cjs`, `sdk-usage.cjs`.
+
+Clean-room: these tools print addresses, class names and verdicts. Do not paste bytes or
+disassembly from them into the repo.
+
+## Building on Windows
+
+```
+cargo build --release
+cargo clippy --release -- -D warnings
+cargo test --workspace
+```
+
+Output: `target/x86_64-pc-windows-msvc/release/unseamless_coop.dll` (installed as `dinput8.dll`)
+and `start_protected_game.exe`. The DLL imports system DLLs only (static runtime).
+
+- The toolchain is pinned in `rust-toolchain.toml`. Do not change it back to `stable`: with a
+  floating channel, any cargo or rustup command run in this folder can make rustup update the
+  whole toolchain for every project on the machine.
+- `cargo fmt --check` reports differences in files this port did not touch; upstream does not
+  enforce rustfmt, and nothing was reformatted here.
+- Building from Linux as upstream did still works with `--target x86_64-pc-windows-gnu`.
+
+## The game library's licence
+
+The revisions of `fromsoftware-rs` that know 2.7.2.0 are all after **2026-10-12**, when its licence
+became "MIT NON-AI" / "Apache-2.0 NON-AI": the usual grant, plus a ban on using the code to train
+machine-learning models or putting it in a training dataset. The last revision under the plain
+licences (`acc9da0`, 2026-09-21) knows 2.7.1.0 only.
+
+Using the library as a dependency of this mod is within the grant. **Owner's decision
+(2026-11-30): keep using it as a dependency.** The working rule that goes with it: do not copy the
+library's source into this repo, its docs or any chat (it is fetched by cargo, never vendored). A
+distributed build must carry the library's licence notice.
+
+## Not done
+
+- **No in-game run.** Solo first: boot, co-op saves, then the overlay and the read-only probes.
+  The first start is through the standalone launcher from `run\`, with the overlay off, and only
+  with the owner's go-ahead. Back up `%APPDATA%\EldenRing` before it and compare afterwards.
+- **The standalone launcher's way of loading is unproven on this game.** The DLL is loaded by a
+  remote thread while the game's main thread is still suspended, instead of as the `dinput8.dll`
+  import. Start-up patches run at about the same point either way, but only a real start settles
+  it. Antivirus software may also object to an unsigned program that loads a DLL into another
+  process.
+- **Other mods in the game folder load too.** The owner's game folder holds a third-party
+  `DXGI.dll` and `version.dll`; they load on every start from that folder. Our DLL imports
+  `dxgi.dll` directly, and the overlay hooks the same graphics calls.
+- **The 52 doc-only addresses** in the table's last section.
+- **The design docs** were not rewritten to 2.7.2.0.
+- **The in-world join** (docs/STATE.md): untouched by this port.

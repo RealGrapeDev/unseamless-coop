@@ -2,6 +2,35 @@
 
 This file provides guidance to Codex when working in this repository.
 
+> ## This is a fork: read this block before anything below
+>
+> This copy is a fork worked on a **Windows PC** by a different owner, for ELDEN RING **2.7.2.0**.
+> Everything below was written for upstream's Linux rig and its owner. Where the two disagree,
+> this block wins.
+>
+> - **Never touch the game folder, never launch or kill the game, and never run `scripts/rig.sh`,
+>   `scripts/deploy.sh` or `scripts/deck.sh`** unless the owner says so in the current session.
+>   The game folder holds the owner's real Seamless Co-op and other mods. There is no rig, no Deck
+>   and no backup script here, so the "apply/cycle freely" and "kill the game and cycle" rules
+>   below do not apply.
+> - **Ask before installing or downloading anything**, Rust toolchains and crates included.
+> - **Rust toolchain:** pinned in `rust-toolchain.toml`. Never change it to a floating channel and
+>   never run `rustup update`: other projects on this machine depend on the installed versions.
+> - **Game version:** the Rust sources carry 2.7.2.0 addresses; the design docs still quote
+>   2.6.2.0. Read [`docs/PORT-2.7.2.0.md`](docs/PORT-2.7.2.0.md) first. After any game update, run
+>   `node scripts/port/check-source.cjs <eldenring.exe>` before trusting a build.
+> - **Build and test:** `cargo build --release` (MSVC target), `cargo clippy --release -- -D
+>   warnings`, `cargo test --workspace`.
+> - **Local test runs:** `scripts/win/stage-run.ps1` stages `run\` (git-ignored) and starts
+>   nothing. `run\unseamless_launcher.exe` starts the game with the mod loaded from that folder;
+>   run it only with the owner's go-ahead in the current session. Never copy the mod into the game
+>   folder: a `dinput8.dll` left there closes the game on every other kind of start.
+> - **Saves:** the mod's save extension must never be `sl2` or `co2` on this PC (`co2` is the
+>   owner's real Seamless Co-op save). The built-in default is `uco`; keep it that way.
+> - **Commit only when the owner asks.**
+> - **The game library's licence** (since 2026-10-12) forbids using its code to train AI; see the
+>   port doc. Do not copy its source into this repo, its docs or a chat.
+
 ## What this is
 
 A from-scratch **Rust rewrite of the Elden Ring Seamless Co-op mod** (ERSC, originally a C++

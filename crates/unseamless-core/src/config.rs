@@ -153,6 +153,16 @@ pub struct Debug {
     /// Proton update could black-screen it), so set this `false` and relaunch to run without the
     /// overlay rather than being stuck.
     pub overlay: bool,
+    /// Per-frame features NOT to register this run, by their log name (`"scaling"`,
+    /// `"session-limit"`, `"seamless-roam"`, ...; see the `registered feature` log lines). Empty by
+    /// default. A bisection lever: switching off whatever writes game memory, a few at a time, tells
+    /// which one a problem follows. Unknown names are ignored (and logged).
+    #[serde(default)]
+    pub disabled_features: Vec<String>,
+    /// Validate the process heap before and after feature ticks, and log the first damage found
+    /// with the feature it happened during (diagnostic; costs frame time). Off by default.
+    #[serde(default)]
+    pub heap_check: bool,
     /// On-demand diagnostic probes (`[debug.probes]`). All off by default — these are the levers we
     /// ask a tester to flip when chasing a specific issue ("set this, reproduce, send the log").
     pub probes: DebugProbes,
@@ -184,6 +194,8 @@ impl Default for Debug {
             forward_to_host: false,
             bridge_port: 0,
             overlay: true,
+            disabled_features: Vec::new(),
+            heap_check: false,
             probes: DebugProbes::default(),
             auto_session: AutoSession::default(),
             #[cfg(debug_assertions)]
@@ -235,7 +247,7 @@ pub struct DebugProbes {
     /// **EXPERIMENTAL rung-3 reject-#1 lever** (pairs with [`drive_create`]): just before the driven
     /// create call, force the network-create vmethod's first synchronous reject to pass by writing a
     /// nonzero to the readiness flag at `*([G]+0x60)+0x710 + 0x10` (`NetworkSession+0x10`, the dword the
-    /// charted leg-B vmethod `0x1423f5c00` tests first; its other two rejects can't fire offline — see
+    /// charted leg-B vmethod `0x1423f9bb0` tests first; its other two rejects can't fire offline — see
     /// `docs/SESSION-DRIVE.md` > "Leg B charted"). The driver logs the flag's pre-call value regardless;
     /// this only *writes* it. A rig experiment to see whether satisfying reject #1 lets create walk
     /// `None -> TryToCreateSession -> Host` offline. Off by default.
@@ -270,7 +282,7 @@ pub struct DebugProbes {
     /// be tested (fabricated array AND a linked peer, 2026-07-03).
     pub drive_fire_solo: bool,
     /// **EXPERIMENTAL rung-3 create-veto lever** (pairs with [`drive_create`]): the driven create is
-    /// vetoed by a vmethod (`0x1423f4330`) whose first predicate is `bit 2 of [container+0x7c0]`, which
+    /// vetoed by a vmethod (`0x1423f82e0`) whose first predicate is `bit 2 of [container+0x7c0]`, which
     /// reads 0 offline (rig-confirmed 2026-07-03, docs/SESSION-DRIVE.md > "L3 RESOLVED"). When set, the
     /// `veto-field` gate-trace **writes bit 2 set** on the live container at the vmethod entry, before
     /// its read, to test whether create then passes toward `Host`. Off by default — a probe write on an
@@ -278,7 +290,7 @@ pub struct DebugProbes {
     pub set_create_veto_bit: bool,
     /// **EXPERIMENTAL rung-3 real-init lever** (pairs with [`drive_create`]): instead of fabricating
     /// container state (which crashes — the session graph must be real), **drive the container's real
-    /// session-established handler** `ManagerImplSteam@DLNR3D::0x1423f4870` (vtable slot +0x68) at the
+    /// session-established handler** `ManagerImplSteam@DLNR3D::0x1423f8820` (vtable slot +0x68) at the
     /// veto vmethod entry, with the live container as `this`. That handler checks the live Steam
     /// interface contexts (which are up in our process) and, past the gate, sets `[container+0x7c0]`
     /// bit 2, stores the Steam identity at `+0x7f8`, and allocates the `+0x708` connection sub-object —
@@ -290,15 +302,15 @@ pub struct DebugProbes {
     /// **`SocketManagerHolder@DLNR3D`** at `[container+0x708]` at the veto-vmethod hook, wrapping the
     /// connection the `stand_up_transport` probe built. `+0x708` is the refcounted DLNR3D wrapper the
     /// driven create's `ConnectionRefInfo` loop reads + addrefs (`lock xadd [+0x708+8]`); null offline →
-    /// the create crash. The holder is a 0x18-byte object `{ vtable 0x1431f9280, refcount@+8,
-    /// SteamConnection*@+0x10 }` (ctor `0x1423f7180`); we alloc it off the container heap `[container+0x48]`,
+    /// the create crash. The holder is a 0x18-byte object `{ vtable 0x1431fe7e0, refcount@+8,
+    /// SteamConnection*@+0x10 }` (ctor `0x1423fb130`); we alloc it off the container heap `[container+0x48]`,
     /// wrap our standup `SteamConnection`, set refcount=1, and write it to `+0x708` if still null. Supersedes
     /// the hollow `+0x708` fabrication under `set_create_veto_bit`. Off by default. See docs/SESSION-DRIVE.md
     /// > "SEAM CHARTED".
     pub land_socket_holder: bool,
 
     /// **EXPERIMENTAL rung-3 NATIVE-BUILDER lever** (pairs with `drive_create`). Instead of hand-building
-    /// the connection, drive the game's own **connection-establish handler `0x1423f2820`**(container,
+    /// the connection, drive the game's own **connection-establish handler `0x1423f67d0`**(container,
     /// descriptor) at the veto hook: it calls `container->vtable[0x80]` (the Arxan-obfuscated native
     /// connection builder) to construct a fully-wired `SteamConnection`, wraps it in the
     /// `SocketManagerHolder`, and stores it at `[container+0x708]` — the whole seam, the game's way. Answers
@@ -308,7 +320,7 @@ pub struct DebugProbes {
     pub drive_establish_handler: bool,
 
     /// **EXPERIMENTAL rung-3 HOST-transition lever** (pairs with `drive_create`). After the driven create
-    /// reaches `TryToCreateSession`, call the game's own Host-transition function `0x140cb2ae0`, the sole
+    /// reaches `TryToCreateSession`, call the game's own Host-transition function `0x140cb5910`, the sole
     /// writer of `lobby_state=Host(3)` (it also sets `protocol_state=Ingame(6)` and runs the host setup).
     /// The session-update task's `TryToCreateSession` to `Host` path is what crashes on the incomplete
     /// connection; jumping straight to `Host` makes the update task take the host-maintenance branch
@@ -317,7 +329,7 @@ pub struct DebugProbes {
 
     /// **EXPERIMENTAL rung-3 teardown gate.** Our driven host session forms (`protocol=Ingame`, host player
     /// added, warp starts) then the game tears it down ~2s later. When on, raw-patch `leave_session`
-    /// (`0x140cae730`, the sole out-of-line `lobby_state=OnLeaveSession` writer) to `ret` — the doc's
+    /// (`0x140cb1560`, the sole out-of-line `lobby_state=OnLeaveSession` writer) to `ret` — the doc's
     /// "early-return before the lobby_state=7 write" gate — to test whether the driven host then sticks in
     /// `Host`/`Ingame`. When off, a read-only hook logs when/who calls it instead. Off by default. See
     /// docs/SESSION-LIFECYCLE-FINDINGS.md + docs/SESSION-DRIVE.md > "HOST-SETUP DRIVE".
@@ -325,8 +337,8 @@ pub struct DebugProbes {
 
     /// **EXPERIMENTAL host-accept instrumentation** (read-only). Installs `jmp-back` tracers on the
     /// host's inbound-connection admit path — the socket-manager worker thread's "admit a brand-new
-    /// peer" call `0x142640e30` (logs the sender SteamID64 + datagram size) and the session-layer
-    /// roster-add `0x140cb31b0` (logs when a connection message becomes a `players` entry). On a
+    /// peer" call `0x142644de0` (logs the sender SteamID64 + datagram size) and the session-layer
+    /// roster-add `0x140cb5fe0` (logs when a connection message becomes a `players` entry). On a
     /// two-machine run this answers, empirically, whether the joiner's game-P2P ever reaches the host's
     /// game-layer admit (and where it's rejected), and whether the host roster grows. Pure observation;
     /// never writes game state. Fires only on the receiving machine (the host), so it's inert on the
@@ -334,11 +346,11 @@ pub struct DebugProbes {
     pub instrument_host_accept: bool,
 
     /// **EXPERIMENTAL rung-3 joiner-admit lever** (2026-07-05). At the host admit gate-c
-    /// (`0x142640ecd`, `test eax,eax` after the identity callback `[socketmgr+0x40]`), force the verdict
+    /// (`0x142644e7d`, `test eax,eax` after the identity callback `[socketmgr+0x40]`), force the verdict
     /// to ACCEPT (`rax=0`) so an inbound peer's SYN passes the gate that otherwise rejects a not-yet-a-member
     /// peer. The two-machine test showed the Deck's SYN reaches admit but gate-c returns 1 (REJECT); this
     /// tests whether forcing accept lets the host create the joiner's connection + roster member. Pairs with
-    /// `instrument_host_accept` (watch `admit-success 0x142640ee4` + roster-add + a Deck SteamID in a member
+    /// `instrument_host_accept` (watch `admit-success 0x142644e94` + roster-add + a Deck SteamID in a member
     /// slot). Fires only on the host. Off by default.
     pub force_gatec_accept: bool,
 
@@ -346,7 +358,7 @@ pub struct DebugProbes {
     /// transport-standup probe's own `AcceptP2PSessionWithUser` so an inbound peer's first P2P packet
     /// raises the game's `P2PSessionRequest` event instead of being silently pre-accepted by us. The
     /// run-2 two-machine result showed the game registers its real P2P callbacks
-    /// (`0x1423fd550/560/570`, observed via the registrar hooks) but they NEVER fire — the leading
+    /// (`0x142401500/510/520`, observed via the registrar hooks) but they NEVER fire — the leading
     /// suspect is that our probe's early Accept eats the session request the game's callback dispatch
     /// needs. With this on, watch `p2p-evt-*` on the host: a fire = the game's own accept door works
     /// (and may create the joiner connection itself); still nothing = those callbacks aren't
@@ -354,9 +366,9 @@ pub struct DebugProbes {
     pub host_skip_p2p_accept: bool,
 
     /// **EXPERIMENTAL rung-3 joiner-member driver** (2026-07-05). Drive the session-layer add-peer entry
-    /// `0x1423fdc80` directly on the host, for the two-machine peer's SteamID64, once the host session is
+    /// `0x142401c30` directly on the host, for the two-machine peer's SteamID64, once the host session is
     /// established. The 2026-07-05 chart + two-machine run proved the joiner-member is added by the session
-    /// event-drain (`SessionSteam` vt[28] → type-1 event → `0x1423fdc80`), NOT the transport admit — but no
+    /// event-drain (`SessionSteam` vt[28] → type-1 event → `0x142401c30`), NOT the transport admit — but no
     /// natural producer posts that event for the Deck (the Deck's SYN reaches admit and is rejected, and
     /// add-peer never fires). This lever posts it ourselves: pop an empty member from the pool, set
     /// `member+0x80` = the peer SteamID64, and enqueue it on the session's pending-conn queue; the game's
@@ -388,7 +400,7 @@ pub struct DebugProbes {
     pub symmetric_peer: bool,
 
     /// **EXPERIMENTAL — option-(a) handshake test** (2026-07-06). Suppress our fabricated 14-byte SYN on
-    /// channel 30. That SYN's stated purpose (trip host-admit `0x142640e30`) is a confirmed RED HERRING (that
+    /// channel 30. That SYN's stated purpose (trip host-admit `0x142644de0`) is a confirmed RED HERRING (that
     /// path is a stub even in working ERSC) and the pump ignores it (`buf[0]=0x0e`=14 is out of the type-1..8
     /// range), so it does nothing useful — but its channel-30 spam may crowd out / desync the game's OWN
     /// connect flow, which owns the built endpoint's real send/recv. On = stop it and see whether the game's
@@ -397,17 +409,17 @@ pub struct DebugProbes {
     pub suppress_syn: bool,
 
     /// **★ THE TYPE-5 PRODUCER — option (b)** (2026-07-06). Drive the game's OWN handshake-completion send
-    /// `0x142400df0(endpoint)` on the peer member's built endpoint (`member+0x130`). The game frames a proper
+    /// `0x142404da0(endpoint)` on the peer member's built endpoint (`member+0x130`). The game frames a proper
     /// type-5 (writes type 5, pulls the token, calls `GetAuthSessionTicket`, `SendP2PPacket` ch30); the peer's
-    /// pump validates the auth ticket (`0x142402ee0`/`BeginAuthSession` against `member+0x80`) → `member+0x152=1`
+    /// pump validates the auth ticket (`0x142406e90`/`BeginAuthSession` against `member+0x80`) → `member+0x152=1`
     /// → the member completes → roster → `players=2`. We latch the peer member off the endpoint-set writer
-    /// `0x14203ef70` and read its live `+0x130` each tick. Preconditions (charted): endpoint built
+    /// `0x1420424d0` and read its live `+0x130` each tick. Preconditions (charted): endpoint built
     /// (`drive_add_peer` + `symmetric_peer`), peer P2P accepted, Steam auth live, `member+0x80` = peer id.
     /// Set on BOTH machines (each produces its own ticket for the other). Off by default. STATE.md > Next (b).
     pub drive_type5: bool,
 
     /// **★ THE HAND-FRAME TYPE-5 SENDER — the primary producer** (2026-07-06). Instead of driving the
-    /// game's own send `0x142400df0` (RULED OUT — its slot-14 dispatch goes through an Arxan-locked vtable
+    /// game's own send `0x142404da0` (RULED OUT — its slot-14 dispatch goes through an Arxan-locked vtable
     /// slot and crashes cold, runs 13-15), we **frame the type-5 bytes ourselves** and `SendP2PPacket` them
     /// on channel 30 via the plain `ISteamNetworking006` send we already drive in `drive_p2p` — never
     /// touching the obfuscated dispatch. The bytes: `[len-hdr][5][8B token=0][4B ticket_len][ticket]`, where
@@ -421,7 +433,7 @@ pub struct DebugProbes {
     pub send_type5: bool,
 
     /// **★ RECEIVE-SIDE TYPE-5 DIAGNOSTIC** (2026-07-06, run-16 de-risk). Read-only hook on the type-5
-    /// **validator** `0x142402ee0` (the DLNW3D connection's vtable slot 17, called ONLY from the pump's type-5
+    /// **validator** `0x142406e90` (the DLNW3D connection's vtable slot 17, called ONLY from the pump's type-5
     /// dispatch case). It fires iff a delivered type-5 reached the pump and was dispatched — so it cleanly
     /// separates the two candidate walls: **validator never fires** ⇒ the type-5 is never *delivered* (the
     /// run-16 read: it falls through to find-or-create admit because no `SteamConnection` is registered for the
@@ -433,7 +445,7 @@ pub struct DebugProbes {
 
     /// **EXPERIMENTAL rung-3 delivery lever** (2026-07-12). Capture the transient peer endpoint's
     /// callback descriptor, then call the live `SteamConnectionManager` registrar once from its own
-    /// `0x142640bc0` worker thread. This installs a peer-keyed transport connection in the manager's
+    /// `0x142644b70` worker thread. This installs a peer-keyed transport connection in the manager's
     /// active table so already-arriving type-5 packets can reach the endpoint pump. The captured
     /// descriptor tail is formed with the same endpoint-field mapping used by the game's native
     /// descriptor builder; all manager, pool-slot, vector, callback, vtable, owner, and peer-id
@@ -442,7 +454,7 @@ pub struct DebugProbes {
     pub register_peer_connection: bool,
 
     /// **EXPERIMENTAL rung-3 JOIN driver** (the joiner counterpart to [`drive_create`]). Drives the join
-    /// wrapper `0x140cae640` so a second machine goes `None -> TryToJoinSession -> Client` and joins the
+    /// wrapper `0x140cb1470` so a second machine goes `None -> TryToJoinSession -> Client` and joins the
     /// driven host. The join payload is peer-directed (a host blob our synthesized host doesn't produce), so
     /// the driver bypasses the blob-parse result gate and feeds the rung-4 host SteamID64. Pairs with the
     /// same infra the host uses (`stand_up_transport` + `land_socket_holder` + `suppress_leave`). Off by
@@ -451,13 +463,13 @@ pub struct DebugProbes {
     pub drive_join: bool,
 
     /// **EXPERIMENTAL rung-3 JOIN readiness pre-wire** (2026-07-05, pairs with [`drive_join`]). The join
-    /// creates a fresh `SessionSteam` and gates it on the readiness check `0x1423fd7a0`, whose container
-    /// sub-predicate `0x1423f4330` returns false unless **`container+0x7c0` bit 2 (the session-established
+    /// creates a fresh `SessionSteam` and gates it on the readiness check `0x142401750`, whose container
+    /// sub-predicate `0x1423f82e0` returns false unless **`container+0x7c0` bit 2 (the session-established
     /// bit)** is set. The host sets that bit during its create/establish flow; a join-only client never does,
     /// so readiness fails and the join bails *before* building the emitter connection (charted in
     /// docs/SESSION-DRIVE.md > "★ CLIENT-JOIN AIM SHEET"). When on, the join driver **OR-s bit 2 directly**
     /// into `container+0x7c0` (`*(G+0x60)`) before `drive_join` fires — exactly what the predicate tests,
-    /// nothing else. It does **not** call the session-established handler `0x1423f4870`: the 2026-07-05 run
+    /// nothing else. It does **not** call the session-established handler `0x1423f8820`: the 2026-07-05 run
     /// proved that passes readiness + builds the emitter but also builds a real `+0x708` establish-session
     /// connection, crashing the joiner ~30s later at `eldenring.exe+0x3f4860` (the null-session signature of
     /// the establish-vs-join conflict). The socket layer readiness allocs after the bit comes from
@@ -562,11 +574,11 @@ pub struct Gameplay {
     /// rig settles which signal is the gate.
     pub force_online_menu_mode: bool,
     /// **EXPERIMENTAL / UNVERIFIED** rung-3 lever for *driving a session directly*. A direct call to
-    /// the game's create-session wrapper (`0x140cad4c0`) returns `false` offline and the FSM moves
+    /// the game's create-session wrapper (`0x140cb0210`) returns `false` offline and the FSM moves
     /// `lobby_state None → FailedToCreateSession` **synchronously** — even with
     /// [`enable_offline_multiplayer`] (`is_offline()` forced false) applied. Static RE found why: the
-    /// create inner (`0x140cb1f70`) and the join inner (`0x140cb2470`) both call a **shared,
-    /// Arxan-encrypted availability gate** (`0x140cb4b50(this)`) *before* building params, and bail to
+    /// create inner (`0x140cb4da0`) and the join inner (`0x140cb52a0`) both call a **shared,
+    /// Arxan-encrypted availability gate** (`0x140cb7980(this)`) *before* building params, and bail to
     /// `FailedToCreate`/`FailedToJoin` if it returns false. That gate takes only `this` (so our
     /// `flag`/`mode`/`settings` args can't affect it) and runs *before* `is_offline()` (which lives in
     /// the params builder and only sets fields, never rejects) — which is exactly why forcing
@@ -698,9 +710,15 @@ impl Default for Scaling {
     }
 }
 
+/// The default co-op save extension. Deliberately NOT `co2`, the extension Seamless Co-op (ERSC) uses:
+/// a default (or malformed, or missing) config must never read or write a real ERSC save on the same
+/// machine. To continue an ERSC character, copy `ER0000.co2` to `ER0000.uco` (or set
+/// `[save] file_extension = "co2"` on purpose). See docs/COOP-SAVES.md.
+pub const DEFAULT_SAVE_EXTENSION: &str = "uco";
+
 impl Default for Save {
     fn default() -> Self {
-        Self { file_extension: "co2".to_string() }
+        Self { file_extension: DEFAULT_SAVE_EXTENSION.to_string() }
     }
 }
 
@@ -796,9 +814,9 @@ impl Config {
         if !valid {
             warnings.push(ConfigWarning {
                 field: "save.file_extension".into(),
-                message: format!("{ext:?} is not 1..=120 alphanumerics; reset to \"co2\""),
+                message: format!("{ext:?} is not 1..=120 alphanumerics; reset to {DEFAULT_SAVE_EXTENSION:?}"),
             });
-            self.save.file_extension = "co2".into();
+            self.save.file_extension = DEFAULT_SAVE_EXTENSION.into();
         }
 
         for (field, message) in self.death_debuffs.clamp() {
@@ -928,7 +946,7 @@ mod tests {
         assert_eq!(cfg.scaling.boss_health, 150);
         assert_eq!(cfg.scaling.enemy_health, Config::default().scaling.enemy_health);
         assert_eq!(cfg.gameplay, Gameplay::default());
-        assert_eq!(cfg.save.file_extension, "co2");
+        assert_eq!(cfg.save.file_extension, DEFAULT_SAVE_EXTENSION);
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
@@ -1034,7 +1052,7 @@ mod tests {
     fn invalid_save_extension_reset_with_warning() {
         let (cfg, warnings) =
             Config::from_toml_str("[save]\nfile_extension = \"co.2\"\n").unwrap();
-        assert_eq!(cfg.save.file_extension, "co2");
+        assert_eq!(cfg.save.file_extension, DEFAULT_SAVE_EXTENSION);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].field, "save.file_extension");
     }
@@ -1132,7 +1150,7 @@ mod tests {
     fn save_extension_boundaries() {
         // empty -> reset; 120 chars -> ok; 121 -> reset.
         let (cfg, w) = Config::from_toml_str("[save]\nfile_extension = \"\"\n").unwrap();
-        assert_eq!(cfg.save.file_extension, "co2");
+        assert_eq!(cfg.save.file_extension, DEFAULT_SAVE_EXTENSION);
         assert_eq!(w.len(), 1);
 
         let ok = "a".repeat(120);
@@ -1143,7 +1161,7 @@ mod tests {
         let too_long = "a".repeat(121);
         let (cfg, w) =
             Config::from_toml_str(&format!("[save]\nfile_extension = \"{too_long}\"\n")).unwrap();
-        assert_eq!(cfg.save.file_extension, "co2");
+        assert_eq!(cfg.save.file_extension, DEFAULT_SAVE_EXTENSION);
         assert_eq!(w.len(), 1);
     }
 

@@ -645,7 +645,7 @@ mod tests {
         assert!(tick(&mut r, &hosting, &linked).banner.unwrap().contains("drive-create result"), "host: linked -> drive-watch");
         // The driver's terminal line (real format, success shape) auto-finishes and branches to pass.
         let drove = [
-            "session-probe: gate-trace legb-entry REACHED — NetworkSession=0x143dcdad0 reject#1 [+0x10]=1 slot-array [+0x20]cap=6 [+0x24]count=0 (cap 0 => leg B tail can't store the session)".to_string(),
+            "session-probe: gate-trace legb-entry REACHED — NetworkSession=0x143dd4b70 reject#1 [+0x10]=1 slot-array [+0x20]cap=6 [+0x24]count=0 (cap 0 => leg B tail can't store the session)".to_string(),
             "session-probe: drive-create returned true — lobby_state now TryToCreateSession (TryToCreateSession=driven OK; FailedToCreateSession=internal gate rejected)".to_string(),
         ];
         let banner = tick(&mut r, &hosting, &drove).banner.expect("drive-watch -> pass");
@@ -688,7 +688,7 @@ mod tests {
         assert!(tick(&mut r, &adopt).banner.unwrap().contains("drive-create result"), "config-adopt -> drive-watch");
         // Failure shape: the legb-entry trace still reads cap=0 and the driver returns false.
         let failed = [
-            "session-probe: gate-trace legb-entry REACHED — NetworkSession=0x143dcdad0 reject#1 [+0x10]=1 slot-array [+0x20]cap=0 [+0x24]count=0 (cap 0 => leg B tail can't store the session)".to_string(),
+            "session-probe: gate-trace legb-entry REACHED — NetworkSession=0x143dd4b70 reject#1 [+0x10]=1 slot-array [+0x20]cap=0 [+0x24]count=0 (cap 0 => leg B tail can't store the session)".to_string(),
             "session-probe: drive-create returned false — lobby_state now FailedToCreateSession (TryToCreateSession=driven OK; FailedToCreateSession=internal gate rejected)".to_string(),
         ];
         let banner = tick(&mut r, &failed).banner.expect("drive-watch -> cap-zero");
@@ -763,7 +763,7 @@ mod tests {
         let linked = ["coop: linked with partner peer-7 (rung 2); versions match".to_string()];
         assert!(tick(&mut r, &linked).banner.unwrap().contains("drive-create result"), "-> drive-watch");
         let failed_sized = [
-            "session-probe: gate-trace legb-entry REACHED — NetworkSession=0x143dcdad0 reject#1 [+0x10]=1 slot-array [+0x20]cap=6 [+0x24]count=0 (cap 0 => leg B tail can't store the session)".to_string(),
+            "session-probe: gate-trace legb-entry REACHED — NetworkSession=0x143dd4b70 reject#1 [+0x10]=1 slot-array [+0x20]cap=6 [+0x24]count=0 (cap 0 => leg B tail can't store the session)".to_string(),
             "session-probe: drive-create returned false — lobby_state now FailedToCreateSession (TryToCreateSession=driven OK; FailedToCreateSession=internal gate rejected)".to_string(),
         ];
         let banner = tick(&mut r, &failed_sized).banner.expect("drive-watch -> partial");

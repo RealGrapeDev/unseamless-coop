@@ -139,3 +139,8 @@ ghidra-output/
 ida-output/
 __pycache__/
 .deck-logs/
+
+# Local test-run folder of this fork (the standalone launcher + the DLL + its config, password and
+# logs) and local save backups. Never commit either.
+/run
+/backups

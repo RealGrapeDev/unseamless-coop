@@ -1,0 +1,73 @@
+{
+  "note": "Hand-verified fixed points for the 2.6.2.0 -> 2.7.2.0 address map (data and read-only data, which have no function table to line up against). Each was read out of the 2.7.2.0 executable at a place the code map had already pinned; 'why' says where. Used by map-addresses.cjs next to the game library's own address tables.",
+  "data": [
+    {
+      "old": "0x143d7a4d0",
+      "new": "0x143d81560",
+      "what": "CSSessionManager pointer (G)",
+      "why": "leave_session (0x140cae730 -> 0x140cb1560) opens with a RIP-relative load of it; the 15 guard bytes match but for that displacement"
+    },
+    {
+      "old": "0x143c602b0",
+      "new": "0x143c67320",
+      "what": "ISteamNetworking006 interface holder",
+      "why": "the game's P2P send (0x142640b20 -> 0x142644ad0) loads it right before the SteamInternal_ContextInit import"
+    },
+    {
+      "old": "0x144842d38",
+      "new": "0x144849dd8",
+      "what": "DLNR3D/container heap pointer",
+      "why": "0x1423f1e80 -> 0x1423f5e30 tests it, calls the heap creator (0x141ec61d0 -> 0x141ec9730) and stores the result there; it is 8 bytes below the game library's runtime_heap_allocator in both builds"
+    },
+    {
+      "old": "0x144852dc0",
+      "new": "0x144859ef0",
+      "what": "DLNW3D service singleton pointer",
+      "why": "the readiness gate's inner function (0x1423f4fa0 -> 0x1423f8f50) opens with a load of it"
+    },
+    {
+      "old": "0x144852dc8",
+      "new": "0x144859ef8",
+      "what": "DLNW3D service singleton readiness byte",
+      "why": "the same function (0x1423f4fa0 -> 0x1423f8f50) tests the byte 8 past the singleton pointer"
+    },
+    {
+      "old": "0x144852dd0",
+      "new": "0x144859f00",
+      "what": "DLNW3D service singleton self-reference cell",
+      "why": "the same function references the cell 0x10 past the singleton pointer"
+    },
+    {
+      "old": "0x144588afc",
+      "new": "0x14458fb9c",
+      "what": "cached IsEnableOnlineMode bool",
+      "why": "the movzx at 0x140e56444 -> 0x140e599a4 reads it (same instruction, new displacement)"
+    },
+    {
+      "old": "0x144c0d09c",
+      "new": "0x144c1509c",
+      "what": "import slot steam_api64.dll!SteamInternal_FindOrCreateUserInterface",
+      "why": "import table, by name"
+    },
+    {
+      "old": "0x144c0d0a4",
+      "new": "0x144c150a4",
+      "what": "import slot steam_api64.dll!SteamInternal_ContextInit",
+      "why": "import table, by name"
+    },
+    {
+      "old": "0x144c0d0ac",
+      "new": "0x144c150ac",
+      "what": "import slot steam_api64.dll!SteamAPI_GetHSteamUser",
+      "why": "import table, by name"
+    }
+  ],
+  "rdata": [
+    {
+      "old": "0x1430ea580",
+      "new": "0x1430ef980",
+      "what": "the socket-manager wrapper's first vtable",
+      "why": "wrapper init (0x14203f100 -> 0x142042660) installs it"
+    }
+  ]
+}

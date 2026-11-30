@@ -1,20 +1,26 @@
-# The shippable artifact is a Windows DLL, so make the cross target the default: plain
-# `cargo build` / `cargo check` produce the DLL and check the game-bound crate against the
-# real (windows-only) SDK.
+# The shippable artifact is a Windows DLL. This fork builds it on Windows with the MSVC target,
+# named explicitly so the output lands in target/x86_64-pc-windows-msvc/ whatever the host is.
+# (Upstream cross-compiled from Linux: pass `--target x86_64-pc-windows-gnu` for that.)
 #
-# The pure `unseamless-core` crate has no SDK/OS deps and is host-testable. Because the
-# default target is windows-gnu (which can't run natively on the host), test it against the
-# host triple:
-#   cargo test -p unseamless-core --target "$(rustc -vV | sed -n 's/^host: //p')"   (or: scripts/test-core.sh)
+# The pure `unseamless-core` crate has no SDK/OS deps and is host-testable:
+#   cargo test -p unseamless-core
+# (On a non-Windows host, test it against the host triple instead:
+#   cargo test -p unseamless-core --target "$(rustc -vV | sed -n 's/^host: //p')"   (or: scripts/test-core.sh))
 [build]
-target = "x86_64-pc-windows-gnu"
+target = "x86_64-pc-windows-msvc"
 
-# The overlay (hudhook → imgui-sys, C++) would otherwise make the cdylib emit a *dynamic* `stdc++`
-# link, pulling a `libstdc++-6.dll` dep the game's Wine prefix lacks (LoadLibrary then fails). Empty
-# CXXSTDLIB stops imgui-sys's `cc` from emitting it; `crates/unseamless-coop/build.rs` then links the
-# C++/GCC runtime statically, so the DLL is self-contained. Harmless for builds without C++.
-# `force = true` so a stray ambient `CXXSTDLIB` can't reintroduce the dynamic dep. Deliberately global
-# (applies to every crate): safe because `unseamless-coop` is the only C++ consumer in the workspace —
-# revisit if another crate ever pulls a `cc`-built C++ dependency.
+# MSVC: link the C/C++ runtime statically, so the DLL (hudhook's imgui is C++) and the launcher
+# need no Visual C++ redistributable on the player's PC. `cc` follows this flag (/MT) for the
+# C/C++ it compiles.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# MinGW only (ignored by MSVC builds): the overlay (hudhook -> imgui-sys, C++) would otherwise make
+# the cdylib emit a *dynamic* `stdc++` link, pulling a `libstdc++-6.dll` dep the game's Wine prefix
+# lacks (LoadLibrary then fails). Empty CXXSTDLIB stops imgui-sys's `cc` from emitting it;
+# `crates/unseamless-coop/build.rs` then links the C++/GCC runtime statically, so the DLL is
+# self-contained. `force = true` so a stray ambient `CXXSTDLIB` can't reintroduce the dynamic dep.
+# Deliberately global (applies to every crate): safe because `unseamless-coop` is the only C++
+# consumer in the workspace — revisit if another crate ever pulls a `cc`-built C++ dependency.
 [env]
 CXXSTDLIB = { value = "", force = true }
