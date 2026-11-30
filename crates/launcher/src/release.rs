@@ -1,32 +1,40 @@
 //! `unseamless_release`: sign builds for the launcher's self-update (run on the release owner's PC).
 //!
 //! ```text
-//! unseamless_release key                     create the release key (once) and write its public half
-//!                                            to crates/launcher/release-key.pub; rebuild afterwards
-//! unseamless_release pack [--label TEXT] [--config FILE] [--out DIR]
-//!                                            sign the current release build: the files to upload as a
-//!                                            GitHub release, and a first-install zip for a friend
+//! unseamless_release key     create the release keys (once) and write their public halves to
+//!                            crates/launcher/release-key.pub; rebuild afterwards
+//! unseamless_release pack [--label TEXT] [--config FILE] [--out DIR] [--backup-key FILE]
+//!                            sign the current release build: the files publish.ps1 pushes to the
+//!                            fork's `updates` branch, and a first-install zip for a friend
 //! ```
 //!
-//! The key is an ECDSA P-256 key **persisted in the Windows key store of the current user** (the
-//! Microsoft Software Key Storage Provider, name [`KEY_NAME`]), created non-exportable: Windows signs
-//! with it but never hands the private half out, so it cannot be copied off this PC by accident.
-//! Only the public half goes into the repo and into every launcher. Losing it (a reinstalled
-//! Windows) means making a new key and sending friends a new first-install zip once.
+//! **Keys.** The main key is an ECDSA P-256 key persisted in the current user's Windows key store
+//! (Microsoft Software Key Storage Provider, name [`KEY_NAME`]), created non-exportable: Windows signs
+//! with it but never hands the private half out. The backup key is an ordinary P-256 key whose
+//! private half `key` writes to `dist/release-backup-key.private.txt`: keep a copy somewhere safe
+//! outside this PC (a password manager, a USB stick). Every launcher trusts both, so if the main key
+//! is ever lost (a reinstalled Windows), `pack --backup-key <file>` still signs, and a release made
+//! that way can hand friends a new key set (`trusted_keys`) without anyone sending a file.
 //!
-//! `pack` (from `dist/` in the repo, git-ignored) writes:
-//! - `release-<serial>/`: `unseamless_coop.dll`, `unseamless_launcher.exe`, `update.toml` (files,
-//!   sizes, SHA-256, a serial one higher than the last), `update.toml.sig`. `scripts/win/publish.ps1`
-//!   pushes them to the fork's `updates` branch; every friend's launcher picks them up at its next
-//!   start.
-//! - `friend-<serial>.zip`: the first install (the launcher, the DLL, the config with the co-op
-//!   password, the update state, a README). Send it privately once; never publish it (the password).
+//! **Settings.** `dist/friend-settings.toml` (optional, private) holds what friends' configs should
+//! carry: `[set.<section>]` tables merged into their config, and a `[secret]` table
+//! (`session_password`, `log_webhook`) sealed with the group's current co-op password (read from
+//! `--config`, the release owner's own config) because releases are public. The log channel in
+//! `dist/discord-webhook.txt` rides along sealed by default. Every release carries them; applying
+//! them again is a no-op. The friend zip gets them applied directly.
+//!
+//! **Output** (in `dist/`, git-ignored): `release-<serial>/` (the files, `update.toml`,
+//! `update.toml.sig`) and `friend-<serial>.zip` (the first install: it holds the co-op password and
+//! the log channel, so it is private; after it, everything reaches friends through updates).
 
-#[allow(dead_code)] // the release tool uses only part of the launcher's update module
+#[allow(dead_code)] // the release tool uses only part of the launcher's modules
+#[path = "crypto.rs"]
+mod crypto;
+#[allow(dead_code)]
 #[path = "update.rs"]
 mod update;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
@@ -37,16 +45,19 @@ use windows::Win32::Security::Cryptography::{
 };
 use windows::core::w;
 
-/// The key's name in the current user's key store.
+/// The main key's name in the current user's key store.
 const KEY_NAME: windows::core::PCWSTR = w!("unseamless-coop-release");
 const KEY_NAME_TEXT: &str = "unseamless-coop-release";
+const BACKUP_FILE: &str = "release-backup-key.private.txt";
+
+type Signer = Box<dyn Fn(&[u8]) -> Result<Vec<u8>, String>>;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("key") => cmd_key(),
         Some("pack") => cmd_pack(&args[1..]),
-        _ => Err("usage: unseamless_release key | pack [--label TEXT] [--config FILE] [--out DIR]".to_string()),
+        _ => Err("usage: unseamless_release key | pack [--label TEXT] [--config FILE] [--out DIR] [--backup-key FILE]".to_string()),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
@@ -69,11 +80,11 @@ fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
-// ---- the key ------------------------------------------------------------------------------------
+// ---- the main key (Windows key store) ----------------------------------------------------------
 
-struct Key(NCRYPT_KEY_HANDLE, NCRYPT_PROV_HANDLE);
+struct StoreKey(NCRYPT_KEY_HANDLE, NCRYPT_PROV_HANDLE);
 
-impl Drop for Key {
+impl Drop for StoreKey {
     fn drop(&mut self) {
         // SAFETY: handles we opened and own.
         unsafe {
@@ -84,28 +95,28 @@ impl Drop for Key {
 }
 
 /// Open the persisted key; with `create`, make it first if there is none.
-fn open_key(create: bool) -> Result<(Key, bool), String> {
-    // SAFETY: NCrypt calls with handles owned by `Key`.
+fn open_key(create: bool) -> Result<(StoreKey, bool), String> {
+    // SAFETY: NCrypt calls with handles owned by `StoreKey`.
     unsafe {
         let mut provider = NCRYPT_PROV_HANDLE::default();
         NCryptOpenStorageProvider(&mut provider, MS_KEY_STORAGE_PROVIDER, 0).map_err(|e| format!("key store: {e}"))?;
         let mut key = NCRYPT_KEY_HANDLE::default();
         if NCryptOpenKey(provider, &mut key, KEY_NAME, CERT_KEY_SPEC(0), NCRYPT_FLAGS(0)).is_ok() {
-            return Ok((Key(key, provider), false));
+            return Ok((StoreKey(key, provider), false));
         }
         if !create {
             let _ = NCryptFreeObject(NCRYPT_HANDLE(provider.0));
-            return Err(format!("there is no release key {KEY_NAME_TEXT:?} on this PC; run `unseamless_release key` first"));
+            return Err(format!("there is no release key {KEY_NAME_TEXT:?} on this PC: sign with --backup-key, or run `unseamless_release key`"));
         }
         NCryptCreatePersistedKey(provider, &mut key, BCRYPT_ECDSA_P256_ALGORITHM, KEY_NAME, CERT_KEY_SPEC(0), NCRYPT_FLAGS(0))
             .map_err(|e| format!("creating the key: {e}"))?;
         // Not exportable: no export policy is set, and the provider's default is none.
         NCryptFinalizeKey(key, NCRYPT_FLAGS(0)).map_err(|e| format!("finishing the key: {e}"))?;
-        Ok((Key(key, provider), true))
+        Ok((StoreKey(key, provider), true))
     }
 }
 
-fn public_blob(key: &Key) -> Result<Vec<u8>, String> {
+fn store_public_blob(key: &StoreKey) -> Result<Vec<u8>, String> {
     // SAFETY: size query, then export into a buffer of that size.
     unsafe {
         let mut size = 0u32;
@@ -117,9 +128,9 @@ fn public_blob(key: &Key) -> Result<Vec<u8>, String> {
     }
 }
 
-fn sign(key: &Key, data: &[u8]) -> Result<Vec<u8>, String> {
+fn store_sign(key: &StoreKey, data: &[u8]) -> Result<Vec<u8>, String> {
     let hash = Sha256::digest(data);
-    // SAFETY: as `public_blob`.
+    // SAFETY: as `store_public_blob`.
     unsafe {
         let mut size = 0u32;
         NCryptSignHash(key.0, None, &hash, None, &mut size, NCRYPT_FLAGS(0)).map_err(|e| e.to_string())?;
@@ -130,42 +141,118 @@ fn sign(key: &Key, data: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The backup key file: `public <hex>` and `private <hex>` lines.
+fn read_backup(file: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(name).map(str::trim).and_then(update::unhex))
+            .ok_or(format!("{} has no {name} line", file.display()))
+    };
+    Ok((field("public")?, field("private")?))
+}
+
 fn cmd_key() -> Result<(), String> {
     let root = repo_root()?;
     let (key, created) = open_key(true)?;
-    let blob = public_blob(&key)?;
+    let main = store_public_blob(&key)?;
+    let backup_file = root.join("dist").join(BACKUP_FILE);
+    let (backup, made_backup) = if backup_file.is_file() {
+        (read_backup(&backup_file)?.0, false)
+    } else {
+        let (public, private) = crypto::new_exportable_key()?;
+        std::fs::create_dir_all(backup_file.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(
+            &backup_file,
+            format!(
+                "# unseamless-coop BACKUP release key. Keep a copy somewhere safe OFF this PC (a password\n\
+                 # manager, a USB stick) and never publish it: whoever holds it can sign builds friends install.\n\
+                 public {}\nprivate {}\n",
+                update::hex(&public),
+                update::hex(&private)
+            ),
+        )
+        .map_err(|e| format!("writing {}: {e}", backup_file.display()))?;
+        (public, true)
+    };
     let file = root.join("crates").join("launcher").join("release-key.pub");
-    std::fs::write(&file, format!("{}\n", update::hex(&blob))).map_err(|e| format!("writing {}: {e}", file.display()))?;
-    println!(
-        "{} the release key {KEY_NAME_TEXT:?} (fingerprint {}).",
-        if created { "Created" } else { "Found" },
-        &update::sha256_hex(&blob)[..16]
-    );
-    println!("Public key written to {}.", file.display());
-    println!("Rebuild (cargo build --release) so the launcher carries it.");
+    std::fs::write(&file, format!("{}\n{}\n", update::hex(&main), update::hex(&backup))).map_err(|e| format!("writing {}: {e}", file.display()))?;
+    println!("{} the main key {KEY_NAME_TEXT:?} (fingerprint {}).", if created { "Created" } else { "Found" }, &update::sha256_hex(&main)[..16]);
+    println!("{} the backup key (fingerprint {}): {}", if made_backup { "Created" } else { "Found" }, &update::sha256_hex(&backup)[..16], backup_file.display());
+    println!("Both public keys written to {}. Rebuild (cargo build --release).", file.display());
     Ok(())
 }
 
-// ---- packing ------------------------------------------------------------------------------------
+// ---- settings ------------------------------------------------------------------------------------
+
+/// `dist/friend-settings.toml`: `[set.<section>]` plain settings and a `[secret]` table.
+#[derive(serde::Deserialize, Default)]
+struct FriendSettings {
+    #[serde(default)]
+    set: toml::Table,
+    #[serde(default)]
+    secret: update::Secret,
+}
+
+fn group_password(config: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let table: toml::Table = toml::from_str(&text).map_err(|e| format!("{}: {e}", config.display()))?;
+    table
+        .get("session")
+        .and_then(|s| s.get("password"))
+        .and_then(|v| v.as_str())
+        .filter(|p| p.len() >= 8)
+        .map(str::to_string)
+        .ok_or_else(|| format!("{} has no co-op password", config.display()))
+}
+
+// ---- packing -------------------------------------------------------------------------------------
 
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     let root = repo_root()?;
+    let dist = root.join("dist");
     let bin = std::env::current_exe().map_err(|e| e.to_string())?.parent().unwrap().to_path_buf();
-    let out = flag(args, "--out").map(PathBuf::from).unwrap_or_else(|| root.join("dist"));
+    let out = flag(args, "--out").map(PathBuf::from).unwrap_or_else(|| dist.clone());
     let config = flag(args, "--config").map(PathBuf::from).unwrap_or_else(|| root.join("run").join("unseamless-coop").join("unseamless_coop.toml"));
-    let (key, _) = open_key(false)?;
-    let blob = public_blob(&key)?;
 
-    // The launcher being shipped must trust this key, or friends could never take the next update.
-    let launcher = std::fs::read(bin.join("unseamless_launcher.exe")).map_err(|e| format!("unseamless_launcher.exe: {e}"))?;
-    let needle = update::hex(&blob);
+    // The signer: the main key, or the backup key file.
+    let backup = flag(args, "--backup-key").map(PathBuf::from);
+    let (signer_public, sign): (Vec<u8>, Signer) = match &backup {
+        Some(file) => {
+            let (public, private) = read_backup(file)?;
+            (public, Box::new(move |data: &[u8]| crypto::sign_with_private_blob(&private, data)))
+        }
+        None => {
+            let (key, _) = open_key(false)?;
+            let public = store_public_blob(&key)?;
+            (public, Box::new(move |data: &[u8]| store_sign(&key, data)))
+        }
+    };
+
+    // The launcher being shipped must trust the signer, or friends could never take the next update.
+    let launcher = std::fs::read(bin.join(update::LAUNCHER)).map_err(|e| format!("{}: {e}", update::LAUNCHER))?;
+    let needle = update::hex(&signer_public);
     if !launcher.windows(needle.len()).any(|w| w == needle.as_bytes()) {
-        return Err("the built launcher does not carry this release key: run `unseamless_release key`, then `cargo build --release`".to_string());
+        return Err("the built launcher does not trust this key: run `unseamless_release key`, then `cargo build --release`".to_string());
     }
     let dll = std::fs::read(bin.join("unseamless_coop.dll")).map_err(|e| format!("unseamless_coop.dll: {e}"))?;
-    if !config.is_file() {
-        return Err(format!("no config to give the friend at {}", config.display()));
+    let password = group_password(&config)?;
+
+    let friend_settings: FriendSettings = match std::fs::read_to_string(dist.join("friend-settings.toml")) {
+        Ok(text) => toml::from_str(&text).map_err(|e| format!("dist/friend-settings.toml: {e}"))?,
+        Err(_) => FriendSettings::default(),
+    };
+    let mut secret = friend_settings.secret.clone();
+    // The log channel rides along sealed, so a changed link reaches friends by update.
+    if secret.log_webhook.is_none()
+        && let Ok(text) = std::fs::read_to_string(dist.join("discord-webhook.txt"))
+    {
+        secret.log_webhook = text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string);
     }
+    let settings = update::Settings {
+        set: friend_settings.set.clone(),
+        sealed: if secret == update::Secret::default() { None } else { Some(update::seal(&secret, &password)?) },
+    };
 
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let last_file = out.join("last-serial.txt");
@@ -187,19 +274,23 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         return Err(format!("{} already exists", release.display()));
     }
     std::fs::create_dir_all(&release).map_err(|e| e.to_string())?;
-    let files = [("unseamless_coop.dll", &dll), ("unseamless_launcher.exe", &launcher)];
+    let files = [("unseamless_coop.dll", &dll), (update::LAUNCHER, &launcher)];
     let manifest = update::Manifest {
         serial,
         label: label.clone(),
         game_version: update::version_text(update::GAME_VERSION),
+        // Every release restates the trusted set, so a launcher that was handed a set keeps it.
+        trusted_keys: update::built_in_keys().iter().map(|k| update::hex(k)).collect(),
+        next_source: None,
         file: files
             .iter()
             .map(|(name, bytes)| update::FileEntry { name: (*name).into(), sha256: update::sha256_hex(bytes), size: bytes.len() as u64 })
             .collect(),
+        settings: settings.clone(),
     };
     let manifest_text = toml::to_string(&manifest).map_err(|e| e.to_string())?;
-    let signature = sign(&key, manifest_text.as_bytes())?;
-    if !update::verify(&blob, manifest_text.as_bytes(), &signature) {
+    let signature = sign(manifest_text.as_bytes())?;
+    if !crypto::verify(&signer_public, manifest_text.as_bytes(), &signature) {
         return Err("the new signature does not verify (nothing was written)".to_string());
     }
     for (name, bytes) in files {
@@ -208,7 +299,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     std::fs::write(release.join(update::MANIFEST), &manifest_text).map_err(|e| e.to_string())?;
     std::fs::write(release.join(update::SIGNATURE), update::hex(&signature)).map_err(|e| e.to_string())?;
 
-    // The first install for a friend (private: it holds the co-op password).
+    // The first install for a friend (private: it holds the co-op password and the log channel).
     let friend_root = out.join(format!("friend-{serial}"));
     let friend = friend_root.join("Unseamless Co-op");
     std::fs::create_dir_all(friend.join("unseamless-coop")).map_err(|e| e.to_string())?;
@@ -216,8 +307,15 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         std::fs::write(friend.join(name), bytes).map_err(|e| e.to_string())?;
     }
     std::fs::copy(&config, friend.join("unseamless-coop").join("unseamless_coop.toml")).map_err(|e| e.to_string())?;
-    update::write_state(&friend, &update::State { serial, label: label.clone() })?;
-    std::fs::write(friend.join("README.txt"), friend_readme(&label)).map_err(|e| e.to_string())?;
+    std::fs::write(friend.join("unseamless-coop").join("log_webhook.txt"), "\nPartner\n").map_err(|e| e.to_string())?;
+    // The same settings a release carries, applied now (the log channel arrives sealed).
+    update::apply_settings(&friend, &settings)?;
+    let logs_sent = std::fs::read_to_string(friend.join("unseamless-coop").join("log_webhook.txt")).map(|t| t.starts_with("https://")).unwrap_or(false);
+    if !logs_sent {
+        let _ = std::fs::remove_file(friend.join("unseamless-coop").join("log_webhook.txt"));
+    }
+    update::write_state(&friend, &update::State { serial, label: label.clone(), ..Default::default() })?;
+    std::fs::write(friend.join("README.txt"), friend_readme(&label, logs_sent)).map_err(|e| e.to_string())?;
     let zip = out.join(format!("friend-{serial}.zip"));
     let tar = Command::new(r"C:\Windows\System32\tar.exe")
         .args(["-a", "-c", "-f"])
@@ -232,19 +330,28 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     }
     std::fs::write(&last_file, serial.to_string()).map_err(|e| e.to_string())?;
 
-    println!("Release {label} (serial {serial}) signed.");
-    println!();
-    println!("Release files (publish.ps1 pushes these to the updates branch):");
-    for name in ["unseamless_coop.dll", "unseamless_launcher.exe", update::MANIFEST, update::SIGNATURE] {
-        println!("  {}", release.join(name).display());
+    println!("Release {label} (serial {serial}) signed with the {} key.", if backup.is_some() { "backup" } else { "main" });
+    if !settings.set.is_empty() {
+        println!("Carries settings for friends: {}", toml::to_string(&settings.set).unwrap_or_default().replace('\n', " "));
     }
-    println!();
-    println!("First install for a friend (send privately, once; it holds the co-op password):");
-    println!("  {}", zip.display());
+    if settings.sealed.is_some() {
+        println!("Carries sealed settings (log channel{}).", if secret.session_password.is_some() { ", a new co-op password" } else { "" });
+    }
+    println!("Release files: {}", release.display());
+    println!("First install for a friend (send privately, once): {}", zip.display());
     Ok(())
 }
 
-fn friend_readme(label: &str) -> String {
+fn friend_readme(label: &str, logs_sent: bool) -> String {
+    let logs = if logs_sent {
+        "- After each session the launcher sends that session's logs to the group's
+  private Discord log channel: nothing to collect or send by hand. They show
+  your Steam ID and your Windows user name (in file paths). To stop it,
+  delete unseamless-coop\\log_webhook.txt."
+    } else {
+        "- Something wrong? Close the game and send the unseamless-coop folder's
+  launcher.log and logs\\ folder."
+    };
     format!(
         "Unseamless Co-op ({label}) - test build, friends only
 =====================================================
@@ -253,9 +360,10 @@ fn friend_readme(label: &str) -> String {
 2. Start Steam.
 3. Double-click unseamless_launcher.exe.
 
-The launcher finds ELDEN RING through Steam (version 2.7.2.0 is needed),
-updates itself when a newer test build is out, and starts the game with the
-mod. Nothing in your game folder is changed.
+The launcher finds ELDEN RING through Steam, updates itself (new builds,
+settings, and builds for new game versions all arrive this way: this zip is
+the only thing you ever need to receive), and starts the game with the mod.
+Nothing in your game folder is changed.
 
 - Windows may warn the first time (\"Windows protected your PC\"): the
   program is not signed by a company. Click \"More info\", then \"Run anyway\".
@@ -263,9 +371,8 @@ mod. Nothing in your game folder is changed.
   and a Seamless Co-op save (.co2) are not used.
 - Updates come only from the RealGrapeDev/unseamless-coop updates branch,
   and only if they are signed with the release key; anything else is ignored.
-- Something wrong? Close the game and send the unseamless-coop folder's
-  launcher.log and logs\\ folder.
-- Do not share this zip: the config inside holds your group's co-op password.
+{logs}
+- Do not share this zip: it holds your group's co-op password and log channel.
 "
     )
 }

@@ -18,9 +18,10 @@
 //!    of ours that brings back the Windows error when the load fails), and only then lets
 //!    the game run. If the DLL cannot be loaded the game is closed again, never left running
 //!    unmodded behind a co-op launcher;
-//! 5. waits for the game to exit.
+//! 5. waits for the game to exit, then sends the session's logs to the group's Discord channel
+//!    when `unseamless-coop/log_webhook.txt` is there (`logsend.rs`; `--send-test-log` tests it).
 //!
-//! Between steps 2 and 3 it updates itself and the DLL from the latest signed release, when this
+//! Before the game-version check it updates itself and the DLL from the latest signed release, when this
 //! build carries a release key (`update.rs`; `--no-update` skips it, `--update-only` updates and exits). A failed or unreachable
 //! update never stops the start: the installed build runs.
 //!
@@ -35,6 +36,10 @@
 //! Windows-only; nothing here is host-testable beyond the two pure helpers at the bottom.
 #![windows_subsystem = "windows"]
 
+#[allow(dead_code)] // shared with the release tool, which uses the signing half
+mod crypto;
+mod logsend;
+#[allow(dead_code)] // shared with the release tool
 mod update;
 
 use std::ffi::{OsStr, OsString, c_void};
@@ -85,10 +90,12 @@ fn main() {
     let no_update = forwarded.iter().any(|a| a == "--no-update");
     // Update, then exit without starting the game (tests, and a friend's "just update" shortcut).
     let update_only = forwarded.iter().any(|a| a == "--update-only");
+    // Post the launcher log to the log channel as a test, then exit (no game).
+    let send_test_log = forwarded.iter().any(|a| a == "--send-test-log");
     // Set by a launcher that has just replaced itself and started this one: no second check.
     let just_updated = forwarded.iter().any(|a| a == "--updated");
     let forwarded: Vec<OsString> =
-        forwarded.into_iter().filter(|a| a != "--check" && a != "--no-update" && a != "--updated" && a != "--update-only").collect();
+        forwarded.into_iter().filter(|a| a != "--check" && a != "--no-update" && a != "--updated" && a != "--update-only" && a != "--send-test-log").collect();
     // A check must never wait on a message box: its failures go to the log and the exit code.
     QUIET.store(check_only, Ordering::Relaxed);
 
@@ -121,41 +128,25 @@ fn main() {
     };
     log.line(&format!("game: {}", game.display()));
 
-    match file_version(&game) {
-        Some(v) if v == SUPPORTED_GAME_VERSION => {}
-        Some(v) => {
-            return fail(
-                Some(&log),
-                &format!(
-                    "This build of unseamless-coop is for ELDEN RING {}, but the game is version {}.\n\n\
-                     The game was not started. Use a build made for your game version.",
-                    version_text(SUPPORTED_GAME_VERSION),
-                    version_text(v)
-                ),
-            );
-        }
-        None => return fail(Some(&log), "Could not read the game's version. The game was not started."),
-    }
-
     if process_running(GAME_EXE) {
         return fail(Some(&log), "ELDEN RING is already running. Close it first, then start the launcher again.");
     }
+    let game_version = file_version(&game);
 
-    if check_only {
-        log.line("check only: everything is in place; the game was not started");
-        return;
-    }
-
-    // Self-update (see update.rs). Never a reason not to play.
-    let own_exe = std::env::current_exe().unwrap_or_else(|_| dir.join("unseamless_launcher.exe"));
+    // Self-update (see update.rs), BEFORE the game-version check: after a game patch, this is how
+    // the build made for the new version arrives. Never a reason not to play.
+    let own_exe = std::env::current_exe().unwrap_or_else(|_| dir.join(update::LAUNCHER));
     update::clean_old(&own_exe);
-    if !no_update && !just_updated {
-        match update::check_and_apply(&dir, &own_exe, &|line| log.line(line)) {
+    if !check_only && !no_update && !just_updated {
+        match update::check_and_apply(&dir, &own_exe, game_version, &|line| log.line(line)) {
             Ok(update::Outcome::NotConfigured) => log.line("update: off (this build has no release key)"),
             Ok(update::Outcome::Unreachable(why)) => log.line(&format!("update: no release reachable ({why}); starting the installed build")),
             Ok(update::Outcome::UpToDate(label)) => log.line(&format!("update: up to date ({label})")),
             Ok(update::Outcome::WrongGame(why)) => log.line(&format!("update: not installed, {why}")),
-            Ok(update::Outcome::Updated { label, relaunch }) => {
+            Ok(update::Outcome::Updated { label, relaunch, notes }) => {
+                for note in &notes {
+                    log.line(&format!("update: {note}"));
+                }
                 log.line(&format!("update: now on {label}"));
                 if relaunch {
                     // The launcher itself was replaced: hand over to the new one, which starts the game.
@@ -173,8 +164,39 @@ fn main() {
             Err(why) => log.line(&format!("update FAILED: {why}; starting the installed build")),
         }
     }
+
+    match game_version {
+        Some(v) if v == SUPPORTED_GAME_VERSION => {}
+        Some(v) => {
+            return fail(
+                Some(&log),
+                &format!(
+                    "This build of unseamless-coop is for ELDEN RING {}, but the game is version {}.
+
+                     The game was not started. The launcher installs a build for your game version by                      itself as soon as one is published: start it again later.",
+                    version_text(SUPPORTED_GAME_VERSION),
+                    version_text(v)
+                ),
+            );
+        }
+        None => return fail(Some(&log), "Could not read the game's version. The game was not started."),
+    }
+
+    if check_only {
+        log.line("check only: everything is in place; the game was not started");
+        return;
+    }
     if update_only {
         log.line("update only: the game was not started");
+        return;
+    }
+    if send_test_log {
+        let name = logsend::webhook(&dir).map(|(_, n)| n).unwrap_or_default();
+        let test = logsend::Session { game_pid: 0, exit_code: 0, ran_for: std::time::Duration::ZERO, label: format!("{name} (test message, no game started)") };
+        match logsend::send(&dir, &test) {
+            Ok(what) => log.line(&format!("log send test: {what}")),
+            Err(why) => log.line(&format!("log send test FAILED: {why}")),
+        }
         return;
     }
 
@@ -229,13 +251,25 @@ fn main() {
         ResumeThread(process.hThread);
     }
     log.line("mod loaded; game running");
-    // SAFETY: waiting on our own child's handle.
+    let started = std::time::Instant::now();
+    let mut exit_code = 0u32;
+    // SAFETY: waiting on our own child's handle, then reading its exit code.
     unsafe {
         WaitForSingleObject(process.hProcess, INFINITE);
+        let _ = GetExitCodeProcess(process.hProcess, &mut exit_code);
     }
-    log.line("game exited");
+    log.line(&format!("game exited (exit code {exit_code:#x}) after {} s", started.elapsed().as_secs()));
     close(process.hThread);
     close(process.hProcess);
+
+    // Send this session's logs to the group's log channel, when one is set up (logsend.rs).
+    if let Some((_, name)) = logsend::webhook(&dir) {
+        let session = logsend::Session { game_pid: process.dwProcessId, exit_code, ran_for: started.elapsed(), label: name };
+        match logsend::send(&dir, &session) {
+            Ok(what) => log.line(&format!("logs: {what} to the log channel")),
+            Err(why) => log.line(&format!("logs: not sent ({why})")),
+        }
+    }
 }
 
 /// The loader stub copied into the game: `LoadLibraryW(path)`, returning 0 when the module loaded

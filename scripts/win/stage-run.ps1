@@ -31,6 +31,12 @@ Copy-Item (Join-Path $release 'unseamless_coop.dll'), (Join-Path $release 'unsea
 # This folder runs local builds: mark it as newer than any release, so its launcher never replaces
 # them with a published build (the largest serial a TOML integer holds).
 [IO.File]::WriteAllText((Join-Path $run 'unseamless-coop\update-state.toml'), "serial = 9223372036854775807`nlabel = `"local test build`"`n", (New-Object Text.UTF8Encoding($false)))
+# The log channel (dist\discord-webhook.txt, private): this folder's sessions are sent too, as "Host".
+$webhook = Join-Path $root 'dist\discord-webhook.txt'
+if (Test-Path $webhook) {
+    $link = (Get-Content $webhook | Where-Object { $_.Trim() } | Select-Object -First 1).Trim()
+    [IO.File]::WriteAllText((Join-Path $run 'unseamless-coop\log_webhook.txt'), "$link`nHost`n", (New-Object Text.UTF8Encoding($false)))
+}
 
 $config = Join-Path $run 'unseamless-coop\unseamless_coop.toml'
 if (-not (Test-Path $config)) {
