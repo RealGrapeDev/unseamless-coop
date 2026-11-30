@@ -17,6 +17,9 @@ Last updated: **2026-11-30**.
 | Unit tests | Pass | `cargo test --workspace`: 459 core + 3 |
 | Standalone launcher (`unseamless_launcher.exe`) | Built; its `--check` passes | finds the game through Steam, accepts 2.7.2.0; **has never started the game** |
 | Runs in the game on 2.7.2.0 | **Yes, solo** (one crash on quit, not reproduced in 3 more runs) | live runs 2026-11-30 (below) |
+| Struct field offsets in `session_probe.rs` | **Assumed unchanged** | indirect evidence only, see "What is assumed" |
+| Design docs (`docs/*.md`) | Still quote 2.6.2.0 addresses | use [PORT-2.7.2.0-ADDRESSES.md](PORT-2.7.2.0-ADDRESSES.md) to translate |
+| Upstream's experimental session drivers (`[debug.probes] drive_*`, their gate traces) | **Crash the game on 2.7.2.0 at the title screen** (session test 1, below) | off unless asked for by name |
 
 ### First live start (2026-11-30, solo, overlay off)
 
@@ -44,10 +47,24 @@ in run 4 the heap stayed clean throughout. So the run-1 crash did not reproduce 
 settings; what was different in run 1 is that it was the very first start (character creation, a
 new `ER0000.uco`). Status: not reproduced, cause unknown. If it comes back, switch `heap_check` on
 for that run; the crash dump reader works on any new dump in `%LOCALAPPDATA%\CrashDumps`.
-| Struct field offsets in `session_probe.rs` | **Assumed unchanged** | indirect evidence only, see "What is assumed" |
-| Design docs (`docs/*.md`) | Still quote 2.6.2.0 addresses | use [PORT-2.7.2.0-ADDRESSES.md](PORT-2.7.2.0-ADDRESSES.md) to translate |
 
-Static analysis and a clean build are not a game test. The first in-game run is still to do.
+### Session test 1 (2026-11-30, host side, build 3 settings)
+
+The owner's game with `[debug] auto_session = "host"` crashed **at the title screen, 14 s after
+start** (frame ~69, before any session): an access violation reading `0xffffffffffffffff` in game
+code (`eldenring.exe+0x1f64f4d`); the stack scan holds several frames in the game's network library
+(`+0x2655xxx..+0x26axxxx`). The launcher posted the logs to the log channel.
+
+The only difference from runs 1-4: upstream's `rung3_role` took `auto_session` as the role of its
+experimental session drivers, so `auto_session` alone also armed the create driver and installed
+~28 gate-trace hooks on the game's session and P2P code (several mid-function, many without a byte
+guard). Upstream used them on its rig with a shared seed; they were never part of a normal start.
+The friend's `auto_session = "join"` would have armed the same hooks. Most likely cause (not
+proven by a second run): one of those hooks on 2.7.2.0. Fix: `rung3_role` arms a driver only when
+`drive_create` / `drive_join` / `symmetric_peer` ask for one (tests
+`auto_session_alone_arms_no_experimental_driver`, `a_requested_driver_takes_its_role_from_auto_session`);
+`auto_session` now only opens or joins the side-channel lobby. Bringing the drivers back needs their
+mid-function hooks re-checked on 2.7.2.0 first.
 
 ## What changed in the project
 

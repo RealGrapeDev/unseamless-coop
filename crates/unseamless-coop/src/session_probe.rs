@@ -776,16 +776,26 @@ static FABRICATE_SLOT_ARRAY: AtomicBool = AtomicBool::new(false);
 /// (`--auto-session host|join`, written into each machine's pushed config, never the shared seed); it
 /// drives the rung-3 role too, exactly as it drives the rung-2 side-channel role. `off` (solo / manual)
 /// falls back to the explicit flags so the solo host workflow (seed `drive_create=true`) is unchanged.
+///
+/// Fork (2026-11-30): the drivers are opt-in only. `auto_session` alone used to arm them, and with them
+/// ~28 gate-trace hooks on the game's session code (many without a byte guard); on the ported 2.7.2.0
+/// build the host's game then crashed at the title screen 14 s after start (an access violation in game
+/// code, docs/PORT-2.7.2.0.md > "Session test 1"). `auto_session` now only picks the role when the shared
+/// seed asked for a driver (`drive_create` or `drive_join`), as the upstream rig runs did.
 fn rung3_role(config: &Config) -> (bool, bool) {
+    let probes = &config.debug.probes;
     // Symmetric-peer mode: BOTH machines take the host role (create+establish, no join). The asymmetric
     // join path conflicts with the establish-built session and crashes the joiner (docs/SESSION-DRIVE.md).
-    if config.debug.probes.symmetric_peer {
+    if probes.symmetric_peer {
         return (true, false);
+    }
+    if !probes.drive_create && !probes.drive_join {
+        return (false, false);
     }
     match config.debug.auto_session {
         AutoSession::Host => (true, false),
         AutoSession::Join => (false, true),
-        AutoSession::Off => (config.debug.probes.drive_create, config.debug.probes.drive_join),
+        AutoSession::Off => (probes.drive_create, probes.drive_join),
     }
 }
 
@@ -4568,4 +4578,29 @@ pub fn probe_features(config: &Config) -> Vec<Box<dyn Feature>> {
         )));
     }
     features
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn role(toml: &str) -> (bool, bool) {
+        rung3_role(&Config::from_toml_str(toml).unwrap().0)
+    }
+
+    #[test]
+    fn auto_session_alone_arms_no_experimental_driver() {
+        assert_eq!(role("[debug]\nauto_session = \"host\"\n"), (false, false));
+        assert_eq!(role("[debug]\nauto_session = \"join\"\n"), (false, false));
+        assert_eq!(role(""), (false, false));
+    }
+
+    #[test]
+    fn a_requested_driver_takes_its_role_from_auto_session() {
+        let seed = "[debug.probes]\ndrive_create = true\ndrive_join = true\n";
+        assert_eq!(role(&format!("[debug]\nauto_session = \"host\"\n{seed}")), (true, false));
+        assert_eq!(role(&format!("[debug]\nauto_session = \"join\"\n{seed}")), (false, true));
+        assert_eq!(role("[debug.probes]\ndrive_create = true\n"), (true, false));
+        assert_eq!(role("[debug.probes]\nsymmetric_peer = true\n"), (true, false));
+    }
 }
