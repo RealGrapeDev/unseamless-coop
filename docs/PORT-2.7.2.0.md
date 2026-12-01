@@ -603,11 +603,148 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
       Tree Sentinel** (a vanilla phantom can fight the Tree Sentinel, so the MultiplayState override may
       be what hides it on the guest). A static read of the remaining world-script conditions
       (ClientTypeCount, IsMyWorld, MyMapOwner) and the guest's grace availability is under way.
+    - Guest pressed F10: while leaving (the session ended, so the MultiplayState override switched off
+      on the guest) **the NPC and the Tree Sentinel appeared on the guest** (the NPC as a ghost, i.e. an
+      NPC of another's world), then the trip home started. So **on the guest the override itself hides
+      them** (Client + "solo" answers send its scripts down a hiding path). Next: override on the host
+      only; log the guest's conditions.
+    - A log-only mid-function hook at `0x140CA1DB4` crashed the guest (ILLEGAL_INSTRUCTION at `+0xca1dbe`,
+      ~1 s after Ingame): eight branches of `0x140CA1B40` jump to `0x140CA1DBB`, inside the bytes the hook
+      stole. Removed. **Rule: a mid-function hook needs a check that no branch targets its stolen bytes**
+      (the base-data hook at `0x140CA52B2` was checked: none).
     - **Torrent** (owner): the host has not had Melina's offer yet and wants it only once the guest gets
       Torrent too: the first shared-progress test case (host's event -> guest gets the same event flag
       and the whistle item).
     - Owner: "white debug balls over my head". Those are upstream's overhead nameplate dots
       (`native_nameplates`, the game's `CSEzDraw`). **Now off by default** (`[nameplates] enabled = false`).
+
+21. **Second set: conditions, graces, deaths, leaving (2026-12-01, static analysis of 2.7.2.0 by three
+    read-only passes; NOT live-tested, one batched run next; owner: batch fixes, no small runs).**
+    - Fourth run: with the host pressing F10, the guest **saw the NPC and the Tree Sentinel (already in
+      sync with the host's) the moment it stopped being a Client**. The guest's join driver then drove a
+      second join to the gone host; the swallowed `Fail`s kept that dead session's step running and the
+      guest hung. Fix: once a game has been a Client, a session that ends stops the join driver
+      (`WAS_CLIENT`) and failures are no longer swallowed.
+    - **World conditions.** Every EcTest's test is `test(this, scratch, r8 = CSEmkEventIns)`, verdict in
+      bit 0 of `[this+0x18]`. The asking event (vtable `0x142A62D40`): `+0x30` id, `+0x34` slot, `+0x7C`
+      block. MultiplayState states 5/6 are invasion / invasion pending (not party/ceremony).
+      ClientTypeCount (`0x14057A750`: `+0x28` type, `+0x29` comparison, `+0x2A` count) counts with
+      `0x1409FA050` (coop chr types 1/17/19 in the party table; the local player too when a Client), its
+      only caller; it exists only as immediate EMEVD checks, run when events start, so a rest's event
+      restart saw one coop client and hid the NPC and the boss again. IsMyWorld: test `0x14057F9B0` and an
+      inlined immediate builder `0x14057F7B0` (al = verdict). IsMyMapOwner `0x14057F5A0` (looks the
+      event's block up in the session's owned-block set).
+    - Changes: guest answers Client (state 1) false, nothing else; the coop count reads 0 in a session;
+      a condition log on MultiplayState, ClientTypeCount, IsMyWorld (+ immediate), IsMyMapOwner (each
+      event/operands verdict logged on change, up to 3000 lines).
+    - **Graces.** The prompt is the grace talk script's; it asks the button (env 56) only after its
+      conditions, among them env 37 "usable" (`0x1401C9BC0` -> lookup `0x1401CAAD0`). The bonfire
+      database `[[0x143D61EE0]+0x88]` keeps Local `+0x08` / Remote `+0x20` lists chosen by world type
+      (`0x14067AB20` reads GameMan+0xBCA); a Remote guest's list was empty (packet 0x11 never sent), so
+      every grace read unusable. Fix: the lookup, the map-load insert and the glow read call
+      `xor eax,eax` instead (the guest's own save's graces); `check_condition`'s first-lighting skip for
+      lobby 6 (`cmp [rax+0Ch],6` at `0x1405AB0F5`) compares with 0xFF. Expected side effect: a guest's
+      rest respawns its own copy of the enemies (out of sync with the host until a load).
+    - **Deaths.** The death watcher `0x14059FB20` (Lua id 10000) sorts by chr type and lobby. Host with
+      others: Lua event 4000 HostDead via `0x140592E90` at `0x1405A0353` (guests: results screen, then
+      HostDead_1 sends them home), packet 0x1D (text only), then the restart kick `0x1405A89A0`. Guest:
+      `0x1405A76E0` -> ... -> phantom go-home `0x1405A9330` (respawn target `0x595BF0`, the go-home wrapper
+      `0x140596450` -> `0x1405F8E70`). `0x1405F8E70` leaves the session only when protocol != 7 and
+      world type != 0. The game's own stay-in-host's-world reload `0x1405F3950`: `0x140CB2A60(G, 0)`
+      (protocol 7), `0x140CA0FD0(_, 1)` (packet 0x65: warping), target, `0x1405F8E70`; after the load
+      protocol 7 sends packet 0x77 / gets 0x78 and goes back to 6. Changes: a dead guest in an Ingame
+      session makes those two calls in the go-home hook first (reloads at its own respawn point in the
+      host's world); the HostDead send at `0x1405A0353` is `nop`ed (the host restarts at its grace and
+      never leaves: its world type is 0). Not done: the guest following the host after a host death, the
+      phantom's rune drop (`0x1405961D0` only runs for host chr types).
+    - **Leaving.** The host, alone ~3 s after its guest left, ends the session itself (the leave key's
+      path). The phantom look stays off in any session lobby state (the glow came back during a leave).
+    - **Fifth run (2026-12-01, this set):** all patches applied on both games; join to Ingame; the host
+      ended its session by itself ~3 s after the guest's F10 (works). Guest: still no grace prompt (its
+      grace level query now reads its own list: 0x79f -> 1; the prompt has another gate) and still no
+      NPC / Tree Sentinel. Host: NPC and boss gone after a rest, back the moment the guest left. Condition
+      log: the guest never asks MultiplayState 1 here; as a Client it asks **2 and 3 -> true** (events
+      711, 930, 936, 1704, 1705, 1720 slots, 1770, 1790, 1042362652..., 90005881) and they flip to false
+      while leaving (when the NPC appears). No ClientTypeCount calls at all on either game.
+      **Next:** guest answers 2/3 false too (not 4); hook the ChrType test `0x14057A420` (prologue
+      `48 89 5C 24 08 57 48 83 EC 20 0F BE 51 2C`; type `[this+0x2C]` i8, count via `0x1405E2260(&[this+0x28],
+      type)`, comparison `[this+0x30]` (0 ==, 1 !=, 2 >, 3 <, 4 >=, 5 <=) against f32 `[this+0x34]`, ratio flag
+      `[this+0x38]`, verdict bit 0 of `[this+0x18]`): in a session, for a coop type (the game's table
+      `0x143B1EC00`, 20 bytes per type, byte +9 set: types 1, 17, 19) recompute the verdict with count 0,
+      and log it — the likely hider on the host after a rest and on the guest. Then map the grace
+      prompt's remaining gate (env 235 "other players", the action button area env 56).
+    - **Sixth set (2026-12-01, built, NOT live-tested):** the guest answers MultiplayState 2/3 false
+      (4 vanilla); the ChrType test reads "no co-op phantoms" in a session (coop types from the game's
+      table); talk env 235 (`0x1409FA7D0` call at `0x140EA7699`) -> 0; a talk-question log on the
+      dispatcher `0x140EA3B90(rcx = script env, rdx = result: [rdx] i32, [rdx+8] type, r8 = question:
+      vtable +8 = id 0..0xEF, byte index table 0x140EA7A14, jump table 0x140EA7860)`, per (script,
+      question) on change in a session — to find the grace script's failing question if the prompt is
+      still missing (the fifth run's guest never asked env 37).
+    - **Sixth run:** all of it applied; the guest still saw no NPC / boss, while **on the host the boss
+      attacked the guest**; while the guest left (F10) it saw them and **the boss's hits landed**. Guest
+      talk log: the grace script asks env 38, 52, 37, 56, 19; **env 37 (usable) read 0**. Host ended its
+      session alone (works again).
+    - **Seventh set (built, NOT live-tested):** (a) grace usable: `check_condition` `0x1405AB070` writes
+      usable = none of `+0x3C` (0 here), `+0x3D` (asset unresolved), `+0x3E` (enemy near) via
+      `0x1401CA490(&this+0x20, usable, level [this+0x30])`; for a Client the flags are logged and the item
+      written usable after it. (b) **Characters on a guest** (static map): ChrSetEntry `+8` status, `+9`
+      target (0 unload, 2 inactive, 4 active; status 4 = the normal active state, so the players' 4 is
+      fine); `0x1403F8800` lowers a target 4 to 2 in a session (`0x140CB0FC0`: lobby 3, or 6 with a
+      Remote world) unless `ChrIns+0x1C8` bit 0x10, authority (`0x1403F4060`) or NetChrSetSync ready
+      (`[[WCM+0x1E5E0]+0x10+set*8]+0x18` u32 per entry, bit0 ready, bit1 authority; set by `0x1404DB980`
+      on packet 0x17). The handshake: wanted lists (0x16) go to each character's block owner
+      (`0x140509150` -> `0x140CB08F0`, owner map `MOM = [SM+0x30]` head `+0x8` size `+0x10`, nodes `+0x20`
+      block, `+0x28` owner id; own set `+0x20`/`+0x28`), the owner replies 0x17; no owner = nothing sent.
+      A guest learns owners only from packet 0x36 (read only in lobby 6, `0x140C97A40`), sent once by
+      the host's AddMember `0x140CB5FE0` -> `0x140C96A20(MOM, &steam_id)`. Change: the host calls
+      `0x140C96A20` again for each guest ~25 s and ~45 s after it appears; both games log the owner map
+      size. Leaving works because the gate opens and `0x1404E3120` marks everything ready + authority
+      (a desync; do not force `0x140CB0FC0`). Guest-only alternative: `0x140C96BB0(MOM, &block, &host_id)`.
+      (c) A census of all map characters by (status, update type) on change (presence probe).
+    - **Seventh run:** guest still no NPC / boss / grace. Census (the SDK's "update type" byte is the
+      TARGET): host ~58 at 4/4, guest ~580-650 at 0/0 (ChrIns present) and 2-11 at 4/4. Owner maps
+      filled the same on both (22-23); **own blocks 0 on both**. The grace check never ran for the host
+      world's graces on the guest (its graces in its own world reported "asset unresolved"). **Guest death
+      stayed in the session** (protocol 7 -> reload at its respawn point -> Ingame), but afterwards the
+      host showed the guest's character at status 2 / target 2 (invisible) for good.
+    - **Eighth set (built, NOT live-tested):** static map: the only writer of the target is
+      `0x140400CF0` (from `0x140510BF0`): 0 at `0x140401278` (a gate failed), 4 / 2 for players at
+      `0x14040143D` / `0x14040144F`; the reason mask (set = passed) goes to `ChrIns+0x1B0`, copied to
+      `+0x1B4`. In a session (`0x140CB0FC0`: Host, or Client in a Remote world) the near/weather bits
+      (`ChrIns+0x1CC` bits 0/1) are not recomputed locally (jump at `0x140400DC9`); the game with
+      authority (`0x140509950` -> own set) refreshes them and sends packet 0x03. Own set empty -> nobody
+      does. `0x140C96BB0(MOM, &block, &owner)` sets the owner (owner must be a member, map < 0x80) and,
+      if the owner is this game's id (`0x140256000([0x143D814A8], &out)`), adds the block to the own set
+      (`MOM+0x18`, head `+0x20`, size `+0x28`). Change: the host claims every block of its owner map with
+      its own id, then resends the owner table. Census adds the held characters' reason masks and every
+      player entry's status/target/mask. Fallback if needed: `0x140400DC9` `75 4A` -> `90 90` (landmark
+      `84 C0 75 4A 48 8B CE E8`) recomputes the bits locally in a session. The guest's character invisible
+      on the host after its respawn: player branch target 2 = a gate failed, likely the death fade's
+      transparency (`ChrCtrl+0xC8 -> +0x24` bit0, `+0x238 * +0x240 * +0x248 <= 0`); the mask will say.
+    - **Eighth run:** the host's claim never ran (no log: it returned early, most likely the game's
+      own id read 0). Masks confirm the cause: the guest's held copies read `0x6b3` = the host's `0x7b3`
+      **without 0x100 (near a player)**. Owner: the host's NPC and boss also do not show until the guest
+      joins (the host in lobby Host alone has the same no-local-recompute gate). Players: host 0x416,
+      guest's character on the host 0x496.
+    - **Ninth set (built, NOT live-tested):** the claim falls back to the Steam id (and logs why it
+      cannot claim); the near/weather recompute patch `0x140400DC9` `75 4A` -> `90 90` on both games.
+    - **Ninth run: first real progress on the guest.** The guest's census went to the host's (58 at 4/4,
+      the same masks, near-a-player set): **the guest saw the grace NPC and could use the grace**; not the
+      Tree Sentinel. But the host lost its NPC, boss and grace: the claim ran with the Steam id (the game's
+      own id `0x140256000` reads 0: the rig's games run offline), every block's owner became the Steam id
+      (not this game's id), own blocks stayed 0, and the host no longer counted as its own blocks' owner.
+    - **Tenth set (built, NOT live-tested):** the claim is off (the owner-table resend stays); the guest
+      skips the host-sync wait for isHostSyncChr characters (`0x1403F3720`: `cmp [SM+0xC],6; jne` at
+      `0x1403F37AD` -> `jmp`, landmark `83 78 0C 06 75 26 E8`), for the Tree Sentinel.
+    - **Tenth run:** host has its NPC, boss and grace again; the guest none (no claim: its copies did not
+      load). So the guest needs the blocks' owner named by the Steam id (ninth run) and the host needs to
+      recognise that id as its own.
+    - **Eleventh set (built, NOT live-tested):** `0x140256000` (this game's session id, 14 callers) answers
+      the Steam id in a session when it read 0 (the rig's games run offline); the claim is back on.
+      **Live switches** (`unseamless-coop/live-switches.txt` next to `logs/`, `name = on|off`, read every
+      ~2 s, written with the defaults when missing): near_bits, host_sync, claim_blocks, own_id_steam,
+      guest_grace_usable, guest_players_solo, no_coop_phantoms, coop_count_zero, resend_owners (all on),
+      so one launch can compare variants without a relaunch.
 
 ## What changed in the project
 

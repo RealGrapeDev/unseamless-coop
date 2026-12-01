@@ -2617,7 +2617,12 @@ fn log_session_fail(_name: &'static str, regs: *mut Registers) {
         // SAFETY: ilhook entry registers; rcx = the session (fields read once), rdx = the code (by value).
         let r = unsafe { &mut *regs };
         let session = r.rcx as usize;
-        let swallowed = SWALLOW_FAIL.load(Ordering::Relaxed) && session >= 0x10000 && this_game_joins() && {
+        let swallowed = SWALLOW_FAIL.load(Ordering::Relaxed)
+            && !WAS_CLIENT.load(Ordering::Relaxed)
+            && !JOINING_STOPPED.load(Ordering::Relaxed)
+            && session >= 0x10000
+            && this_game_joins()
+            && {
             if SWALLOW_SESSION.swap(session, Ordering::Relaxed) != session {
                 SWALLOW_COUNT.store(0, Ordering::Relaxed);
             }
@@ -2696,7 +2701,10 @@ fn log_leave_by_id(_name: &'static str, regs: *mut Registers) {
         // SAFETY: ilhook entry registers; rdx = the session id, r8 = a count (by value).
         let r = unsafe { &mut *regs };
         let joins = this_game_joins();
-        let swallow = SWALLOW_FAIL.load(Ordering::Relaxed) && joins;
+        let swallow = SWALLOW_FAIL.load(Ordering::Relaxed)
+            && !WAS_CLIENT.load(Ordering::Relaxed)
+            && !JOINING_STOPPED.load(Ordering::Relaxed)
+            && joins;
         let (rva, trail) = caller_of(r);
         if LEAVE_REQUEST_LOGS.fetch_add(1, Ordering::Relaxed) < 40 {
             log::info!(
@@ -3157,7 +3165,9 @@ fn install_stall_b_trace(config: &Config) {
         install_offset_hook("return-home-event", exe_base + RETURN_HOME_EVENT_OFFSET, log_return_home);
     }
     install_offset_hook("send-character", exe_base + SEND_CHR_OFFSET, log_spawn_step);
-    install_offset_hook("send-character-done", exe_base + SEND_CHR_DONE_OFFSET, log_spawn_step);
+    // (No hook at SEND_CHR_DONE_OFFSET 0x140CA1DB4: eight branches of 0x140CA1B40 jump to 0x140CA1DBB,
+    // inside the bytes a hook there steals; the guest crashed with ILLEGAL_INSTRUCTION at +0xca1dbe the
+    // first time one of them ran, 2026-12-01. Mid-function hooks need a branch-target check first.)
     install_offset_hook("send-character-all", exe_base + SEND_CHR_ALL_OFFSET, log_spawn_step);
     install_offset_hook("create-remote-player", exe_base + CREATE_REMOTE_OFFSET, log_spawn_step);
     for (name, addr) in MOVE_MAP_STEPS {
@@ -4489,7 +4499,6 @@ fn spawn_status() {
 /// character to one member, `0x140CA1DB4` is past its gates (it marks the member sent), `0x140CA1DD0`
 /// sends to every member (the joiner at `STEP_HorseWait`), `0x140B091A0` creates a remote PlayerIns.
 const SEND_CHR_OFFSET: usize = 0x1_40ca_1b40 - 0x1_4000_0000;
-const SEND_CHR_DONE_OFFSET: usize = 0x1_40ca_1db4 - 0x1_4000_0000;
 const SEND_CHR_ALL_OFFSET: usize = 0x1_40ca_1dd0 - 0x1_4000_0000;
 const CREATE_REMOTE_OFFSET: usize = 0x1_40b0_91a0 - 0x1_4000_0000;
 static SPAWN_HOOK_LOGS: AtomicU32 = AtomicU32::new(0);
@@ -4581,6 +4590,12 @@ static JOINING_STOPPED: AtomicBool = AtomicBool::new(false);
 pub fn stop_joining() {
     JOINING_STOPPED.store(true, Ordering::Relaxed);
 }
+
+/// Set once this game has been a session's Client: after that, a session that ends (either side left)
+/// stops the join driver ([`JOINING_STOPPED`]) and [`SWALLOW_FAIL`] no longer applies. join11 run 4
+/// (2026-12-01): the host left with the leave key, the guest drove a second join to the gone host, the
+/// swallowed failures kept that dead session's step running and the guest's game hung.
+static WAS_CLIENT: AtomicBool = AtomicBool::new(false);
 
 /// Logged the host's place reading once.
 static HOST_DEST_COMPARED: AtomicBool = AtomicBool::new(false);
@@ -4682,6 +4697,17 @@ impl Feature for SessionJoinDriver {
     fn on_frame(&mut self, tick: Tick) {
         if tick.frame.is_multiple_of(60) {
             spawn_status();
+        }
+        // One session per run: once this game has been a Client, the session ending stops the driver.
+        let lobby_now = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state);
+        if lobby_now == Some(LobbyState::Client) && !WAS_CLIENT.swap(true, Ordering::Relaxed) {
+            log::info!("session-probe: joined as Client — failures are no longer swallowed; no rejoin after this session");
+        }
+        if WAS_CLIENT.load(Ordering::Relaxed)
+            && lobby_now == Some(LobbyState::None)
+            && !JOINING_STOPPED.swap(true, Ordering::Relaxed)
+        {
+            log::info!("session-probe: the session ended — the join driver stops (no automatic rejoin)");
         }
         if JOINING_STOPPED.load(Ordering::Relaxed) {
             return;

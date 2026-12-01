@@ -47,7 +47,7 @@ fn this_game_in_front() -> bool {
 /// game's own `leave_session` through stay_connected's gate once, calls it on the live session manager
 /// (game thread), and drops the mod's side channel so the join driver does not join again; the game
 /// then lets "Quit Game" be used without Alt+F4.
-fn leave_session_now() {
+pub(crate) fn leave_session_now() {
     let Some(manager) = crate::sdk::with_instance::<eldenring::cs::CSSessionManager, _>(|s| {
         s as *const eldenring::cs::CSSessionManager as usize
     }) else {

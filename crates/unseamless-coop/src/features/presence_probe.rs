@@ -215,6 +215,8 @@ pub struct PresenceProbe {
     waiting_announced: bool,
     /// One-shot: first successful `WorldChrMan` read.
     announced: bool,
+    /// The last [`chr_census`] line (logged only when it changes).
+    census_last: String,
 }
 
 impl PresenceProbe {
@@ -229,6 +231,7 @@ impl PresenceProbe {
             edges_suppressed: 0,
             waiting_announced: false,
             announced: false,
+            census_last: String::new(),
         }
     }
 }
@@ -251,6 +254,13 @@ impl Feature for PresenceProbe {
     }
 
     fn on_frame(&mut self, tick: Tick) {
+        if tick.frame.is_multiple_of(300)
+            && let Some(line) = crate::sdk::with_instance::<WorldChrMan, _>(chr_census)
+            && line != self.census_last
+        {
+            log::info!("presence-probe: world characters by load status/update type: {line}");
+            self.census_last = line;
+        }
         let Some(sample) = crate::sdk::with_instance::<WorldChrMan, _>(gather) else {
             // No WorldChrMan (title screen / loading / world teardown). Announce once, so a run where
             // the probe never reaches the world is distinguishable by grep from one where the flag was
@@ -787,6 +797,44 @@ fn detail(base: &ChrIns) -> Detail {
 /// two `#[repr(u8)]` enums are kept as raw `u8`. A never-initialized or torn-down slot is exactly
 /// where an out-of-range discriminant would live, and it's read here *before* the occupancy check —
 /// materializing the enum there would be UB in the one code path whose job is to survive weird state.
+/// Fork (2026-12-01): every map character set's entries counted by (load status, update type), e.g.
+/// `Active/Local=40 ReadyForActivation/Remote=12`. Sixth run: the guest never showed the host's boss
+/// (the host's boss hit the guest) until its session ended; this shows whether the guest's copies of the
+/// host's characters wait at a network status.
+fn chr_census(wcm: &WorldChrMan) -> String {
+    let mut counts: BTreeMap<(u8, u8), u32> = BTreeMap::new();
+    // The target decision's reason mask (`ChrIns+0x1B4`, set bits = gates passed: 0x2/0x4/0x20 checks,
+    // 0x10 backread, 0x40 weather/time, 0x80 transparency, 0x100 near a player, 0x200 cutoff, 0x400 host
+    // sync; 0xFFF forced) of the characters NOT asked to be active (target 0 or 2), by mask.
+    let mut held: BTreeMap<u32, u32> = BTreeMap::new();
+    for set in wcm.chr_sets.iter().flatten() {
+        let set: &ChrSet<ChrIns> = set;
+        for (_, status, update_type, chr) in walk_entries(set) {
+            *counts.entry((status, update_type)).or_default() += 1;
+            if update_type != 4 {
+                // SAFETY: a plain u32 field of the entry's allocated ChrIns (no pointer chased).
+                let mask = unsafe { (chr.as_ptr() as *const u8).add(0x1b4).cast::<u32>().read_unaligned() };
+                *held.entry(mask).or_default() += 1;
+            }
+        }
+    }
+    let mut players = Vec::new();
+    for (index, status, update_type, chr) in walk_entries(&wcm.player_chr_set) {
+        // SAFETY: as above.
+        let mask = unsafe { (chr.as_ptr() as *const u8).add(0x1b4).cast::<u32>().read_unaligned() };
+        players.push(format!("{index}:{status}/{update_type}/{mask:#x}"));
+    }
+    let mut top: Vec<(u32, u32)> = held.into_iter().collect();
+    top.sort_by_key(|t| std::cmp::Reverse(t.1));
+    let masks = top.iter().take(6).map(|(m, n)| format!("{m:#x}={n}")).collect::<Vec<_>>().join(" ");
+    let states = counts
+        .iter()
+        .map(|((s, u), n)| format!("{}/{}={n}", status_text(*s), update_text(*u)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{states} | held masks {masks} | players status/target/mask {}", players.join(" "))
+}
+
 fn walk_entries<T>(
     set: &ChrSet<T>,
 ) -> impl Iterator<Item = (u32, u8, u8, NonNull<T>)> + '_
