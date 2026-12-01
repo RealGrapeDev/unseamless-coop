@@ -240,6 +240,39 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
      the host's connection to the joiner does not complete within 25 s (the joiner packets that still
      fall to admit; the connection-table entry's key vs the joiner's id).
 
+6. **`join3`** (`join2` + `stay_connected` on the host, `session_probe` off there; the joiner traces its
+   connection table). Five join attempts against a host that stayed `Host` the whole run:
+   - Every attempt: type-5 validated both ways (`BeginAuthSession` OK), host `players=2`
+     (`join_wait=true`); ~30 s later the roster drops the joiner and the host's leave
+     (`0x140cb58a2`) is **suppressed** — the host stays, the outcome does not change.
+   - The joiner's connection table: on attempt 1 one entry keyed to **itself**; on later attempts two
+     (the host's and its own), the host's dropped after ~14 s, its own kept.
+   - Every attempt ends `0x8104010200000000` even with the host present: `0x142400490` takes
+     `[container+0x7f8]` (`0x1423feed0`) and looks for the member with that id (`0x1423ffd30`); the
+     joiner's drive-join log shows **`+0x7f8 identity=0 (EMPTY)`** (the direct bit-2 OR does not set
+     it), so no member matches. In the session code `+0x7f8` is only ever reset to 0 (`0x1423f6060`,
+     `0x1423f6d30`, `0x1423f6e80`), so the value it should hold is not settled statically.
+   - The joiner crashed (0xc0000005, null write at `eldenring.exe+0xc91c82`) 4 s before the host was
+     closed, during attempt 5 (possibly the owner closing it first). Host exit 0; vanilla saves
+     byte-identical.
+   - Next (`join4`): `[debug.probes] join_write_identity` writes the host's SteamID into `+0x7f8` on
+     odd attempts and our own on even ones.
+
+7. **`join4`** (identity written). **The joiner's join completed its Steam side for the first time:**
+   - Host's id in `+0x7f8` (attempts 1, 3): polled status **0 (connected)** on its own after ~0.4 s,
+     `lobby=Client protocol=JoinCheck players=2` — but the joiner's roster marked the HOST's id
+     `local=true`, and it tore down within 0.5 s.
+   - **Own id** (attempt 2): status 0, **`lobby=Client protocol=JoinCheck players=2`, `player[0]` =
+     the host (`host=true local=false`), `player[1]` = us (`local=true`), `start_area_id=6100000`**
+     (the host's). So `+0x7f8` is the local player's own SteamID. The host rostered the joiner too.
+   - Then the **joiner itself** called `leave_session` from `0x140cb58a2` — the same
+     multiplayer-can-continue check (`0x140cb5470` -> `0x140A4E710`) the host's `stay_connected`
+     suppresses (most likely the offline state: neither game is signed in to the game's servers). The
+     host dropped the joiner 0.35 s after rostering it.
+   - Both closed cleanly (exit 0); vanilla saves byte-identical.
+   - `join_write_identity` now writes our own id every attempt. Next (`join5`): `stay_connected` on the
+     joiner too (`session_probe` off there, so the gate owns the `leave_session` site).
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were

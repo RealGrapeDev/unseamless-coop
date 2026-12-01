@@ -493,6 +493,13 @@ pub struct DebugProbes {
     /// Fork (2026-12-01): drive the join up to this many times in a run (each ~20 s after the last
     /// one ended out of a session, while linked). 0 or 1 = upstream's one shot.
     pub join_attempts: u32,
+    /// Fork (2026-12-01): with `join_set_established_bit`, also write our own SteamID into the
+    /// container's `+0x7f8` (the local identity) before each join. The joiner's final join step
+    /// (`0x142400490`) looks up the session member whose id equals `[container+0x7f8]` (`0x1423feed0`)
+    /// and fails with `0x8104010200000000` when none matches; the direct bit-2 OR left it 0, so every
+    /// lobby-id join failed there (join3). join4 tried the host's id and our own: our own is right
+    /// (the join reached `Client/JoinCheck` with the roster host = remote, us = local).
+    pub join_write_identity: bool,
 
     /// Rung-3 transport-leg standup (ERSC path C — docs/COOP-CONNECTION.md > "THE PLAN"). One-shot
     /// in-world: resolve `ISteamNetworking006` and construct a DLNW3D `SteamServiceImpl` offline,

@@ -1,0 +1,32 @@
+# Experiment "join4" (2026-12-01), HOST side: the same as "join3" (host-session recipe, no symmetric-era
+# levers, stay_connected). Only the joiner changes.
+
+[gameplay]
+enable_offline_multiplayer = true
+bypass_session_create_gate = true
+# stay_connected gates leave_session; session_probe off so its read-only leave tracer does not take the site first.
+stay_connected = true
+
+[debug]
+auto_session = "host"
+
+[debug.probes]
+snapshot_secs = 30
+session_probe = false
+drive_create = true
+drive_fire_solo = true
+drive_establish_handler = true
+drive_session_established = false
+stand_up_transport = true
+land_socket_holder = true
+fabricate_slot_array = true
+force_netsession_ready = true
+suppress_leave = true
+instrument_host_accept = true
+drive_add_peer = false
+register_peer_connection = false
+send_type5 = false
+instrument_type5_recv = true
+suppress_syn = true
+symmetric_peer = false
+presence_probe = true

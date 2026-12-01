@@ -3676,6 +3676,8 @@ pub struct SessionJoinDriver {
     last_attempt: Option<u64>,
     /// Logged "waiting for the host game's lobby id" once.
     lobby_wait_logged: bool,
+    /// `[debug.probes] join_write_identity`.
+    write_identity: bool,
     linked_since: Option<u64>,
     fire_solo: bool,
     /// Two-machine host-id override (both machines' SteamID64s; the joiner picks whichever isn't its own).
@@ -3687,12 +3689,20 @@ pub struct SessionJoinDriver {
 }
 
 impl SessionJoinDriver {
-    fn new(fire_solo: bool, peer_a: u64, peer_b: u64, set_established_bit: bool, max_attempts: u32) -> Self {
+    fn new(
+        fire_solo: bool,
+        peer_a: u64,
+        peer_b: u64,
+        set_established_bit: bool,
+        max_attempts: u32,
+        write_identity: bool,
+    ) -> Self {
         Self {
             attempts: 0,
             max_attempts: max_attempts.max(1),
             last_attempt: None,
             lobby_wait_logged: false,
+            write_identity,
             linked_since: None,
             fire_solo,
             peer_override: [peer_a, peer_b],
@@ -3869,6 +3879,20 @@ impl Feature for SessionJoinDriver {
                     let field_ptr = (netman + 0x7c0) as *mut usize;
                     let before = field_ptr.read_volatile();
                     field_ptr.write_volatile(before | 0b100);
+                    // Fork: the container's identity (`+0x7f8`) — the LOCAL player's own SteamID (the final
+                    // join step looks the member up by it: `0x1423feed0` reads it, `0x1423ffd30` finds the
+                    // member). join4 settled it: with the host's id the joiner's roster marked the HOST as
+                    // local; with our own it read host = remote host, us = local, and the join went Client.
+                    if self.write_identity {
+                        let (which, id) = ("our own", crate::steam::self_steam_id().unwrap_or(0));
+                        if id != 0 {
+                            ((netman + 0x7f8) as *mut u64).write_volatile(id);
+                            log::info!(
+                                "session-probe: drive-join attempt {} — container identity [+0x7f8] set to {which} SteamID",
+                                self.attempts,
+                            );
+                        }
+                    }
                     let identity = ((netman + 0x7f8) as *const usize).read_volatile();
                     log::info!(
                         "session-probe: drive-join — session-established bit OR-in on container={netman:#x}: \
@@ -4776,6 +4800,7 @@ pub fn probe_features(config: &Config) -> Vec<Box<dyn Feature>> {
             config.debug.probes.p2p_test_peer_b,
             config.debug.probes.join_set_established_bit,
             config.debug.probes.join_attempts,
+            config.debug.probes.join_write_identity,
         )));
     }
     features
