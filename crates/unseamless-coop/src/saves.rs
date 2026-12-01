@@ -19,6 +19,9 @@
 //! (win64). If the path is a vanilla save we point `rcx` at a rewritten copy and return; the original
 //! `CreateFileW` opens our co-op path instead. Editing one register avoids forwarding `CreateFileW`'s
 //! 7 args (3 on the stack) and the inline-detour recursion trap (we never call `CreateFileW` ourselves).
+//! Fork (2026-11-30): the same detour now sits on every path-taking `kernel32` export the game
+//! imports ([`PATH_EXPORTS`]: existence/attribute checks, find, delete, copy, move), so no call sees
+//! the vanilla save while the opens go to the co-op one.
 //!
 //! ## Lifetime & threading (mirrors input.rs)
 //! Installed once on the init thread, **forgotten** (resident for the process lifetime — unhooking a
@@ -47,12 +50,38 @@ use crate::hook::HookError;
 const MAX_PATH_SCAN: usize = 32_768;
 
 thread_local! {
-    /// Holds the rewritten, NUL-terminated wide path while the original `CreateFileW` reads it. One
-    /// per thread; reused each call. `rcx` points into this, so it must not be reallocated between
-    /// the detour returning and `CreateFileW` reading — which holds, since the read is synchronous
-    /// and the next rewrite on this thread is a later, separate call.
+    /// Holds the rewritten, NUL-terminated wide path while the original export reads it. One per
+    /// thread and argument slot (the first path argument in `rcx`, the second in `rdx`); reused each
+    /// call. The register points into this, so it must not be reallocated between the detour
+    /// returning and the export reading it — which holds, since the read is synchronous and the next
+    /// rewrite on this thread is a later, separate call.
     static REWRITE_BUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    static REWRITE_BUF_2: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
+
+/// The `kernel32` exports the game imports that take a file path, and so could reach a vanilla save:
+/// `(name, path arguments, required)`. Path arguments: 1 = `rcx`, 2 = `rcx` and `rdx`.
+///
+/// Fork, 2026-11-30: upstream redirected `CreateFileW` alone. The game also imports the others below
+/// (read from the 2.7.2.0 import table), so on a first start (a vanilla `ER0000.sl2`, no co-op save
+/// yet) an existence or attribute check could see the vanilla save while every open went to the
+/// missing co-op one: the three first-start runs that ended in heap corruption (0xc0000374) were
+/// exactly that case, every later start was clean. And a delete, copy or move of `*.sl2` would have
+/// reached the vanilla save. Every one now sees the same co-op path. `required`: an export that can
+/// change a file must be redirected or the mod refuses to run (as for `CreateFileW` before); the
+/// read-only lookups are best-effort.
+const PATH_EXPORTS: [(&str, u8, bool); 10] = [
+    ("CreateFileW", 1, true),
+    ("DeleteFileW", 1, true),
+    ("SetFileAttributesW", 1, true),
+    ("CopyFileW", 2, true),
+    ("MoveFileW", 2, true),
+    ("MoveFileExW", 2, true),
+    ("GetFileAttributesW", 1, false),
+    ("GetFileAttributesExW", 1, false),
+    ("FindFirstFileW", 1, false),
+    ("FindFirstFileExW", 1, false),
+];
 
 /// Distinct save paths we've already announced a redirect for, so each mapping is logged **once** (at
 /// `info`, visible even with hot-path logging off) rather than on every file open. Elden Ring reopens
@@ -81,8 +110,31 @@ pub unsafe fn install(ext: &str) -> Result<(), HookError> {
 
     let kernel32 = unsafe { GetModuleHandleA(s!("kernel32.dll")) }
         .map_err(|e| HookError::ModuleNotLoaded { module: "kernel32.dll", err: e })?;
-    let proc = unsafe { GetProcAddress(kernel32, s!("CreateFileW")) }
-        .ok_or(HookError::ExportNotFound("CreateFileW export"))?;
+    let mut hooked = Vec::new();
+    for (name, path_args, required) in PATH_EXPORTS {
+        match unsafe { install_one(kernel32, name, path_args, &ext) } {
+            Ok(addr) => hooked.push(format!("{name}@{addr:#x}")),
+            Err(e) if required => return Err(e),
+            Err(e) => log::warn!("co-op saves: {name} not redirected ({e}); a read-only lookup, so continuing"),
+        }
+    }
+    log::info!("co-op saves: redirecting *.sl2 -> *.{ext} (hooked {})", hooked.join(", "));
+    Ok(())
+}
+
+/// Hook one `kernel32` export so its path argument(s) are redirected; returns its address.
+///
+/// # Safety
+/// As [`install`]: patches executable memory; call once per export, on the init thread.
+unsafe fn install_one(
+    kernel32: windows::Win32::Foundation::HMODULE,
+    name: &'static str,
+    path_args: u8,
+    ext: &str,
+) -> Result<usize, HookError> {
+    let cname = std::ffi::CString::new(name).expect("export names have no NUL");
+    let proc = unsafe { GetProcAddress(kernel32, windows::core::PCSTR(cname.as_ptr().cast())) }
+        .ok_or(HookError::ExportNotFound(name))?;
     let addr = proc as usize;
 
     // Residual install-time race (accepted, matches input.rs convention): ilhook patches CreateFileW's
@@ -91,7 +143,7 @@ pub unsafe fn install(ext: &str) -> Result<(), HookError> {
     // (our init thread, before the title screen) to shrink the window, and it's held up in practice on
     // the rig. If intermittent startup crashes ever appear here, the fix is a thread-suspending
     // ThreadCallback around the patch.
-    let ext_for_hook = ext.clone();
+    let ext_for_hook = ext.to_string();
     // FFI firewall: ilhook invokes this detour from an `extern "win64"` trampoline (no catch of its
     // own), so a panic would unwind across that boundary into whatever thread opened the file — UB
     // under `panic = "unwind"` (every shipped profile now; see docs/FFI-UNWIND-AUDIT.md). Contain it:
@@ -107,7 +159,13 @@ pub unsafe fn install(ext: &str) -> Result<(), HookError> {
             addr,
             move |regs: *mut Registers| {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    create_file_detour(regs, &ext_for_hook)
+                    // SAFETY: `regs` is the saved register block of a call to this export, whose
+                    // first (and, for path_args == 2, second) argument is null or an LPCWSTR path.
+                    // (The closure sits inside the `unsafe` block around the hook install.)
+                    redirect_arg(regs, false, name, &ext_for_hook);
+                    if path_args == 2 {
+                        redirect_arg(regs, true, name, &ext_for_hook);
+                    }
                 }))
                 .is_err()
                     && !logged_panic.swap(true, Ordering::Relaxed)
@@ -115,7 +173,7 @@ pub unsafe fn install(ext: &str) -> Result<(), HookError> {
                     // Contained log: in the recovery arm, a logging panic would unwind across ilhook's
                     // trampoline — the boundary we just caught for.
                     crate::logger::error_contained(format_args!(
-                        "co-op saves: CreateFileW detour panicked; suppressed at the FFI boundary (path left as-is)"
+                        "co-op saves: {name} detour panicked; suppressed at the FFI boundary (path left as-is)"
                     ));
                 }
             },
@@ -123,22 +181,21 @@ pub unsafe fn install(ext: &str) -> Result<(), HookError> {
             HookFlags::empty(),
         )
     }
-    .map_err(|e| HookError::Install { what: "CreateFileW".to_string(), detail: format!("{e:?}") })?;
+    .map_err(|e| HookError::Install { what: name.to_string(), detail: format!("{e:?}") })?;
     std::mem::forget(hook); // resident for the process lifetime — never unhook a live IO path
-
-    log::info!("co-op saves: redirecting *.sl2 -> *.{ext} (CreateFileW hooked at {addr:#x})");
-    Ok(())
+    Ok(addr)
 }
 
-/// The `CreateFileW` detour. `lpFileName` is in `rcx`. If it names a vanilla save, repoint `rcx` at a
-/// rewritten co-op path held in the thread-local buffer; otherwise leave the registers untouched and
-/// the original opens the path as given.
+/// The detour body for one path argument: `rcx` (`second == false`) or `rdx` (`second == true`). If
+/// it names a vanilla save, repoint that register at a rewritten co-op path held in the slot's
+/// thread-local buffer; otherwise leave the registers untouched and the original uses the path as
+/// given.
 ///
 /// # Safety
-/// `regs` must point at the saved registers for a `CreateFileW` call (ilhook's hook-site contract):
-/// `rcx` is null or a valid, NUL-terminated `LPCWSTR`. Invoked only from the installed detour.
-unsafe fn create_file_detour(regs: *mut Registers, ext: &str) {
-    let ptr = unsafe { (*regs).rcx } as *const u16;
+/// `regs` must point at the saved registers for a call to `api` (ilhook's hook-site contract): the
+/// chosen register is null or a valid, NUL-terminated `LPCWSTR`. Invoked only from an installed detour.
+unsafe fn redirect_arg(regs: *mut Registers, second: bool, api: &str, ext: &str) {
+    let ptr = unsafe { if second { (*regs).rdx } else { (*regs).rcx } } as *const u16;
     if ptr.is_null() {
         return;
     }
@@ -172,22 +229,34 @@ unsafe fn create_file_detour(regs: *mut Registers, ext: &str) {
     // `CreateFileW` then opens if it ever happens.) The buffer is safe from re-entrant clobbering: the
     // only re-entry source on this thread is the logger, which never opens a *.sl2 path (a re-entrant
     // call returns at the suffix pre-filter, never reaching here).
-    REWRITE_BUF.with(|buf| {
+    let stage = |buf: &RefCell<Vec<u16>>| {
         let mut buf = buf.borrow_mut();
         buf.clear();
         buf.extend(coop.encode_utf16());
-        buf.push(0); // NUL-terminate for CreateFileW
-        unsafe { (*regs).rcx = buf.as_ptr() as u64 };
-    });
+        buf.push(0); // NUL-terminate for the export
+        let p = buf.as_ptr() as u64;
+        unsafe {
+            if second {
+                (*regs).rdx = p;
+            } else {
+                (*regs).rcx = p;
+            }
+        }
+    };
+    if second {
+        REWRITE_BUF_2.with(stage);
+    } else {
+        REWRITE_BUF.with(stage);
+    }
 
     // Announce each distinct redirect once (at info, so it shows even with hot-path logging off), then
     // stay silent on the game's constant reopens of the same save — otherwise one save load logs the
     // same line dozens of times and buries the rest of the diag log. Insert under the lock, then log
     // *after* the guard drops (end of the let statement), so a re-entrant open from the logger can't
     // deadlock on this mutex.
-    let first_time = LOGGED_REDIRECTS.lock().unwrap_or_else(|p| p.into_inner()).insert(path.clone());
+    let first_time = LOGGED_REDIRECTS.lock().unwrap_or_else(|p| p.into_inner()).insert(format!("{api} {path}"));
     if first_time {
-        log::info!("co-op saves: redirecting {path} -> {coop}");
+        log::info!("co-op saves: redirecting {path} -> {coop} ({api})");
     }
 }
 

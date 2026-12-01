@@ -27,7 +27,7 @@
 //! Present thread. The only shared state is one [`AtomicU64`].
 
 use std::ffi::{CString, c_char, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use unseamless_core::diagnostics::{LobbyRole, peer_tag};
@@ -48,9 +48,11 @@ const IFACE_VERSION_MIN: u32 = 10;
 const IFACE_VERSION_MAX: u32 = 40;
 
 /// Poll budget for [`start`]: Steam is initialized by the game (`SteamAPI_Init`) early in startup, but
-/// we load as `dinput8.dll` *earlier*, so the accessor can return null for a moment. 60 × 500 ms = 30 s
-/// is far more headroom than the title screen needs; success is typically the first or second attempt.
-const QUERY_MAX_ATTEMPTS: u32 = 60;
+/// we load as `dinput8.dll` *earlier*, so the accessor can return null for a moment. Success is
+/// typically the first or second attempt, but a slow start can take much longer: fork, 2026-11-30, a
+/// game in a Sandboxie box (the second Steam account of a local two-player test) initialized Steam
+/// ~40 s after start, 6 s after the old 30 s budget had given up for good. 600 × 500 ms = 5 min.
+const QUERY_MAX_ATTEMPTS: u32 = 600;
 const QUERY_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// `ISteamUser* SteamAPI_SteamUser_vNNN(void)` — the interface accessor. Returns null before
@@ -72,10 +74,10 @@ pub fn self_steam_id() -> Option<u64> {
 
 /// How long the dependent waiters (the co-op driver, the readiness probe) should poll for rung 1 to
 /// resolve our own SteamID before giving up. Sized just past rung 1's own resolver budget
-/// (`QUERY_MAX_ATTEMPTS * QUERY_RETRY_DELAY` = 30 s, after which [`SELF_STEAM_ID`] can never become
+/// (`QUERY_MAX_ATTEMPTS * QUERY_RETRY_DELAY` = 5 min, after which [`SELF_STEAM_ID`] can never become
 /// non-zero): once that poller gives up there's nothing left to wait for, so polling much longer would
 /// only spin uselessly. Single-sourced here so every waiter agrees on the budget + cadence.
-pub const SELF_ID_TIMEOUT: Duration = Duration::from_secs(35);
+pub const SELF_ID_TIMEOUT: Duration = Duration::from_secs(305);
 /// Poll cadence while waiting for the SteamID — see [`SELF_ID_TIMEOUT`].
 pub const SELF_ID_POLL: Duration = Duration::from_millis(250);
 
@@ -110,7 +112,11 @@ pub fn start() {
                 }
                 // Expected early (Steam not initialized yet) — keep it at debug so it doesn't spam the
                 // milestone log, then surface a single warning if it never comes up.
-                Err(e) => log::debug!("steam: SteamID not ready (attempt {attempt}/{QUERY_MAX_ATTEMPTS}): {e}"),
+                // The first ten, then one every 10 s, so a long wait doesn't flood the log.
+                Err(e) if attempt <= 10 || attempt % 20 == 0 => {
+                    log::debug!("steam: SteamID not ready (attempt {attempt}/{QUERY_MAX_ATTEMPTS}): {e}")
+                }
+                Err(_) => {}
             }
             std::thread::sleep(QUERY_RETRY_DELAY);
         }
@@ -140,15 +146,66 @@ fn query_self() -> Result<(u64, u32), String> {
 
     // SAFETY: `accessor`/`get_steam_id` are resolved Steam exports; the accessor takes no args, and
     // GetSteamID takes the interface pointer it returns. We call no lifecycle/dispatch functions.
-    let user = unsafe { accessor() };
+    let mut user = unsafe { accessor() };
     if user.is_null() {
-        return Err("ISteamUser accessor returned null (Steam not initialized yet)".to_string());
+        // Fork, 2026-11-30: the flat accessor caches its interface in a SteamAPI context. A game whose
+        // `SteamAPI_Init` runs late (~40 s, a game in a Sandboxie box) while this thread polls can be
+        // left with a cached null for good: the second account's game sat in the world with Steam up
+        // and the accessor still null after 4 min. So ask Steam directly (uncached) for the user's
+        // interface: `SteamInternal_FindOrCreateUserInterface(SteamAPI_GetHSteamUser(), "SteamUser0NN")`.
+        let h_user = steam_user_handle(module);
+        if h_user == 0 {
+            return Err("ISteamUser accessor returned null and no Steam user handle yet (Steam not initialized yet)".to_string());
+        }
+        user = find_user_interface(module, h_user, version);
+        if user.is_null() {
+            return Err(format!(
+                "ISteamUser accessor returned null; the direct lookup with user handle {h_user} returned null too"
+            ));
+        }
+        log_direct_once(h_user);
     }
     let id = unsafe { get_steam_id(user) };
     if !is_plausible_steam_id(id) {
         return Err(format!("implausible SteamID {id:#018x} (not a logged-in individual account?)"));
     }
     Ok((id, version))
+}
+
+/// `SteamAPI_GetHSteamUser()`: the logged-in user's handle once `SteamAPI_Init` has run, else 0 (also 0
+/// when the export is missing).
+fn steam_user_handle(module: HMODULE) -> i32 {
+    type GetHSteamUserFn = unsafe extern "C" fn() -> i32;
+    let Some(proc) = (unsafe { GetProcAddress(module, s!("SteamAPI_GetHSteamUser")) }) else {
+        return 0;
+    };
+    // SAFETY: the documented flat-API export, no arguments.
+    let f: GetHSteamUserFn = unsafe { std::mem::transmute(proc as usize) };
+    unsafe { f() }
+}
+
+/// `SteamInternal_FindOrCreateUserInterface(h_user, "SteamUser0NN")` for accessor version `version`:
+/// the uncached interface lookup the flat accessor wraps. Null when it fails or the export is missing.
+fn find_user_interface(module: HMODULE, h_user: i32, version: u32) -> *mut c_void {
+    type FindFn = unsafe extern "C" fn(i32, *const u8) -> *mut c_void;
+    let Some(proc) = (unsafe { GetProcAddress(module, s!("SteamInternal_FindOrCreateUserInterface")) }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(name) = CString::new(format!("SteamUser{version:03}")) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the steam_api export's documented signature (HSteamUser, const char* version); `name`
+    // outlives the call.
+    let f: FindFn = unsafe { std::mem::transmute(proc as usize) };
+    unsafe { f(h_user, name.as_ptr().cast()) }
+}
+
+/// Say once that the SteamID came from the direct lookup (the cached accessor was stuck at null).
+fn log_direct_once(h_user: i32) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        log::info!("steam: the cached ISteamUser accessor returned null with Steam up (user handle {h_user}); using the direct interface lookup");
+    }
 }
 
 /// Probe `SteamAPI_SteamUser_vNNN` from the highest candidate version down, returning the first that

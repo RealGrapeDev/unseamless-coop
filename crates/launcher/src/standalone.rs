@@ -94,8 +94,16 @@ fn main() {
     let send_test_log = forwarded.iter().any(|a| a == "--send-test-log");
     // Set by a launcher that has just replaced itself and started this one: no second check.
     let just_updated = forwarded.iter().any(|a| a == "--updated");
-    let forwarded: Vec<OsString> =
-        forwarded.into_iter().filter(|a| a != "--check" && a != "--no-update" && a != "--updated" && a != "--update-only" && a != "--send-test-log").collect();
+    // A second copy of the game on this PC (a local two-player test: the second Steam account runs
+    // in a sandbox, so its game is separate from the first). Without it, a running game is refused.
+    let second_copy = forwarded.iter().any(|a| a == "--second-copy");
+    let forwarded: Vec<OsString> = forwarded
+        .into_iter()
+        .filter(|a| {
+            a != "--check" && a != "--no-update" && a != "--updated" && a != "--update-only" && a != "--send-test-log"
+                && a != "--second-copy"
+        })
+        .collect();
     // A check must never wait on a message box: its failures go to the log and the exit code.
     QUIET.store(check_only, Ordering::Relaxed);
 
@@ -128,7 +136,9 @@ fn main() {
     };
     log.line(&format!("game: {}", game.display()));
 
-    if process_running(GAME_EXE) {
+    if second_copy {
+        log.line("second copy: a game already running on this PC is allowed (local two-player test)");
+    } else if process_running(GAME_EXE) {
         return fail(Some(&log), "ELDEN RING is already running. Close it first, then start the launcher again.");
     }
     let game_version = file_version(&game);

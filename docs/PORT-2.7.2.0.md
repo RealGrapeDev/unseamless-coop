@@ -66,6 +66,70 @@ proven by a second run): one of those hooks on 2.7.2.0. Fix: `rung3_role` arms a
 `auto_session` now only opens or joins the side-channel lobby. Bringing the drivers back needs their
 mid-function hooks re-checked on 2.7.2.0 first.
 
+**Correction after session test 2:** the friend's game ran build 3 (the same hooks, join role) for
+4 minutes without crashing, and its join driver even fired. So the hooks are not proven to be the
+cause of the host's title-screen crash. The hooks and patches the crashed host installed are a strict
+subset of the friend's (32 the same; the friend had 2 more join hooks), and the create driver itself
+never fired (it needs a world). So that crash is unexplained, like the two first-start crashes; with
+the drivers off the host started cleanly, which one run does not prove either way.
+
+### Session test 2 (2026-11-30, the owner + a friend, two PCs, ~4 min)
+
+Host: build 4 settings (no experimental drivers). Friend: build 3 (its launcher checked for updates
+35 s after build 4 was pushed, before GitHub served it). Logs arrived by themselves in the log
+channel (`scripts/win/fetch-logs.cjs`); the friend's log also reached the host over the link.
+
+- **Connection: works on a real host/joiner pair.** Host opened at 23:29:05.9; the friend's join
+  (attempt 1) found the lobby, both had the side channel up at 23:29:09.9-10.7 and were **linked
+  with matching versions** 0.8 s later. Snapshots every 30 s read `linked` on both until the host
+  quit (the friend's last sends then failed with EResult 35, peer gone). Host lobby created in 0.75 s,
+  friend joined it in 0.50 s.
+- **The game's own session (the in-world step): vetoed.** The friend's build-3 join driver called
+  the game's join wrapper with the host as target: `create-gate4` was reached (rejects 1-3 passed),
+  then the Arxan-encoded vmethod at `[[session_obj+0x58]+8]` returned 0, the container's `+0x7c0`
+  bit 2 was 0, and `lobby_state` went to `FailedToJoinSesion`. This is upstream's documented create
+  veto (docs/SESSION-DRIVE.md), now seen on 2.7.2.0 with a real host on the other end. No crash.
+- **Exits:** host closed normally after 3 min 41 s, friend after 3 min 54 s.
+- **The first-start crash again:** the friend's very first start (build 2, nothing co-op set) ended
+  after 89 s with `0xc0000374` (heap corruption; Windows wrote a dump on their PC), the same code as
+  the owner's run 1, also a first start. Every later start on both PCs was clean. Not explained.
+- **A run with no log:** the friend's build-3 start at 23:27:12 has no exit line in the launcher log
+  and its mod log was never sent (the launcher window was closed, or the game was ended, before it
+  finished); 81 s later they started again.
+
+### Local two-player rig (2026-11-30/12-01, one PC)
+
+The owner's second Steam account runs in a Sandboxie-Plus box (`UcoP2`, tools folder, see the
+owner's TOOLS.md); `scripts/win/stage-run-p2.ps1` stages `run-p2\` (the same build, `auto_session =
+"join"`, run\'s password, logs written through the box) and its `Start P2.cmd` starts the launcher in
+the box with the new `--second-copy` flag. Two games run side by side; the boxed one is the second
+account with its own saves. Three runs:
+
+1. The boxed game's mod gave up on Steam after 30 s; the game itself had Steam (its save path held
+   the second account's ID). Fix 1: the SteamID wait is 5 min (`steam.rs` `QUERY_MAX_ATTEMPTS`,
+   `SELF_ID_TIMEOUT`).
+2. Still nothing for 5 min with the game in the world: the cached flat accessor
+   `SteamAPI_SteamUser_v021()` returns null inside the box. Fix 2: on null, the uncached
+   `SteamInternal_FindOrCreateUserInterface(SteamAPI_GetHSteamUser(), "SteamUser021")`.
+   This run also showed what the game does to its save files (all now redirected, see below).
+3. The direct lookup answered at once ("user handle 1"); the two games found each other and were
+   **linked with matching versions** 1 s after the joiner's attempt, and stayed linked ~5 min. Both
+   closed cleanly.
+
+**Save redirect (fix, `saves.rs` `PATH_EXPORTS`):** upstream redirected `CreateFileW` only. The game
+also imports nine more path-taking `kernel32` exports, and on every save it calls
+`DeleteFileW(ER0000.sl2.bak)` and `CopyFileW(ER0000.sl2 -> ER0000.sl2.bak)`. Unredirected, those hit
+the **vanilla** files: each co-op save deleted the vanilla backup and copied the vanilla save over it
+(which is why byte-identical checks of the vanilla files kept passing), and the co-op save never had
+its own backup. All ten exports are redirected now; the vanilla and Seamless saves (8 files) stayed
+byte-identical through runs 2 and 3, and `ER0000.uco.bak` now exists.
+
+**Heap corruption at quit (0xc0000374), now 4 times:** the owner's run 1, the friend's first start,
+and the boxed game in local runs 1 and 2 (both with the mod's Steam down; run 2 was not a first
+start, so "first start" is not the cause). Run 3 (Steam up, `heap_check` on in the box: ~68,000
+validations, clean to the end) closed cleanly. Cause unknown; `heap_check` can change timing, so one
+clean run proves little.
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were

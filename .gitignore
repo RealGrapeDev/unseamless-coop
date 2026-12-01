@@ -144,3 +144,6 @@ __pycache__/
 # logs) and local save backups. Never commit either.
 /run
 /backups
+
+# The second player's local test folder (scripts/win/stage-run-p2.ps1): password + logs
+/run-p2
