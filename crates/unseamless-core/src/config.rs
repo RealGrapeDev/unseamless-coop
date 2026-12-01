@@ -477,6 +477,22 @@ pub struct DebugProbes {
     /// the client. This is **not** [`drive_establish_handler`] / [`drive_session_established`] (both build the
     /// crash artifact). Off by default; set on the JOINER for a two-machine run.
     pub join_set_established_bit: bool,
+    /// Fork (2026-12-01): with `gameplay.bypass_session_create_gate`, do NOT also patch the join's
+    /// blob-parse result gate (`bypass_session_join_blob_gate`). Off by default = upstream's bundle (all
+    /// four patches). Upstream's client-join aim sheet wants that bypass off for a real host's blob.
+    pub join_keep_blob_gate: bool,
+    /// Fork (2026-12-01): with `gameplay.bypass_session_create_gate`, do NOT also force the joiner's
+    /// connection poll to "connected" (`force_join_poll_connected`). Off by default = upstream's bundle.
+    /// Upstream saw that patch crash a joiner at JoinCheck ~30 s later (docs/SESSION-DRIVE.md).
+    pub join_keep_poll: bool,
+    /// Fork (2026-12-01): with `join_keep_poll` (the poll site unpatched), the joiner traces the
+    /// connection-status value its update task polls (`join-poll` hook), and from join attempt N on
+    /// (1-based) reports it as "connected" (status 0) instead, so one run sees the natural attempts
+    /// first and then the forced ones. 0 = never force (trace only).
+    pub join_force_poll_after: u32,
+    /// Fork (2026-12-01): drive the join up to this many times in a run (each ~20 s after the last
+    /// one ended out of a session, while linked). 0 or 1 = upstream's one shot.
+    pub join_attempts: u32,
 
     /// Rung-3 transport-leg standup (ERSC path C — docs/COOP-CONNECTION.md > "THE PLAN"). One-shot
     /// in-world: resolve `ISteamNetworking006` and construct a DLNW3D `SteamServiceImpl` offline,
@@ -1163,6 +1179,21 @@ mod tests {
             Config::from_toml_str(&format!("[save]\nfile_extension = \"{too_long}\"\n")).unwrap();
         assert_eq!(cfg.save.file_extension, DEFAULT_SAVE_EXTENSION);
         assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn join_experiment_switches_default_to_upstreams_behaviour_and_parse() {
+        let (cfg, _) = Config::from_toml_str("").unwrap();
+        let p = cfg.debug.probes;
+        assert!(!p.join_keep_blob_gate && !p.join_keep_poll);
+        assert_eq!((p.join_force_poll_after, p.join_attempts), (0, 0));
+        let (cfg, _) = Config::from_toml_str(
+            "[debug.probes]\njoin_keep_blob_gate = true\njoin_keep_poll = true\njoin_force_poll_after = 4\njoin_attempts = 8\n",
+        )
+        .unwrap();
+        let p = cfg.debug.probes;
+        assert!(p.join_keep_blob_gate && p.join_keep_poll);
+        assert_eq!((p.join_force_poll_after, p.join_attempts), (4, 8));
     }
 
     #[test]

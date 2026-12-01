@@ -130,6 +130,48 @@ start, so "first start" is not the cause). Run 3 (Steam up, `heap_check` on in t
 validations, clean to the end) closed cleanly. Cause unknown; `heap_check` can change timing, so one
 clean run proves little.
 
+### Join experiment (2026-12-01, local rig, `apply-experiment.ps1 -Name join`)
+
+Host = upstream's host-session recipe with a REAL joiner (`symmetric_peer` off); joiner =
+`drive_join` + `join_set_established_bit`, without the blob-gate bypass and the forced connection
+poll (both now separate switches, `[debug.probes] join_keep_blob_gate` / `join_keep_poll`; default
+off = upstream's bundle). Settings: `scripts/win/experiments/join-*.toml`.
+
+Static check first (scratch tools, not in the repo): all 69 code addresses are a function start the
+map pins, an exact instruction boundary (the 13 mid-function sites, decoded from their .pdata start),
+or a function start the game calls / points to / `lea`s (the 12 without an unwind entry).
+
+1. **Host crashed** (0xc0000005, in our DLL) as the driven establish ran: two diagnostic reads used
+   absolute addresses (`0x1_4485_9ef0`, `+8`), i.e. the preferred base, but the game is
+   ASLR-relocated. The cell itself is unchanged on 2.7.2.0. Fixed (`DLNW3D_SINGLETON_OFFSET`, `_READY_`
+   on the image base), and `check-source.cjs` now fails on any absolute game address used as a pointer.
+2. **Host: `lobby=Host protocol=Ingame players=1`** (frame 1605, start area 6100000, warp pending), with
+   the native member graph (6 ADD-MEMBER) and `drive_add_peer` re-posting the joiner every second.
+   **Joiner: the join was accepted** — readiness gate passed (bit 2 set), `join-conn-entry` →
+   `join-blob-parse` with the 8-byte host blob ("connection WAS created"), `[G+0x28]=1`,
+   `TryToJoinSession`, session state `+0x3cc` 1 → 4, the state-4 phase chain to
+   **CLIENT-CONNECT-INIT** (`0x142405e30`). ~28 frames later `TryToJoinSession -> None`, no
+   leave/teardown hook firing. Game P2P carried pings both ways throughout; the host's roster stayed
+   1, no phantom. Both closed cleanly; vanilla saves byte-identical.
+   Open: why the joiner drops after the connect init (upstream's note: "wall is downstream: the Steam
+   vtable[0x40] call or its target"). The join drive is one-shot per process.
+3. **Retrying join + poll trace** (`join_attempts = 8`, `join_force_poll_after = 4`; the `join-poll`
+   hook on the joiner's connection-status poll, landmark `JOIN_POLL_SITE` +11). Host reached
+   `Host/Ingame players=1` again. Every joiner attempt: join accepted, `TryToJoinSession`, connect init.
+   - Attempts 1-3 (natural): the polled status reads `0x8103000200000000` for ~25-30 frames (tolerated:
+     "connecting"), then `0x8114000200000002` (the same code the session-wait step logged in try 2),
+     and the game resets the join to `None` that frame. Identical all three times.
+   - Attempts 4-6 (status forced to 0): **`lobby=Client protocol=WaitInitData`** (the joiner as a
+     real game-session client, player[0] host=false), then exactly 30 s later back to `None`; no crash.
+   - The host's game **does send** real DLNW3D packets to the joiner (`GAME-SENDP2P` to the joiner,
+     14 bytes); the **joiner's game never sends any** (0 `GAME-SENDP2P`), its worker drains find no
+     connection entries, the peer-register lever stays armed (no remote endpoint is ever captured),
+     and the host's admit path never fires. Our own channel-0 pings cross both ways throughout.
+   - So the wall is the joiner's game-level transport connect: it fails locally with
+     `0x8114000200000002` before anything leaves the joiner. Not the peer id: the joiner's stood-up
+     SteamConnection holds the host's (`+0x128`). Next: chart what the connect init's Steam
+     `vtable[0x40]` call needs on a joiner (static analysis), and what status `0x8114/0002` means.
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were

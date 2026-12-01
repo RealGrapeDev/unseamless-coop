@@ -127,6 +127,21 @@ for (const { file, text } of sources) {
   }
 }
 
+// ---- absolute game addresses used as pointers ---------------------------------------------
+// The game is ASLR-relocated, so `0x14xxxxxxx as *const T` points at nothing: every address must be an
+// offset added to the live image base. (Fork, 2026-12-01: two such reads crashed the host in the
+// join experiment; they also escaped the constant scan above, having no name.)
+out.absolute = [];
+for (const { file, text } of sources) {
+  // Strip line comments, then string literals within one line (a stray quote must not eat code).
+  const code = text.replace(/\/\/.*$/gm, '').replace(/"(?:[^"\\\n]|\\.)*"/g, '""');
+  for (const m of code.matchAll(/\b0x1_?4(?:_?[0-9a-fA-F]){7}(?:usize|u64)?\s+as\s+\*(?:const|mut)\b/g)) {
+    const line = code.slice(0, m.index).split('\n').length;
+    out.absolute.push(`${file}:${line}: ${m[0]}`);
+    failures.push(`${file}:${line}: absolute game address used as a pointer (add it to the image base instead)`);
+  }
+}
+
 // ---- leftovers from the old version ---------------------------------------------------
 if (verifyFile) {
   const rows = JSON.parse(fs.readFileSync(verifyFile, 'utf8')).rows;

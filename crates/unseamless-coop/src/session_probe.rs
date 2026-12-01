@@ -135,6 +135,68 @@ pub fn install_hooks(config: &Config) {
     install_type5_trace(config);
     // ★ Receive-side type-5 de-risk: read-only validator hook (fires iff a delivered type-5 reaches the pump).
     install_type5_recv_trace(config);
+    // Fork: the joiner's polled connection status (traced, and forced from a set attempt on).
+    install_join_poll_trace(config);
+}
+
+/// The joiner's connection-status poll in the session-update task (`0x140cb2d41` on 2.6.2.0): `mov
+/// edx,[r14+0x28]; mov rcx,rax; call [r8+8]; mov rbx,rax`, then `rbx == 0` => connected (the roster loop
+/// and the Client transition), else the join is reset. The same landmark `force_join_poll_connected`
+/// patches (app.rs); the hook sits on the `mov rbx,rax` at offset 11, where `rax` holds the status.
+const JOIN_POLL_SITE: &[pelite::pattern::Atom] = pelite::pattern!("41 8B 56 28 48 8B C8 41 FF 50 08 48 8B D8");
+
+/// Trace (and, from attempt `join_force_poll_after` on, force to 0) the joiner's polled connection
+/// status. Fork, 2026-12-01: the join experiment's joiner reached its connect init and dropped back to
+/// `None` ~28 frames later with no leave hook firing, the shape of this poll returning "not connected";
+/// upstream forced it with a permanent patch, which crashed its joiner ~30 s later against a host that
+/// was not in a session. This shows the natural value first, then tries the forced path, in one run.
+/// Joiner only, and only with the site unpatched (`join_keep_poll`): the patch would rewrite the bytes.
+fn install_join_poll_trace(config: &Config) {
+    let (_, do_join) = rung3_role(config);
+    let probes = &config.debug.probes;
+    if !do_join || !probes.join_keep_poll {
+        return;
+    }
+    JOIN_FORCE_POLL_AFTER.store(probes.join_force_poll_after, Ordering::Relaxed);
+    let Some(site) = crate::patch::resolve_landmark("join-poll", JOIN_POLL_SITE, 11, 0x48) else {
+        return; // resolve_landmark logged why
+    };
+    install_offset_hook("join-poll", site as usize, log_join_poll);
+}
+
+/// Last logged (attempt, status), so the trace logs a change, not every frame.
+static JOIN_POLL_LAST: Mutex<(u32, u64)> = Mutex::new((0, u64::MAX));
+/// Polls seen in the current attempt (a running count goes into each line).
+static JOIN_POLL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn log_join_poll(_name: &'static str, regs: *mut Registers) {
+    let attempt = JOIN_ATTEMPT.load(Ordering::Relaxed);
+    // SAFETY: `regs` is ilhook's saved register block for the hooked `mov rbx,rax` (rax = the status
+    // the call just returned; rdx = the handle [r14+0x28] passed in, r14 = the session manager).
+    let (status, handle) = unsafe { ((*regs).rax, (*regs).rdx as u32) };
+    let force_from = JOIN_FORCE_POLL_AFTER.load(Ordering::Relaxed);
+    let force = force_from != 0 && attempt >= force_from && status != 0;
+    let mut last = JOIN_POLL_LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if last.0 != attempt {
+        JOIN_POLL_COUNT.store(0, Ordering::Relaxed); // a new attempt: count its polls from 1
+    }
+    let n = JOIN_POLL_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    {
+        if *last != (attempt, status) {
+            *last = (attempt, status);
+            log::info!(
+                "session-probe: join-poll — attempt {attempt}, poll #{n}: status {status:#x} for handle {handle:#x} \
+                 ({}){}",
+                if status == 0 { "connected" } else { "not connected: the game resets the join" },
+                if force { " — FORCED to 0 (connected)" } else { "" },
+            );
+        }
+    }
+    drop(last); // never hold the lock into the game's code
+    if force {
+        // SAFETY: the original `mov rbx,rax` runs after us with this rax; 0 = the connected branch.
+        unsafe { (*regs).rax = 0 };
+    }
 }
 
 /// Install the peer endpoint-set latch (`0x1420424d0`) when either the retired native type-5 sender or
@@ -2854,6 +2916,11 @@ fn log_veto_field(_name: &'static str, regs: *mut Registers) {
     }));
 }
 
+/// The DLNW3D singleton cell the establish handler's readiness gate reads (its helper `0x1423f8f50`
+/// loads it), and the readiness byte right after it. Offsets from the image base, as every address here.
+const DLNW3D_SINGLETON_OFFSET: usize = 0x1_4485_9ef0 - 0x1_4000_0000;
+const DLNW3D_SINGLETON_READY_OFFSET: usize = 0x1_4485_9ef8 - 0x1_4000_0000;
+
 /// Drive the game's own connection-establish handler `0x1423f67d0(container, descriptor)` — the native
 /// path that calls the Arxan builder `container->vtable[0x80]` to construct a fully-wired `SteamConnection`,
 /// wraps it in a `SocketManagerHolder`, and stores it at `[container+0x708]` + addrefs. This is the
@@ -2909,10 +2976,20 @@ fn drive_establish_handler(container: usize) {
     // offline because this singleton is a self-referential empty sentinel (0x144859f00 = &cell+0x10),
     // not a stood-up service — so the handler bails at +0x42=0 before the builder. Log the state before
     // the standalone gate call, after it (does the gate mutate/create the singleton?), and after the
-    // handler, to chart exactly what the offline gate does. SAFETY: both are fixed global cells in the
-    // mapped image (base 0x140000000, no ASLR).
-    let sing = || unsafe { (0x1_4485_9ef0usize as *const usize).read_volatile() };
-    let ready = || unsafe { (0x1_4485_9ef8usize as *const u8).read_volatile() };
+    // handler, to chart exactly what the offline gate does. SAFETY: both are global cells in the mapped
+    // image, at the image's real base plus their offsets. Fork (2026-12-01): these were absolute
+    // addresses (assuming the preferred base 0x140000000); the game is ASLR-relocated (join experiment:
+    // base 0x7ff738180000), so the read hit unmapped memory and crashed the host as the drive ran. The
+    // cell is unchanged on 2.7.2.0: the gate's helper 0x1423f8f50 reads 0x144859ef0 (static check).
+    let image = match unsafe { GetModuleHandleA(PCSTR::null()) } {
+        Ok(h) => h.0 as usize,
+        Err(e) => {
+            log::error!("session-probe: drive-establish — GetModuleHandle(NULL) failed: {e}; not driving");
+            return;
+        }
+    };
+    let sing = || unsafe { ((image + DLNW3D_SINGLETON_OFFSET) as *const usize).read_volatile() };
+    let ready = || unsafe { ((image + DLNW3D_SINGLETON_READY_OFFSET) as *const u8).read_volatile() };
     let (s0, r0) = (sing(), ready());
     let gate_fn = fn_addr.wrapping_add(0x2970);
     let gate: extern "win64" fn(usize) -> u8 = unsafe { std::mem::transmute(gate_fn) };
@@ -3522,10 +3599,26 @@ struct JoinBlobDesc {
     end: usize,
 }
 
-/// One-shot join driver. Mirrors [`SessionCreateDriver`]'s fire gating; builds a minimal blob from the
-/// host SteamID64 and calls the join wrapper. See the module comment above.
+/// Frames between driven join attempts (fork, 2026-12-01: ~20 s at 60 fps). A join that ends back at
+/// `None` (the 2026-12-01 run dropped `TryToJoinSession -> None` ~28 frames after its connect init) is
+/// retried after this long, up to `[debug.probes] join_attempts`, so one run gives several attempts.
+const JOIN_RETRY_FRAMES: u64 = 1200;
+
+/// The join attempt in flight (1-based; 0 = none yet), read by the `join-poll` trace to decide whether
+/// to force the polled status (`[debug.probes] join_force_poll_after`).
+static JOIN_ATTEMPT: AtomicU32 = AtomicU32::new(0);
+/// `[debug.probes] join_force_poll_after` (0 = never force).
+static JOIN_FORCE_POLL_AFTER: AtomicU32 = AtomicU32::new(0);
+
+/// Join driver: mirrors [`SessionCreateDriver`]'s fire gating; builds a minimal blob from the host
+/// SteamID64 and calls the join wrapper. Upstream's was one-shot; the fork retries (see
+/// [`JOIN_RETRY_FRAMES`]). See the module comment above.
 pub struct SessionJoinDriver {
-    fired: bool,
+    /// Attempts made so far, and the most this run may make.
+    attempts: u32,
+    max_attempts: u32,
+    /// Frame of the last attempt (the retry gap counts from it).
+    last_attempt: Option<u64>,
     linked_since: Option<u64>,
     fire_solo: bool,
     /// Two-machine host-id override (both machines' SteamID64s; the joiner picks whichever isn't its own).
@@ -3537,9 +3630,11 @@ pub struct SessionJoinDriver {
 }
 
 impl SessionJoinDriver {
-    fn new(fire_solo: bool, peer_a: u64, peer_b: u64, set_established_bit: bool) -> Self {
+    fn new(fire_solo: bool, peer_a: u64, peer_b: u64, set_established_bit: bool, max_attempts: u32) -> Self {
         Self {
-            fired: false,
+            attempts: 0,
+            max_attempts: max_attempts.max(1),
+            last_attempt: None,
             linked_since: None,
             fire_solo,
             peer_override: [peer_a, peer_b],
@@ -3568,7 +3663,10 @@ impl Feature for SessionJoinDriver {
     }
 
     fn on_frame(&mut self, tick: Tick) {
-        if self.fired {
+        if self.attempts >= self.max_attempts {
+            return;
+        }
+        if self.last_attempt.is_some_and(|f| tick.frame.saturating_sub(f) < JOIN_RETRY_FRAMES) {
             return;
         }
         if !crate::playstate::current().in_game() {
@@ -3598,11 +3696,31 @@ impl Feature for SessionJoinDriver {
             return;
         };
         if lobby != LobbyState::None {
-            log::info!("session-probe: drive-join skipped — lobby_state is {lobby:?}, need None");
-            self.fired = true;
+            // Still in (or leaving) the last attempt's session: wait, and count the gap from now, so a
+            // retry starts a full gap after the session ended.
+            if self.attempts > 0 {
+                self.last_attempt = Some(tick.frame);
+            } else {
+                log::info!("session-probe: drive-join skipped — lobby_state is {lobby:?}, need None");
+                self.attempts = self.max_attempts;
+            }
             return;
         }
-        self.fired = true;
+        self.attempts += 1;
+        self.last_attempt = Some(tick.frame);
+        JOIN_ATTEMPT.store(self.attempts, Ordering::Relaxed);
+        let force_from = JOIN_FORCE_POLL_AFTER.load(Ordering::Relaxed);
+        log::info!(
+            "session-probe: drive-join attempt {}/{} @frame {}{}",
+            self.attempts,
+            self.max_attempts,
+            tick.frame,
+            if force_from != 0 && self.attempts >= force_from {
+                " — join-poll status FORCED to connected this attempt"
+            } else {
+                " — join-poll status traced, not forced"
+            },
+        );
 
         let exe_base = match unsafe { GetModuleHandleA(PCSTR::null()) } {
             Ok(h) => h.0 as usize,
@@ -4575,6 +4693,7 @@ pub fn probe_features(config: &Config) -> Vec<Box<dyn Feature>> {
             config.debug.probes.p2p_test_peer_a,
             config.debug.probes.p2p_test_peer_b,
             config.debug.probes.join_set_established_bit,
+            config.debug.probes.join_attempts,
         )));
     }
     features

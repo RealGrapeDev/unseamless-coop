@@ -597,13 +597,17 @@ fn apply_boot_patches(config: &unseamless_core::config::Config) {
         // fault-chain to chart, like the host side.)
         const JOIN_BLOB_RESULT_GATE: &[pelite::pattern::Atom] =
             pelite::pattern!("41 FF 52 10 89 43 28 85 C0 75 04");
-        crate::patch::overwrite_landmark(
-            "bypass_session_join_blob_gate",
-            JOIN_BLOB_RESULT_GATE,
-            9,
-            0x75,
-            &[0xEB],
-        );
+        if config.debug.probes.join_keep_blob_gate {
+            log::info!("patch 'bypass_session_join_blob_gate' skipped ([debug.probes] join_keep_blob_gate)");
+        } else {
+            crate::patch::overwrite_landmark(
+                "bypass_session_join_blob_gate",
+                JOIN_BLOB_RESULT_GATE,
+                9,
+                0x75,
+                &[0xEB],
+            );
+        }
         // NOTE: redirecting the join's registry call to the create method (slot +0x10 -> +8, 0x1423fa290 ->
         // 0x1423f9bb0) was TESTED and does NOT help — leg B still returns a null handle from the join context
         // (the join passes r8=blob_begin where create passes r8=0, and leg B builds a *host* self-connection
@@ -622,13 +626,17 @@ fn apply_boot_patches(config: &unseamless_core::config::Config) {
         // is at offset 10. Joiner-branch-only (the host takes the [G+0x24] branch), so inert on the host.
         const JOIN_POLL_RESULT: &[pelite::pattern::Atom] =
             pelite::pattern!("41 8B 56 28 48 8B C8 41 FF 50 08 48 8B D8");
-        crate::patch::overwrite_landmark(
-            "force_join_poll_connected",
-            JOIN_POLL_RESULT,
-            11,
-            0x48,
-            &[0x48, 0x31, 0xDB],
-        );
+        if config.debug.probes.join_keep_poll {
+            log::info!("patch 'force_join_poll_connected' skipped ([debug.probes] join_keep_poll)");
+        } else {
+            crate::patch::overwrite_landmark(
+                "force_join_poll_connected",
+                JOIN_POLL_RESULT,
+                11,
+                0x48,
+                &[0x48, 0x31, 0xDB],
+            );
+        }
     }
 }
 

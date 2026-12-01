@@ -1,0 +1,35 @@
+# Experiment "join" (2026-12-01), HOST side: upstream's proven host-session recipe (it reached
+# Host/Ingame and, with a second host, players=2: docs/SESSION-DRIVE.md > "Native Transport and
+# Two-Player Roster Result"), but with a REAL joiner on the other end instead of a second host
+# (symmetric_peer off). The question: does a real joiner's half of the exchange clear join_wait and
+# spawn the remote character? Written into run\ by scripts\win\apply-experiment.ps1.
+
+[gameplay]
+enable_offline_multiplayer = true
+bypass_session_create_gate = true
+# The leave-session tracer (session_probe) and stay_connected contend for one hook site.
+stay_connected = false
+
+[debug]
+auto_session = "host"
+
+[debug.probes]
+snapshot_secs = 30
+session_probe = true
+drive_create = true
+drive_fire_solo = true
+drive_establish_handler = true
+drive_session_established = false
+stand_up_transport = true
+land_socket_holder = true
+fabricate_slot_array = true
+force_netsession_ready = true
+suppress_leave = true
+instrument_host_accept = true
+drive_add_peer = true
+register_peer_connection = true
+send_type5 = true
+instrument_type5_recv = true
+suppress_syn = true
+symmetric_peer = false
+presence_probe = true
