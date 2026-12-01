@@ -2780,20 +2780,27 @@ fn log_set_wait_reload_wait(_name: &'static str, regs: *mut Registers) {
             && (r.rdx & 0xff) != 0
             && gm >= 0x10000
             && this_game_joins()
-            && let Some((block, x, y, z)) = host_dest()
+            && let Some((block, x, y, z, yaw)) = host_dest()
         {
-            // SAFETY: GameMan is the game's live singleton; these are the fields 0x1406FC820 writes
-            // for an unmodded join, with the same types (i32 map, f32 x/y/z, i32 constants).
+            // SAFETY: GameMan is the game's live singleton; these are the fields 0x1406FC820 writes for
+            // an unmodded join (load_target_block_id, multiplay_join_block_pos, the orientation vector,
+            // the ceremony entity/target and the entryfilelist id), with the same types. +0xaf0 must be
+            // 0 (anything else takes the ceremony path); +0xaf8 -1 = no entryfilelist (the guest's
+            // preload is skipped). y is lifted 0.5 m so the spawn is not inside the floor.
             unsafe {
                 ((gm + 0xac8) as *mut i32).write_volatile(block);
                 ((gm + 0xacc) as *mut f32).write_volatile(x);
-                ((gm + 0xad0) as *mut f32).write_volatile(y);
+                ((gm + 0xad0) as *mut f32).write_volatile(y + 0.5);
                 ((gm + 0xad4) as *mut f32).write_volatile(z);
+                ((gm + 0xae0) as *mut [f32; 4]).write_volatile([0.0, yaw, 0.0, 0.0]);
                 ((gm + 0xaf0) as *mut i32).write_volatile(0);
                 ((gm + 0xaf4) as *mut i32).write_volatile(-1);
+                ((gm + 0xaf8) as *mut i32).write_volatile(-1);
+                ((gm + 0xafc) as *mut i32).write_volatile(0);
             }
             reload_log(format_args!(
-                "join_dest_from_host: destination set to the host's place map={block:#x} pos=({x:.1}, {y:.1}, {z:.1})"
+                "join_dest_from_host: destination set to the host's place block={block:#x} pos=({x:.1}, {:.1}, {z:.1}) yaw={yaw:.2}",
+                y + 0.5
             ));
         }
         // join_type_fix: give the joiner a join type before 0x14058E010 (called next) reads it.
@@ -4325,43 +4332,49 @@ fn publish_host_game_lobby() -> bool {
     true
 }
 
-/// Host: the local player's place (block + Havok position) for the joiner's reload, handed to the co-op
-/// driver for publishing ([`crate::steam::HOST_DEST_TO_PUBLISH`], "usc_dest"). Rounded to 0.1 m so a
-/// player standing still does not republish.
+/// Host: the local player's place in the form a join's destination takes, handed to the co-op driver
+/// for publishing ([`crate::steam::HOST_DEST_TO_PUBLISH`], "usc_dest" = `block:x:y:z:yaw`). Rounded to
+/// 0.1 so a player standing still does not republish.
+///
+/// Fork (2026-12-01, static analysis of 2.7.2.0, docs/PORT-2.7.2.0.md item 16): the join info's map is a
+/// **level-00 block** and its position is **local to that block** (`BlockPosition`, x/z within the tile,
+/// y absolute). `PlayerIns.current_block_id` / `block_position` hold exactly that, refreshed by the game
+/// every frame (`0x14065B1B0`: Havok -> block-local through `0x14061F570`). join9 sent the character's
+/// `block_id` (a level-02 open-world tile, `m60_10_09_02`) with its Havok position: the joiner's load sat
+/// in `STEP_WorldResWait` forever.
 fn publish_host_dest() {
     let place = crate::sdk::with_instance::<eldenring::cs::WorldChrMan, _>(|wcm| {
         wcm.main_player.as_ref().and_then(|p| {
             use fromsoftware_shared::Subclass;
-            let base = (**p).superclass();
+            let player = &**p;
             // The guard the presence probe uses: skip a half-wired ChrIns mid-load/teardown.
-            base.chr_flags1c8.is_active().then(|| {
-                let pos = base.modules.physics.position;
-                (i32::from(base.block_id), pos.0, pos.1, pos.2)
+            player.superclass().chr_flags1c8.is_active().then(|| {
+                let bp = &player.block_position;
+                (i32::from(player.current_block_id), bp.x, bp.y, bp.z, bp.yaw, i32::from(player.superclass().block_id))
             })
         })
     })
     .flatten();
-    // join9: the character's block + Havok position left the joiner's load in STEP_WorldResWait (its
-    // streaming loader never finished around that place). Publish the load system's own values instead:
-    // GameMan's current map (+0x14, the field the load falls back to when the destination is unset) and
-    // its load position (+0xaa0, read by STEP_WorldResWait through 0x14067A250). The character's pair is
-    // logged next to it once.
-    let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
-    let gm = if base != 0 { peek::<usize>(base + GAME_MAN_OFFSET) } else { 0 };
-    if gm < 0x10000 {
-        return;
-    }
-    let (map, x, y, z) = (peek::<i32>(gm + 0x14), peek::<f32>(gm + 0xaa0), peek::<f32>(gm + 0xaa4), peek::<f32>(gm + 0xaa8));
-    if map == -1 || map == 0 {
+    let Some((block, x, y, z, yaw, chr_block)) = place else { return };
+    // An open-world tile (areas 50..88) must be level 00 (low byte 0): the reload streams that tile.
+    let area = (block as u32 >> 24) as u8;
+    let open_world_level = block as u32 & 0xff;
+    if block == -1 || block == 0 || ((50..=88).contains(&area) && open_world_level != 0) {
+        if !HOST_DEST_COMPARED.swap(true, Ordering::Relaxed) {
+            log::warn!(
+                "session-probe: host place not usable — current_block_id={block:#x} (character block {chr_block:#x}); \
+                 not published"
+            );
+        }
         return;
     }
     if !HOST_DEST_COMPARED.swap(true, Ordering::Relaxed) {
         log::info!(
-            "session-probe: host place — GameMan map(+0x14)={map:#x} load pos(+0xaa0)=({x:.1}, {y:.1}, {z:.1}); \
-             character block/Havok pos={place:?}"
+            "session-probe: host place — current_block_id={block:#x} block_position=({x:.1}, {y:.1}, {z:.1}) \
+             yaw={yaw:.2} (character block {chr_block:#x})"
         );
     }
-    let text = format!("{map:x}:{x:.1}:{y:.1}:{z:.1}");
+    let text = format!("{block:x}:{x:.1}:{y:.1}:{z:.1}:{yaw:.2}");
     if let Ok(mut d) = crate::steam::HOST_DEST_TO_PUBLISH.lock()
         && d.as_deref() != Some(text.as_str())
     {
@@ -4369,18 +4382,19 @@ fn publish_host_dest() {
     }
 }
 
-/// Logged the host's two place readings side by side once.
+/// Logged the host's place reading once.
 static HOST_DEST_COMPARED: AtomicBool = AtomicBool::new(false);
 
-/// Joiner: the host's place from [`crate::steam::HOST_DEST_FROM_HOST`], parsed: (block, x, y, z).
-fn host_dest() -> Option<(i32, f32, f32, f32)> {
+/// Joiner: the host's place from [`crate::steam::HOST_DEST_FROM_HOST`], parsed: (block, x, y, z, yaw).
+fn host_dest() -> Option<(i32, f32, f32, f32, f32)> {
     let text = crate::steam::HOST_DEST_FROM_HOST.lock().ok()?.clone()?;
     let mut it = text.split(':');
     let block = u32::from_str_radix(it.next()?, 16).ok()? as i32;
     let x = it.next()?.parse().ok()?;
     let y = it.next()?.parse().ok()?;
     let z = it.next()?.parse().ok()?;
-    Some((block, x, y, z))
+    let yaw = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    Some((block, x, y, z, yaw))
 }
 
 /// Frames between driven join attempts (fork, 2026-12-01: ~20 s at 60 fps). A join that ends back at

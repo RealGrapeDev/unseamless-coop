@@ -458,6 +458,33 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
       (what the join info's map id and position are, and how to build them from the host's state).
       A static read of that is under way.
 
+16. **The joiner is summoned into the host's world (2026-12-01, local rig).**
+    - Destination format (static read): the join info carries a **level-00 block id** (`0xAARRCCLL`;
+      open-world tiles `m60_XX_YY_00`) and a **position local to that block** (`BlockPosition`: x/z within
+      the tile, y absolute) plus yaw. `ChrIns.block_id` is a level-02 tile in the open world
+      (`m60_10_09_02`) and the physics position is Havok space: both wrong for this. The game keeps the
+      right pair on the player every frame: `PlayerIns.current_block_id` (+0x6D0) and
+      `PlayerIns.block_position` (+0x6C0..+0x6CC, refreshed by `0x14065B1B0` via `0x14061F570`). The
+      start-point choice `0x140AFE740` (run from `STEP_WorldResWait`) turns them into a Havok position with
+      `0x14061F420` and writes `GameMan+0xAA0`. In the game library the GameMan fields are
+      `load_target_block_id` (+0xAC8), `multiplay_join_block_pos` (+0xACC), orientation (+0xAE0),
+      `ceremony_entry_point_entity_id` (+0xAF0, must be 0), `target_ceremony` (+0xAF4 = -1),
+      `entryfilelist_id` (+0xAF8, -1 here).
+    - The host now publishes `current_block_id:block_position:yaw` (`usc_dest`); the joiner writes all
+      of those fields at `WaitReloadWait` (y + 0.5 m). Run: host place `0x3c2a2400` (m60_42_36_00) at
+      (-12.3, 90.7, -48.1). The joiner went `WaitReloadWait` -> `WaitReload` (summon message closed after
+      5.8 s) -> `WaitReload2` (5.5 s later) -> **`Ingame`** (4 s later), **standing in the host's world**
+      ~6 m from the host (owner: "I was successfully summoned"). The earlier retry where the joiner died
+      while being summoned was a leftover from the previous test's fall (death counted at load).
+    - Owner: "once the second player was summoned the boss disappeared" (which game not yet known; if the
+      host's, its world did switch into a multiplayer state for the join).
+    - **Open: neither game shows the other player.** Both presence probes count 0 phantoms; the host's
+      roster entry for the joiner had `join_wait=true` and `cid=-1` at join time. Right after `Ingame` the
+      joiner's game asked to leave (`leave_session` from `0x140b79f58`, no unwind entry); stay_connected
+      held the session. Next: map statically how a joining phantom's character is created on both games
+      (which messages carry the character data, what clears `join_wait` and assigns the character id, and
+      what that leave request is), then one instrumented run.
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were
