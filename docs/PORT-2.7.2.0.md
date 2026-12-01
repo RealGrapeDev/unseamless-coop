@@ -476,6 +476,12 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
       5.8 s) -> `WaitReload2` (5.5 s later) -> **`Ingame`** (4 s later), **standing in the host's world**
       ~6 m from the host (owner: "I was successfully summoned"). The earlier retry where the joiner died
       while being summoned was a leftover from the previous test's fall (death counted at load).
+    - Owner: the joiner shows the white-phantom outline and the summon messages ("being summoned",
+      "summoned to defeat ..."); Seamless Co-op shows neither. **Goal:** partners join without summon
+      banners and look like normal characters. Both come from the join type (-1 = the summon-sign
+      flavour) and the character type the game gives the joiner; try the session-guest join types (e.g.
+      `OnBeJoinStart_ForceJoinDmyMultiForceJoin_SessionGuest`) and the character type once characters
+      appear and the connection holds.
     - Owner: "once the second player was summoned the boss disappeared" (which game not yet known; if the
       host's, its world did switch into a multiplayer state for the join).
     - **Open: neither game shows the other player.** Both presence probes count 0 phantoms; the host's
@@ -484,6 +490,56 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
       held the session. Next: map statically how a joining phantom's character is created on both games
       (which messages carry the character data, what clears `join_wait` and assigns the character id, and
       what that leave request is), then one instrumented run.
+
+17. **How each game creates the other player's character (2026-12-01, static analysis of 2.7.2.0).**
+    The same code runs on host and joiner; the summon sign, join type and GameMan fields are not part of it.
+    - **Data first.** A game builds another player's PlayerIns only once it has that player's packets
+      **0x08** (base data, receiver `0x140CA5B30`), **0x0B** (chr type, `0x140C9E970`) and **0x0C**
+      (equipment, `0x140C9BEC0`). `GameDataMan` (`[0x143D64FB8]`) keeps a byte per game-data slot at
+      `[+0x20][idx]`: bit 1 at roster-add (`0x140257C60`), 2 / 8 / 4 for the three packets; 0xF = ready.
+    - **Creator.** `TestNetStep::STEP_Update` (`0x140B08780`) -> `0x140B09670` -> `0x140CB1AC0` (protocol 6/7;
+      the first roster entry with join_wait +0xEA = 1, game-data index +0xD0 != -1 and state 0xF; clears
+      join_wait **before** creating, so a failed create is not retried) -> `0x140B091A0` -> `0x140508070`
+      (a free `player_chr_set` slot, chr type from PlayerGameData+0x98, party member `0x1409FB060`). The step
+      runs it only if `CSSessionManager+0x8 != 0` (set when the session create/join async op completes) or
+      PartyMemberInfo `+0x174` in {1, 2} or `+0x1A2 != 0`.
+    - **Sending.** `0x140CA1B40(member)` sends 0x18, 0x0B, 0x08, 0x0C, 0x0D, 0x29 once per member
+      (`+0xEF`), only with a valid local character id `[[GameDataMan+8]+8]` (1..0x270D), the main
+      PlayerIns present and `ChrIns+0x58` vf+0x10 == 1. The **host** assigns the joiner's cid at roster-add
+      (`0x1404C8BC0`, lobby 3) and sends it in **0x07**; the joiner accepts 0x07 (`0x140C9E4C0`) **only at
+      protocol 1 or 2** (cid 1..9997, horse-handle area check) and writes PlayerGameData+8 / +0x950.
+    - **Order in an unmodded summon.** Joiner at WaitReload2 sends **0x0A** ("send me your character") to
+      every join_wait member; the host answers 0x0A (`0x140C9EF40`) with `0x140CA1B40` at protocol 6 (else
+      queued). The joiner sends its own character once, at `MoveMapStep::STEP_HorseWait` (`0x140AF82E0`,
+      `0x140CB2420` -> `0x140CA1DD0`). Then `TestNetStep` builds the PlayerIns on both sides.
+    - Packets read before Ingame (table `0x140CB10D0`): 3 7 8 9 A B C 10 11 1E 21 23 35 36 37 3A 42 43 48 49
+      4A 4D 52 54 55 58 59 5A 5B 5C 5E 64 65 69 6A 6B 6D 6F 71 72 73 75 76 77 78; nothing is read while the
+      lobby state is 0, 2, 5 or 7.
+    - Suspects, most likely first: the joiner's own cid never set (0x07 missed or rejected), so it never
+      sends its character; one of the three packets missing on one side; `TestNetStep`'s gate
+      (`G+0x8`); the create failing; the leave request right after Ingame pausing reads. The next run logs,
+      ~1/s on change on both games: lobby, protocol, `G+0x8`, local cid, PIM `+0x174`/`+0x1A2`, and per roster
+      entry its index, cid, join_wait, sent/got flags and data state; plus hooks on `0x140CA1B40`,
+      `0x140CA1DB4` (sent), `0x140CA1DD0` and `0x140B091A0`.
+
+18. **Both players see each other (2026-12-01, local rig, join10).**
+    - The spawn status showed, on both games, the other player's data state stuck at **0xD**: the
+      character type (0x0B) and equipment (0x0C) arrived, the base data (0x08) was rejected. The 0x08
+      check (`0x140CA5220`) rejects a sender whose id (`[packet+4]`) equals this game's own
+      (`0x140A1D500([0x143D74F28])`, compared at `0x140CA52B2`). On the rig that id is **0 on both
+      games** (offline mode), so this is not a copied-save artefact (as first guessed): two real players
+      in offline mode would hit it too. `rig_same_character_ok` (hook at `0x140CA52B2`: on equal ids,
+      hand the check a different local id) is the stopgap; it needs a proper always-on fix.
+    - The host's socket manager was seeded with the wrong layout by `drive_establish_handler` (a straight
+      0x48-byte copy; the handler maps desc `[0x00..0x18]`, `[0x18..0x2c]`, `[0x2c..0x38]`, byte `0x3c` to
+      settings `0x58`, `0x78`, `0x90`, `0x9c`). Fixed; the joiner had timed the host out ~25 s after the
+      last traffic in every earlier run.
+    - Result: both data states 0xF, join_wait cleared on both, `TestNetStep` created the remote
+      PlayerIns on both games (presence probe `SPAWNED`, `phantoms=1 remote=1`), **both players see each
+      other** (owner), still connected minutes later. Movement smoothness can't be judged on one PC
+      (both games run slowly); test it with a second person.
+    - A status readout of the socket settings through a wrong pointer chain crashed the joiner in our
+      DLL once (`unseamless_coop.dll+0x1d1db`); removed.
 
 ## What changed in the project
 

@@ -1,0 +1,34 @@
+# Experiment "join10" (2026-12-01), HOST side: "join9" plus rig_same_character_ok (one-PC rig only: both accounts play
+# copies of one character, so each game rejected the other's base-data packet 0x08 and neither built the other's
+# character; docs/PORT-2.7.2.0.md item 18). The host's socket-manager seeding is fixed in code.
+
+[gameplay]
+enable_offline_multiplayer = true
+bypass_session_create_gate = true
+# stay_connected gates leave_session; session_probe off so its read-only leave tracer does not take the site first.
+stay_connected = true
+
+[debug]
+auto_session = "host"
+
+[debug.probes]
+rig_same_character_ok = true
+snapshot_secs = 30
+session_probe = false
+drive_create = true
+drive_fire_solo = true
+drive_establish_handler = true
+drive_session_established = false
+stand_up_transport = true
+land_socket_holder = true
+fabricate_slot_array = true
+force_netsession_ready = true
+suppress_leave = true
+instrument_host_accept = true
+drive_add_peer = false
+register_peer_connection = false
+send_type5 = false
+instrument_type5_recv = true
+suppress_syn = true
+symmetric_peer = false
+presence_probe = true

@@ -3135,6 +3135,14 @@ fn install_stall_b_trace(config: &Config) {
     install_offset_hook("OnBeJoinStart_White", exe_base + SCRIPT_JOIN_WHITE_OFFSET, log_script_step);
     install_offset_hook("SummonReloadStart", exe_base + SCRIPT_SUMMON_RELOAD_OFFSET, log_script_step);
     install_offset_hook("summon-reload-start", exe_base + SUMMON_RELOAD_START_OFFSET, log_script_step);
+    RIG_SAME_CHARACTER_OK.store(config.debug.probes.rig_same_character_ok, Ordering::Relaxed);
+    install_offset_hook("base-data-id-check", exe_base + BASE_DATA_ID_CHECK_OFFSET, rig_base_data_id);
+    install_offset_hook("return-home", exe_base + RETURN_HOME_OFFSET, log_return_home);
+    install_offset_hook("return-home-event", exe_base + RETURN_HOME_EVENT_OFFSET, log_return_home);
+    install_offset_hook("send-character", exe_base + SEND_CHR_OFFSET, log_spawn_step);
+    install_offset_hook("send-character-done", exe_base + SEND_CHR_DONE_OFFSET, log_spawn_step);
+    install_offset_hook("send-character-all", exe_base + SEND_CHR_ALL_OFFSET, log_spawn_step);
+    install_offset_hook("create-remote-player", exe_base + CREATE_REMOTE_OFFSET, log_spawn_step);
     for (name, addr) in MOVE_MAP_STEPS {
         install_offset_hook(name, exe_base + addr - 0x1_4000_0000, log_move_map_step);
     }
@@ -3641,12 +3649,24 @@ fn drive_establish_handler(container: usize) {
         // [0x58..0xa0] config region is in-bounds (the object is 0x150 bytes). Read-only copy into our buf.
         let socketmgr = unsafe { ((standup + 8) as *const usize).read_volatile() };
         if socketmgr != 0 {
+            // Fork (2026-12-01, static analysis of 2.7.2.0): the handler maps the descriptor with gaps
+            // (0x1423f688b..0x1423f68e2): desc[0x00..0x18] -> socketmgr[0x58..0x70], (constants 0 and
+            // 0x478 -> [0x70]/[0x74]), desc[0x18..0x2c] -> [0x78..0x8c], (constant 0xC8 -> [0x8c]),
+            // desc[0x2c..0x38] -> [0x90..0x9c], byte desc[0x3c] -> [0x9c]. The old straight 0x48-byte
+            // copy shifted every setting from [0x78] on by 8 bytes on the host (its timeouts/keepalive
+            // values among them); the joiner, whose holder land_socket_holder copies whole, timed the
+            // host out ~25 s after the last traffic. Seed each run where the handler reads it.
+            let src = socketmgr as *const u8;
+            let dst = desc_ptr as *mut u8;
             unsafe {
-                std::ptr::copy_nonoverlapping((socketmgr + 0x58) as *const u8, desc_ptr as *mut u8, 0x48);
+                std::ptr::copy_nonoverlapping(src.add(0x58), dst, 0x18);
+                std::ptr::copy_nonoverlapping(src.add(0x78), dst.add(0x18), 0x14);
+                std::ptr::copy_nonoverlapping(src.add(0x90), dst.add(0x2c), 0x0c);
+                dst.add(0x3c).write(src.add(0x9c).read());
             }
             log::info!(
-                "session-probe: drive-establish — seeded input desc[0..0x48] from standup socketmgr \
-                 {socketmgr:#x}[0x58..0xa0] (path A: preserve config defaults through the builder sub-init copy)",
+                "session-probe: drive-establish — seeded input desc from standup socketmgr {socketmgr:#x} \
+                 in the handler's own layout ([0x58..0x70], [0x78..0x8c], [0x90..0x9c], [0x9c])",
             );
         }
     }
@@ -4111,6 +4131,9 @@ impl Feature for SessionCreateDriver {
     }
 
     fn on_frame(&mut self, tick: Tick) {
+        if tick.frame.is_multiple_of(60) {
+            spawn_status();
+        }
         if self.fired {
             // Fork: once the driven session is Host, publish its Steam lobby id for the joiner (about
             // once a second; cheap, and it re-publishes if the session's lobby ever changes).
@@ -4382,6 +4405,153 @@ fn publish_host_dest() {
     }
 }
 
+/// The remote character's spawn (fork, 2026-12-01, static analysis of 2.7.2.0; docs/PORT-2.7.2.0.md item
+/// 17). Each game builds the other player's PlayerIns only after receiving that player's packets 0x08
+/// (base data), 0x0B (chr type) and 0x0C (equipment): `GameDataMan` (`[0x143D64FB8]`) keeps a byte per
+/// game-data slot at `[+0x20][idx]` (bit 1 roster-add, 2 = 0x08, 8 = 0x0B, 4 = 0x0C; 0xF = complete), and
+/// `TestNetStep` (`0x140CB1AC0` -> `0x140B091A0`) then creates it and clears the roster entry's join_wait
+/// (+0xEA). A game sends its own character (`0x140CA1B40`, once per member: +0xEF) only with a valid local
+/// character id `[[GameDataMan+8]+8]` (1..9997), which a joiner gets from the host's packet 0x07 at
+/// protocol 1/2. Roster entries: 0x100 bytes at `[G+0x78..G+0x80)`; +0xD0 game-data index, +0xD4 cid,
+/// +0xEA join_wait, +0xEF sent our character, +0xF0 got its 0x08. Logged on change, ~1/s.
+const GAME_DATA_MAN_OFFSET: usize = 0x1_43d6_4fb8 - 0x1_4000_0000;
+static SPAWN_STATUS_LAST: Mutex<String> = Mutex::new(String::new());
+
+fn spawn_status() {
+    let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let Some(g) = crate::sdk::with_instance::<CSSessionManager, _>(|s| s as *const CSSessionManager as usize) else {
+        return;
+    };
+    let gdm = peek::<usize>(base + GAME_DATA_MAN_OFFSET);
+    let local_cid = peek::<i32>(peek::<usize>(gdm + 8) + 8);
+    let states = peek::<usize>(gdm + 0x20);
+    let gm = peek::<usize>(base + GAME_MAN_OFFSET);
+    let pim = peek::<usize>(gm + 0xd90);
+    let (first, end) = (peek::<usize>(g + 0x78), peek::<usize>(g + 0x80));
+    let mut entries = String::new();
+    if first >= 0x10000 && end >= first && end - first <= 0x100 * 8 {
+        let mut e = first;
+        while e < end {
+            let idx = peek::<i32>(e + 0xd0);
+            let state = if states >= 0x10000 && (0..64).contains(&idx) { peek::<u8>(states + idx as usize) } else { 0xff };
+            entries.push_str(&format!(
+                " [idx={idx} cid={} join_wait={} sent_ours={} got_08={} data_state={state:#x}]",
+                peek::<i32>(e + 0xd4),
+                peek::<u8>(e + 0xea),
+                peek::<u8>(e + 0xef),
+                peek::<u8>(e + 0xf0)
+            ));
+            e += 0x100;
+        }
+    }
+    // (A socket-manager settings readout here followed a wrong pointer chain into garbage during a join
+    // and crashed the joiner in this DLL, 2026-12-01; removed.)
+    let line = format!(
+        "lobby={} protocol={} G+8={:#x} local cid={local_cid} PIM+0x174={} PIM+0x1a2={} entries:{entries}",
+        peek::<u32>(g + 0xc),
+        peek::<u32>(g + 0x10),
+        peek::<u64>(g + 0x8),
+        peek::<u32>(pim + 0x174),
+        peek::<u8>(pim + 0x1a2)
+    );
+    let Ok(mut last) = SPAWN_STATUS_LAST.lock() else { return };
+    if *last != line {
+        log::info!("session-probe: spawn status — {line}");
+        *last = line;
+    }
+}
+
+/// The character-data senders and the creator (log-only): `0x140CA1B40(member)` sends this game's
+/// character to one member, `0x140CA1DB4` is past its gates (it marks the member sent), `0x140CA1DD0`
+/// sends to every member (the joiner at `STEP_HorseWait`), `0x140B091A0` creates a remote PlayerIns.
+const SEND_CHR_OFFSET: usize = 0x1_40ca_1b40 - 0x1_4000_0000;
+const SEND_CHR_DONE_OFFSET: usize = 0x1_40ca_1db4 - 0x1_4000_0000;
+const SEND_CHR_ALL_OFFSET: usize = 0x1_40ca_1dd0 - 0x1_4000_0000;
+const CREATE_REMOTE_OFFSET: usize = 0x1_40b0_91a0 - 0x1_4000_0000;
+static SPAWN_HOOK_LOGS: AtomicU32 = AtomicU32::new(0);
+
+fn log_spawn_step(name: &'static str, regs: *mut Registers) {
+    if SPAWN_HOOK_LOGS.fetch_add(1, Ordering::Relaxed) >= 60 {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook registers (read only); rcx/rdi are logged as opaque values.
+        let r = unsafe { &*regs };
+        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+        let gdm = peek::<usize>(base + GAME_DATA_MAN_OFFSET);
+        let local_cid = peek::<i32>(peek::<usize>(gdm + 8) + 8);
+        let (rva, _) = caller_of(r);
+        reload_log(format_args!(
+            "spawn step {name}: rcx={:#x} rdi={:#x} local cid={local_cid} caller rva={rva:#x}",
+            r.rcx, r.rdi
+        ));
+    }));
+}
+
+/// The base-data packet 0x08 check `0x140CA5220` rejects a sender whose id (`[packet+4]`) equals this
+/// game's own (`0x140A1D500([0x143D74F28])`, at `0x140CA52B2: cmp [rsi+4],eax`). In join10 that id read
+/// 0 on both games (offline mode), so each game threw the other's base data away (data state stuck at
+/// 0xD on both sides). `[debug.probes] rig_same_character_ok` (named after a first, wrong, copied-save
+/// guess): at that compare, when the ids are equal, hand the check a different local id so the packet is
+/// accepted. Real players in offline mode hit this too: a stopgap until an always-on fix.
+const BASE_DATA_ID_CHECK_OFFSET: usize = 0x1_40ca_52b2 - 0x1_4000_0000;
+static RIG_SAME_CHARACTER_OK: AtomicBool = AtomicBool::new(false);
+static RIG_SAME_CHARACTER_LOGS: AtomicU32 = AtomicU32::new(0);
+
+fn rig_base_data_id(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook registers at 0x140CA52B2: rsi = the packet (its +4 dword read), eax = the local id.
+        let r = unsafe { &mut *regs };
+        let sender = peek::<u32>(r.rsi as usize + 4);
+        let local = r.rax as u32;
+        if sender != local {
+            return;
+        }
+        let swap = RIG_SAME_CHARACTER_OK.load(Ordering::Relaxed);
+        if RIG_SAME_CHARACTER_LOGS.fetch_add(1, Ordering::Relaxed) < 10 {
+            log::info!(
+                "session-probe: base-data 0x08 sender id {sender:#x} == own id ({}): {}",
+                if swap { "rig_same_character_ok" } else { "rejected by the game" },
+                if swap { "accepted" } else { "set rig_same_character_ok" }
+            );
+        }
+        if swap {
+            r.rax = (local ^ 0xffff_ffff) as u64;
+        }
+    }));
+}
+
+/// The guest's return-to-own-world routine `0x1405F8E70` (sets GameMan `warp_requested` +0x10, a warp
+/// target, then `leave_session` unless protocol 7) and its script-event wrapper `0x140596450` (fork,
+/// 2026-12-01): the joiner runs it right after reaching Ingame; stay_connected blocks only its last step.
+/// Log-only, with the stack, to name the script event behind it.
+const RETURN_HOME_OFFSET: usize = 0x1_405f_8e70 - 0x1_4000_0000;
+const RETURN_HOME_EVENT_OFFSET: usize = 0x1_4059_6450 - 0x1_4000_0000;
+static RETURN_HOME_LOGS: AtomicU32 = AtomicU32::new(0);
+
+fn log_return_home(name: &'static str, regs: *mut Registers) {
+    if RETURN_HOME_LOGS.fetch_add(1, Ordering::Relaxed) >= 20 {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook registers (read only).
+        let r = unsafe { &*regs };
+        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+        let gm = peek::<usize>(base + GAME_MAN_OFFSET);
+        let (rva, trail) = caller_of(r);
+        reload_log(format_args!(
+            "RETURN-HOME {name}: rcx={:#x} rdx={:#x} GameMan+0x10={} +0xbca={} caller rva={rva:#x} stack code rvas:{trail}",
+            r.rcx,
+            r.rdx,
+            peek::<u8>(gm + 0x10),
+            peek::<u8>(gm + 0xbca)
+        ));
+    }));
+}
+
 /// Logged the host's place reading once.
 static HOST_DEST_COMPARED: AtomicBool = AtomicBool::new(false);
 
@@ -4480,6 +4650,9 @@ impl Feature for SessionJoinDriver {
     }
 
     fn on_frame(&mut self, tick: Tick) {
+        if tick.frame.is_multiple_of(60) {
+            spawn_status();
+        }
         if self.attempts >= self.max_attempts {
             return;
         }

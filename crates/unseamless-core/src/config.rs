@@ -521,6 +521,12 @@ pub struct DebugProbes {
     /// `usc_dest` on our lobby) into the joiner's GameMan reload destination (`+0xac8` map, `+0xacc..`
     /// position, `+0xaf0 = 0`, `+0xaf4 = -1`), as an unmodded join's `0x1406FC820` does from its join info.
     pub join_dest_from_host: bool,
+    /// Fork (2026-12-01): accept another player's base-data packet (0x08) even when its sender id equals
+    /// this game's own. The game rejects that (`0x140CA52B2`) so it never builds itself; the compared id
+    /// read **0 on both games** (offline mode), so each game rejected the other's base data and neither
+    /// created the other's character (join10). Not rig-specific after all: a stopgap until an
+    /// always-on fix (the name is from the first, wrong, copied-save guess).
+    pub rig_same_character_ok: bool,
 
     /// Rung-3 transport-leg standup (ERSC path C — docs/COOP-CONNECTION.md > "THE PLAN"). One-shot
     /// in-world: resolve `ISteamNetworking006` and construct a DLNW3D `SteamServiceImpl` offline,
