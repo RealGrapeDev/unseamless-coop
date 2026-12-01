@@ -649,6 +649,16 @@ pub static GAME_LOBBY_TO_PUBLISH: AtomicU64 = AtomicU64::new(0);
 /// Joiner: the host game's session lobby id read off our lobby (0 = not seen yet). Written by the
 /// co-op driver thread; read by the game-thread join driver.
 pub static GAME_LOBBY_FROM_HOST: AtomicU64 = AtomicU64::new(0);
+/// The host player's place, for the joiner's reload into the host's world (fork, 2026-12-01): text
+/// `"<block i32 hex>:<x>:<y>:<z>"` (the block the host stands in and its Havok position in that block).
+/// An unmodded join writes the destination into GameMan (`+0xac8` map, `+0xacc..` position) from its
+/// join info (`0x1406FC820`); the driven join has none, so the host publishes its own place here.
+const LOBBY_KEY_DEST: &str = "usc_dest";
+/// Host: the place to publish (written by the game thread, read by the co-op driver thread).
+pub static HOST_DEST_TO_PUBLISH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Joiner: the host's place read off our lobby (written by the co-op driver thread, read by the game
+/// thread's join hooks).
+pub static HOST_DEST_FROM_HOST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// How often the session loop exchanges [`LOBBY_KEY_GAME`].
 const GAME_LOBBY_EXCHANGE: Duration = Duration::from_secs(1);
 
@@ -873,6 +883,8 @@ pub struct LobbyDiscovery {
     /// published (host) or seen (joiner), and when it last ran.
     game_lobby_last: u64,
     game_lobby_at: Option<Instant>,
+    /// The last [`LOBBY_KEY_DEST`] published (host) or read (joiner).
+    dest_last: String,
 }
 
 /// Leaving the Steam lobby is tied to the value's lifetime: the co-op driver owns the `LobbyDiscovery`
@@ -916,6 +928,7 @@ impl LobbyDiscovery {
             last_request: None,
             game_lobby_last: 0,
             game_lobby_at: None,
+            dest_last: String::new(),
         })
     }
 
@@ -939,8 +952,36 @@ impl LobbyDiscovery {
                         self.game_lobby_last = id;
                     }
                 }
+                let dest = HOST_DEST_TO_PUBLISH.lock().ok().and_then(|d| d.clone());
+                if let Some(dest) = dest
+                    && dest != self.dest_last
+                {
+                    let ok = set_lobby_data(&self.mm, lobby, LOBBY_KEY_DEST, &dest);
+                    if self.dest_last.is_empty() {
+                        log::info!("coop: published the host player's place on our lobby ({LOBBY_KEY_DEST}={dest}, ok={ok})");
+                    }
+                    if ok {
+                        self.dest_last = dest;
+                    }
+                }
             }
             Role::Joined { lobby } => {
+                if let Ok(key) = CString::new(LOBBY_KEY_DEST) {
+                    // SAFETY: as for `usc_game` below; the text is copied out at once.
+                    let p = unsafe { (self.mm.get_lobby_data)(self.mm.iface, lobby, key.as_ptr()) };
+                    if !p.is_null() {
+                        let text = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().trim().to_string();
+                        if !text.is_empty() && text != self.dest_last {
+                            if self.dest_last.is_empty() {
+                                log::info!("coop: read the host player's place off our lobby ({LOBBY_KEY_DEST}={text})");
+                            }
+                            self.dest_last = text.clone();
+                            if let Ok(mut d) = HOST_DEST_FROM_HOST.lock() {
+                                *d = Some(text);
+                            }
+                        }
+                    }
+                }
                 let Ok(key) = CString::new(LOBBY_KEY_GAME) else { return };
                 // SAFETY: resolved flat method; `key` outlives the call. Steam returns a pointer to its
                 // own NUL-terminated copy ("" when unset), valid until the next call — read it now.

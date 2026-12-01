@@ -361,6 +361,103 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
       (the transport the mod stands up), exit `0xc0000005`. The same crash was seen once before on a
       forced close. Saves unchanged.
 
+12. **What `WaitReloadWait` waits for (2026-12-01; static + two join8 runs with log-only reload hooks):**
+    - Protocol 3 is set by `0x140cb29f0(G, dl)`, here from the per-frame client check `0x140ca4000`
+      (`0xca428b`, called by the update task at `0xcb3396`) with `dl = 1`: lobby 6 + protocol 2 + init data
+      received (`0x140C9B7E0([sub+0x18])`). If the game step (`0x14067A280`) is `0xE` it goes through the
+      **quick-match controller** instead: `[[0x143D61EE0]+0xb0]` holds `CSQuickMatchingCtrl` (its state
+      table is built by `0x1400a1270`: STEP_None, SearchRegister, GuestInviteWait, GuestWaitSession,
+      GuestReadyWait, GuestMoveMap, GuestInGame, HostWaitSesstion, HostInvite, HostReadyWait,
+      HostReadyWaitBlockList `0x140a48ca0`, HostMoveMap, HostInGame, Unregister). The co-op join does not
+      use it: `0x140a45390`/`0x140a48ca0` never ran.
+    - With `dl = 1`, `0x140cb29f0` calls `0x14058E010` on the object at `[0x143D6EED8]` (a reload/restart
+      object of the same family as the death restart `0x140595bf0`/`0x140595760`) and `0x140A05310` on the
+      reload controller `[[0x143D61EE0]+0xa8]` (clears its `+0xe0` request). The reload request
+      `0x140A052E0` never fired (the update task's own `WaitInitData` branch never ran: `0x140ca4000` moved
+      the protocol first).
+    - The map move that should follow is armed by `0x1409fc780` (callers `0x140596470` from the reload
+      object's `0x14058e530(obj, reason)` switch, `0x1405f2c40` from `0x14065bc30`, and `0x1409fecd2`); it
+      never armed on the joiner, and `0x1409fecf0`/`0x1409fc150` stayed at state 0.
+    - Next run: hook `0x14058E010`, `0x14058e400` (called by the update task at `0xcb2ef4`),
+      `0x14058e530` (the reason) and `0x140596470`, to see where the reload object stops.
+    - One joiner start crashed at the title (`eldenring.exe+0x1f64f4d`, a read of `-1` in a tree walk,
+      before any session) with the reload hooks in; the restart with the same build did not. Not
+      explained.
+
+13. **The client join, mapped end to end (2026-12-01; static analysis of 2.7.2.0 by three parallel
+    reads, the key points re-checked by hand).** The scans before this one missed the leaf setters
+    (no unwind entry): `0x140CB29E0` sets protocol 4, `0x140CB2950` sets 6, `0x140CB16A0` sets 0.
+
+    | Step | Setter | Called from | Needs |
+    |---|---|---|---|
+    | 0 -> 1 JoinCheck | `0x140cb5dea` (also lobby 6) | `0x140cb5db0` | the join starts |
+    | 1 -> 2 WaitInitData | `0x140cb40c8` | update task `0x140cb2b40` | every member's `+0xEB` cleared by a type-0 reply (`0x140c9fb60`); type-1 or the `+0x198` timer = fail |
+    | 2 -> 3 WaitReloadWait | `0x140cb29f0(G, dl=1)` | `0x140ca4000` (per frame) | lobby 6, protocol 2, init data received (packet 0x10, `0x140c9b7e0`); quick-match branch when `GameMan+0xd88 == 0xE` |
+    | **3 -> 4 WaitReload** | **`0x140CB29E0`** | `0x1405F83A0` (tail jumps) | **the script chain below** |
+    | 4 -> 5 WaitReload2 | `0x140cb2960` | `MoveMapStep::STEP_CreateDrawPlan` `0x140af6f90` | the map load; the joiner sends packet 0x0A to the host here |
+    | 5 -> 6 Ingame | `0x140CB2950` | `MoveMapStep::STEP_TexStabilizeWait` `0x140afae50` | load finished |
+
+    - **3 -> 4 is local, not a message from the host.** `0x140cb29f0(dl=1)` calls `0x14058E010` on the
+      script event manager `[0x143D6EED8]` (needs its Lua state `[+8]`). It turns the **join type**
+      `i32 [GameMan+0xd84]` (GameMan = `[0x143D709A8]`) into a script event name: -1
+      `OnBeJoinStart_White`, -2 `_Black`, -3 `_ForceJoin`, ... (about 20, down to
+      `_ForceJoinDmyMultiForceJoin_SessionGuest`), any value > 0 `OnBeJoinStart_ForceSummon`, and **0
+      raises nothing**. `OnBeJoinStart_White` (`0x14059C800`) needs the local player alive and queues
+      `SummonReloadStart` (event 4059; it fires once a menu check `0x14080E820` clears);
+      `SummonReloadStart` (`0x1405A1710`) calls `0x1405F83A0`, which sets protocol 4 (or 7 on a
+      re-entry).
+    - **The driven join leaves the join type 0.** An unmodded join goes through `CS::JoinSessionJob` /
+      `BreakInJoinSessionJob` (`0x140A242A0`), which fills a join-info struct and calls `0x1406FBB50` ->
+      `0x1406FC820` (writes GameMan: `+0xd84` join type via `0x14067BE90`, `+0xd88`/`+0xd89`, the reload
+      destination `+0xac8` map, `+0xacc..+0xad4` position, `+0xae0` angle, `+0xaf0 = 0`, `+0xaf4 = -1`,
+      `+0xaf8`, `+0xafc`) and then the session join `0x140CB1470`. The mod calls the session join directly.
+    - After 4 the load takes over: `InGameStep::STEP_MoveMap_Update` (`0x140AEDEF0`) uses the destination
+      (`+0xac8`, `+0xaf4`); `0x14067E560`/`0x14067E6E0` load the character from the init data.
+    - Messages during a join (host -> joiner, all sent once from roster-add `0x140CB5FE0`): 0x07 roster,
+      0x10 init data, 0x11, 0x40, 0x1E, 0x0C; joiner -> host 0x0A at WaitReload2. Before Ingame only the
+      types in the table at `0x140CB10D0` pass. None of them gates 3 -> 4.
+    - Correction to item 12: `0x140A052E0` is an abort/return request (called from the join-failure
+      reset), not the forward reload.
+    - `OnBeJoinStart_White` registers a `CSLuaEventConditionSummonMessageClose` (type 0x3A, id 4059): the
+      `SummonReloadStart` event fires when that summon message closes. If the message never shows or
+      closes, the chain stops there. `STEP_MoveMap_Update` loads `GameMan+0xAC8` at protocol 4 and skips
+      the load when it is -1. Names: `[0x143D61EE0]` = CSNetManImp, `[0x143D6EED8]+8` =
+      CSLuaEventScriptImitation, `[GameMan+0xD90]` = `CS::PartyMemberInfo` (its warp machine at
+      `+0x174`, `0x1409fc780`, serves `Lua_Warp`, not a normal join).
+    - **Plan (join9):** on the joiner at `WaitReloadWait`, (a) write the host's place (published by the
+      host as `usc_dest`: block + Havok position) into GameMan's destination fields, then (b) set the join
+      type to -1 (white phantom) when it is 0, right before `0x14058E010` reads it. Log every step of
+      the chain: `0x14058E010`, `OnBeJoinStart_White`, `SummonReloadStart`, `0x1405F83A0`, the protocol.
+
+14. **join9 result (2026-12-01, local rig): the joiner starts loading the host's world.** At
+    `WaitReloadWait` the joiner's join type was 0 and its destination map -1, as mapped. With the host's
+    place (`usc_dest` = block `0x3c0a0902` + Havok position) and type -1 written: `OnBeJoinStart_White`
+    ran at once, the game showed "being summoned as a cooperator", `SummonReloadStart` ran ~5.7 s later
+    (the summon message closed), and the protocol went to **`WaitReload`** (first time). The loading
+    screen then stayed up with the game responsive (protocol 4, both rosters `players=2`). The load is
+    the `MoveMapStep` machine (table built by `0x1400a40c0`): BeginInit, MsbLoad, MsbLoadWait,
+    WorldResWait, CurrentLodBlockWait, LeaveSessionWait, SignIn, SignInWaitAndLogIn (waits on
+    `0x140CADC40` unless `0x14067B490`), WaitChrTypeSyncReady_forInvadeNpcWorld, then CreateDrawPlan
+    (4 -> 5), InitAnim, ..., TexStabilizeWait (5 -> 6), HorseWait, MoveMap, Cleanup, Finish. Next run
+    logs which step it waits in. Closing both games still crashes at `+0xc91c82`.
+
+15. **The first full join (2026-12-01, local rig, join9 build with step logging).**
+    - With the host character's block + Havok position as the destination (`0x3c0a0902` =
+      m60_10_09_02, (-4.3, 2.7, -0.3)) the joiner's load passed BeginInit, MsbLoad and MsbLoadWait and
+      then sat in **`STEP_WorldResWait`** (thousands of calls): its streaming loader never finished
+      around that place.
+    - Next run the host published nothing (its `GameMan+0x14` read 0/-1, which the new code skips), so
+      the destination stayed `-1`. The joiner then went **`WaitReload` -> `WaitReload2` -> `Ingame`**
+      (players=2 on both sides; the first complete join). It landed in block `m255_255_255_255` at
+      (0, -11.9, 0), **fell through the map and died** ~5 s later. On screen (owner): "being summoned",
+      then the game dropped to the **main menu**; pressing Continue loaded in with the cooperator
+      banner ("summoned to defeat ..."), the character fell through the floor, died, and "returning to
+      your world" followed; the game then sent the phantom home
+      (leave `0x8104000600000000`, rosters 2 -> 1) and the join driver joined again.
+    - So everything up to the in-world spawn works; the open problem is the **destination format**
+      (what the join info's map id and position are, and how to build them from the host's state).
+      A static read of that is under way.
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were

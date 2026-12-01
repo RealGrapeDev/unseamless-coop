@@ -511,6 +511,16 @@ pub struct DebugProbes {
     /// `Session::Leave()` runs at `Client/JoinCheck` (join7). With it (join8) the joiner holds
     /// `Client/WaitReloadWait` with the host in its roster.
     pub join_set_online_bit: bool,
+    /// Fork (2026-12-01): the join type to give the joiner's game when its session reaches
+    /// `WaitReloadWait` with none set (`i32 [GameMan+0xd84]` still 0). 0 = leave it alone; -1 = a
+    /// white phantom (cooperator). `0x14058E010` turns the type into the script event that starts the
+    /// reload (`OnBeJoinStart_White` -> `SummonReloadStart` -> protocol 4); with type 0 it starts
+    /// nothing. A summon sign sets it in an unmodded join (`0x14067BE90`); the driven join skips that.
+    pub join_type_fix: i32,
+    /// Fork (2026-12-01): at `WaitReloadWait`, write the host player's place (published by the host as
+    /// `usc_dest` on our lobby) into the joiner's GameMan reload destination (`+0xac8` map, `+0xacc..`
+    /// position, `+0xaf0 = 0`, `+0xaf4 = -1`), as an unmodded join's `0x1406FC820` does from its join info.
+    pub join_dest_from_host: bool,
 
     /// Rung-3 transport-leg standup (ERSC path C — docs/COOP-CONNECTION.md > "THE PLAN"). One-shot
     /// in-world: resolve `ISteamNetworking006` and construct a DLNW3D `SteamServiceImpl` offline,

@@ -2714,6 +2714,364 @@ fn log_leave_by_id(_name: &'static str, regs: *mut Registers) {
     }));
 }
 
+/// The joiner's reload into the host's world (fork, 2026-12-01, static analysis of 2.7.2.0; join8 held
+/// `Client/WaitReloadWait` with nothing on screen). `0x140cb29f0(G, dl)` sets protocol 3 (WaitReloadWait)
+/// and calls `0x140A05310` on the reload controller `[[0x143D61EE0]+0xa8]`; `0x140A052E0` (called by the
+/// update task at WaitInitData) sets that controller's `+0xe0` request flag unless the mode table entry
+/// `0x143B18230 + 64*byte[ctrl]` has `+0x14 == 2`. A map-move machine (state at `+0x174`) is armed by
+/// `0x1409fc780` (state 1), fired by `0x1409fecf0` (calls `0x140cb29f0`, state 2), and run on by
+/// `0x1409fc150` (protocol 4 / 7). `0x140a45390` polls `[[rcx+0xa8]+0x24] == 1` and `[rcx+0xda]`.
+const SET_WAIT_RELOAD_WAIT_OFFSET: usize = 0x1_40cb_29f0 - 0x1_4000_0000;
+const RELOAD_REQUEST_OFFSET: usize = 0x1_40a0_52e0 - 0x1_4000_0000;
+const MOVE_ARM_OFFSET: usize = 0x1_409f_c780 - 0x1_4000_0000;
+const MOVE_FIRE_OFFSET: usize = 0x1_409f_ecf0 - 0x1_4000_0000;
+const MOVE_RUN_OFFSET: usize = 0x1_409f_c150 - 0x1_4000_0000;
+const RELOAD_POLL_OFFSET: usize = 0x1_40a4_5390 - 0x1_4000_0000;
+const RELOAD_MODE_TABLE_OFFSET: usize = 0x1_43b1_8230 - 0x1_4000_0000;
+static RELOAD_LOGS: AtomicU32 = AtomicU32::new(0);
+/// Last logged value per per-frame hook (log on change only): fire, run, poll.
+static MOVE_FIRE_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+static MOVE_RUN_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+static RELOAD_POLL_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A null-guarded read of `T` at `addr`.
+fn peek<T: Copy + Default>(addr: usize) -> T {
+    if addr < 0x10000 {
+        return T::default();
+    }
+    // SAFETY: callers pass fields of live game objects (hook arguments or their pointer fields).
+    unsafe { (addr as *const T).read_volatile() }
+}
+
+fn reload_log(line: std::fmt::Arguments) {
+    if RELOAD_LOGS.fetch_add(1, Ordering::Relaxed) < 200 {
+        log::info!("session-probe: reload — {line}");
+    }
+}
+
+fn log_set_wait_reload_wait(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers (read only).
+        let r = unsafe { &*regs };
+        let (rva, trail) = caller_of(r);
+        let (step, d84) = game_step();
+        reload_log(format_args!(
+            "0x140cb29f0 sets WaitReloadWait (dl={}) step(+0xd88)={step:#x} join type(+0xd84)={d84} caller rva={rva:#x} \
+             stack code rvas:{trail}",
+            r.rdx & 0xff
+        ));
+        // The reload's destination as GameMan holds it now (an unmodded join's 0x1406FC820 writes these
+        // from its join info: +0xac8 map, +0xacc/+0xad0/+0xad4 position, +0xae0 angle, +0xaf0 = 0,
+        // +0xaf4 = -1).
+        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+        let gm = if base != 0 { peek::<usize>(base + GAME_MAN_OFFSET) } else { 0 };
+        reload_log(format_args!(
+            "destination now: map(+0xac8)={:#x} pos=({:.1}, {:.1}, {:.1}) angle(+0xae0)={:.2} +0xaf0={} +0xaf4={}; host's place={:?}",
+            peek::<i32>(gm + 0xac8),
+            peek::<f32>(gm + 0xacc),
+            peek::<f32>(gm + 0xad0),
+            peek::<f32>(gm + 0xad4),
+            peek::<f32>(gm + 0xae0),
+            peek::<i32>(gm + 0xaf0),
+            peek::<i32>(gm + 0xaf4),
+            host_dest()
+        ));
+        if JOIN_DEST_FROM_HOST.load(Ordering::Relaxed)
+            && (r.rdx & 0xff) != 0
+            && gm >= 0x10000
+            && this_game_joins()
+            && let Some((block, x, y, z)) = host_dest()
+        {
+            // SAFETY: GameMan is the game's live singleton; these are the fields 0x1406FC820 writes
+            // for an unmodded join, with the same types (i32 map, f32 x/y/z, i32 constants).
+            unsafe {
+                ((gm + 0xac8) as *mut i32).write_volatile(block);
+                ((gm + 0xacc) as *mut f32).write_volatile(x);
+                ((gm + 0xad0) as *mut f32).write_volatile(y);
+                ((gm + 0xad4) as *mut f32).write_volatile(z);
+                ((gm + 0xaf0) as *mut i32).write_volatile(0);
+                ((gm + 0xaf4) as *mut i32).write_volatile(-1);
+            }
+            reload_log(format_args!(
+                "join_dest_from_host: destination set to the host's place map={block:#x} pos=({x:.1}, {y:.1}, {z:.1})"
+            ));
+        }
+        // join_type_fix: give the joiner a join type before 0x14058E010 (called next) reads it.
+        let fix = JOIN_TYPE_FIX.load(Ordering::Relaxed);
+        if fix != 0 && d84 == 0 && (r.rdx & 0xff) != 0 && this_game_joins() {
+            let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+            let gm = peek::<usize>(base + GAME_MAN_OFFSET);
+            if gm >= 0x10000 {
+                // SAFETY: GameMan is the game's live singleton; +0xd84 is its i32 join type, which
+                // the game's own setter 0x14067BE90 writes the same way.
+                unsafe { ((gm + 0xd84) as *mut i32).write_volatile(fix) };
+                reload_log(format_args!("join_type_fix: join type (GameMan+0xd84) 0 -> {fix} before the reload event"));
+            }
+        }
+    }));
+}
+
+fn log_reload_request(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the reload controller (fields read, null-guarded).
+        let r = unsafe { &*regs };
+        let ctrl = r.rcx as usize;
+        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+        let idx = peek::<i8>(ctrl) as isize;
+        let entry = (base + RELOAD_MODE_TABLE_OFFSET).wrapping_add_signed(idx * 64);
+        let mode = if base != 0 { peek::<u32>(entry + 0x14) } else { 0 };
+        let (rva, _) = caller_of(r);
+        reload_log(format_args!(
+            "0x140A052E0 reload request on ctrl={ctrl:#x} byte0={idx} mode(+0x14)={mode} (2 = request dropped) \
+             e0 before={} caller rva={rva:#x}",
+            peek::<u32>(ctrl + 0xe0)
+        ));
+    }));
+}
+
+fn log_move_arm(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the map-move machine, rdx = the request (fields read).
+        let r = unsafe { &*regs };
+        let (m, q) = (r.rcx as usize, r.rdx as usize);
+        let (rva, trail) = caller_of(r);
+        reload_log(format_args!(
+            "0x1409fc780 arms map-move machine={m:#x} state(+0x174)={} req={q:#x} [+0x21]={} [+0x24]={:#x} \
+             [+0x2c]={:#x} caller rva={rva:#x} stack code rvas:{trail}",
+            peek::<u32>(m + 0x174),
+            peek::<u8>(q + 0x21),
+            peek::<u32>(q + 0x24),
+            peek::<u32>(q + 0x2c)
+        ));
+    }));
+}
+
+/// Shared by the two per-frame map-move hooks: log when (state, +0x178, +0x188) changes.
+fn log_move_state(which: &str, last: &AtomicU64, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the map-move machine (fields read, null-guarded).
+        let r = unsafe { &*regs };
+        let m = r.rcx as usize;
+        let (state, f178, f188) = (peek::<u32>(m + 0x174), peek::<u32>(m + 0x178), peek::<u32>(m + 0x188));
+        let key = (state as u64) | ((f178 as u64 & 0xffff) << 32) | ((f188 as u64 & 0xffff) << 48);
+        if last.swap(key, Ordering::Relaxed) != key {
+            reload_log(format_args!(
+                "{which} machine={m:#x} state(+0x174)={state:#x} +0x178={f178:#x} +0x188={f188:#x} +0x1a1={} +0x1a2={}",
+                peek::<u8>(m + 0x1a1),
+                peek::<u8>(m + 0x1a2)
+            ));
+        }
+    }));
+}
+
+fn log_move_fire(_name: &'static str, regs: *mut Registers) {
+    log_move_state("0x1409fecf0 (fire)", &MOVE_FIRE_LAST, regs);
+}
+
+fn log_move_run(_name: &'static str, regs: *mut Registers) {
+    log_move_state("0x1409fc150 (run)", &MOVE_RUN_LAST, regs);
+}
+
+fn log_reload_poll(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the poller's object (fields read, null-guarded).
+        let r = unsafe { &*regs };
+        let o = r.rcx as usize;
+        let a8 = peek::<usize>(o + 0xa8);
+        let (s24, da) = (peek::<u32>(a8 + 0x24), peek::<u8>(o + 0xda));
+        let key = (s24 as u64) | ((da as u64) << 32) | (((a8 != 0) as u64) << 40);
+        if RELOAD_POLL_LAST.swap(key, Ordering::Relaxed) != key {
+            reload_log(format_args!(
+                "0x140a45390 poll obj={o:#x} [+0xa8]={a8:#x} [[+0xa8]+0x24]={s24} [+0xda]={da} (runs the reload when 1 and set)"
+            ));
+        }
+    }));
+}
+
+/// The join process's reload-ready handler `0x140a48ca0(Y, ..)` (fork, 2026-12-01, static analysis of
+/// 2.7.2.0; join8 + reload trace: the client sat in WaitReloadWait with `0x140a45390` never running).
+/// It sets `[Y+0xda] = 1` (the reload may start) only once every other member's entry in the list at
+/// `[[Y+0xa8]+0x88]` (a ring; byte `+0x44` = that member's status) reads 2. Logged on change.
+const RELOAD_READY_OFFSET: usize = 0x1_40a4_8ca0 - 0x1_4000_0000;
+static RELOAD_READY_LAST: Mutex<String> = Mutex::new(String::new());
+
+fn log_reload_ready(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the join process (fields and its member ring read,
+        // null-guarded, at most 8 nodes).
+        let r = unsafe { &*regs };
+        let y = r.rcx as usize;
+        let a8 = peek::<usize>(y + 0xa8);
+        let head = peek::<usize>(a8 + 0x88);
+        let mut members = String::new();
+        let mut node = peek::<usize>(head);
+        let mut n = 0;
+        while node >= 0x10000 && node != head && n < 8 {
+            members.push_str(&format!(" [{n}: +0x44={} +0x40={:#x}]", peek::<u8>(node + 0x44), peek::<u32>(node + 0x40)));
+            node = peek::<usize>(node);
+            n += 1;
+        }
+        let line = format!(
+            "0x140a48ca0 reload-ready check Y={y:#x} d3={} d7={} d9={} da={} [+0xa8]={a8:#x} +0x99={} members={n}:{members}",
+            peek::<u8>(y + 0xd3),
+            peek::<u8>(y + 0xd7),
+            peek::<u8>(y + 0xd9),
+            peek::<u8>(y + 0xda),
+            peek::<u8>(a8 + 0x99)
+        );
+        let Ok(mut last) = RELOAD_READY_LAST.lock() else { return };
+        if *last != line {
+            reload_log(format_args!("{line}"));
+            *last = line;
+        }
+    }));
+}
+
+/// The reload/restart object at `[0x143D6EED8]` that a client's `WaitReloadWait` hands over to (fork,
+/// 2026-12-01, static analysis of 2.7.2.0): `0x14058E010(obj)` (from `0x140cb29f0` with `dl = 1`, and from
+/// the map-move arm), `0x14058e400()` (from the update task at `0xcb2ef4`: by game step, the reload
+/// request `0x140A052E0` or `0x1401D34B0(1)`), `0x14058e530(obj, reason)` (a 7-way switch whose cases may
+/// arm the map move through `0x140596470(obj+8, &req)`). The game step is `byte [GameMan+0xd88]`
+/// (`0x14067A280`; GameMan at `0x143D709A8`), and `0x14067A600` reads `i32 [GameMan+0xd84]`.
+const RESTART_KICK_OFFSET: usize = 0x1_4058_e010 - 0x1_4000_0000;
+const RELOAD_BY_STEP_OFFSET: usize = 0x1_4058_e400 - 0x1_4000_0000;
+const RESTART_REASON_OFFSET: usize = 0x1_4058_e530 - 0x1_4000_0000;
+const MOVE_REQUEST_OFFSET: usize = 0x1_4059_6470 - 0x1_4000_0000;
+const GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
+static RESTART_REASON_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The script side of the reload (fork, 2026-12-01, static analysis of 2.7.2.0): the Lua binding
+/// `OnBeJoinStart_White` `0x14059C800` (needs the local player alive; queues the `SummonReloadStart`
+/// event 4059), the `SummonReloadStart` binding `0x1405A1710`, and the function it calls,
+/// `0x1405F83A0`, which sets protocol 4 (tail jump to `0x140CB29E0`) or 7.
+const SCRIPT_JOIN_WHITE_OFFSET: usize = 0x1_4059_c800 - 0x1_4000_0000;
+const SCRIPT_SUMMON_RELOAD_OFFSET: usize = 0x1_405a_1710 - 0x1_4000_0000;
+const SUMMON_RELOAD_START_OFFSET: usize = 0x1_405f_83a0 - 0x1_4000_0000;
+
+fn log_script_step(name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers (read only).
+        let r = unsafe { &*regs };
+        let (step, d84) = game_step();
+        let (rva, _) = caller_of(r);
+        reload_log(format_args!("script step {name} ran: step(+0xd88)={step:#x} join type(+0xd84)={d84} caller rva={rva:#x}"));
+    }));
+}
+
+/// The map load's steps before `STEP_CreateDrawPlan` (which moves protocol 4 -> 5), from the
+/// `MoveMapStep` state table built by `0x1400a40c0` (fork, 2026-12-01; join9 sat in WaitReload behind a
+/// loading screen). Each is logged on its first call and every 600th call after, so the step the load
+/// waits in shows.
+const MOVE_MAP_STEPS: [(&str, usize); 10] = [
+    ("MoveMapStep::STEP_BeginInit", 0x1_40af_6910),
+    ("MoveMapStep::STEP_MsbLoad", 0x1_40af_a6e0),
+    ("MoveMapStep::STEP_MsbLoadWait", 0x1_40af_ac60),
+    ("MoveMapStep::STEP_WorldResWait", 0x1_40af_b4d0),
+    ("MoveMapStep::STEP_CurrentLodBlockWait", 0x1_40af_70d0),
+    ("MoveMapStep::STEP_LeaveSessionWait", 0x1_40af_9450),
+    ("MoveMapStep::STEP_SignIn", 0x1_40af_ad90),
+    ("MoveMapStep::STEP_SignInWaitAndLogIn", 0x1_40af_adc0),
+    ("MoveMapStep::STEP_WaitChrTypeSyncReady_forInvadeNpcWorld", 0x1_40af_b360),
+    ("MoveMapStep::STEP_CreateDrawPlan", 0x1_40af_6f90),
+];
+static MOVE_MAP_STEP_CALLS: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
+
+fn log_move_map_step(name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(mut calls) = MOVE_MAP_STEP_CALLS.lock() else { return };
+        let n = match calls.iter_mut().find(|(s, _)| *s == name) {
+            Some(entry) => {
+                entry.1 += 1;
+                entry.1
+            }
+            None => {
+                calls.push((name, 1));
+                1
+            }
+        };
+        if n == 1 || n.is_multiple_of(600) {
+            // SAFETY: ilhook entry registers (read only).
+            let r = unsafe { &*regs };
+            let (rva, _) = caller_of(r);
+            let protocol = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).protocol_state);
+            reload_log(format_args!("{name} call #{n} (protocol {protocol:?}) caller rva={rva:#x}"));
+        }
+    }));
+}
+
+/// `[debug.probes] join_type_fix` (0 = off).
+static JOIN_TYPE_FIX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// `[debug.probes] join_dest_from_host`.
+static JOIN_DEST_FROM_HOST: AtomicBool = AtomicBool::new(false);
+
+/// `(byte [GameMan+0xd88], i32 [GameMan+0xd84])`: the game step and its companion value.
+fn game_step() -> (u8, i32) {
+    let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return (0xff, 0);
+    }
+    let gm = peek::<usize>(base + GAME_MAN_OFFSET);
+    (peek::<u8>(gm + 0xd88), peek::<i32>(gm + 0xd84))
+}
+
+fn log_restart_kick(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the reload object (one field read).
+        let r = unsafe { &*regs };
+        let (step, d84) = game_step();
+        let (rva, trail) = caller_of(r);
+        reload_log(format_args!(
+            "0x14058E010 restart kick obj={:#x} [+8]={:#x} step(+0xd88)={step:#x} +0xd84={d84} caller rva={rva:#x} \
+             stack code rvas:{trail}",
+            r.rcx,
+            peek::<usize>(r.rcx as usize + 8)
+        ));
+    }));
+}
+
+fn log_reload_by_step(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers (read only).
+        let r = unsafe { &*regs };
+        let (step, d84) = game_step();
+        let (rva, _) = caller_of(r);
+        reload_log(format_args!("0x14058e400 reload by step: step(+0xd88)={step:#x} +0xd84={d84} caller rva={rva:#x}"));
+    }));
+}
+
+fn log_restart_reason(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the reload object, edx = the reason (by value).
+        let r = unsafe { &*regs };
+        let (step, d84) = game_step();
+        let reason = r.rdx as u32;
+        let key = (reason as u64) | ((step as u64) << 32) | (((d84 as u32 as u64) & 0xffff) << 40);
+        if RESTART_REASON_LAST.swap(key, Ordering::Relaxed) != key {
+            let (rva, trail) = caller_of(r);
+            reload_log(format_args!(
+                "0x14058e530 restart reason={reason} obj={:#x} [+8]={:#x} step(+0xd88)={step:#x} +0xd84={d84} \
+                 caller rva={rva:#x} stack code rvas:{trail}",
+                r.rcx,
+                peek::<usize>(r.rcx as usize + 8)
+            ));
+        }
+    }));
+}
+
+fn log_move_request(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rdx = a pointer to the request (its first dword read).
+        let r = unsafe { &*regs };
+        let (step, _) = game_step();
+        let (rva, trail) = caller_of(r);
+        reload_log(format_args!(
+            "0x140596470 map-move request rcx={:#x} [rdx]={:#x} step(+0xd88)={step:#x} caller rva={rva:#x} \
+             stack code rvas:{trail}",
+            r.rcx,
+            peek::<u32>(r.rdx as usize)
+        ));
+    }));
+}
+
 fn install_stall_b_trace(config: &Config) {
     let (do_create, do_join) = rung3_role(config);
     if !do_create && !do_join {
@@ -2753,6 +3111,26 @@ fn install_stall_b_trace(config: &Config) {
     install_offset_hook("leave-request", exe_base + LEAVE_REQUEST_OFFSET, log_leave_request);
     install_offset_hook("leave-request-now", exe_base + LEAVE_REQUEST_NOW_OFFSET, log_leave_request);
     install_offset_hook("leave-by-id", exe_base + LEAVE_BY_ID_OFFSET, log_leave_by_id);
+    // Fork: the reload into the host's world (join9). Log-only, per-frame ones log on change.
+    JOIN_TYPE_FIX.store(config.debug.probes.join_type_fix, Ordering::Relaxed);
+    JOIN_DEST_FROM_HOST.store(config.debug.probes.join_dest_from_host, Ordering::Relaxed);
+    install_offset_hook("set-wait-reload-wait", exe_base + SET_WAIT_RELOAD_WAIT_OFFSET, log_set_wait_reload_wait);
+    install_offset_hook("reload-request", exe_base + RELOAD_REQUEST_OFFSET, log_reload_request);
+    install_offset_hook("move-arm", exe_base + MOVE_ARM_OFFSET, log_move_arm);
+    install_offset_hook("move-fire", exe_base + MOVE_FIRE_OFFSET, log_move_fire);
+    install_offset_hook("move-run", exe_base + MOVE_RUN_OFFSET, log_move_run);
+    install_offset_hook("reload-poll", exe_base + RELOAD_POLL_OFFSET, log_reload_poll);
+    install_offset_hook("reload-ready", exe_base + RELOAD_READY_OFFSET, log_reload_ready);
+    install_offset_hook("restart-kick", exe_base + RESTART_KICK_OFFSET, log_restart_kick);
+    install_offset_hook("reload-by-step", exe_base + RELOAD_BY_STEP_OFFSET, log_reload_by_step);
+    install_offset_hook("restart-reason", exe_base + RESTART_REASON_OFFSET, log_restart_reason);
+    install_offset_hook("move-request", exe_base + MOVE_REQUEST_OFFSET, log_move_request);
+    install_offset_hook("OnBeJoinStart_White", exe_base + SCRIPT_JOIN_WHITE_OFFSET, log_script_step);
+    install_offset_hook("SummonReloadStart", exe_base + SCRIPT_SUMMON_RELOAD_OFFSET, log_script_step);
+    install_offset_hook("summon-reload-start", exe_base + SUMMON_RELOAD_START_OFFSET, log_script_step);
+    for (name, addr) in MOVE_MAP_STEPS {
+        install_offset_hook(name, exe_base + addr - 0x1_4000_0000, log_move_map_step);
+    }
     let tb = exe_base + TAG0_BAIL_OFFSET;
     if prologue_ok("tag0-bail", tb, &TAG0_BAIL_PROLOGUE) {
         install_offset_hook("tag0-bail", tb, log_tag0_bail);
@@ -3734,6 +4112,7 @@ impl Feature for SessionCreateDriver {
                     == Some(LobbyState::Host)
             {
                 publish_host_game_lobby();
+                publish_host_dest();
             }
             return;
         }
@@ -3944,6 +4323,64 @@ fn publish_host_game_lobby() -> bool {
         );
     }
     true
+}
+
+/// Host: the local player's place (block + Havok position) for the joiner's reload, handed to the co-op
+/// driver for publishing ([`crate::steam::HOST_DEST_TO_PUBLISH`], "usc_dest"). Rounded to 0.1 m so a
+/// player standing still does not republish.
+fn publish_host_dest() {
+    let place = crate::sdk::with_instance::<eldenring::cs::WorldChrMan, _>(|wcm| {
+        wcm.main_player.as_ref().and_then(|p| {
+            use fromsoftware_shared::Subclass;
+            let base = (**p).superclass();
+            // The guard the presence probe uses: skip a half-wired ChrIns mid-load/teardown.
+            base.chr_flags1c8.is_active().then(|| {
+                let pos = base.modules.physics.position;
+                (i32::from(base.block_id), pos.0, pos.1, pos.2)
+            })
+        })
+    })
+    .flatten();
+    // join9: the character's block + Havok position left the joiner's load in STEP_WorldResWait (its
+    // streaming loader never finished around that place). Publish the load system's own values instead:
+    // GameMan's current map (+0x14, the field the load falls back to when the destination is unset) and
+    // its load position (+0xaa0, read by STEP_WorldResWait through 0x14067A250). The character's pair is
+    // logged next to it once.
+    let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+    let gm = if base != 0 { peek::<usize>(base + GAME_MAN_OFFSET) } else { 0 };
+    if gm < 0x10000 {
+        return;
+    }
+    let (map, x, y, z) = (peek::<i32>(gm + 0x14), peek::<f32>(gm + 0xaa0), peek::<f32>(gm + 0xaa4), peek::<f32>(gm + 0xaa8));
+    if map == -1 || map == 0 {
+        return;
+    }
+    if !HOST_DEST_COMPARED.swap(true, Ordering::Relaxed) {
+        log::info!(
+            "session-probe: host place — GameMan map(+0x14)={map:#x} load pos(+0xaa0)=({x:.1}, {y:.1}, {z:.1}); \
+             character block/Havok pos={place:?}"
+        );
+    }
+    let text = format!("{map:x}:{x:.1}:{y:.1}:{z:.1}");
+    if let Ok(mut d) = crate::steam::HOST_DEST_TO_PUBLISH.lock()
+        && d.as_deref() != Some(text.as_str())
+    {
+        *d = Some(text);
+    }
+}
+
+/// Logged the host's two place readings side by side once.
+static HOST_DEST_COMPARED: AtomicBool = AtomicBool::new(false);
+
+/// Joiner: the host's place from [`crate::steam::HOST_DEST_FROM_HOST`], parsed: (block, x, y, z).
+fn host_dest() -> Option<(i32, f32, f32, f32)> {
+    let text = crate::steam::HOST_DEST_FROM_HOST.lock().ok()?.clone()?;
+    let mut it = text.split(':');
+    let block = u32::from_str_radix(it.next()?, 16).ok()? as i32;
+    let x = it.next()?.parse().ok()?;
+    let y = it.next()?.parse().ok()?;
+    let z = it.next()?.parse().ok()?;
+    Some((block, x, y, z))
 }
 
 /// Frames between driven join attempts (fork, 2026-12-01: ~20 s at 60 fps). A join that ends back at
