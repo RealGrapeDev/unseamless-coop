@@ -328,6 +328,39 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
       `0x142403C10` and its callers that pass a vtable-relative pointer), i.e. why the joiner's network
       session decides to leave as soon as the CSSessionManager join completes.
 
+11. **Why the joiner's session left, and the fix (2026-12-01; static + three runs: join6 with
+    step-set/step-push hooks, join7 with `Fail` + leave-request hooks, join8 with the fix):**
+    - The step pointer is a **vcall thunk**: `0x1423fe9b0` = `mov rax,[rcx]; jmp [rax+0xa0]` (no
+      unwind entry, so function scans miss it). Two functions set it as the next step: `0x1424003b0`
+      (after the session's `Fail(code)` method, vtable `+0x118` = `0x1423ff8b0`; sets `[session+0x3cc] =
+      4`) and `0x142400e00` (a queued leave task; sets `[session+0x3cc] = 3`).
+    - join7: `Fail` never fired. The leave comes from **`0x1423ff380(session, code)`**, which queues
+      the `0x142400e00` task with a reason (`0x1423ff320` is its twin for the network manager's
+      `LeaveSession(id)` virtual `0x1423fa4a0`, which also never fired). Every attempt, as the join
+      starts (`TryToJoinSession`, session state 1), the session's vtable `+0xe0` update queues it with
+      **`0x8102000400000000`**; the task runs at `JoinCheck`.
+    - The condition (`0x1424036d2`): `[container+0xa8]` set, `[container+0x7c0]` bit **0x8** clear,
+      and no leave already queued (`[session+0x560]`). Bit 0x8 = **signed in to Steam**: the real
+      session-established handler `0x1423f8820` sets it after `ISteamUser::BLoggedOn()` (vtable `+8` of
+      the interface behind `0x143B4FA70`) and fails with the same code otherwise; `0x1423f8a80` follows
+      Steam's server connect/disconnect events. The join lever (`join_set_established_bit`) ORs only
+      bit 2 by hand (calling the handler crashed in 2026-07), so bit 0x8 was never set.
+    - **Fix (join8, `join_set_online_bit`):** the lever sets bits 2 and 0x8. Result: **no leave
+      request, no teardown**. The joiner sits at `Client/WaitReloadWait` with `players=2` and the host at
+      `Host/Ingame` with `players=2`, both stable for minutes (first time). Nothing changes on screen.
+    - Still open: the reload into the host's world never starts. At `WaitInitData` the update task
+      (`0x140cb40df` ff.) calls `0x140cb5c50` and the game's reload request `0x140A052E0([global
+      0x143D61EE0]+0xa8)`; game code then sets `WaitReloadWait` (`0x140cb29f0`, from `0x140a45390`,
+      `0x1409fecf0`, `0x140ca4000`), and the map load is what moves it on (`0x140af6f90` moves
+      `WaitReload` (4) to `WaitReload2` (5) via `0x140cb2960`). Next: what `WaitReloadWait` waits for
+      before the load starts (the host's data, a fade, or a gate the mod's settings close).
+    - Side notes: the `Fail` hook at `0x1423ff8b0` placed once and then failed to place ("Disassemble")
+      in two later builds; the leave hooks at `0x1423ff380`/`0x1423ff320`/`0x1423fa4a0` place fine.
+      When the owner closed both games (~4 min into the held session) both crashed the same way:
+      `eldenring.exe+0xc91c82` writing to 0, called from the socket layer at `0x142646xxx`-`0x142648c2f`
+      (the transport the mod stands up), exit `0xc0000005`. The same crash was seen once before on a
+      forced close. Saves unchanged.
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were

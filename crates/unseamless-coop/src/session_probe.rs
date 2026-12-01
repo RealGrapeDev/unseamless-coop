@@ -2224,16 +2224,14 @@ fn log_phase_step(name: &'static str, regs: *mut Registers) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: ilhook entry registers; rcx logged as an opaque value; [rsp] = the return address.
         let r = unsafe { &*regs };
-        let caller = if r.rsp != 0 { unsafe { (r.rsp as *const usize).read_volatile() } } else { 0 };
-        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
-        let caller_rva = if base != 0 && caller >= base { caller - base } else { usize::MAX };
+        let (caller_rva, trail) = caller_of(r);
         // Fork (2026-12-01, static analysis of 2.7.2.0): this "connect chain" is the network session's
         // LEAVE chain — phase-fcfc0 0x142400f70 is `Session::Leave()` (vtable slot +0xa0 of
         // Session@DLNR3D / SessionSteam@DLNR3D), phase-fcdd0 0x142400d80 stops voice and waits, then
         // 0x142400e90 closes every member with 0x8104000500000000. The caller names who leaves.
         log::info!(
             "session-probe: phase-step {name} #{n} — rcx={:#x} caller rva={caller_rva:#x} (fcfc0 = \
-             Session::Leave(), fcdd0 = its voice-stop step; the old 'connect chain')",
+             Session::Leave(), fcdd0 = its voice-stop step; the old 'connect chain') stack code rvas:{trail}",
             r.rcx,
         );
     }));
@@ -2471,6 +2469,251 @@ fn log_member_left(_name: &'static str, regs: *mut Registers) {
     }));
 }
 
+/// The DLNR3D session task's step setter `0x142403c10(task, step_fn)`: `[[[task+0x18]]+0x10]+8 =
+/// step_fn` (the runner `0x142403cb0` calls that slot each tick), and the task-record push
+/// `0x142403c30(list, record)` (fork, 2026-12-01, static analysis of 2.7.2.0).
+const STEP_SET_OFFSET: usize = 0x1_4240_3c10 - 0x1_4000_0000;
+const STEP_PUSH_OFFSET: usize = 0x1_4240_3c30 - 0x1_4000_0000;
+/// Logs per run (a bound for a hook on a hot path that only logs on a match).
+static STEP_LEAVE_LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// The return address's rva, plus every other game-code-looking value in the next 40 stack slots
+/// (a rough backtrace, so one run names the decider behind the caller).
+fn caller_of(regs: &Registers) -> (usize, String) {
+    let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+    if regs.rsp == 0 || base == 0 {
+        return (usize::MAX, String::new());
+    }
+    // SAFETY: reads of the hooked thread's own stack, at and just above its stack pointer.
+    let slot = |i: usize| unsafe { ((regs.rsp as usize + i * 8) as *const usize).read_volatile() };
+    let caller = slot(0);
+    let rva = if caller >= base { caller - base } else { usize::MAX };
+    let mut trail = String::new();
+    for i in 1..40 {
+        let v = slot(i);
+        if v > base + 0x1000 && v < base + 0x0300_0000 {
+            trail.push_str(&format!(" {:#x}", v - base));
+        }
+    }
+    (rva, trail)
+}
+
+/// [`STEP_SET_OFFSET`] trace: log only when the step being set is `Session::Leave()`
+/// ([`PHASE_FCFC0_OFFSET`]). join6: it never was (the leave step is the vcall thunk `0x1423fe9b0`).
+fn log_step_set(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rdx = the step function pointer (compared, not called).
+        let r = unsafe { &*regs };
+        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+        if base == 0 || r.rdx as usize != base + PHASE_FCFC0_OFFSET {
+            return;
+        }
+        if STEP_LEAVE_LOGS.fetch_add(1, Ordering::Relaxed) >= 20 {
+            return;
+        }
+        let (rva, trail) = caller_of(r);
+        log::info!(
+            "session-probe: ★ LEAVE-SCHEDULED (step-set) — task={:#x} step=Session::Leave() caller rva={rva:#x} \
+             stack code rvas:{trail}",
+            r.rcx,
+        );
+    }));
+}
+
+/// [`STEP_PUSH_OFFSET`] trace: log only when the queued record's step (`[record+8]`) is `Leave()`.
+fn log_step_push(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rdx = the record being queued; its +8 is read once (null-guarded).
+        let r = unsafe { &*regs };
+        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+        if base == 0 || r.rdx == 0 {
+            return;
+        }
+        let step = unsafe { ((r.rdx + 8) as *const usize).read_volatile() };
+        if step != base + PHASE_FCFC0_OFFSET {
+            return;
+        }
+        if STEP_LEAVE_LOGS.fetch_add(1, Ordering::Relaxed) >= 20 {
+            return;
+        }
+        let (rva, trail) = caller_of(r);
+        log::info!(
+            "session-probe: ★ LEAVE-SCHEDULED (step-push) — list={:#x} record={:#x} caller rva={rva:#x} \
+             stack code rvas:{trail}",
+            r.rcx,
+            r.rdx,
+        );
+    }));
+}
+
+/// The DLNR3D session's `Fail(code)` method `0x1423ff8b0` (vtable slot +0x118 of Session@DLNR3D and
+/// SessionSteam@DLNR3D): keeps the first error code at `[step holder+0x28]`, then sets the step
+/// `0x1424003b0`, which sets `[session+0x3cc] = 4` and runs vtable slot +0xa0 = `Session::Leave()`
+/// through the vcall thunk `0x1423fe9b0` (fork, 2026-12-01, static analysis of 2.7.2.0).
+const SESSION_FAIL_OFFSET: usize = 0x1_423f_f8b0 - 0x1_4000_0000;
+static SESSION_FAIL_LOGS: AtomicU32 = AtomicU32::new(0);
+/// `[debug.probes] join_swallow_fail`.
+static SWALLOW_FAIL: AtomicBool = AtomicBool::new(false);
+/// The session whose failures are being swallowed, and how many so far (reset for a new session).
+static SWALLOW_SESSION: AtomicUsize = AtomicUsize::new(0);
+static SWALLOW_COUNT: AtomicU32 = AtomicU32::new(0);
+const SWALLOW_MAX: u32 = 600;
+
+/// A throwaway stand-in session for a swallowed `Fail(code)`: `Fail` reads `[s+0x18]`, `[[s+0x18]]`,
+/// `[that+0x10]` = the holder and writes `[holder+0x28]`; the step setter it jumps to reads the
+/// same chain, writes `[holder+8]` and `[s+0x50]`. Layout (in 8-byte slots): session 0..12, the
+/// `+0x18` cell at 16, the `[cell]` object at 20 (its `+0x10` at 22), the holder at 32..40.
+struct Decoy(std::cell::UnsafeCell<[usize; 48]>);
+// SAFETY: only the game's session task thread writes it (through Fail and the setter), and nothing
+// reads it back; its contents are never trusted.
+unsafe impl Sync for Decoy {}
+static DECOY: Decoy = Decoy(std::cell::UnsafeCell::new([0; 48]));
+
+/// The decoy session's address, its pointer chain (re)written first.
+fn decoy_session() -> usize {
+    let base = DECOY.0.get() as usize;
+    // SAFETY: writes inside the static array (slots 3, 16 and 22 point at slots 16, 20 and 32).
+    unsafe {
+        let slots = DECOY.0.get() as *mut usize;
+        slots.add(3).write_volatile(base + 16 * 8); // session+0x18 -> the cell
+        slots.add(16).write_volatile(base + 20 * 8); // [cell] -> the object
+        slots.add(22).write_volatile(base + 32 * 8); // object+0x10 -> the holder
+    }
+    base
+}
+
+/// Whether this game is the joiner (CSSessionManager lobby state TryToJoinSession or Client).
+fn this_game_joins() -> bool {
+    crate::sdk::with_instance::<CSSessionManager, _>(|s| {
+        matches!(crate::session::read(s).lobby_state, LobbyState::TryToJoinSession | LobbyState::Client)
+    })
+    .unwrap_or(false)
+}
+
+/// The session's step holder `[[session+0x18]]+0x10` (its `+8` = the running step function, its
+/// `+0x28` = the first error code), or 0. Null-guarded reads only.
+fn step_holder(session: usize) -> usize {
+    if session < 0x10000 {
+        return 0;
+    }
+    // SAFETY: a live DLNR3D session (hook argument); each link is null-checked before the next read.
+    unsafe {
+        let p1 = ((session + 0x18) as *const usize).read_volatile();
+        if p1 < 0x10000 {
+            return 0;
+        }
+        let p2 = (p1 as *const usize).read_volatile();
+        if p2 < 0x10000 {
+            return 0;
+        }
+        ((p2 + 0x10) as *const usize).read_volatile()
+    }
+}
+
+/// [`SESSION_FAIL_OFFSET`] trace: the error code, the session's state, the step that failed (rva);
+/// with [`SWALLOW_FAIL`] on the joiner, the failure goes to [`DECOY`] (rcx swapped) instead.
+fn log_session_fail(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the session (fields read once), rdx = the code (by value).
+        let r = unsafe { &mut *regs };
+        let session = r.rcx as usize;
+        let swallowed = SWALLOW_FAIL.load(Ordering::Relaxed) && session >= 0x10000 && this_game_joins() && {
+            if SWALLOW_SESSION.swap(session, Ordering::Relaxed) != session {
+                SWALLOW_COUNT.store(0, Ordering::Relaxed);
+            }
+            SWALLOW_COUNT.fetch_add(1, Ordering::Relaxed) < SWALLOW_MAX
+        };
+        let n = SWALLOW_COUNT.load(Ordering::Relaxed);
+        // Swallowed failures repeat every frame: log the first few and then every 60th.
+        let log_this = if swallowed { n <= 5 || n.is_multiple_of(60) } else { true };
+        if swallowed {
+            r.rcx = decoy_session() as u64;
+        }
+        if !log_this || SESSION_FAIL_LOGS.fetch_add(1, Ordering::Relaxed) >= 80 {
+            return;
+        }
+        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+        let state = if session >= 0x10000 { unsafe { ((session + 0x3cc) as *const u32).read_volatile() } } else { 0 };
+        let holder = step_holder(session);
+        let (step, first) = if holder >= 0x10000 {
+            unsafe { (((holder + 8) as *const usize).read_volatile(), ((holder + 0x28) as *const u64).read_volatile()) }
+        } else {
+            (0, 0)
+        };
+        let step_rva = if base != 0 && step >= base { step - base } else { usize::MAX };
+        let (rva, trail) = caller_of(r);
+        log::info!(
+            "session-probe: ★ SESSION-FAIL — session={session:#x} code={:#018x} state(+0x3cc)={state} \
+             running step rva={step_rva:#x} first code so far={first:#018x} caller rva={rva:#x} \
+             stack code rvas:{trail} (Fail -> state 4 -> Session::Leave()){}",
+            r.rdx,
+            if swallowed { format!(" — SWALLOWED #{n}/{SWALLOW_MAX}: the session keeps its step") } else { String::new() },
+        );
+    }));
+}
+
+/// The DLNR3D session's leave requests (fork, 2026-12-01, static analysis of 2.7.2.0; join7 showed
+/// Leave() running with no `Fail`): `0x1423ff380(session, code)` queues a task whose step
+/// `0x142400e00` sets `[session+0x3cc] = 3` and runs `Session::Leave()` (callers pass 0x81040006
+/// timeouts, 0x81020004, 0x81040603, 0x81040007); `0x1423ff320(session, code, n)` does the same
+/// through `0x1423fe160`, called only by the network manager's `LeaveSession(id, n)` virtual
+/// `0x1423fa4a0` (vtables at 0x1431fe560 / 0x1431fe6b8), which finds the session whose `+0x3c8`
+/// equals `id` and passes 0x8104000500000000: a leave asked for by the game's upper layer.
+/// join7: every joiner attempt queued 0x8102000400000000 from the session's vtable `+0xe0` update
+/// (`[container+0x7c0]` bit 0x8 clear; see `join_set_online_bit`).
+const LEAVE_REQUEST_OFFSET: usize = 0x1_423f_f380 - 0x1_4000_0000;
+const LEAVE_REQUEST_NOW_OFFSET: usize = 0x1_423f_f320 - 0x1_4000_0000;
+const LEAVE_BY_ID_OFFSET: usize = 0x1_423f_a4a0 - 0x1_4000_0000;
+static LEAVE_REQUEST_LOGS: AtomicU32 = AtomicU32::new(0);
+/// An id no session has (the swallowed `LeaveSession` finds nothing and returns 0).
+const NO_SESSION_ID: u64 = 0xffff_fff0;
+
+/// [`LEAVE_REQUEST_OFFSET`] / [`LEAVE_REQUEST_NOW_OFFSET`] trace: the reason code and who asked.
+fn log_leave_request(name: &'static str, regs: *mut Registers) {
+    if LEAVE_REQUEST_LOGS.fetch_add(1, Ordering::Relaxed) >= 40 {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the session (two fields read), rdx = the code (by value).
+        let r = unsafe { &*regs };
+        let session = r.rcx as usize;
+        let state = if session >= 0x10000 { unsafe { ((session + 0x3cc) as *const u32).read_volatile() } } else { 0 };
+        let id = if session >= 0x10000 { unsafe { ((session + 0x3c8) as *const u32).read_volatile() } } else { 0 };
+        let (rva, trail) = caller_of(r);
+        log::info!(
+            "session-probe: ★ LEAVE-REQUEST ({name}) — session={session:#x} id(+0x3c8)={id:#x} code={:#018x} \
+             state(+0x3cc)={state} joiner={} caller rva={rva:#x} stack code rvas:{trail}",
+            r.rdx,
+            this_game_joins(),
+        );
+    }));
+}
+
+/// [`LEAVE_BY_ID_OFFSET`] trace: the network manager's `LeaveSession(id, n)` (the upper layer's
+/// request). With [`SWALLOW_FAIL`] on the joiner, the id is swapped for [`NO_SESSION_ID`].
+fn log_leave_by_id(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rdx = the session id, r8 = a count (by value).
+        let r = unsafe { &mut *regs };
+        let joins = this_game_joins();
+        let swallow = SWALLOW_FAIL.load(Ordering::Relaxed) && joins;
+        let (rva, trail) = caller_of(r);
+        if LEAVE_REQUEST_LOGS.fetch_add(1, Ordering::Relaxed) < 40 {
+            log::info!(
+                "session-probe: ★ LEAVE-BY-ID — manager={:#x} id={:#x} n={} joiner={joins} caller rva={rva:#x} \
+                 stack code rvas:{trail}{}",
+                r.rcx,
+                r.rdx,
+                r.r8,
+                if swallow { " — SWALLOWED: no session has the id passed on" } else { "" },
+            );
+        }
+        if swallow {
+            r.rdx = NO_SESSION_ID;
+        }
+    }));
+}
+
 fn install_stall_b_trace(config: &Config) {
     let (do_create, do_join) = rung3_role(config);
     if !do_create && !do_join {
@@ -2501,6 +2744,15 @@ fn install_stall_b_trace(config: &Config) {
     // is told the host left, and both rosters drop each other).
     ADMIT_EXE_BASE.store(exe_base, Ordering::Relaxed);
     install_offset_hook("member-left", exe_base + MEMBER_LEFT_OFFSET, log_member_left);
+    // Fork: why the joiner's network session leaves (join6/7/8, docs/PORT-2.7.2.0.md item 11). Every
+    // hook below only logs, except the opt-in `join_swallow_fail` on the joiner.
+    install_offset_hook("step-set", exe_base + STEP_SET_OFFSET, log_step_set);
+    install_offset_hook("step-push", exe_base + STEP_PUSH_OFFSET, log_step_push);
+    SWALLOW_FAIL.store(config.debug.probes.join_swallow_fail, Ordering::Relaxed);
+    install_offset_hook("session-fail", exe_base + SESSION_FAIL_OFFSET, log_session_fail);
+    install_offset_hook("leave-request", exe_base + LEAVE_REQUEST_OFFSET, log_leave_request);
+    install_offset_hook("leave-request-now", exe_base + LEAVE_REQUEST_NOW_OFFSET, log_leave_request);
+    install_offset_hook("leave-by-id", exe_base + LEAVE_BY_ID_OFFSET, log_leave_by_id);
     let tb = exe_base + TAG0_BAIL_OFFSET;
     if prologue_ok("tag0-bail", tb, &TAG0_BAIL_PROLOGUE) {
         install_offset_hook("tag0-bail", tb, log_tag0_bail);
@@ -3728,6 +3980,8 @@ pub struct SessionJoinDriver {
     /// join-created session passes the readiness gate `0x142401750` and builds the emitter connection.
     /// See [`crate::config`] `join_set_established_bit` + docs/SESSION-DRIVE.md > "★ CLIENT-JOIN AIM SHEET".
     set_established_bit: bool,
+    /// `[debug.probes] join_set_online_bit`: also OR in `container+0x7c0` bit 0x8 (signed in to Steam).
+    set_online_bit: bool,
 }
 
 impl SessionJoinDriver {
@@ -3738,8 +3992,10 @@ impl SessionJoinDriver {
         set_established_bit: bool,
         max_attempts: u32,
         write_identity: bool,
+        set_online_bit: bool,
     ) -> Self {
         Self {
+            set_online_bit,
             attempts: 0,
             max_attempts: max_attempts.max(1),
             last_attempt: None,
@@ -3920,7 +4176,14 @@ impl Feature for SessionJoinDriver {
                 if self.set_established_bit {
                     let field_ptr = (netman + 0x7c0) as *mut usize;
                     let before = field_ptr.read_volatile();
-                    field_ptr.write_volatile(before | 0b100);
+                    // Fork (join7, 2026-12-01): bit 0x8 = signed in to Steam. The real established handler
+                    // 0x1423f8820 sets it after `ISteamUser::BLoggedOn()` (else it fails 0x8102000400000000),
+                    // and 0x1423f8a80 follows Steam's server connect/disconnect events. With it clear, a
+                    // session whose container needs it (`[container+0xa8]`) queues its own leave with
+                    // 0x8102000400000000 the moment it starts (vtable +0xe0 -> 0x1423ff380), and that leave
+                    // ran at JoinCheck in every join6/join7 attempt. We are signed in (we are in a Steam lobby).
+                    let bits = if self.set_online_bit { 0b1100 } else { 0b100 };
+                    field_ptr.write_volatile(before | bits);
                     // Fork: the container's identity (`+0x7f8`) — the LOCAL player's own SteamID (the final
                     // join step looks the member up by it: `0x1423feed0` reads it, `0x1423ffd30` finds the
                     // member). join4 settled it: with the host's id the joiner's roster marked the HOST as
@@ -3938,10 +4201,11 @@ impl Feature for SessionJoinDriver {
                     let identity = ((netman + 0x7f8) as *const usize).read_volatile();
                     log::info!(
                         "session-probe: drive-join — session-established bit OR-in on container={netman:#x}: \
-                         [+0x7c0] {before:#x} -> {:#x} (bit2); +0x7f8 identity={identity:#x} \
+                         [+0x7c0] {before:#x} -> {:#x} (bit2{}); +0x7f8 identity={identity:#x} \
                          (bit2 set => readiness 0x142401750 container-predicate 0x1423f82e0 should pass; \
                          no handler call => no +0x708 establish artifact / +0x3f4860 crash)",
-                        before | 0b100,
+                        before | bits,
+                        if self.set_online_bit { " + 0x8 signed in" } else { "" },
                     );
                 }
             }
@@ -4843,6 +5107,7 @@ pub fn probe_features(config: &Config) -> Vec<Box<dyn Feature>> {
             config.debug.probes.join_set_established_bit,
             config.debug.probes.join_attempts,
             config.debug.probes.join_write_identity,
+            config.debug.probes.join_set_online_bit,
         )));
     }
     features

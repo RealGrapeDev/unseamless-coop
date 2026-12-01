@@ -1,0 +1,42 @@
+# Experiment "join8" (2026-12-01), JOINER side: "join7" plus join_set_online_bit. join7 caught the joiner's
+# session queuing its own leave (0x8102000400000000) the moment it starts: container+0x7c0 bit 0x8 (signed in
+# to Steam, set by the real established handler after ISteamUser::BLoggedOn) was clear, because the join
+# lever ORs only bit 2. Now it sets 0x8 too. Leave requests and fails stay logged (and swallowed on the joiner).
+
+[gameplay]
+enable_offline_multiplayer = true
+bypass_session_create_gate = true
+stay_connected = true
+
+[debug]
+auto_session = "join"
+
+[debug.probes]
+snapshot_secs = 30
+session_probe = false
+drive_join = true
+join_set_established_bit = true
+join_keep_blob_gate = true
+join_keep_poll = true
+# Try 3 (2026-12-01) showed every join failing at Steam's JoinLobby (InvalidHandle): the join data must
+# be the host game's session LOBBY id, not the host's SteamID. The host now publishes that id over our
+# lobby (usc_game) and the joiner joins with it. Up to 6 attempts ~20 s apart, the polled status
+# traced on each, and NOT forced (forcing would cut short a real join that is still connecting).
+join_attempts = 6
+join_force_poll_after = 0
+join_write_identity = true
+join_swallow_fail = true
+join_set_online_bit = true
+stand_up_transport = true
+land_socket_holder = true
+register_peer_connection = false
+send_type5 = false
+instrument_type5_recv = true
+instrument_host_accept = true
+suppress_syn = true
+suppress_leave = true
+symmetric_peer = false
+drive_add_peer_joiner = false
+drive_establish_handler = false
+drive_session_established = false
+presence_probe = true

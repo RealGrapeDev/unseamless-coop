@@ -500,6 +500,17 @@ pub struct DebugProbes {
     /// lobby-id join failed there (join3). join4 tried the host's id and our own: our own is right
     /// (the join reached `Client/JoinCheck` with the roster host = remote, us = local).
     pub join_write_identity: bool,
+    /// Fork (2026-12-01): on the joiner, a join-step failure (the session's `Fail(code)`,
+    /// `0x1423ff8b0`, whose next step is `Session::Leave()`) or the network manager's
+    /// `LeaveSession(id)` (`0x1423fa4a0`) is sent nowhere instead, so the session keeps going (up to
+    /// 600 failures per session; later ones are let through). Every one is logged either way (join7).
+    pub join_swallow_fail: bool,
+    /// Fork (2026-12-01): with `join_set_established_bit`, also set `container+0x7c0` bit 0x8 (signed
+    /// in to Steam), which the real established handler sets after `ISteamUser::BLoggedOn()`. Without
+    /// it the join-created session queues its own leave (0x8102000400000000) as it starts, and
+    /// `Session::Leave()` runs at `Client/JoinCheck` (join7). With it (join8) the joiner holds
+    /// `Client/WaitReloadWait` with the host in its roster.
+    pub join_set_online_bit: bool,
 
     /// Rung-3 transport-leg standup (ERSC path C — docs/COOP-CONNECTION.md > "THE PLAN"). One-shot
     /// in-world: resolve `ISteamNetworking006` and construct a DLNW3D `SteamServiceImpl` offline,
