@@ -637,6 +637,20 @@ const LOBBY_MAX_MEMBERS: i32 = 2;
 /// handshake, not by the filter, so an old client can still find + report it).
 const LOBBY_KEY_PASSWORD: &str = "usc_pw";
 const LOBBY_KEY_VERSION: &str = "usc_ver";
+/// The host game's own Steam lobby (fork, 2026-12-01): the game's session IS a Steam lobby — the
+/// host's create calls `ISteamMatchmaking::CreateLobby` and keeps the id at `SessionSteam+0x568`, and a
+/// joiner's join calls `JoinLobby` on the 8-byte join data. The host publishes that id here (hex) on our
+/// password lobby; the joiner reads it to build its join data. See `GAME_LOBBY_TO_PUBLISH`.
+const LOBBY_KEY_GAME: &str = "usc_game";
+
+/// Host: the game's own session lobby id to publish on our lobby (0 = none yet). Written by the
+/// game-thread session probe once the host's game session is up; read by the co-op driver thread.
+pub static GAME_LOBBY_TO_PUBLISH: AtomicU64 = AtomicU64::new(0);
+/// Joiner: the host game's session lobby id read off our lobby (0 = not seen yet). Written by the
+/// co-op driver thread; read by the game-thread join driver.
+pub static GAME_LOBBY_FROM_HOST: AtomicU64 = AtomicU64::new(0);
+/// How often the session loop exchanges [`LOBBY_KEY_GAME`].
+const GAME_LOBBY_EXCHANGE: Duration = Duration::from_secs(1);
 
 /// Lobby call-result callback ids (`k_iSteamMatchmakingCallbacks` = 500, plus the per-struct offset
 /// from `isteammatchmaking.h`). Steam routes a result to the registered object whose `m_iCallback`
@@ -694,6 +708,7 @@ const _: () = {
 type MatchmakingAccessor = unsafe extern "C" fn() -> *mut c_void;
 type CreateLobbyFn = unsafe extern "C" fn(*mut c_void, i32, i32) -> SteamAPICall;
 type SetLobbyDataFn = unsafe extern "C" fn(*mut c_void, u64, *const c_char, *const c_char) -> bool;
+type GetLobbyDataFn = unsafe extern "C" fn(*mut c_void, u64, *const c_char) -> *const c_char;
 type AddListStringFilterFn = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, i32);
 type RequestLobbyListFn = unsafe extern "C" fn(*mut c_void) -> SteamAPICall;
 type GetLobbyByIndexFn = unsafe extern "C" fn(*mut c_void, i32) -> u64;
@@ -710,6 +725,7 @@ struct Matchmaking {
     iface: *mut c_void,
     create_lobby: CreateLobbyFn,
     set_lobby_data: SetLobbyDataFn,
+    get_lobby_data: GetLobbyDataFn,
     add_filter: AddListStringFilterFn,
     request_list: RequestLobbyListFn,
     get_by_index: GetLobbyByIndexFn,
@@ -737,6 +753,7 @@ impl Matchmaking {
         // on its fn type — the standard GetProcAddress binding used throughout this module.
         let create_lobby = unsafe { std::mem::transmute::<usize, CreateLobbyFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_CreateLobby", s!("SteamAPI_ISteamMatchmaking_CreateLobby"))?) };
         let set_lobby_data = unsafe { std::mem::transmute::<usize, SetLobbyDataFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_SetLobbyData", s!("SteamAPI_ISteamMatchmaking_SetLobbyData"))?) };
+        let get_lobby_data = unsafe { std::mem::transmute::<usize, GetLobbyDataFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_GetLobbyData", s!("SteamAPI_ISteamMatchmaking_GetLobbyData"))?) };
         let add_filter = unsafe { std::mem::transmute::<usize, AddListStringFilterFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter", s!("SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter"))?) };
         let request_list = unsafe { std::mem::transmute::<usize, RequestLobbyListFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_RequestLobbyList", s!("SteamAPI_ISteamMatchmaking_RequestLobbyList"))?) };
         let get_by_index = unsafe { std::mem::transmute::<usize, GetLobbyByIndexFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_GetLobbyByIndex", s!("SteamAPI_ISteamMatchmaking_GetLobbyByIndex"))?) };
@@ -750,6 +767,7 @@ impl Matchmaking {
             iface,
             create_lobby,
             set_lobby_data,
+            get_lobby_data,
             add_filter,
             request_list,
             get_by_index,
@@ -851,6 +869,10 @@ pub struct LobbyDiscovery {
     list_call: Option<SteamAPICall>,
     /// When we last issued a `RequestLobbyList`, to pace retries to [`LOBBY_LIST_RETRY`].
     last_request: Option<Instant>,
+    /// The game-lobby exchange (see [`LobbyDiscovery::exchange_game_lobby`]): the value last
+    /// published (host) or seen (joiner), and when it last ran.
+    game_lobby_last: u64,
+    game_lobby_at: Option<Instant>,
 }
 
 /// Leaving the Steam lobby is tied to the value's lifetime: the co-op driver owns the `LobbyDiscovery`
@@ -892,7 +914,50 @@ impl LobbyDiscovery {
             role,
             list_call: None,
             last_request: None,
+            game_lobby_last: 0,
+            game_lobby_at: None,
         })
+    }
+
+    /// Exchange the host game's session lobby id over our lobby's data, at most once per
+    /// [`GAME_LOBBY_EXCHANGE`]. Host (owner of our lobby): publish [`GAME_LOBBY_TO_PUBLISH`] as
+    /// `usc_game` when it changes. Joiner (member): read `usc_game` into [`GAME_LOBBY_FROM_HOST`]. Called
+    /// from the session loop after discovery resolved (the role still names our lobby). Best-effort: a
+    /// missing value just means the joiner keeps waiting / falls back.
+    pub fn exchange_game_lobby(&mut self) {
+        if self.game_lobby_at.is_some_and(|t| t.elapsed() < GAME_LOBBY_EXCHANGE) {
+            return;
+        }
+        self.game_lobby_at = Some(Instant::now());
+        match self.role {
+            Role::Hosting { lobby } => {
+                let id = GAME_LOBBY_TO_PUBLISH.load(Ordering::Relaxed);
+                if id != 0 && id != self.game_lobby_last {
+                    let ok = set_lobby_data(&self.mm, lobby, LOBBY_KEY_GAME, &format!("{id:x}"));
+                    log::info!("coop: published the game's session lobby on our lobby ({LOBBY_KEY_GAME}, ok={ok})");
+                    if ok {
+                        self.game_lobby_last = id;
+                    }
+                }
+            }
+            Role::Joined { lobby } => {
+                let Ok(key) = CString::new(LOBBY_KEY_GAME) else { return };
+                // SAFETY: resolved flat method; `key` outlives the call. Steam returns a pointer to its
+                // own NUL-terminated copy ("" when unset), valid until the next call — read it now.
+                let p = unsafe { (self.mm.get_lobby_data)(self.mm.iface, lobby, key.as_ptr()) };
+                if p.is_null() {
+                    return;
+                }
+                let text = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy();
+                let id = u64::from_str_radix(text.trim(), 16).unwrap_or(0);
+                if id != 0 && id != self.game_lobby_last {
+                    self.game_lobby_last = id;
+                    GAME_LOBBY_FROM_HOST.store(id, Ordering::Relaxed);
+                    log::info!("coop: read the host game's session lobby off our lobby ({LOBBY_KEY_GAME})");
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Leave whatever lobby we currently hold, if any. Invoked from [`Drop`] so session teardown — on

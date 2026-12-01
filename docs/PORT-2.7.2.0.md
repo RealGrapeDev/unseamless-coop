@@ -172,6 +172,49 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
      SteamConnection holds the host's (`+0x128`). Next: chart what the connect init's Steam
      `vtable[0x40]` call needs on a joiner (static analysis), and what status `0x8114/0002` means.
 
+**Static analysis of that wall (2026-12-01, 2.7.2.0; scratch tools only, nothing in the repo):**
+
+- "CLIENT-CONNECT-INIT" `0x142405e30` is not a connect: it fetches `SteamUser021` through a SteamAPI
+  context and calls `[vtable+0x40]` = `ISteamUser::StopVoiceRecording` (its sibling calls `+0x38`,
+  `StartVoiceRecording`), on `session+0x5a8` = a `VoiceChatSteam@DLNR3D`. Upstream's "wall is the Steam
+  vtable[0x40] call" was a misreading.
+- The joiner's poll (`0x140cb2d41..`) asks `[*(G+0x60)+0x670]`'s `vtable[+8]` for the status of
+  request handle `[G+0x28]`: `0x8103000200000000` = pending (wait), 0 = done (Client), anything else
+  resets the join.
+- **The game's session is a Steam lobby.** The session code (`SessionSteam`, `0x1424015f0..`) calls
+  `SteamMatchMaking009`: `CreateLobby` (method 13, `0x142402a20`, type 2 = public), `JoinLobby` (14,
+  `0x142403090`), `LeaveLobby`, member count/index, `GetLobbyOwner`, `SetLobbyOwner`.
+- **The join data is the host's lobby id.** The join step `0x142403090` requires exactly 8 bytes of
+  join data (else `0x8104020100000000`), stores them at `SessionSteam+0x568` and calls
+  `JoinLobby(id)`; the next step `0x142403120` reports a failed call as `0x81140002_00000000 |
+  ESteamAPICallFailure` — ours was **2 = InvalidHandle**: `JoinLobby` refuses a non-lobby id. The
+  driver had been passing the host's player SteamID. The host side matches: `CreateLobby`'s completion
+  (`0x142402a70`, `LobbyCreated_t`, callback 513) stores `m_ulSteamIDLobby` at the same `+0x568`.
+- Fix (try 4 settings): the host reads its session's lobby id (`LIVE_SESSION` after its vtable is
+  checked against `SessionSteam@DLNR3D` = `0x1431ff7a8`, only while `Host`, only a lobby-type SteamID)
+  and publishes it as `usc_game` on our password lobby (`steam::LobbyDiscovery::exchange_game_lobby`,
+  once a second from the session loop); the joiner reads it and joins with it (waiting up to 30 s,
+  then the old SteamID fallback). Poll not forced.
+
+4. **Lobby-id join (2026-12-01, local rig).** The host read its session lobby id (vtable check passed,
+   a lobby-type id), published it (`usc_game`, ok), the joiner read it 0.1 s later and joined with it:
+   - **Host `players=2`**: `player[1]` = the joiner, `host=false local=false cid=2 join_wait=true`,
+     added by the game's own roster path (`host-roster-add`, count 1 -> 2) — upstream's best result,
+     now with a real joiner and no forcing.
+   - The joiner's game **sends** now: its packets reach the host's admit path (`host-admit` from the
+     joiner, 1035 and 150 bytes), which never happened before. The admit's member lookup runs through
+     the stood-up socket manager: `[mgr+0x48]=S`, `S+0x168` = the stub `0x142401eb0` (always
+     not-found), `resolve_cb` rva `0x263d7c0` (the charted real resolver is `0x263dcb0`). Admission
+     fails there.
+   - The joiner's request stays pending ~15 s (893 polls), then `0x8104010200000000`; it resets and
+     leaves; the host drops to `players=1`, `OnLeaveSession`, `None` 25 s later (no leave/teardown
+     hook of ours fired). The one-shot create driver does not re-host, so attempts 2-3 joined a lobby
+     that no longer existed (InvalidHandle again). Both closed cleanly; vanilla saves byte-identical.
+   - Next: the admit path resolves members through the socket manager **we** stand up
+     (`stand_up_transport`/`land_socket_holder`), whose owner is not the real session. With a real
+     lobby join, try letting the game build its own transport (those levers off on the joiner first),
+     or wire `S` to the live `SessionSteam`'s member lookup.
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were

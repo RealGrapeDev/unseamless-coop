@@ -3433,6 +3433,14 @@ impl Feature for SessionCreateDriver {
 
     fn on_frame(&mut self, tick: Tick) {
         if self.fired {
+            // Fork: once the driven session is Host, publish its Steam lobby id for the joiner (about
+            // once a second; cheap, and it re-publishes if the session's lobby ever changes).
+            if tick.frame.is_multiple_of(60)
+                && crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state)
+                    == Some(LobbyState::Host)
+            {
+                publish_host_game_lobby();
+            }
             return;
         }
         // Need a loaded world (the create touches player/world context) — don't fire at the title.
@@ -3599,10 +3607,57 @@ struct JoinBlobDesc {
     end: usize,
 }
 
+/// RTTI vtable of `SessionSteam@DLNR3D` (the object `LIVE_SESSION` holds). The game-lobby read checks
+/// it before touching the field, so a stale or wrong pointer reads nothing.
+const SESSION_STEAM_VTABLE_OFFSET: usize = 0x1_431f_f7a8 - 0x1_4000_0000;
+/// `SessionSteam+0x568`: the session's Steam lobby id (fork, 2026-12-01, static analysis of 2.7.2.0):
+/// the create step `0x142402a20` calls `ISteamMatchmaking::CreateLobby(public, n)`, and its completion
+/// `0x142402a70` stores `LobbyCreated_t.m_ulSteamIDLobby` here; the join step `0x142403090` requires
+/// 8 bytes of join data, stores them here and calls `JoinLobby` on them (`0x142403120` then reports a
+/// failed call as `0x81140002_00000000 | ESteamAPICallFailure`). So the join data is a lobby id.
+const SESSION_LOBBY_ID_FIELD: usize = 0x568;
+
+/// A Steam lobby id: public universe (1) and the chat account type (8) in the top bits.
+fn is_lobby_steam_id(id: u64) -> bool {
+    (id >> 56) == 1 && ((id >> 52) & 0xF) == 8
+}
+
+/// Host: read the game session's Steam lobby id (once the session is `Host`) and hand it to the co-op
+/// driver for publishing ([`crate::steam::GAME_LOBBY_TO_PUBLISH`]). Returns whether one is published.
+fn publish_host_game_lobby() -> bool {
+    let session = LIVE_SESSION.load(Ordering::Relaxed);
+    if session == 0 {
+        return false;
+    }
+    let image = match unsafe { GetModuleHandleA(PCSTR::null()) } {
+        Ok(h) => h.0 as usize,
+        Err(_) => return false,
+    };
+    // SAFETY: `session` is the SessionSteam the add-member hook saw, read only while this game's
+    // lobby_state is Host (the session is alive); the vtable is checked before the field is read.
+    let vt = unsafe { (session as *const usize).read_volatile() };
+    if vt != image + SESSION_STEAM_VTABLE_OFFSET {
+        return false;
+    }
+    let id = unsafe { ((session + SESSION_LOBBY_ID_FIELD) as *const u64).read_volatile() };
+    if !is_lobby_steam_id(id) {
+        return false;
+    }
+    if crate::steam::GAME_LOBBY_TO_PUBLISH.swap(id, Ordering::Relaxed) != id {
+        log::info!(
+            "session-probe: host game session lobby read (SessionSteam {session:#x} +0x568, a lobby id) — \
+             handing it to the co-op link for the joiner"
+        );
+    }
+    true
+}
+
 /// Frames between driven join attempts (fork, 2026-12-01: ~20 s at 60 fps). A join that ends back at
 /// `None` (the 2026-12-01 run dropped `TryToJoinSession -> None` ~28 frames after its connect init) is
 /// retried after this long, up to `[debug.probes] join_attempts`, so one run gives several attempts.
 const JOIN_RETRY_FRAMES: u64 = 1200;
+/// How long the joiner waits (after the link) for the host game's lobby id before joining without it.
+const GAME_LOBBY_WAIT_FRAMES: u64 = 1800;
 
 /// The join attempt in flight (1-based; 0 = none yet), read by the `join-poll` trace to decide whether
 /// to force the polled status (`[debug.probes] join_force_poll_after`).
@@ -3619,6 +3674,8 @@ pub struct SessionJoinDriver {
     max_attempts: u32,
     /// Frame of the last attempt (the retry gap counts from it).
     last_attempt: Option<u64>,
+    /// Logged "waiting for the host game's lobby id" once.
+    lobby_wait_logged: bool,
     linked_since: Option<u64>,
     fire_solo: bool,
     /// Two-machine host-id override (both machines' SteamID64s; the joiner picks whichever isn't its own).
@@ -3635,6 +3692,7 @@ impl SessionJoinDriver {
             attempts: 0,
             max_attempts: max_attempts.max(1),
             last_attempt: None,
+            lobby_wait_logged: false,
             linked_since: None,
             fire_solo,
             peer_override: [peer_a, peer_b],
@@ -3706,9 +3764,28 @@ impl Feature for SessionJoinDriver {
             }
             return;
         }
+        // Fork: the join data is the host game's session LOBBY id (the join step hands its 8 bytes to
+        // `JoinLobby`; the host's SteamID made every attempt fail with InvalidHandle). Wait for the host
+        // to publish it over our lobby (up to GAME_LOBBY_WAIT_FRAMES after the link), then use it; if it
+        // never comes, fall back to the old host-SteamID join so the log still compares the two.
+        let game_lobby = crate::steam::GAME_LOBBY_FROM_HOST.load(Ordering::Relaxed);
+        if game_lobby == 0 && tick.frame.saturating_sub(linked_since) < GAME_LOBBY_WAIT_FRAMES {
+            if !self.lobby_wait_logged {
+                self.lobby_wait_logged = true;
+                log::info!("session-probe: drive-join waiting for the host game's session lobby id (over our lobby)");
+            }
+            return;
+        }
         self.attempts += 1;
         self.last_attempt = Some(tick.frame);
         JOIN_ATTEMPT.store(self.attempts, Ordering::Relaxed);
+        if game_lobby == 0 {
+            log::warn!(
+                "session-probe: drive-join — no game lobby id from the host after {}s; joining with the host's \
+                 SteamID as before (expect InvalidHandle)",
+                GAME_LOBBY_WAIT_FRAMES / 60,
+            );
+        }
         let force_from = JOIN_FORCE_POLL_AFTER.load(Ordering::Relaxed);
         log::info!(
             "session-probe: drive-join attempt {}/{} @frame {}{}",
@@ -3732,8 +3809,13 @@ impl Feature for SessionJoinDriver {
         // Build a minimal blob = the host SteamID64 (8 bytes). The parse likely needs more, but the
         // JOIN_FORCE_RESULT hook forces the result gate so the FSM advances regardless (see module comment).
         let host_id = self.host_steam_id().unwrap_or(0);
+        let join_id = if game_lobby != 0 { game_lobby } else { host_id };
         let blob: &'static mut [u8] = vec![0u8; 8].leak();
-        blob.copy_from_slice(&host_id.to_le_bytes());
+        blob.copy_from_slice(&join_id.to_le_bytes());
+        log::info!(
+            "session-probe: drive-join — join data = {}",
+            if game_lobby != 0 { "the host game's session lobby id (lobby-type SteamID)" } else { "the host's SteamID (fallback)" },
+        );
         let bp = blob.as_ptr() as usize;
         let desc = JoinBlobDesc { begin: bp, end: bp + 8 };
         let fn_addr = exe_base + JOIN_WRAPPER_OFFSET;
@@ -4705,6 +4787,16 @@ mod tests {
 
     fn role(toml: &str) -> (bool, bool) {
         rung3_role(&Config::from_toml_str(toml).unwrap().0)
+    }
+
+    #[test]
+    fn a_lobby_id_is_told_apart_from_a_player_id() {
+        // Lobby: universe 1, account type 8 (chat), the lobby instance flag.
+        assert!(is_lobby_steam_id(0x0186_0000_0000_1234));
+        // An individual account (type 1) is not a lobby: that is what the old join data was.
+        assert!(!is_lobby_steam_id(0x0110_0001_0000_1234));
+        assert!(!is_lobby_steam_id(0));
+        assert!(!is_lobby_steam_id(0x0286_0000_0000_1234)); // another universe
     }
 
     #[test]

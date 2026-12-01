@@ -718,8 +718,9 @@ fn run_session(
     is_host: bool,
     forward: bool,
     generation: u64,
-    // Retained (not referenced) only for its `Drop`, which leaves the Steam lobby on any exit below.
-    _discovery: LobbyDiscovery,
+    // Retained for its `Drop`, which leaves the Steam lobby on any exit below, and (fork) for the
+    // game-lobby exchange on its lobby data (`exchange_game_lobby`, once a second).
+    mut discovery: LobbyDiscovery,
 ) {
     // Every early return / loop exit below drops `_discovery`, whose `Drop` leaves the Steam lobby — so
     // teardown can't forget to leave it on any path (timeout, failure, Leave, or a panic unwinding the
@@ -812,6 +813,8 @@ fn run_session(
         }
 
         session.pump();
+        // The host game's session lobby id, host -> joiner, over our lobby's data (see the steam module).
+        discovery.exchange_game_lobby();
         if is_host {
             stage_forwarded_logs(session.peer(), &run_id, &mut last_forwarded_stage_revision);
         }
