@@ -214,6 +214,31 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
      (`stand_up_transport`/`land_socket_holder`), whose owner is not the real session. With a real
      lobby join, try letting the game build its own transport (those levers off on the joiner first),
      or wire `S` to the live `SessionSteam`'s member lookup.
+   - Correction (static, same day): the admit's socket manager is **the game's own** (not ours), and
+     its `[mgr+0x40]` resolver `0x14263d7c0` is a thunk to the charted `0x14263dcb0`, which calls a
+     per-socket lookup **field** `[S+0x168]`. The session's socket setup `0x142401fe0` creates its
+     socket with that field set to `0x142401eb0` (`mov eax,1; ret`) on purpose: the session socket
+     rejects unknown senders by design; members connect through the game's own member flow.
+
+5. **`join2`** (2026-12-01; `apply-experiment.ps1 -Name join2`: the `join` recipe without the
+   symmetric-era levers `drive_add_peer`, `register_peer_connection`, `send_type5`). Host still
+   reached `Host/Ingame` (those levers are not needed for that). With the lobby-id join:
+   - **The game's own handshake ran both ways**: type-5 (auth ticket) delivered to both games' validators
+     (`TYPE5-VALIDATOR FIRED`, our hand-made sender off), **`BeginAuthSession` = 0 (OK)** on the joiner
+     for both member connections; host `players=2` (`join_wait=true`); the host's session socket kept a
+     connection entry (`entries=1`). Some joiner packets still reached the host's admit (1065 B).
+   - 25 s later a P2P connect/session event (`p2p-evt-d550`, `tag1-connstatus` handler) reached the
+     host's session, and the host **left by the game's own decision**: `0x140cb5470` calls
+     `leave_session 0x140cb1560` when `0x140A4E710([[0x143d61ee0]+0xb0])` returns false (preceded by
+     the `0x14060BFA0`/`0x1406FB0C0` checks). Roster 2 -> 1, `OnLeaveSession`, `None`.
+   - The joiner's request failed 0.5 s later with `0x8104010200000000`, produced in `0x142400490`: once
+     every member connection is ready (`m+0x151` and `m+0x68 == 2`) the joiner looks up the host's member
+     (from the lobby owner) and fails when it is gone — a consequence of the host leaving.
+   - Both closed cleanly; vanilla saves byte-identical.
+   - Next: keep the host in the session past that check (upstream's `stay_connected` gate on the leave
+     primitive, which this experiment had off because the leave tracer shares its site), and trace why
+     the host's connection to the joiner does not complete within 25 s (the joiner packets that still
+     fall to admit; the connection-table entry's key vs the joiner's id).
 
 ## What changed in the project
 

@@ -1,0 +1,35 @@
+# Experiment "join2" (2026-12-01), HOST side: as "join" (the host-session recipe that reaches
+# Host/Ingame offline), but WITHOUT the symmetric-peer-era connection levers (drive_add_peer,
+# register_peer_connection, send_type5). With a real lobby join the host's game rosters the joiner
+# itself (try 4: players=2); the session socket rejects unknown senders by design (its member lookup
+# is the always-not-found 0x142401eb0), so the connection must come from the game's own member flow.
+
+[gameplay]
+enable_offline_multiplayer = true
+bypass_session_create_gate = true
+# The leave-session tracer (session_probe) and stay_connected contend for one hook site.
+stay_connected = false
+
+[debug]
+auto_session = "host"
+
+[debug.probes]
+snapshot_secs = 30
+session_probe = true
+drive_create = true
+drive_fire_solo = true
+drive_establish_handler = true
+drive_session_established = false
+stand_up_transport = true
+land_socket_holder = true
+fabricate_slot_array = true
+force_netsession_ready = true
+suppress_leave = true
+instrument_host_accept = true
+drive_add_peer = false
+register_peer_connection = false
+send_type5 = false
+instrument_type5_recv = true
+suppress_syn = true
+symmetric_peer = false
+presence_probe = true
