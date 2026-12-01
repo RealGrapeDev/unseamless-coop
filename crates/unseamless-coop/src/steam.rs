@@ -649,6 +649,46 @@ pub static GAME_LOBBY_TO_PUBLISH: AtomicU64 = AtomicU64::new(0);
 /// Joiner: the host game's session lobby id read off our lobby (0 = not seen yet). Written by the
 /// co-op driver thread; read by the game-thread join driver.
 pub static GAME_LOBBY_FROM_HOST: AtomicU64 = AtomicU64::new(0);
+/// Fork (2026-12-01): hook the game's `SteamAPI_Shutdown` call so the side channel stops (its driver
+/// threads exit) **before** Steam shuts down. A game closed with the side channel open (window X, Return
+/// to Desktop) otherwise crashed in `steam_api64.dll` during shutdown: a driver thread called into the
+/// already unloaded Steam client. Waits up to 3 s; logs what it did. Install once at boot.
+pub fn install_shutdown_hook() {
+    use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+    // SAFETY: the game loaded steam_api64 at start; GetProcAddress on a loaded module.
+    let Ok(module) = (unsafe { GetModuleHandleA(s!("steam_api64.dll")) }) else {
+        log::warn!("steam: steam_api64.dll not loaded; no shutdown hook");
+        return;
+    };
+    let Some(proc) = (unsafe { GetProcAddress(module, s!("SteamAPI_Shutdown")) }) else {
+        log::warn!("steam: SteamAPI_Shutdown not exported; no shutdown hook");
+        return;
+    };
+    let addr = proc as usize;
+    // SAFETY: an exported function's entry in a loaded module; the detour only signals our own threads
+    // and waits, then the original runs unchanged.
+    let hook = unsafe {
+        hook_closure_jmp_back(
+            addr,
+            |_regs: *mut Registers| {
+                let _ = std::panic::catch_unwind(|| {
+                    let left = crate::coop::shutdown_and_wait(Duration::from_secs(3));
+                    log::info!("steam: SteamAPI_Shutdown — side channel stopped first ({left} driver thread(s) still alive)");
+                });
+            },
+            CallbackOption::None,
+            HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            log::info!("steam: shutdown hook installed at SteamAPI_Shutdown {addr:#x}");
+        }
+        Err(e) => log::warn!("steam: shutdown hook failed: {e:?}"),
+    }
+}
+
 /// The host player's place, for the joiner's reload into the host's world (fork, 2026-12-01): text
 /// `"<block i32 hex>:<x>:<y>:<z>"` (the block the host stands in and its Havok position in that block).
 /// An unmodded join writes the destination into GameMan (`+0xac8` map, `+0xacc..` position) from its

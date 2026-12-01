@@ -2813,6 +2813,19 @@ fn log_set_wait_reload_wait(_name: &'static str, regs: *mut Registers) {
                 // the game's own setter 0x14067BE90 writes the same way.
                 unsafe { ((gm + 0xd84) as *mut i32).write_volatile(fix) };
                 reload_log(format_args!("join_type_fix: join type (GameMan+0xd84) 0 -> {fix} before the reload event"));
+                // Fork (2026-12-01): the multiplay role too. An unmodded summon makes the joiner a
+                // WhiteSummon (role 1); the driven join left it 0 = Host, so when the guest left, the
+                // host's OnLeavePlayer (0x14058E880, which reads the leaving player's
+                // PlayerGameData+0xE5) took it for "the session host left" and ran OnLeave_Limit -> the
+                // go-home action -> the host's main menu. Set our own PlayerGameData ([GameDataMan+8])
+                // role before our character data (0x08) goes to the host at HorseWait.
+                let pgd = peek::<usize>(peek::<usize>(base + GAME_DATA_MAN_OFFSET) + 8);
+                if pgd >= 0x10000 {
+                    let before = peek::<u8>(pgd + 0xe5);
+                    // SAFETY: our own live PlayerGameData; +0xE5 is its one-byte multiplay role.
+                    unsafe { ((pgd + 0xe5) as *mut u8).write_volatile(1) };
+                    reload_log(format_args!("join_type_fix: multiplay role (PlayerGameData+0xe5) {before} -> 1 (WhiteSummon)"));
+                }
             }
         }
     }));
@@ -3138,7 +3151,11 @@ fn install_stall_b_trace(config: &Config) {
     RIG_SAME_CHARACTER_OK.store(config.debug.probes.rig_same_character_ok, Ordering::Relaxed);
     install_offset_hook("base-data-id-check", exe_base + BASE_DATA_ID_CHECK_OFFSET, rig_base_data_id);
     install_offset_hook("return-home", exe_base + RETURN_HOME_OFFSET, log_return_home);
-    install_offset_hook("return-home-event", exe_base + RETURN_HOME_EVENT_OFFSET, log_return_home);
+    // (The go-home wrapper 0x140596450 itself belongs to solo_rules' skip hook, which refuses to stack on
+    // another hook: only the routine it calls is traced here.)
+    if !config.gameplay.solo_rules {
+        install_offset_hook("return-home-event", exe_base + RETURN_HOME_EVENT_OFFSET, log_return_home);
+    }
     install_offset_hook("send-character", exe_base + SEND_CHR_OFFSET, log_spawn_step);
     install_offset_hook("send-character-done", exe_base + SEND_CHR_DONE_OFFSET, log_spawn_step);
     install_offset_hook("send-character-all", exe_base + SEND_CHR_ALL_OFFSET, log_spawn_step);
@@ -4449,6 +4466,10 @@ fn spawn_status() {
     }
     // (A socket-manager settings readout here followed a wrong pointer chain into garbage during a join
     // and crashed the joiner in this DLL, 2026-12-01; removed.)
+    // Our own PlayerGameData ([GameDataMan+8]): chr type (+0x98; what packet 0x0B sends the others, and
+    // what decides the phantom glow) and multiplay role (+0xE5).
+    let own = peek::<usize>(gdm + 8);
+    entries.push_str(&format!(" | own chr_type={} role={}", peek::<i32>(own + 0x98), peek::<u8>(own + 0xe5)));
     let line = format!(
         "lobby={} protocol={} G+8={:#x} local cid={local_cid} PIM+0x174={} PIM+0x1a2={} entries:{entries}",
         peek::<u32>(g + 0xc),
@@ -4552,6 +4573,15 @@ fn log_return_home(name: &'static str, regs: *mut Registers) {
     }));
 }
 
+/// Set when the player leaves the session on purpose (the leave-session key): the join driver makes no
+/// further attempts this run, so the joiner does not join straight back in.
+static JOINING_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Stop the join driver for the rest of this run (see [`JOINING_STOPPED`]).
+pub fn stop_joining() {
+    JOINING_STOPPED.store(true, Ordering::Relaxed);
+}
+
 /// Logged the host's place reading once.
 static HOST_DEST_COMPARED: AtomicBool = AtomicBool::new(false);
 
@@ -4652,6 +4682,9 @@ impl Feature for SessionJoinDriver {
     fn on_frame(&mut self, tick: Tick) {
         if tick.frame.is_multiple_of(60) {
             spawn_status();
+        }
+        if JOINING_STOPPED.load(Ordering::Relaxed) {
+            return;
         }
         if self.attempts >= self.max_attempts {
             return;

@@ -541,6 +541,74 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
     - A status readout of the socket settings through a wrong pointer chain crashed the joiner in our
       DLL once (`unseamless_coop.dll+0x1d1db`); removed.
 
+19. **Leave key (2026-12-01).** `gameplay.leave_session_key` (default `F10`; only the game window in
+    front reacts) lets the game's own `leave_session` (`0x140CB1560`) through stay_connected once
+    (`allow_next_leave`), calls it on the game thread, drops the side channel and stops the join driver.
+    Run: the guest pressed it -> `OnLeaveSession` -> `None` within a second, back in its own world; the
+    host saw the member leave (`0x8000200900000000`) and despawned the guest's character. **But ~5 s later
+    the host's own game ran the return-home routine** (`0x1405F8E70` via `0x140596450` from `0x14059E5A7`,
+    the shared go-home script action) and went to the **main menu**. That is the game's reaction on a
+    host after a phantom leaves (any leave, not just the key); being read with the deaths/returns-home map.
+    - Quitting: the guest (side channel already closed by the key) used Return to Desktop and exited cleanly
+      (0x0). The host was closed with the window's X button (owner) with the side channel still open and crashed during
+      shutdown in `steam_api64.dll+0x1873` (a read of an address in no loaded module; no game or mod frame
+      on the stack). Likely: the side channel's Steam callbacks still registered at `SteamAPI_Shutdown`.
+      To do: close the side channel (as the key does) when the game quits. The side channel registers no
+      Steam callbacks (it polls), so the likelier cause is its own driver thread calling Steam after the
+      game unloaded the Steam client. **Fix (built, not yet run):** `steam::install_shutdown_hook` hooks
+      `SteamAPI_Shutdown` and first runs `coop::shutdown_and_wait` (ends the side channel, waits up to 3 s
+      for its driver threads, counted by `spawn_driver`).
+20. **Playing like solo: map and first set (2026-12-01, static analysis of 2.7.2.0 by two parallel
+    reads; first set built as `gameplay.solo_rules`, experiment join11).**
+    - **Why the host went to the main menu.** `CSLuaEventManImp::OnLeavePlayer` (`0x14058E880`) reads the
+      leaving player's `PlayerGameData.multiplay_role` (+0xE5); role 0 (Host) means "the session host
+      left", so it saves and queues `OnLeave_Limit` (event 4046, `0x14059E5F0` -> shared go-home action
+      `0x14059E490` -> `0x140596450` -> `0x1405F8E70`). The driven join never set the joiner's role (an
+      unmodded summon is WhiteSummon = 1). Fix: the joiner sets its own role 1 with the join type.
+    - **The go-home routine** `0x1405F8E70` (warp_requested, chr type reset, and `leave_session` via
+      `0x1409F9F10` unless protocol 7) is reached through the wrapper `0x140596450` from BlockClear2_3
+      (`0x140598BD8`, boss killed: "duty fulfilled"), HostDead_1 (`0x14059A66E`), the shared action
+      `0x14059E490` (OnLeave_Limit, kick-outs, ClientLeaveAroundHost, OnLeaveMagic, P2P timeout),
+      Failed_BossAreaMission_LeaveMap, the death restart (`CSDeathRestartEvent` `0x14059FB20`) and more.
+      **Protocol 7** (`0x140CB2A60(G, 1)`) is the game's reload-but-stay-in-session mode: no leave, and
+      `STEP_CreateDrawPlan` re-arms join_wait so characters are rebuilt after the load.
+    - **Restrictions.** PlayerIns slot 25 (`0x140661030`) applies **SpEffect 4271** every frame in
+      multiplay; its stateInfo 278 makes `CanWarp` (`0x1407C6040`) refuse travel (message from
+      `0x1407A1820`). A grace's talk script asks env **52** (`0x140EA5794` -> `0x1409FA750`: multiplay?).
+      Torrent's whistle (goods 130) is gated by EquipParamGoods +0x48 bits (`enable_multi` 0x10,
+      `enable_white` 0x04) in `0x14068F310` / `0x140D3D090`. The area tether (`0x140CBB110`) is off while
+      the mod holds `disable_multiplay_restriction` (+0x104) every frame.
+    - **First set (built):** the role fix; patch `0x1406612F6` `74`->`EB` (SpEffect 4271 always removed);
+      patch `0x140EA579C` call -> `xor eax,eax` + nops (env 52 = no multiplay); a `Retn` hook on
+      `0x140596450` that skips the go-home while the local player is alive and the lobby is Host/Client.
+      Later: deaths via protocol 7 (guest: `0x1405A9330`; host: before the kick `0x1405A89A0`), the
+      guest's `HostDead` (`0x14059A430`), Torrent (param bits), travel together (the guest's warp leaves
+      at `0x1405F8EFD`), proxy+0x88 bits and imitation+0xC after skipped chains (softlock risk), the
+      main-menu flag setter `0x14080EF40` for logging.
+    - Risks noted: a grace rest respawns enemies and saves on both games; a host warp with a guest present
+      reloads only the host (desync); SpEffect 4271's full param content is unread.
+    - **join11 live (2026-12-01):** the role fix took (the joiner's PlayerGameData+0xE5 was 0, now 1);
+      both patches applied; the go-home skip hook refused to stack on the session probe's read-only
+      tracer of the same wrapper (fixed: that tracer is off when `solo_rules` is on). The **host can rest
+      at a grace** (was blocked) but sees a **7-10 s black screen** before the grace menu; the **guest
+      cannot rest** at a grace; the guest shows a **red glow** in both games (its character type; to log
+      and to set to a normal type); the **NPC that sits at that grace disappeared** (many NPCs, and
+      probably the earlier vanished boss, are hidden by the world's event scripts while multiplay is on:
+      to find where those scripts ask "multiplayer?" and answer no in a mod session). On the host the
+      guest's character stays `ReadyForActivation`, never `Active` (both still see each other).
+    - **Third gameplay run (2026-12-01):** all switches on (talk client check off, rest wait 10 s ->
+      1.5 s, Torrent's whistle flags were multi=0 white=0 -> 1/1, role re-set to 1 after the reload).
+      Host: rests at a grace with no stall; sees the grace NPC and the Tree Sentinel at session start, but
+      **after a rest both disappear**. Guest: **no grace prompt at all**, and **never sees the NPC or the
+      Tree Sentinel** (a vanilla phantom can fight the Tree Sentinel, so the MultiplayState override may
+      be what hides it on the guest). A static read of the remaining world-script conditions
+      (ClientTypeCount, IsMyWorld, MyMapOwner) and the guest's grace availability is under way.
+    - **Torrent** (owner): the host has not had Melina's offer yet and wants it only once the guest gets
+      Torrent too: the first shared-progress test case (host's event -> guest gets the same event flag
+      and the whistle item).
+    - Owner: "white debug balls over my head". Those are upstream's overhead nameplate dots
+      (`native_nameplates`, the game's `CSEzDraw`). **Now off by default** (`[nameplates] enabled = false`).
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were

@@ -231,7 +231,7 @@ fn charted_bytes_ok(name: &str, addr: usize, expected: &[u8]) -> bool {
 /// Let the next `leave_session` call through even while armed — for a future mod-driven leave (the
 /// player choosing to end the session must not be suppressed by our own gate). One-shot; consumed
 /// by whichever gated site fires next.
-#[allow(dead_code)] // no mod-driven game-FSM leave exists yet; wired for when coop::leave grows one
+/// Used by the leave-session key (`features/session_actions.rs`).
 pub fn allow_next_leave() {
     PASS_ONE.store(true, Ordering::Relaxed);
 }

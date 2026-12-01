@@ -593,8 +593,42 @@ fn fail_session(generation: u64, why: impl Into<String>) {
 }
 
 /// Spawn a detached, named driver thread, logging (not panicking) if the OS refuses the thread.
+/// Side-channel driver threads alive right now (they call Steam from their own thread).
+static DRIVERS_LIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Counts one live driver thread for as long as it exists.
+struct DriverAlive;
+
+impl Drop for DriverAlive {
+    fn drop(&mut self) {
+        DRIVERS_LIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Fork (2026-12-01): end the side channel and wait (up to `max`) for its driver threads to exit, so
+/// none of them calls Steam while the game shuts Steam down. Called from the `SteamAPI_Shutdown` hook
+/// (`steam::install_shutdown_hook`). The host closed with the side channel open crashed in
+/// `steam_api64.dll` during shutdown (a driver thread calling an unloaded Steam client); the guest, whose
+/// channel the leave key had closed, exited cleanly. Returns how many threads were still alive.
+pub fn shutdown_and_wait(max: Duration) -> u32 {
+    SESSION_GEN.fetch_add(1, Ordering::Relaxed);
+    SESSION.store(SessionState::Off.as_u8(), Ordering::Relaxed);
+    let start = Instant::now();
+    while DRIVERS_LIVE.load(Ordering::Relaxed) > 0 && start.elapsed() < max {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    DRIVERS_LIVE.load(Ordering::Relaxed)
+}
+
 fn spawn_driver(name: &str, body: impl FnOnce() + Send + 'static) {
-    let spawned = std::thread::Builder::new().name(name.into()).spawn(body);
+    DRIVERS_LIVE.fetch_add(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _alive = DriverAlive;
+        body()
+    });
+    if spawned.is_err() {
+        DRIVERS_LIVE.fetch_sub(1, Ordering::Relaxed);
+    }
     if let Err(e) = spawned {
         log::warn!("coop: couldn't spawn the {name} thread: {e}");
     }

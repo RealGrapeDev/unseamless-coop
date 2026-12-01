@@ -57,6 +57,7 @@ mod sdk;
 mod session;
 mod session_probe;
 mod state;
+mod solo_rules;
 mod stay_connected;
 mod steam;
 mod steam_ready;

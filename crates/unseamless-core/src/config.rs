@@ -60,19 +60,14 @@ pub struct Config {
 /// game's own `CSEzDraw` renderer (world-space, depth-tested, present-hook-free — see
 /// `coop/features/native_nameplates` and `docs/NAMEPLATES.md`). This is the shipped nameplate: a
 /// colored dot, **on by default**. (The earlier imgui projected-label nameplates were removed — the
-/// native dot is the one nameplate surface.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// native dot is the one nameplate surface.) Fork (2026-12-01): **off by default** — the owner asked
+/// for the "white debug balls" over the players' heads to go (partners should look like normal players).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Nameplates {
     /// Draw the overhead nameplate disc over each player (and your own head, so it's visible solo).
-    /// Default on; set `false` to turn the dots off.
+    /// Default off (fork); set `true` to turn the dots on.
     pub enabled: bool,
-}
-
-impl Default for Nameplates {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
 }
 
 /// Lock the in-game time of day. Host-enforced: it's part of the shared subset
@@ -597,6 +592,17 @@ pub struct Gameplay {
     /// rig pass must confirm playable (risks #1–#3 in the findings doc). Fail-safe on a game update:
     /// the hook sites are byte-verified before install and degrade to vanilla (logged) on drift.
     pub stay_connected: bool,
+    /// Fork (2026-12-01): the key that leaves the co-op session on purpose (it lets the game's own
+    /// `leave_session` through [`stay_connected`](Self::stay_connected)'s gate once and drops the mod's
+    /// side channel), so "Quit Game" is usable again without Alt+F4. A key name such as `"F10"`
+    /// (F1..F12); empty = no key. Only the game window in front reacts.
+    pub leave_session_key: String,
+    /// **EXPERIMENTAL (fork, 2026-12-01).** Make a co-op session play like a solo game, first set:
+    /// lift the multiplayer SpEffect 4271 (travel and items), make a grace's talk script see no
+    /// multiplay, and skip the game's go-home call (boss "duty fulfilled", host death, leaving the area,
+    /// the leave timer) while the player is alive and in a session. Boot-time patches + one hook; see the
+    /// cdylib's `solo_rules` module and docs/PORT-2.7.2.0.md item 20. Default off until rig-tested.
+    pub solo_rules: bool,
     pub skip_splash_screens: bool,
     /// Re-enable Elden Ring's online **multiplayer items** (Tarnished's Furled Finger, Furlcalling
     /// Finger Remedy, Small Golden Effigy, the duelist/invader fingers, Taunter's Tongue, …) when the
@@ -723,6 +729,8 @@ impl Default for Gameplay {
             allow_summons: true,
             roam_anywhere: true,
             stay_connected: false,
+            leave_session_key: "F10".to_string(),
+            solo_rules: false,
             skip_splash_screens: true,
             enable_offline_multiplayer: true,
             force_online_menu_mode: false,
@@ -733,6 +741,16 @@ impl Default for Gameplay {
             boot_master_volume: 5,
         }
     }
+}
+
+/// The Windows virtual-key code for a function-key name (`"F1"`..`"F12"`, any case, surrounding space
+/// ignored), or `None` for an empty or unknown name. Used for
+/// [`Gameplay::leave_session_key`].
+pub fn function_key_code(name: &str) -> Option<u16> {
+    let n = name.trim().to_ascii_uppercase();
+    let number: u16 = n.strip_prefix('F')?.parse().ok()?;
+    // VK_F1 = 0x70 .. VK_F12 = 0x7B.
+    (1..=12).contains(&number).then(|| 0x70 + number - 1)
 }
 
 impl Gameplay {
@@ -998,6 +1016,19 @@ mod tests {
         assert_eq!(cfg.gameplay, Gameplay::default());
         assert_eq!(cfg.save.file_extension, DEFAULT_SAVE_EXTENSION);
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_leave_key_names_a_function_key() {
+        assert_eq!(Gameplay::default().leave_session_key, "F10");
+        assert_eq!(function_key_code("F10"), Some(0x79));
+        assert_eq!(function_key_code(" f1 "), Some(0x70));
+        assert_eq!(function_key_code("F12"), Some(0x7B));
+        for bad in ["", "F0", "F13", "Escape", "10"] {
+            assert_eq!(function_key_code(bad), None, "{bad:?}");
+        }
+        let (cfg, _) = Config::from_toml_str("[gameplay]\nleave_session_key = \"F9\"\n").expect("parses");
+        assert_eq!(function_key_code(&cfg.gameplay.leave_session_key), Some(0x78));
     }
 
     #[test]

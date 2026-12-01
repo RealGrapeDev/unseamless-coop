@@ -243,6 +243,10 @@ fn pre_task_startup(config: &unseamless_core::config::Config, base: &std::path::
     // (byte-verified), keeping teardown charting observable. Degrades (logs) on any miss; never
     // aborts. See `coop/stay_connected` + docs/SESSION-LIFECYCLE-FINDINGS.md.
     crate::stay_connected::install(config);
+    // Fork: stop the side channel before the game shuts Steam down (a shutdown crash otherwise).
+    crate::steam::install_shutdown_hook();
+    // Fork: solo-like rules in a co-op session (graces, travel, no go-home while alive).
+    crate::solo_rules::install(config);
 
     // Parent-loader: bring up other DLL mods from `mods/` before we block on the task system, so
     // they can hook game init as early as possible. We're our own `dinput8.dll`, so this is on us.

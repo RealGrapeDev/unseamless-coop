@@ -1,0 +1,45 @@
+# Experiment "join11" (2026-12-01), JOINER side: "join10" plus gameplay.solo_rules (lift the multiplayer SpEffect 4271,
+# grace talk env 52 -> no multiplay, skip go-home while alive) and the joiner's multiplay role = WhiteSummon (with
+# join_type_fix). docs/PORT-2.7.2.0.md item 20.
+
+[gameplay]
+solo_rules = true
+enable_offline_multiplayer = true
+bypass_session_create_gate = true
+stay_connected = true
+
+[debug]
+auto_session = "join"
+
+[debug.probes]
+rig_same_character_ok = true
+snapshot_secs = 30
+session_probe = false
+drive_join = true
+join_set_established_bit = true
+join_keep_blob_gate = true
+join_keep_poll = true
+# Try 3 (2026-12-01) showed every join failing at Steam's JoinLobby (InvalidHandle): the join data must
+# be the host game's session LOBBY id, not the host's SteamID. The host now publishes that id over our
+# lobby (usc_game) and the joiner joins with it. Up to 6 attempts ~20 s apart, the polled status
+# traced on each, and NOT forced (forcing would cut short a real join that is still connecting).
+join_attempts = 6
+join_force_poll_after = 0
+join_write_identity = true
+join_swallow_fail = true
+join_set_online_bit = true
+join_type_fix = -1
+join_dest_from_host = true
+stand_up_transport = true
+land_socket_holder = true
+register_peer_connection = false
+send_type5 = false
+instrument_type5_recv = true
+instrument_host_accept = true
+suppress_syn = true
+suppress_leave = true
+symmetric_peer = false
+drive_add_peer_joiner = false
+drive_establish_handler = false
+drive_session_established = false
+presence_probe = true
