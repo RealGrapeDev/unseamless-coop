@@ -290,6 +290,19 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
      it. Next (`join6`): `suppress_leave` on the joiner too.
    - Both exited 0; vanilla saves byte-identical.
 
+9. **`join6`** (`suppress_leave` on the joiner too; the gate is forced on both). No change: the joiner
+   goes `Client/JoinCheck players=2` -> `WaitInitData` -> (its own leave suppressed, roster 2 -> 1) ->
+   `WaitReloadWait` -> `None`; the host drops the joiner 0.2 s **after** the joiner dropped it.
+   - So the drop starts on the joiner, in its leave decider `0x140cb5470` at `WaitInitData`. Ahead of
+     the (suppressed) `leave_session` call that block calls `0x14058EFB0` on a global when the session
+     is `Client` (`[session+0xc] == 6`) or `[session+0x1c0] > 0` — the likely member teardown that
+     `stay_connected` does not cover. The block is entered when the roster count
+     `([G+0x80]-[G+0x78])>>8` is not above `ebx` and `0x14067B050` is false and `0x14067B290` is true.
+   - **Where it stands:** the game's own lobby join, handshake, auth and init-data now run between two
+     real games; the joiner reaches `WaitReloadWait` (about to reload into the host's world) and
+     tears itself down there. Next: chart `0x140cb5470`'s entry conditions (`ebx`, `0x14067B050`,
+     `0x14067B290`) and `0x14058EFB0`, and keep the joiner out of that block through the reload.
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were
