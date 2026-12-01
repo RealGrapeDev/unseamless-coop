@@ -2222,11 +2222,18 @@ fn log_phase_step(name: &'static str, regs: *mut Registers) {
         return;
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: ilhook entry registers; rcx logged as an opaque value.
+        // SAFETY: ilhook entry registers; rcx logged as an opaque value; [rsp] = the return address.
         let r = unsafe { &*regs };
+        let caller = if r.rsp != 0 { unsafe { (r.rsp as *const usize).read_volatile() } } else { 0 };
+        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+        let caller_rva = if base != 0 && caller >= base { caller - base } else { usize::MAX };
+        // Fork (2026-12-01, static analysis of 2.7.2.0): this "connect chain" is the network session's
+        // LEAVE chain — phase-fcfc0 0x142400f70 is `Session::Leave()` (vtable slot +0xa0 of
+        // Session@DLNR3D / SessionSteam@DLNR3D), phase-fcdd0 0x142400d80 stops voice and waits, then
+        // 0x142400e90 closes every member with 0x8104000500000000. The caller names who leaves.
         log::info!(
-            "session-probe: phase-step {name} #{n} — rcx={:#x} (state-4 connect chain progress: \
-             fc400 -> faa00 -> fcfc0 -> fcdd0 -> connect-init 0x142405e30)",
+            "session-probe: phase-step {name} #{n} — rcx={:#x} caller rva={caller_rva:#x} (fcfc0 = \
+             Session::Leave(), fcdd0 = its voice-stop step; the old 'connect chain')",
             r.rcx,
         );
     }));
@@ -2433,6 +2440,37 @@ fn log_p2p_event_callback(name: &'static str, regs: *mut Registers) {
 /// both machines — the tick/gate/wait tracers watch whichever session this machine builds, and the
 /// P2P callbacks only fire when a real inbound connect arrives (the host, in the current shape).
 /// Best-effort like every probe: a failed hook logs and is skipped.
+/// `0x140cb71e0(rcx = CSSessionManager, rdx = &SteamID64, r8 = a reason/value)` — the session manager's
+/// "a member left" handler (fork, 2026-12-01, static analysis of 2.7.2.0): it ignores our own id, then
+/// either removes the roster entry now (via the player-left handler `0x140cb5470`, which leaves the
+/// session when one player or fewer remain) or marks it `+0xEC = 1` for the update task `0x140cb2b40` to
+/// remove later. The only setter of that flag.
+const MEMBER_LEFT_OFFSET: usize = 0x1_40cb_71e0 - 0x1_4000_0000;
+
+/// Read-only trace of [`MEMBER_LEFT_OFFSET`]: which member, the third argument, the caller, and this
+/// game's lobby/protocol state at that moment.
+fn log_member_left(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rdx = a pointer to the leaving member's SteamID64 (read once,
+        // null-guarded), r8 = a by-value argument, [rsp] = the return address.
+        let r = unsafe { &*regs };
+        let id = if r.rdx != 0 { unsafe { (r.rdx as *const u64).read_volatile() } } else { 0 };
+        let caller = if r.rsp != 0 { unsafe { (r.rsp as *const usize).read_volatile() } } else { 0 };
+        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+        let caller_rva = if base != 0 && caller >= base { caller - base } else { usize::MAX };
+        let state = crate::sdk::with_instance::<CSSessionManager, _>(|s| {
+            let st = crate::session::read(s);
+            format!("lobby={:?} protocol={:?}", st.lobby_state, st.protocol_state)
+        })
+        .unwrap_or_default();
+        log::info!(
+            "session-probe: ★ MEMBER-LEFT — 0x140cb71e0 told {} left (r8={:#x}) caller rva={caller_rva:#x} | {state}",
+            unseamless_core::diagnostics::peer_tag(id),
+            r.r8,
+        );
+    }));
+}
+
 fn install_stall_b_trace(config: &Config) {
     let (do_create, do_join) = rung3_role(config);
     if !do_create && !do_join {
@@ -2459,6 +2497,10 @@ fn install_stall_b_trace(config: &Config) {
     install_offset_hook("phase-fcdd0", exe_base + PHASE_FCDD0_OFFSET, log_phase_step);
     install_offset_hook("phase-fcfc0", exe_base + PHASE_FCFC0_OFFSET, log_phase_step);
     install_offset_hook("tag1-connstatus", exe_base + TAG1_HANDLER_OFFSET, log_tag1_handler);
+    // Fork: who tells this game's session a member left (join5/6: at WaitInitData the joiner's session
+    // is told the host left, and both rosters drop each other).
+    ADMIT_EXE_BASE.store(exe_base, Ordering::Relaxed);
+    install_offset_hook("member-left", exe_base + MEMBER_LEFT_OFFSET, log_member_left);
     let tb = exe_base + TAG0_BAIL_OFFSET;
     if prologue_ok("tag0-bail", tb, &TAG0_BAIL_PROLOGUE) {
         install_offset_hook("tag0-bail", tb, log_tag0_bail);

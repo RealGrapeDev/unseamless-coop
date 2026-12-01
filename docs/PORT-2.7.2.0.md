@@ -303,6 +303,31 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
      tears itself down there. Next: chart `0x140cb5470`'s entry conditions (`ebx`, `0x14067B050`,
      `0x14067B290`) and `0x14058EFB0`, and keep the joiner out of that block through the reload.
 
+10. **The teardown chain, traced (2026-12-01; static + two runs with a `member-left` hook on
+    `0x140cb71e0` and the caller added to the phase-step trace):**
+    - `0x140cb5470` is the CSSessionManager **player-left handler** (takes a roster-entry message; `ebx
+      = 1`: when one player or fewer remain it leaves). It is reached from the update task's roster
+      loop (`0x140cb336e`, entries flagged `+0xEC`) and from the **member-left handler `0x140cb71e0(G,
+      &id, code)`** (ignores our own id; removes now, or flags `+0xEC` when deferral applies:
+      `0x140A9E4C0`, a per-protocol-state table, or a global's `+0x8a` bit).
+    - `member-left` fires from the update task's event dispatch (`0x140cb318f`, code = event `+8`).
+      Joiner: **itself** at `JoinCheck`, then **the host** at `WaitInitData`/`WaitReloadWait`, both with
+      `0x8104000500000000`; host: the joiner with `0x8000200900000000` (produced in `0x14264a9b5`).
+    - `0x8104000500000000` is produced by `SessionSteam` step **`0x142400e90`**, which disconnects
+      **every** member with that code. It is the last step of the network session's **leave chain**:
+      `0x142400f70` (`Session::Leave()`, vtable slot `+0xa0` of `Session@DLNR3D`/`SessionSteam@DLNR3D`;
+      upstream's "phase-fcfc0") -> `0x142400d80` (stop voice, "phase-fcdd0") -> `0x142400db0` (wait for
+      voice to stop or time out: vt `+0x108`/`+0x120`) -> `0x142400e90`. Upstream's "state-4 connect chain
+      ... connect-init `0x142405e30`" is this leave chain (`0x142405e30` = `StopVoiceRecording`).
+    - On the joiner `Session::Leave()` runs **as a step of its own network session** right at
+      `JoinCheck` (caller = the step runner `0x142403cb0`, which calls the current step through
+      `[[[task+0x18]]+0x10]+8`). No code loads `0x142400f70` by address, so the step pointer is aimed
+      into the vtable (`+8` landing on slot `+0xa0`). The packet pump's type-8 case calls the
+      **member's** `+0xa0` (`SessionMemberSteam`: `ret 0`), not this.
+    - Next: find what sets the joiner's session step to `Leave()` at `JoinCheck` (the step setter
+      `0x142403C10` and its callers that pass a vtable-relative pointer), i.e. why the joiner's network
+      session decides to leave as soon as the CSSessionManager join completes.
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were
