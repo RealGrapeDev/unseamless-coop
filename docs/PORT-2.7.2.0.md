@@ -273,6 +273,23 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
    - `join_write_identity` now writes our own id every attempt. Next (`join5`): `stay_connected` on the
      joiner too (`session_probe` off there, so the gate owns the `leave_session` site).
 
+8. **`join5`** (`stay_connected` on both; own id in `+0x7f8`). Two attempts, both alike:
+   - Joiner: status 0 (connected) -> `Client/JoinCheck players=2` (host remote, us local) ->
+     **`WaitInitData`** -> **`WaitReloadWait`** (`start_area_id=6100000`, the host's) -> `None` ~16
+     frames later. The host sent it real game packets of 979/500/86/40/101 bytes just before (the init
+     data). Each side's leave was suppressed.
+   - Both rosters drop the other in the same frame (host 2 -> 1; joiner 2 -> 1 at WaitReloadWait). On
+     the host a real P2P event (`p2p-evt-d550`) and the connection-status handler (`tag1-connstatus`)
+     ran just before.
+   - `0x140cb5470` (the leave decider) is a reaction, not the cause: its leave block runs when the
+     roster count `([G+0x80]-[G+0x78])>>8` is at or below a limit, i.e. after a member dropped; then
+     it asks `0x140A4E710([SosDb+0xb0])` (SosDb = the sign database `0x143d61ee0`, upstream's
+     COOP-FLOW-FINDINGS) and leaves.
+   - `warp_possible=false` on both throughout. The host runs `suppress_leave` (its online-availability
+     gate `0x140de5b80` forced true, "whether the driven host sticks + warps in"); the joiner never had
+     it. Next (`join6`): `suppress_leave` on the joiner too.
+   - Both exited 0; vanilla saves byte-identical.
+
 ## What changed in the project
 
 - **Addresses.** 591 address mentions in 7 Rust files (constants, log text, comments) were
