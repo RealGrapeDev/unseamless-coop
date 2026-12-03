@@ -1,0 +1,593 @@
+//! Fork (2026-12-03): single-player feel inside a session (docs/SEAMLESS-PLAN.md, owner's answers of 2026-12-02:
+//! "Fix all the problems the survey found", flasks as in solo, cutscenes kept, no distance limit, personal items kept
+//! at home, a guest's pass-time reaches the host, no refused spells, full runes, spirit ashes allowed, the guest
+//! arrives home as it left). Every change has its own live switch (solo_rules.rs, all on by default).
+//!
+//! Static analysis of 2.7.2.0 (docs/PORT-2.7.2.0.md item 75 lists every site and what it decides):
+//! - byte patches at call sites that ask "is this multiplayer / am I a guest" (answered as in single player);
+//! - the home restore (`CreateDrawPlan` 0x140AFD940): back in its own world with `GameMan+0xB29` set, the game
+//!   restores HP/FP/flasks/items from a home record our instant join never wrote; marking it as "came back from a
+//!   pseudo world" (B29 = 0, B59 = 1) skips the restore and the full refill both, so the live state is kept;
+//! - personal flag groups (400/700/710/720: NPC gifts, key items, event items) re-pointed to the guest's own save
+//!   after each flag world mode switch, with the game's own call (`0x1405FADF0(flagman, group, own index)`);
+//! - a guest's pass-time request (`0x140644750`, dropped on a guest) sent to the host through the lobby data;
+//! - a save right after each pickup (`0x14067B720(0)`: the request without the 60 s limit).
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use eldenring::cs::{CSSessionManager, LobbyState, WorldAreaTime};
+use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+
+use crate::solo_rules::{Live, live, live_patch};
+
+const GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
+const PGD_HOLDER_OFFSET: usize = 0x1_43d6_4fb8 - 0x1_4000_0000;
+const DRAW_PLAN_OFFSET: usize = 0x1_40af_d940 - 0x1_4000_0000;
+const DRAW_PLAN_PROLOGUE: [u8; 16] = [0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D];
+const SET_TIME_OFFSET: usize = 0x1_4064_4750 - 0x1_4000_0000;
+const SET_TIME_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57];
+const SAVE_WRITE_OFFSET: usize = 0x1_4067_cc40 - 0x1_4000_0000;
+const SAVE_WRITE_PROLOGUE: [u8; 16] = [0x48, 0x8B, 0xC4, 0x44, 0x88, 0x40, 0x18, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
+const SAVE_REQUEST_OFFSET: usize = 0x1_4067_b720 - 0x1_4000_0000;
+const SAVE_REQUEST_PROLOGUE: [u8; 14] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x60, 0x0F, 0xB6, 0xD9, 0xE8, 0x72, 0x31, 0x19, 0x00];
+const SPIRIT_DELETE_OFFSET: usize = 0x1_404b_7080 - 0x1_4000_0000;
+const SPIRIT_DELETE_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x48, 0x8B, 0xDA];
+const SESSION_MAN_OFFSET: usize = 0x1_43d8_1560 - 0x1_4000_0000;
+const REPOINT_OFFSET: usize = 0x1_405f_adf0 - 0x1_4000_0000;
+const REPOINT_PROLOGUE: [u8; 14] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x18, 0x89, 0x54, 0x24, 0x10];
+
+/// Personal flag groups (id / 1000): NPC gifts (400xxx), key and event items (700xxx, 710xxx, 720xxx).
+const PERSONAL_GROUPS: [u32; 4] = [400, 700, 710, 720];
+/// The door and fog scripts that ask "is this my world" (logs of 2026-12-02: 1 on the guest, 0 in solo).
+const OWN_WORLD_EVENTS: [u32; 3] = [90_005_501, 90_005_881, 90_005_883];
+/// 2026-12-03 (test 2 note 1, live switch `more_doors_own_world`): door and lever scripts that asked "is this my world"
+/// on the guest after the join and got no (alone: yes), so no "Open" prompt: the Chapel doors (90005620/90005621,
+/// entities 10001570/10001575; 90005632, entity 10001681) and the others seen asking in that test.
+const MORE_OWN_WORLD_EVENTS: [u32; 6] = [90_005_620, 90_005_621, 90_005_632, 90_005_510, 90_005_512, 90_005_570];
+/// 2026-12-03 (owner: "Nothing should be blocked because it's multiplayer"; scripts, scratchpad mp-blocks.md G1/G2,
+/// live switch `guest_item_events`): common events that ask "is this my world" before an item's effect: 922 the
+/// Pureblood Knight's Medal's warp (SpEffect 502160 -> Mohgwyn), 920 the SpEffect 502190 -> flag 116 step, 930 the
+/// lift medallions (Dectus, Rold, Haligtree). A guest's warp goes through its own travel path (PORT item 82).
+const GUEST_ITEM_EVENTS: [u32; 3] = [920, 922, 930];
+/// A pickup's save waits this long (the pickup's other flags and the item land first).
+const PICKUP_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static LOGS: AtomicU32 = AtomicU32::new(0);
+const LOG_MAX: u32 = 2000;
+static SAVE_LOGS: AtomicU32 = AtomicU32::new(0);
+const SAVE_LOG_MAX: u32 = 400;
+static SAVE_REQUEST_OK: AtomicBool = AtomicBool::new(false);
+static REPOINT_OK: AtomicBool = AtomicBool::new(false);
+static PENDING_SAVE: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+/// The own-save index of each personal group seen in flag world mode 0 (index into PERSONAL_GROUPS).
+static OWN_INDEX: Mutex<[Option<u32>; 4]> = Mutex::new([None; 4]);
+static FORCED_EVENTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static PASS_TIME_SEQ: AtomicU32 = AtomicU32::new(0);
+static PASS_TIME_LAST: Mutex<Option<(Instant, u32, u32)>> = Mutex::new(None);
+/// The two Lua calls of a closed room / bad link (resolved site, original 5 bytes), and whether they are quiet now.
+static QUIET_SITES: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
+static QUIET_NOW: AtomicBool = AtomicBool::new(false);
+static SPIRIT_LOGS: AtomicU32 = AtomicU32::new(0);
+const SPIRIT_LOG_MAX: u32 = 300;
+static LAST_LOBBY: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn peek<T: Copy + Default>(addr: usize) -> T {
+    if addr < 0x10000 {
+        return T::default();
+    }
+    // SAFETY: callers pass fields of live game singletons.
+    unsafe { (addr as *const T).read_volatile() }
+}
+
+fn note(text: impl FnOnce() -> String) {
+    if LOGS.fetch_add(1, Ordering::Relaxed) < LOG_MAX {
+        log::info!("solo_feel: {}", text());
+    }
+}
+
+fn lobby() -> Option<LobbyState> {
+    crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state)
+}
+
+fn is_guest() -> bool {
+    matches!(lobby(), Some(LobbyState::Client))
+}
+
+fn game_man() -> usize {
+    peek::<usize>(BASE.load(Ordering::Relaxed) + GAME_MAN_OFFSET)
+}
+
+/// This game's world type (`GameMan+0xBCA`; 0 = its own world).
+fn world_type() -> u8 {
+    peek::<u8>(game_man() + 0xbca)
+}
+
+fn player_game_data() -> usize {
+    peek::<usize>(peek::<usize>(BASE.load(Ordering::Relaxed) + PGD_HOLDER_OFFSET) + 8)
+}
+
+pub fn install(base: usize) {
+    BASE.store(base, Ordering::Relaxed);
+    let _ = catch_unwind(install_patches);
+    let _ = catch_unwind(install_hooks);
+    let _ = catch_unwind(resolve_quiet_sites);
+}
+
+fn install_patches() {
+    const XOR_EAX: &[u8] = &[0x31, 0xC0, 0x0F, 0x1F, 0x00];
+    const AL_ONE: &[u8] = &[0xB0, 0x01, 0x0F, 0x1F, 0x00];
+    const NOP7: &[u8] = &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00];
+    // Flasks: the flask setup asks "multiplayer?" twice and cuts the charges to the phantom amount.
+    live_patch(Live::SoloFlasks, "flask setup: charges as in solo (1)", pelite::pattern!("FF 48 8B C8 E8 37 CB EF FF 8B 4D 6F 84 C0"), 4, 0xE8, XOR_EAX);
+    live_patch(Live::SoloFlasks, "flask setup: charges as in solo (2)", pelite::pattern!("FF 48 8B C8 E8 1E C9 EF FF 84 C0 75 47 83"), 4, 0xE8, XOR_EAX);
+    // Cutscenes: the host marks a guest "skip cutscenes" after a boss kill or the guest's death.
+    live_patch(Live::CutscenesKept, "no 'skip cutscenes' mark after a boss kill", pelite::pattern!("C6 80 EE 00 00 00 01 48 05 00 01 00 00 49"), 0, 0xC6, NOP7);
+    live_patch(Live::CutscenesKept, "no 'skip cutscenes' mark after a death", pelite::pattern!("75 BB EB 07 C6 83 EE 00 00 00 01 48 8B 74"), 4, 0xC6, NOP7);
+    // 2026-12-03 (the host's quit crash 0xc0000374, five crash dumps alike): at exit the game's file-device manager
+    // finalizer (0x141F4CE50, registered once with the game's exit-time finalizer registry at 0x141F4D542) destroys the
+    // archive devices it still owns (loop at 0x141F4A3A0, owned flag +0x38); one of them belongs to a game heap already
+    // destroyed, so its free reaches the CRT allocator with garbage and the process dies. The loop now skips destroying
+    // them (the jne becomes a jmp: they leak as the process ends; the rest of the cleanup runs as before).
+    live_patch(Live::QuitNoCrash, "exit: the file devices still owned are left to the process end", pelite::pattern!("48 83 EB 40 80 7B 38 01 75 2F 4C 8B 73 30 4D 85 F6"), 8, 0x75, &[0xEB]);
+    // Distance: the "too far from the host" warning and countdown.
+    live_patch(Live::NoDistanceLimit, "no 'too far from the host' countdown", pelite::pattern!("83 78 08 00 0F 84 A0 01 00 00 48 8D 4C 24"), 4, 0x0F, &[0xE9, 0xA1, 0x01, 0x00, 0x00, 0x90]);
+    // Runes: the co-op rate (the multiplier starts at 1.0), a guest's kill bonus path, a guest's boss bonus path.
+    live_patch(Live::FullRunes, "runes: the solo rate", pelite::pattern!("00 48 8B C8 E8 17 6A 3A 00 84 C0 74 3E 48"), 4, 0xE8, &[0xE9, 0x28, 0x01, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00]);
+    live_patch(Live::FullRunes, "runes: kills as in solo on a guest", pelite::pattern!("83 78 0C 06 74 5A 48 8B 1D 4B CB 71 03 48"), 4, 0x74, &[0x90, 0x90]);
+    live_patch(Live::FullRunes, "runes: boss as in solo on a guest", pelite::pattern!("00 48 8B C8 E8 6A 4B 46 00 0F B6 D8 48 85"), 4, 0xE8, XOR_EAX);
+    // Own progress: grace lookups, Stakes of Marika, visited regions, the world map, the safe-ground position.
+    live_patch(Live::OwnProgress, "nearest grace from the own list", pelite::pattern!("F3 0F 59 F6 E8 60 0A 4B 00 0F B6 C8 84 C0"), 4, 0xE8, XOR_EAX);
+    live_patch(Live::OwnProgress, "grace level from the own list", pelite::pattern!("C2 0F B6 18 E8 88 10 4B 00 0F B6 C8 84 C0"), 4, 0xE8, XOR_EAX);
+    live_patch(Live::OwnProgress, "Stakes of Marika (1)", pelite::pattern!("3C 02 33 ED E8 CF 1D 07 00 84 C0 74 68 48"), 4, 0xE8, AL_ONE);
+    live_patch(Live::OwnProgress, "Stakes of Marika (2)", pelite::pattern!("9E 00 00 00 E8 3D 19 07 00 84 C0 74 21 48"), 4, 0xE8, AL_ONE);
+    live_patch(Live::OwnProgress, "visited regions recorded", pelite::pattern!("E8 00 00 00 E8 04 F4 04 00 84 C0 74 1F 49"), 4, 0xE8, AL_ONE);
+    live_patch(Live::OwnProgress, "world map markers", pelite::pattern!("0F 11 47 34 E8 C0 30 DF FF 84 C0 74 0A 66"), 4, 0xE8, AL_ONE);
+    live_patch(Live::OwnProgress, "world map place list", pelite::pattern!("00 00 74 10 E8 EE 7B CB FF 84 C0 74 07 B0"), 4, 0xE8, AL_ONE);
+    live_patch(Live::OwnProgress, "safe ground recorded", pelite::pattern!("00 48 8B C8 E8 D3 44 51 00 84 C0 74 04 B0"), 4, 0xE8, XOR_EAX);
+    // Items and spells: the player count of the item and spell checks, the areas' multiplayer restrictions.
+    live_patch(Live::SoloItemsSpells, "spells: no multiplayer refusal", pelite::pattern!("80 AB FE FF 8B 70 1C BF 01 00 00 00 48 8B"), 4, 0x8B, &[0x31, 0xF6, 0x90]);
+    live_patch(Live::SoloItemsSpells, "items: no multiplayer refusal", pelite::pattern!("10 C2 FE FF 8B 40 1C 89 44 24 60 89 5C 24"), 4, 0x8B, &[0x31, 0xC0, 0x90]);
+    live_patch(Live::SoloItemsSpells, "areas: no multiplayer item restriction", pelite::pattern!("02 C5 5F 00 80 79 2E 00 0F 95 C0 C3 97 BC"), 4, 0x80, &[0x31, 0xC0, 0xC3]);
+    live_patch(Live::SoloItemsSpells, "areas: no multiplayer spell restriction", pelite::pattern!("01 00 00 00 80 79 2F 00 0F 95 C0 C3 C1 C5"), 4, 0x80, &[0x31, 0xC0, 0xC3]);
+    // The guest's own body: no phantom level correction, behaviour scripts read "not a guest".
+    live_patch(Live::GuestSoloState, "no phantom level correction on a guest", pelite::pattern!("A8 58 8D 03 83 79 0C 06 75 04 B0 01 EB 02"), 7, 0x06, &[0xFF]);
+    live_patch(Live::GuestSoloState, "behaviour scripts: not a guest", pelite::pattern!("00 48 8B C8 E8 E5 78 5E 00 0F B6 F8 E9 4A"), 4, 0xE8, &[0x30, 0xC0, 0x0F, 0x1F, 0x00]);
+    // 2026-12-03 (owner: "Nothing should be blocked because it's multiplayer"; static, scratchpad mp-blocks.md G3): the
+    // Great Rune apply (`0x1404A7360`, per frame from `0x1403F2904`) applies a rune's effects only for a "host-like"
+    // player (`0x1404C86A0`: chr types 0 and 8), so a guest's active rune did nothing. The test answers yes; a death
+    // ends the rune for every player, as it does in solo (`0x14068F070`, from the death handler `0x1403FCF6E`).
+    live_patch(Live::GuestGreatRunes, "Great Runes work on a guest", pelite::pattern!("48 8D 55 48 49 8B CC E8 59 7A F4 FF 48 8B C8 E8 B1 12 02 00"), 15, 0xE8, AL_ONE);
+    live_patch(Live::GuestGreatRunes, "a guest's death ends its Great Rune as in solo", pelite::pattern!("E8 9B FD D5 FF 48 8B C8 E8 F3 95 E3 FF 84 C0"), 8, 0xE8, AL_ONE);
+    install_spirit_ashes();
+}
+
+/// Spirit ashes (owner, Q3: "both players should be able to summon and callback their spirits as normal"). The
+/// summon itself reads no session (static analysis 2026-12-03); what stops it: the item check's phantom gate
+/// (a white phantom may use only goods marked for it), and in multiplay the spirit's leader (whom it follows and
+/// measures its range from) is the session host instead of its own player: four calls of 0x1409FA7E0 answer "solo".
+/// Outside the Colosseum a spirit exists only in its owner's game (the other player does not see it).
+fn install_spirit_ashes() {
+    const XOR_EAX: &[u8] = &[0x31, 0xC0, 0x0F, 0x1F, 0x00];
+    live_patch(Live::SpiritAshes, "items: no phantom-only gate on a guest", pelite::pattern!("00 00 00 00 0F 44 C8 89 4D D8 88 5C 24 39"), 4, 0x0F, &[0x90, 0x90, 0x90]);
+    live_patch(Live::SpiritAshes, "items: no multiplayer gate (spirit ashes)", pelite::pattern!("7C 24 30 00 41 0F 45 D7 89 55 A0 EB 05 44"), 4, 0x41, &[0x90, 0x90, 0x90, 0x90]);
+    live_patch(Live::SpiritAshes, "spirit: range from its own player", pelite::pattern!("00 48 8B C8 E8 5A 7D 53 00 84 C0 74 6D 45"), 4, 0xE8, XOR_EAX);
+    live_patch(Live::SpiritAshes, "spirit: follows its own player", pelite::pattern!("00 48 8B C8 E8 EE 6F 53 00 84 C0 0F 84 9A"), 4, 0xE8, XOR_EAX);
+    live_patch(Live::SpiritAshes, "spirit: its own player's position (riding)", pelite::pattern!("00 48 8B C8 E8 5E 6E 53 00 84 C0 0F 84 FF"), 4, 0xE8, XOR_EAX);
+    live_patch(Live::SpiritAshes, "spirit: its own player's position", pelite::pattern!("00 48 8B C8 E8 B4 6C 53 00 84 C0 0F 84 AC"), 4, 0xE8, XOR_EAX);
+    install_spirit_sharing();
+}
+
+/// Spirit sharing (owner 2026-12-03: "Try the spirit sharing idea too"; Seamless Co-op shows both players' spirits).
+/// The game shares a spirit (create packet 0x4E, delete 0x4F, its NetChrSync authority) only in the Colosseum: five
+/// calls of the arena check 0x1404B77F0 answer "yes" here (the check itself and its other nine callers, arena
+/// effects and teams, stay). Both games need it: each sends its own spirits (to every member) and reads the others'.
+/// The receiving game spawns the copy through the normal spawn under the owner's id (no copy if the owner is not
+/// loaded); the owner's sync drives it. Known gap (static): a travel or death reload of the owner sends no delete;
+/// the copy goes when the owner's character stops resolving on the other game.
+fn install_spirit_sharing() {
+    const YES: &[u8] = &[0xB0, 0x01, 0x0F, 0x1F, 0x00];
+    live_patch(Live::SpiritSharing, "spirit sharing: synced from its owner", pelite::pattern!("D3 01 00 00 E8 3E B2 FF FF 84 C0 0F 84 DA"), 4, 0xE8, YES);
+    live_patch(Live::SpiritSharing, "spirit sharing: create sent", pelite::pattern!("0C 84 19 00 E8 37 B1 FF FF 84 C0 0F 84 BF"), 4, 0xE8, YES);
+    live_patch(Live::SpiritSharing, "spirit sharing: delete sent", pelite::pattern!("CB F9 04 00 E8 F6 BB FF FF 84 C0 0F 84 8F"), 4, 0xE8, YES);
+    live_patch(Live::SpiritSharing, "spirit sharing: create / delete read", pelite::pattern!("43 01 00 00 E8 5D 93 FA FF 84 C0 0F 84 36"), 4, 0xE8, YES);
+    live_patch(Live::SpiritSharing, "spirit sharing: dismissed when its owner dies", pelite::pattern!("AC EB FF FF E8 57 E1 FF FF 84 C0 74 1B 48"), 4, 0xE8, YES);
+}
+
+fn hook_entry(name: &str, offset: usize, prologue: &[u8], body: fn(&Registers)) {
+    let site = BASE.load(Ordering::Relaxed) + offset;
+    if !crate::patch::code_matches(site, prologue) {
+        log::warn!("solo_feel: {name} at {site:#x} does not read as expected; not hooked");
+        return;
+    }
+    // SAFETY: a byte-checked function entry with no relative instruction in the stolen bytes; the callback runs
+    // before the original with its registers.
+    let hook = unsafe {
+        hook_closure_jmp_back(
+            site,
+            move |regs: *mut Registers| {
+                // ilhook's entry registers (the closure runs inside the hook, in the unsafe block above).
+                let r = &*regs;
+                let _ = catch_unwind(AssertUnwindSafe(|| body(r)));
+            },
+            CallbackOption::None,
+            HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            log::info!("solo_feel: {name} hooked at {site:#x}");
+        }
+        Err(e) => log::warn!("solo_feel: hooking {name} failed: {e:?}"),
+    }
+}
+
+fn install_hooks() {
+    let base = BASE.load(Ordering::Relaxed);
+    hook_entry("the load's draw plan (home restore)", DRAW_PLAN_OFFSET, &DRAW_PLAN_PROLOGUE, home_restore);
+    hook_entry("the set-time request", SET_TIME_OFFSET, &SET_TIME_PROLOGUE, pass_time_request);
+    hook_entry("the save write", SAVE_WRITE_OFFSET, &SAVE_WRITE_PROLOGUE, save_written);
+    hook_entry("the spirit delete read", SPIRIT_DELETE_OFFSET, &SPIRIT_DELETE_PROLOGUE, |r| spirit_log("delete read", r));
+    install_menu_slot_log(base);
+    SAVE_REQUEST_OK.store(crate::patch::code_matches(base + SAVE_REQUEST_OFFSET, &SAVE_REQUEST_PROLOGUE), Ordering::Relaxed);
+    REPOINT_OK.store(crate::patch::code_matches(base + REPOINT_OFFSET, &REPOINT_PROLOGUE), Ordering::Relaxed);
+    log::info!(
+        "solo_feel: save request {}, flag group re-point {}",
+        if SAVE_REQUEST_OK.load(Ordering::Relaxed) { "found" } else { "NOT found" },
+        if REPOINT_OK.load(Ordering::Relaxed) { "found" } else { "NOT found" }
+    );
+}
+
+/// `CreateDrawPlan` entry: back in its own world after another's (B29), the game would restore the home record
+/// (HP, FP, flasks, items) and skip the full refill; the record is empty after our instant join (0 HP kills on
+/// arrival). Marked as a pseudo-world return instead, the game keeps the player as it is and refills nothing.
+fn home_restore(_r: &Registers) {
+    let gm = game_man();
+    if gm < 0x10000 || world_type() != 0 || peek::<u8>(gm + 0xb29) == 0 {
+        return;
+    }
+    let pgd = player_game_data();
+    let (hp, fp) = (peek::<i32>(pgd + 0x10), peek::<i32>(pgd + 0x1c));
+    let (rec_hp, rec_fp) = (peek::<i32>(pgd + 0x110), peek::<i32>(pgd + 0x114));
+    if !live(Live::HomeKeepsState) {
+        note(|| format!("home: the game restores its home record (HP {rec_hp}, FP {rec_fp}; now HP {hp}, FP {fp}); switch off"));
+        return;
+    }
+    // SAFETY: GameMan's own flag bytes (read by the getter 0x14067B460, cleared by the load right after).
+    unsafe {
+        ((gm + 0xb29) as *mut u8).write_volatile(0);
+        ((gm + 0xb59) as *mut u8).write_volatile(1);
+    }
+    note(|| format!("home: kept as it left (HP {hp}, FP {fp}); the home record (HP {rec_hp}, FP {rec_fp}) not restored"));
+}
+
+/// `0x140644750(WorldAreaTime, hour, minute, second)`: a guest's request is dropped by the game (only the host owns
+/// the clock); it goes to the host instead (steam.rs lobby data), and the host's game passes the time for both.
+fn pass_time_request(r: &Registers) {
+    let this = r.rcx as usize;
+    let (h, m, s) = (r.rdx as u32, r.r8 as u32, r.r9 as u32);
+    if !is_guest() || this < 0x10000 || peek::<u8>(this + 0x114) != 0 {
+        return;
+    }
+    if !live(Live::GuestPassTime) {
+        note(|| format!("pass time: the guest asked for {h:02}:{m:02}:{s:02}; switch off"));
+        return;
+    }
+    {
+        let Ok(mut last) = PASS_TIME_LAST.lock() else { return };
+        if let Some((at, lh, lm)) = *last
+            && (lh, lm) == (h, m)
+            && at.elapsed() < Duration::from_secs(10)
+        {
+            return;
+        }
+        *last = Some((Instant::now(), h, m));
+    }
+    let seq = PASS_TIME_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Ok(mut out) = crate::steam::PASS_TIME_TO_PUBLISH.lock() {
+        *out = Some(format!("{seq}:{h}:{m}:{s}"));
+    }
+    note(|| format!("pass time: the guest asked for {h:02}:{m:02}:{s:02}; sent to the host (#{seq})"));
+}
+
+/// Spirit sharing, log only: each create / delete with its arguments and, where an argument points at readable
+/// memory, its u64s at +8 (the spirit's handle in a create) and +0x10 (the owner's handle).
+pub(crate) fn spirit_log(what: &str, r: &Registers) {
+    if SPIRIT_LOGS.fetch_add(1, Ordering::Relaxed) >= SPIRIT_LOG_MAX {
+        return;
+    }
+    let show = |v: u64| {
+        let a = v as usize;
+        if crate::door_watch::readable(a, 0x18) {
+            format!("{v:#x} [+8 {:#x}, +0x10 {:#x}]", peek::<u64>(a + 8), peek::<u64>(a + 0x10))
+        } else {
+            format!("{v:#x}")
+        }
+    };
+    log::info!(
+        "solo_feel: spirit {what} (session {:?}, world {}): rcx {}, rdx {}, r8 {}",
+        lobby(),
+        world_type(),
+        show(r.rcx),
+        show(r.rdx),
+        show(r.r8)
+    );
+}
+
+fn save_written(r: &Registers) {
+    if SAVE_LOGS.fetch_add(1, Ordering::Relaxed) >= SAVE_LOG_MAX {
+        return;
+    }
+    let gm = game_man();
+    log::info!(
+        "solo_feel: save written (arg {:#x}, world {}, session {:?}, request byte {})",
+        r.r8 as u8,
+        world_type(),
+        lobby(),
+        peek::<u8>(gm + 0xb72)
+    );
+}
+
+/// Whether a door / fog script's "is this my world" gets the solo answer on this game (solo_rules.rs log_my_world).
+pub fn own_world_event(id: u32, event: usize) -> bool {
+    let listed = (OWN_WORLD_EVENTS.contains(&id) && live(Live::DoorFogOwnWorld))
+        || (MORE_OWN_WORLD_EVENTS.contains(&id) && live(Live::MoreDoorsOwnWorld))
+        || (GUEST_ITEM_EVENTS.contains(&id) && live(Live::GuestItemEvents));
+    if !listed || !is_guest() {
+        return false;
+    }
+    let first = FORCED_EVENTS.lock().is_ok_and(|mut seen| {
+        let new = !seen.contains(&id);
+        if new {
+            seen.push(id);
+        }
+        new
+    });
+    if first {
+        note(|| format!("event {id}: 'is this my world' answered as in solo (own world) on the guest"));
+        crate::door_watch::dump_event(id, event);
+    }
+    true
+}
+
+/// Whether a flag lives in a personal group (never shared between games while personal_flags is on).
+pub fn personal_flag(id: u32) -> bool {
+    PERSONAL_GROUPS.contains(&(id / 1000)) && live(Live::PersonalFlags)
+}
+
+fn group_node(fm: usize, group: u32) -> Option<(u32, u32)> {
+    crate::quest_watch::node(fm, group).map(|n| (peek::<u32>(n + 0x28), peek::<u32>(n + 0x30)))
+}
+
+/// Before a flag world mode switch: in the own world (mode 0) the personal groups' own-save indices are noted.
+pub fn personal_before(fm: usize) {
+    if fm < 0x10000 || peek::<u32>(fm + 0x78) != 0 {
+        return;
+    }
+    let Ok(mut idx) = OWN_INDEX.lock() else { return };
+    for (k, g) in PERSONAL_GROUPS.iter().enumerate() {
+        if let Some((1, i)) = group_node(fm, *g) {
+            idx[k] = Some(i);
+        }
+    }
+}
+
+/// After a switch into another's world (modes 1 and 3) on a guest: the personal groups point back at its own save.
+pub fn personal_after(fm: usize, mode: u32) {
+    if fm < 0x10000 || !matches!(mode, 1 | 3) || !is_guest() {
+        return;
+    }
+    if !live(Live::PersonalFlags) || !REPOINT_OK.load(Ordering::Relaxed) {
+        return;
+    }
+    let known = OWN_INDEX.lock().map(|i| *i).unwrap_or([None; 4]);
+    let blocks = peek::<u32>(fm + 0x24);
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the game's own re-point call `void(flagman, group, own index)` (the one the mode switch uses for
+    // groups 6-8 and 60-89), byte-checked at install.
+    let repoint: extern "win64" fn(u64, u64, u64) = unsafe { std::mem::transmute(base + REPOINT_OFFSET) };
+    let mut done = Vec::new();
+    for (k, g) in PERSONAL_GROUPS.iter().enumerate() {
+        let before = group_node(fm, *g);
+        if matches!(before, Some((1, _)) | None) {
+            done.push(format!("{g}: {before:?} kept"));
+            continue;
+        }
+        let index = known[k].unwrap_or(40 + g / 10);
+        if index >= blocks {
+            done.push(format!("{g}: index {index} >= {blocks}, kept"));
+            continue;
+        }
+        repoint(fm as u64, u64::from(*g), u64::from(index));
+        done.push(format!("{g}: {before:?} -> {:?}", group_node(fm, *g)));
+    }
+    note(|| format!("personal flags (mode {mode}): {}", done.join(", ")));
+}
+
+/// An item-lot flag turned on: the game is asked for a save shortly after (its 60 s limit skipped).
+pub fn pickup_taken(id: u32) {
+    if !live(Live::PickupSaves) || !SAVE_REQUEST_OK.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut p) = PENDING_SAVE.lock() {
+        *p = Some((Instant::now() + PICKUP_SAVE_DELAY, id));
+    }
+}
+
+fn resolve_quiet_sites() {
+    let sites = [
+        ("room closed message", pelite::pattern!("85 C9 74 05 E8 83 B8 8D FF 49 8B CE E8 AB")),
+        ("bad link message", pelite::pattern!("85 C9 74 05 E8 8E AF 8D FF 49 8B CE E8 76")),
+    ];
+    let Ok(mut list) = QUIET_SITES.lock() else { return };
+    for (name, pat) in sites {
+        if let Some(site) = crate::patch::resolve_landmark(name, pat, 4, 0xE8) {
+            // SAFETY: a landmark-checked .text site, read only.
+            let orig: Vec<u8> = (0..5).map(|i| unsafe { site.add(i).read_volatile() }).collect();
+            list.push((site as usize, orig));
+        }
+    }
+    log::info!("solo_feel: {} of 2 session message calls found", list.len());
+}
+
+/// Every frame on the game thread.
+pub fn tick() {
+    let _ = catch_unwind(log_session_slot);
+    let _ = catch_unwind(pending_save);
+    let _ = catch_unwind(host_pass_time);
+    let _ = catch_unwind(quiet_session_messages);
+    let _ = catch_unwind(guest_spells);
+    crate::spirit_share::tick();
+}
+
+/// `CSPlayerMenuCtrl` vtable slot +0x68 `0x1407C2700(this) -> bool` (static, scratchpad mp-blocks.md G7; 16 bytes, no
+/// relative instruction; `this` is not read): "no" for a guest or while joining, and for a host with guests. Which menu
+/// entry it greys out is not known, so it is only logged (once per caller and answer, in a session) for the next test.
+const MENU_SLOT_OFFSET: usize = 0x1_407c_2700 - 0x1_4000_0000;
+const MENU_SLOT_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x33, 0xDB, 0x89, 0x5C, 0x24, 0x20];
+static MENU_SLOT_SEEN: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
+
+fn install_menu_slot_log(base: usize) {
+    let site = base + MENU_SLOT_OFFSET;
+    if !crate::patch::code_matches(site, &MENU_SLOT_PROLOGUE) {
+        log::warn!("solo_feel: the menu slot check at {site:#x} moved; not logged");
+        return;
+    }
+    // SAFETY: a byte-checked function entry; the body calls the original with its one register argument.
+    match unsafe { ilhook::x64::hook_closure_retn(site, menu_slot_check, CallbackOption::None, HookFlags::empty()) } {
+        Ok(h) => {
+            std::mem::forget(h);
+            log::info!("solo_feel: menu slot check hooked at {site:#x} (log only)");
+        }
+        Err(e) => log::error!("solo_feel: hooking the menu slot check failed: {e:?}"),
+    }
+}
+
+fn menu_slot_check(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
+    let r = unsafe { &*regs };
+    // SAFETY: ilhook's trampoline of `bool(this)`.
+    let f: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(ori) };
+    let ret = f(r.rcx);
+    let _ = catch_unwind(|| {
+        if !matches!(lobby(), Some(LobbyState::Host | LobbyState::Client)) {
+            return;
+        }
+        let base = BASE.load(Ordering::Relaxed);
+        let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(base) } else { 0 };
+        let answer = ret as u8;
+        let new = MENU_SLOT_SEEN.try_lock().is_ok_and(|mut seen| {
+            let new = seen.len() < 40 && !seen.contains(&(caller, answer));
+            if new {
+                seen.push((caller, answer));
+            }
+            new
+        });
+        if new {
+            log::info!("solo_feel: menu slot check (CSPlayerMenuCtrl +0x68) from rva {caller:#x} answered {answer} in a session ({:?})", lobby());
+        }
+    });
+    ret as usize
+}
+
+static SPELLS_DONE: AtomicBool = AtomicBool::new(false);
+
+/// 2026-12-03 (scratchpad mp-blocks.md G6, live switch `guest_spells`): a co-op player may cast a spell only if its
+/// MagicParam row has the phantom flag (`enable_white`, checked by `0x140D41510` from CanUseMagic at `0x140690B58`).
+/// Once the params are loaded, every row a player may cast (`enable_live`) gets the phantom flag too, so a guest casts
+/// what it casts at home. In memory only (the regulation file is untouched); off at start, nothing is changed.
+fn guest_spells() {
+    if SPELLS_DONE.load(Ordering::Relaxed) || !live(Live::GuestSpells) {
+        return;
+    }
+    let changed = crate::sdk::with_instance_mut::<eldenring::cs::SoloParamRepository, _>(|repo| {
+        let index = <eldenring::cs::Magic as eldenring::cs::SoloParam>::INDEX as usize;
+        repo.solo_param_holders.get(index).and_then(|h| h.get_res_cap(0))?;
+        let ids: Vec<u32> =
+            repo.rows::<eldenring::cs::Magic>().filter(|(_, r)| r.enable_live() && !r.enable_white()).map(|(id, _)| id).collect();
+        for id in &ids {
+            if let Some(row) = repo.get_mut::<eldenring::cs::Magic>(*id) {
+                row.set_enable_white(true);
+            }
+        }
+        Some(ids.len())
+    })
+    .flatten();
+    if let Some(n) = changed {
+        SPELLS_DONE.store(true, Ordering::Relaxed);
+        note(|| format!("spells: {n} spells a player may cast were not castable by a guest; now they are"));
+    }
+}
+
+/// Once per session state change: this game's net slot (`SessionManager+0x230`; spirit handles are numbered by it,
+/// so two games on the same slot would collide).
+fn log_session_slot() {
+    let state = lobby().map_or(0, |l| l as u32);
+    if LAST_LOBBY.swap(state, Ordering::Relaxed) == state {
+        return;
+    }
+    let sm = peek::<usize>(BASE.load(Ordering::Relaxed) + SESSION_MAN_OFFSET);
+    note(|| format!("session state {:?}: net slot {}", lobby(), peek::<u32>(sm + 0x230)));
+}
+
+fn pending_save() {
+    let due = {
+        let Ok(mut p) = PENDING_SAVE.lock() else { return };
+        match *p {
+            Some((at, id)) if Instant::now() >= at => {
+                *p = None;
+                Some(id)
+            }
+            _ => None,
+        }
+    };
+    let Some(id) = due else { return };
+    if world_type() != 0 {
+        note(|| format!("pickup {id}: no save (in another's world; its own save keeps its own pickups)"));
+        return;
+    }
+    let gm = game_man();
+    let before = peek::<u8>(gm + 0xb72);
+    // SAFETY: the game's save request `bool(u8 respect_interval)`, byte-checked at install; 0 skips the 60 s check.
+    let request: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(BASE.load(Ordering::Relaxed) + SAVE_REQUEST_OFFSET) };
+    let ret = request(0);
+    let after = peek::<u8>(gm + 0xb72);
+    note(|| format!("pickup {id}: save requested (answer {}, request byte {before} -> {after})", ret as u8));
+}
+
+fn host_pass_time() {
+    if !matches!(lobby(), Some(LobbyState::Host)) || !live(Live::GuestPassTime) {
+        return;
+    }
+    let wanted: Vec<(u32, u32, u32)> = match crate::steam::PASS_TIME_FROM_GUESTS.lock() {
+        Ok(mut q) if !q.is_empty() => q.drain(..).collect(),
+        _ => return,
+    };
+    if let Some(&(h, m, s)) = wanted.last() {
+        let done = crate::sdk::with_instance_mut::<WorldAreaTime, _>(|t| t.request_time(h % 24, m % 60, s % 60)).is_some();
+        note(|| format!("pass time: a guest asked for {h:02}:{m:02}:{s:02}; {}", if done { "passed on this game" } else { "no clock yet" }));
+    }
+}
+
+/// While the mod keeps a session the game would have left, the game's own "room closed" and "bad connection"
+/// messages are kept quiet (they still fired: survey 2026-12-02).
+fn quiet_session_messages() {
+    let want = crate::stay_connected::armed() && live(Live::QuietKeptSession);
+    if QUIET_NOW.load(Ordering::Relaxed) == want {
+        return;
+    }
+    let Ok(list) = QUIET_SITES.lock() else { return };
+    for (site, orig) in list.iter() {
+        let bytes: &[u8] = if want { &[0x31, 0xC0, 0x0F, 0x1F, 0x00] } else { orig };
+        // SAFETY: a landmark-checked 5-byte call in .text, written on the game thread that runs it.
+        if let Err(e) = unsafe { crate::patch::apply(*site as *mut u8, bytes) } {
+            log::warn!("solo_feel: session message call at {site:#x}: {e:?}");
+        }
+    }
+    QUIET_NOW.store(want, Ordering::Relaxed);
+    log::info!("solo_feel: session messages {}", if want { "quiet (the mod keeps the session)" } else { "as the game does" });
+}

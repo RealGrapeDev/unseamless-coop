@@ -32,6 +32,61 @@ const PROFILE: &str = if cfg!(debug_assertions) {
     "release (stripped)"
 };
 
+/// Release: the run log is written by its own thread. The 2026-12-02 two-PC run measured ~80-100 us of
+/// game-thread time per line with the plain `File` (one write call per record), so a burst of 70 lines made
+/// a 21-22 ms frame. A record is now one channel send; the writer thread writes everything queued and
+/// flushes whenever the queue runs dry, so at most the records still in flight are lost if the game dies.
+#[cfg(not(debug_assertions))]
+enum ThreadedLog {
+    Thread(std::sync::mpsc::Sender<Vec<u8>>),
+    /// The thread could not be started: write directly, as before.
+    Direct(File),
+}
+
+#[cfg(not(debug_assertions))]
+impl ThreadedLog {
+    fn start(file: File) -> Self {
+        let Ok(direct) = file.try_clone() else {
+            return ThreadedLog::Direct(file);
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let spawned = std::thread::Builder::new().name("usc-log-writer".into()).spawn(move || {
+            let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
+            while let Ok(first) = rx.recv() {
+                let _ = out.write_all(&first);
+                while let Ok(more) = rx.try_recv() {
+                    let _ = out.write_all(&more);
+                }
+                let _ = out.flush();
+            }
+        });
+        match spawned {
+            Ok(_) => ThreadedLog::Thread(tx),
+            Err(_) => ThreadedLog::Direct(direct),
+        }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+impl Write for ThreadedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ThreadedLog::Thread(tx) => {
+                let _ = tx.send(buf.to_vec());
+                Ok(buf.len())
+            }
+            ThreadedLog::Direct(f) => f.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ThreadedLog::Thread(_) => Ok(()),
+            ThreadedLog::Direct(f) => f.flush(),
+        }
+    }
+}
+
 /// A log-file writer that forces each record to disk (`sync_all`) right after writing it. A **hard**
 /// crash (the native-Windows overlay DX12 access violation is one — not a Rust panic, so the panic hook
 /// can't flush it) loses whatever the OS write cache hasn't persisted; without this, the log tail before
@@ -103,11 +158,11 @@ pub fn init(config: &Config, base: &Path) {
     let _ = file.write_all(info.header_block().as_bytes());
 
     // Debug builds fsync each record (see [`DurableLog`]) so a hard crash can't lose the log tail;
-    // release keeps the plain buffered `File` (no per-record fsync, no perf cost).
+    // release hands each record to a writer thread (see [`ThreadedLog`]).
     #[cfg(debug_assertions)]
     let file_writer = DurableLog(file);
     #[cfg(not(debug_assertions))]
-    let file_writer = file;
+    let file_writer = ThreadedLog::start(file);
 
     let log_config = ConfigBuilder::new().set_time_format_rfc3339().build();
     // Tee into three sinks at the same level (so they all agree): the shareable run file, the

@@ -25,11 +25,60 @@ impl SessionActionsTick {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Every co-op module's per-frame work (game thread).
+    fn module_ticks() {
+        // Solo-like rules that switch with the session (no-op unless gameplay.solo_rules installed them).
+        crate::solo_rules::tick();
+        // Shared progress from the other games (no-op unless flag_sync installed).
+        crate::flag_sync::tick();
+        // The partner's movement meter (log only).
+        crate::partner_motion::tick();
+        // The host's "<name> has joined" message.
+        crate::coop_messages::tick();
+        // Travel together: report trips, and the partner's follow prompt.
+        crate::travel::tick();
+        // A member whose character went missing in this game's reload is built again.
+        crate::rebuild_players::tick();
+        // Cutscene logs and the black-screen rescue.
+        crate::cutscene_watch::tick();
+        // Packets per player, Steam's link state, frame stalls (log only).
+        crate::net_watch::tick();
+        // Every session message by type (summary; each one while a load is near).
+        crate::net_trace::tick();
+        // Rune count changes (log; shared runes build on it).
+        crate::runes::tick();
+        // Endings and the next journey: the host's held request, the guest's follow at home.
+        crate::ending::tick();
+        // Unique treasures and event rewards: the other players' copies, the ledger seed.
+        crate::items_both::tick();
+        // The host's graces on a guest's map.
+        crate::grace_map::tick();
+        // The session items: stamped rows, the give, and a use waiting to run.
+        crate::session_items::tick();
+        // Boss fights: hold a dead player as a spectator, release on the boss's death / a rest.
+        crate::boss_rules::tick();
+        // While another player is dead: this player's HUD gauges for its spectator.
+        crate::spectate_hud::tick();
+        crate::respawn_target::tick();
+        // What moves the host moves the guest: moves without a load (cutscenes), a held death following a trip.
+        crate::follow_host::tick();
+        // A guest's last grace (log, and the fix after its rest).
+        crate::grace_watch::tick();
+        // The guest's load after a summon (timing logs, the texture cap, the sync nudge).
+        crate::join_speed::tick();
+        // Another player's character left hidden after a load is shown (once, at the right moment).
+        crate::show_players::tick();
+        // Another player's Torrent (log; the summon behind a switch).
+        crate::horse_watch::tick();
+        // The in-place join's blocks and rest (instant_join.rs).
+        crate::instant_join::tick();
+    }
 }
 
 /// Whether this process owns the foreground window (two games run on one PC on the test rig, and
 /// `GetAsyncKeyState` is global: only the game in front may act on a key).
-fn this_game_in_front() -> bool {
+pub(crate) fn this_game_in_front() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     // SAFETY: plain Win32 queries with no pointers kept; `pid` is a local out-parameter.
     unsafe {
@@ -84,8 +133,12 @@ impl Feature for SessionActionsTick {
     // usable. Registered after `notifications` (the ager), so toasts it pushes age from next frame.
 
     fn on_frame(&mut self, _tick: Tick) {
-        // Solo-like rules that switch with the session (no-op unless gameplay.solo_rules installed them).
-        crate::solo_rules::tick();
+        // The moment this game finished loading (read by the modules below).
+        crate::world_load::tick();
+        // The co-op modules below exist only when gameplay.solo_rules installed them.
+        if crate::solo_rules::modules_installed() {
+            Self::module_ticks();
+        }
         // The leave key: act once per press, only in the game window in front.
         let key = crate::state::with(|c| unseamless_core::config::function_key_code(&c.gameplay.leave_session_key));
         if let Some(vk) = key {

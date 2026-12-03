@@ -24,6 +24,11 @@ pub struct SeamlessRoam {
     /// Classifies each apply (first / re-assert / change). The classification is the host-tested
     /// shared bit (`Latch::classify`); the debug/info/toast mapping below stays local.
     latch: Latch<bool>,
+    /// Fork (2026-12-02): (value, warp-data address) last applied. Static analysis of 2.7.2.0: the warp
+    /// data is built once with the session manager (its constructor `0x140CB9500` zeroes the field) and
+    /// the tether step `0x140CBB110` only reads it — nothing re-initialises it per session, so it is
+    /// applied once and again only when the setting (or the warp data) changes.
+    applied: Option<(bool, usize)>,
 }
 
 impl SeamlessRoam {
@@ -45,6 +50,12 @@ impl Feature for SeamlessRoam {
 
         // `Some(true)` = we just wrote it; `Some(false)` = already correct (or the warp data isn't
         // wired yet); `None` = no session manager live yet — retry next frame either way.
+        let warp_addr = crate::sdk::with_instance::<CSSessionManager, _>(|s| s.stay_in_multiplay_area_warp_data.as_ptr() as usize)
+            .filter(|a| *a != 0);
+        if warp_addr.is_none() || self.applied == warp_addr.map(|a| (desired, a)) {
+            return;
+        }
+        self.applied = warp_addr.map(|a| (desired, a));
         let wrote = crate::sdk::with_instance_mut::<CSSessionManager, _>(|s| {
             // `session::tether_mut` null-guards the warp-data `OwnedPtr` (it may be unwired pre-session;
             // reading the address is not a deref) — the one place that guard lives, shared with the read

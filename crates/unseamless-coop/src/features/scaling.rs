@@ -35,7 +35,7 @@ use eldenring::cs::{
 use eldenring::param::SP_EFFECT_PARAM_ST;
 use unseamless_core::config::Scaling;
 use unseamless_core::scaling::{Category, StatMultipliers};
-use unseamless_core::util::{Applied, Latch, Timer};
+use unseamless_core::util::{Applied, Latch};
 
 use crate::feature::{Feature, Tick};
 
@@ -71,9 +71,6 @@ const CORRECTION_ROW_CLASSES: &[(u32, Category)] = &[
     (10000300, Category::Boss), (10000400, Category::Boss),
 ];
 
-/// How often to re-stamp the rows as a self-heal, in case the game reloads regulation params on a
-/// map/regulation event (the rates are static data, so this only matters if something resets them).
-const SELF_HEAL_SECS: f32 = 10.0;
 
 /// Whether any correction rows are classified — gates all writes (and the real-effect logging). The
 /// map is populated and rig-verified; this is now a defensive fallback (if it were ever emptied the
@@ -102,15 +99,46 @@ fn params_ready(repo: &SoloParamRepository) -> bool {
     param_loaded::<MultiPlayCorrectionParam>(repo) && param_loaded::<SpEffectParam>(repo)
 }
 
+/// Fork (2026-12-02; owner: "find the correct moments ... rather than spamming them"). Static analysis of
+/// 2.7.2.0: the param data is never touched per frame; what can undo a stamp is a regulation re-apply
+/// (CSRegulationStep STEP_Applay `0x140E0DD90`). A hook there marks the params re-applied, and the next
+/// frame re-stamps; otherwise only a config change re-stamps (no 10 s timer, no party-size trigger: the
+/// writes do not depend on the count).
+const REAPPLY_OFFSET: usize = 0x1_40e0_dd90 - 0x1_4000_0000;
+const REAPPLY_PROLOGUE: [u8; 16] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9, 0xD9, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9];
+static PARAMS_REAPPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn install_reapply_hook() {
+    let base = match unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::PCSTR::null()) } {
+        Ok(h) => h.0 as usize,
+        Err(_) => return,
+    };
+    let site = base + REAPPLY_OFFSET;
+    // SAFETY: reads of the mapped image's .text at a charted function entry.
+    let ok = (0..REAPPLY_PROLOGUE.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == REAPPLY_PROLOGUE[i]);
+    if !ok {
+        log::warn!("scaling: the regulation apply step at {site:#x} does not read as expected; re-stamps on config changes only");
+        return;
+    }
+    // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the
+    // callback only sets a flag.
+    let hook = unsafe {
+        ilhook::x64::hook_closure_jmp_back(
+            site,
+            |_regs: *mut ilhook::x64::Registers| PARAMS_REAPPLIED.store(true, std::sync::atomic::Ordering::Relaxed),
+            ilhook::x64::CallbackOption::None,
+            ilhook::x64::HookFlags::empty(),
+        )
+    };
+    if let Ok(h) = hook {
+        std::mem::forget(h);
+        log::info!("scaling: regulation apply step hooked at {site:#x}");
+    }
+}
+
 pub struct ScalingFeature {
     /// Last scaling config we stamped, so a host `ConfigSync` (or a hand edit) re-stamps and announces.
     last_config: Latch<Scaling>,
-    /// Last connected-player count, so a join/leave re-stamps as a self-heal edge. The writes are
-    /// count-independent (we populate all three client columns), so this is a *trigger*, not an input
-    /// to the rates — which is also what keeps us robust against the player-count off-by-one below.
-    last_count: Latch<usize>,
-    /// Periodic self-heal so a param reload doesn't leave vanilla rates in place between config changes.
-    heal: Timer,
     /// One-time inert note, so a shipping log shows the feature is waiting on the rig dump (not broken).
     inert_announced: bool,
     /// Debug-only one-shot guard for [`probe_param_map`](Self::probe_param_map): set once the dump lands.
@@ -120,10 +148,9 @@ pub struct ScalingFeature {
 
 impl ScalingFeature {
     pub fn new() -> Self {
+        install_reapply_hook();
         Self {
             last_config: Latch::new(),
-            last_count: Latch::new(),
-            heal: Timer::every_secs(SELF_HEAL_SECS),
             inert_announced: false,
             #[cfg(debug_assertions)]
             probed: false,
@@ -140,7 +167,7 @@ impl Feature for ScalingFeature {
     // before a session forms is harmless — the rates are read when a SpEffect is applied to a spawned
     // enemy, and the game picks the client column from its own live player count.
 
-    fn on_frame(&mut self, tick: Tick) {
+    fn on_frame(&mut self, _tick: Tick) {
         // The rig dump tool: enumerate the correction rows + candidate rate fields once the param repo
         // is live. Debug builds only (the diag/rig build), so it never costs a shipping player anything.
         #[cfg(debug_assertions)]
@@ -165,15 +192,15 @@ impl Feature for ScalingFeature {
         // Decide whether to (re-)stamp *without* mutating the latches yet — we only commit them once a
         // write actually lands (the param repo can be absent pre-init, in which case we retry).
         let config_changed = self.last_config.last() != Some(&scaling);
-        let count_changed = matches!(players, Some(p) if self.last_count.last() != Some(&p));
-        let heal = self.heal.tick(tick.delta);
-        if !(config_changed || count_changed || heal) {
+        let reapplied = PARAMS_REAPPLIED.load(std::sync::atomic::Ordering::Relaxed);
+        if !(config_changed || reapplied) {
             return;
         }
 
         let Some(written) = stamp(scaling) else {
             return; // SoloParamRepository not live yet — retry next frame, latches untouched.
         };
+        PARAMS_REAPPLIED.store(false, std::sync::atomic::Ordering::Relaxed);
 
         // Announce the config value via the shared hold-a-config policy (info on First/Changed, toast
         // only on a real Changed). Recording happens here, after the write landed.
@@ -185,9 +212,6 @@ impl Feature for ScalingFeature {
         );
         if applied == Applied::Reasserted {
             log::debug!("scaling re-asserted ({written} row(s); party={players:?})");
-        }
-        if let Some(p) = players {
-            self.last_count.classify(&p);
         }
     }
 }

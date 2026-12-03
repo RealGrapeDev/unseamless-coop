@@ -120,7 +120,22 @@ pub enum ModMessage {
     /// A forwarded debug log line (sent to the host when `forward_to_host` is on). Its
     /// [`LogRecord::seq`] dedups duplicates at the host. See [`crate::diagnostics`].
     Log(LogRecord),
+    /// Fork (2026-12-01): shared progress. A game reports a piece of progress (`kind`, see
+    /// [`progress_kind`]; `id`, e.g. an event flag) made by its player `who` (a display name, at most
+    /// [`MAX_PROGRESS_NAME`] bytes), stamped with the sender's monotonic `seq` so a receiver applies it
+    /// once; the sender re-asserts each one a few times to ride out drops.
+    Progress { seq: u32, kind: u8, id: u32, who: String },
 }
+
+/// Fork: [`ModMessage::Progress`] kinds.
+pub mod progress_kind {
+    /// A site of grace was discovered; `id` = its event flag.
+    pub const GRACE: u8 = 1;
+}
+
+/// Longest [`ModMessage::Progress`] `who` name, in bytes.
+/// Fork (2026-12-02): 256 (was 64) — a trip's start carries the traveller's whole warp target.
+pub const MAX_PROGRESS_NAME: usize = 256;
 
 /// The subset of config that must be identical across the party (the host enforces it). Distinct
 /// from the full local [`crate::config::Config`], which also holds machine-local prefs.
@@ -234,6 +249,7 @@ mod tag {
     pub const PING: u8 = 3;
     pub const LOG: u8 = 4;
     pub const AUTH: u8 = 5;
+    pub const PROGRESS: u8 = 6;
 }
 
 /// Why a frame failed to decode.
@@ -308,6 +324,15 @@ impl ModMessage {
             ModMessage::Ping { frame } => {
                 w.push(tag::PING);
                 w.extend_from_slice(&frame.to_be_bytes());
+            }
+            ModMessage::Progress { seq, kind, id, who } => {
+                w.push(tag::PROGRESS);
+                w.extend_from_slice(&seq.to_be_bytes());
+                w.push(*kind);
+                w.extend_from_slice(&id.to_be_bytes());
+                let who = truncate_on_boundary(who, MAX_PROGRESS_NAME);
+                w.extend_from_slice(&(who.len() as u16).to_be_bytes());
+                w.extend_from_slice(who.as_bytes());
             }
             ModMessage::Log(rec) => {
                 w.push(tag::LOG);
@@ -398,6 +423,13 @@ impl ModMessage {
                 // Log flood can't retain ~32× more memory per record in the host's LogBundle.
                 let message = r.string_u16(MAX_LOG_MSG)?;
                 ModMessage::Log(LogRecord { seq, level, message })
+            }
+            tag::PROGRESS => {
+                let seq = r.u32()?;
+                let kind = r.u8()?;
+                let id = r.u32()?;
+                let who = r.string_u16(MAX_PROGRESS_NAME)?;
+                ModMessage::Progress { seq, kind, id, who }
             }
             other => return Err(DecodeError::UnknownType(other)),
         };
@@ -1155,6 +1187,17 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_progress_message_round_trips_and_caps_its_name() {
+        let msg = ModMessage::Progress { seq: 7, kind: progress_kind::GRACE, id: 76_101, who: "Tarnished".into() };
+        assert_eq!(ModMessage::decode(&msg.encode()), Ok(msg));
+        let long = ModMessage::Progress { seq: 1, kind: 1, id: 1, who: "x".repeat(400) };
+        match ModMessage::decode(&long.encode()) {
+            Ok(ModMessage::Progress { who, .. }) => assert_eq!(who.len(), MAX_PROGRESS_NAME),
+            other => panic!("unexpected {other:?}"),
         }
     }
 

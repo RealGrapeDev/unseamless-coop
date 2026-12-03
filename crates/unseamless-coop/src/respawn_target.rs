@@ -1,0 +1,309 @@
+//! Fork (2026-12-03, test 2 note 3): a dead guest's reload goes to the host. Live switch `reload_at_host` (on).
+//!
+//! Test 2: the host lost the Grafted Scion's scripted fight and its game moved to the Stranded Graveyard; the dead
+//! guest's death reload put it alone in the Chapel, whose own script then sent it to the title.
+//!
+//! Static analysis of 2.7.2.0 (research notes, not in the repo):
+//! - the guest's death step `0x1405A9330` sets home slot 0's flag (`0x140595F30(proxy, 0)`: +0xB28 = 1), then the
+//!   return target `0x140595BF0` takes the load's block from slot 0 (+0xB00). After our instant join that slot was
+//!   never recorded (test 2: 0xFFFFFFFF), so the load fell back to the save's own spot;
+//! - the load's start position resolver `0x140AFE740` reads the slot of the current world type (a guest: slot 1,
+//!   flag +0xB58, entity +0xB54, position +0xB30, rotation +0xB40), converted against the loaded block;
+//! - with no slot flags, the return target and the resolver take the last grace (+0xB60, flag +0xB5F: the grace
+//!   branch, as fast travel sets it).
+//!
+//! So, just before the return target runs for that step (grace_watch's hook): slots 0 and 1 get a living player's last
+//! safe ground spot (its replay recorder, the same reading the game's own slot recorder makes) and +0xB58 = 1. When
+//! every other player is dead too, the guest goes to the host's last grace instead (+0xB60/+0xB5F/+0xB6C, slot flags
+//! cleared). With neither, the game's own choice stays (logged).
+//!
+//! The spot: every living game sends its own (block, position, rotation, last grace) once a second while another
+//! player asks (a dead player's game asks while it is dead; spectate_hud) or is dead. While held, a map move releases
+//! the guest quietly only once a living player's spot in the new block has arrived (boss_rules).
+
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+/// Progress kind: this player's place (`who` = block, position, rotation, last grace, alive).
+pub const KIND_SPOT: u8 = 25;
+
+const SEND_EVERY: Duration = Duration::from_secs(1);
+/// A living player's spot is used for a reload this long.
+const SPOT_FRESH: Duration = Duration::from_secs(30);
+/// A map move waits for a spot this fresh in the new block.
+const MOVE_FRESH: Duration = Duration::from_secs(3);
+/// A dead player's last grace is used this long.
+const GRACE_FRESH: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Spot {
+    pub(crate) block: u32,
+    pub(crate) pos: [f32; 3],
+    pub(crate) rot: [f32; 3],
+    pub(crate) grace: u32,
+    pub(crate) alive: bool,
+    /// That player was in a boss fight (boss_rules::fight_on): a move then is the fight's own (a second phase).
+    pub(crate) fight: bool,
+}
+
+static LAST_SENT: Mutex<Option<Instant>> = Mutex::new(None);
+static SEQ: AtomicU32 = AtomicU32::new(0);
+type Received = HashMap<u64, (Spot, Instant)>;
+static RECEIVED: Mutex<Option<Received>> = Mutex::new(None);
+static LOGS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn encode(s: &Spot) -> String {
+    format!(
+        "{} {} {} {} {} {} {} {} {} {}",
+        s.block, s.pos[0], s.pos[1], s.pos[2], s.rot[0], s.rot[1], s.rot[2], s.grace, s.alive as u8, s.fight as u8
+    )
+}
+
+pub(crate) fn decode(text: &str) -> Option<Spot> {
+    let p: Vec<&str> = text.split_whitespace().collect();
+    if p.len() != 9 && p.len() != 10 {
+        return None;
+    }
+    let f = |i: usize| p[i].parse::<f32>().ok().filter(|v| v.is_finite());
+    Some(Spot {
+        block: p[0].parse().ok()?,
+        pos: [f(1)?, f(2)?, f(3)?],
+        rot: [f(4)?, f(5)?, f(6)?],
+        grace: p[7].parse().ok()?,
+        alive: match p[8] {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        },
+        fight: match p.get(9) {
+            Some(&"1") => true,
+            Some(&"0") | None => false,
+            _ => return None,
+        },
+    })
+}
+
+fn last_grace() -> u32 {
+    let gm = crate::grace_watch::game_man();
+    crate::patch::field::<u32>(gm, 0xb60)
+}
+
+/// Per frame on the game thread: send this player's place while another player asks or is dead.
+pub fn tick() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !crate::solo_rules::live_reload_at_host() || !crate::boss_rules::in_session_now() {
+            return;
+        }
+        if !crate::spectate_hud::asked_recently() && !crate::boss_rules::other_player_dead() {
+            return;
+        }
+        let due = LAST_SENT.lock().ok().is_some_and(|t| t.is_none_or(|t| t.elapsed() >= SEND_EVERY));
+        if !due {
+            return;
+        }
+        // The last safe ground spot (a dead player is not put back in mid-air), unless it still reads another map than
+        // the one this player stands in (after a trip or a move with no load it can lag): then the live place.
+        let live = crate::follow_host::live_place();
+        let recorded = crate::grace_watch::own_spot().filter(|(b, _, _)| live.is_none_or(|(l, _, _)| *b == l));
+        let place = recorded.or_else(|| live.map(|(b, p, yaw)| (b, p, [0.0, yaw, 0.0])));
+        let spot = match place {
+            Some((block, pos, rot)) => {
+                Spot { block, pos, rot, grace: last_grace(), alive: true, fight: crate::boss_rules::fight_on() }
+            }
+            None if crate::solo_rules::player_alive() == Some(false) => {
+                Spot { block: 0, pos: [0.0; 3], rot: [0.0; 3], grace: last_grace(), alive: false, fight: false }
+            }
+            None => return,
+        };
+        if let Ok(mut t) = LAST_SENT.lock() {
+            *t = Some(Instant::now());
+        }
+        crate::progress::report(KIND_SPOT, SEQ.fetch_add(1, Ordering::Relaxed), encode(&spot));
+    }));
+}
+
+/// Another game's place (flag_sync's progress dispatch).
+pub fn on_spot(from: u64, text: &str) {
+    let Some(spot) = decode(text) else {
+        log::warn!("respawn_target: unreadable place from another game: {text:?}");
+        return;
+    };
+    if let Ok(mut r) = RECEIVED.lock() {
+        r.get_or_insert_with(HashMap::new).insert(from, (spot, Instant::now()));
+    }
+}
+
+/// A place another game sent some other way (follow_host's cutscene move): kept as that player's newest.
+pub(crate) fn record(from: u64, spot: Spot) {
+    if let Ok(mut r) = RECEIVED.lock() {
+        r.get_or_insert_with(HashMap::new).insert(from, (spot, Instant::now()));
+    }
+}
+
+/// A player started a trip: its last place is no longer where it is (follow_host). Returns that place's block.
+pub(crate) fn forget(from: u64) -> Option<(u32, [f32; 3])> {
+    let mut r = RECEIVED.lock().ok()?;
+    r.as_mut()?.remove(&from).and_then(|(s, _)| s.alive.then_some((s.block, s.pos)))
+}
+
+/// That player's newest place and when it arrived.
+pub(crate) fn spot_from(from: u64) -> Option<(Spot, Instant)> {
+    let r = RECEIVED.lock().ok()?;
+    r.as_ref()?.get(&from).copied()
+}
+
+/// The newest living player's spot within `fresh`.
+fn living_spot(fresh: Duration) -> Option<Spot> {
+    let r = RECEIVED.lock().ok()?;
+    r.as_ref()?
+        .values()
+        .filter(|(s, t)| s.alive && t.elapsed() <= fresh)
+        .max_by_key(|(_, t)| *t)
+        .map(|(s, _)| *s)
+}
+
+/// Whether a living player's fresh spot lies in `block` (a held guest's map move waits for it), outside a boss fight:
+/// a move inside one (a second phase's cutscene) leaves the dead player spectating.
+pub fn spot_in_block(block: u32) -> bool {
+    living_spot(MOVE_FRESH).is_some_and(|s| s.block == block && !s.fight)
+}
+
+/// Whether the newest living player's place says it is in a boss fight (boss_rules' log).
+pub fn living_in_fight() -> bool {
+    living_spot(MOVE_FRESH).is_some_and(|s| s.fight)
+}
+
+/// Where a dead guest reloads: a living player's spot, else a dead player's last grace.
+fn choose() -> Option<Spot> {
+    if let Some(s) = living_spot(SPOT_FRESH) {
+        return Some(s);
+    }
+    let r = RECEIVED.lock().ok()?;
+    r.as_ref()?
+        .values()
+        .filter(|(s, t)| !s.alive && s.grace != 0 && t.elapsed() <= GRACE_FRESH)
+        .max_by_key(|(_, t)| *t)
+        .map(|(s, _)| *s)
+}
+
+/// Both home slots get `s` and both "use me" flags are set; a grace or entity pick from before is cleared. The return
+/// target takes slot 0's block (+0xB28) and the start position resolver the slot of the world type (own world: 0,
+/// a guest: 1), so both point at the same place whatever the world type.
+pub(crate) fn point_reload_at(gm: usize, s: &Spot) -> bool {
+    if !crate::grace_watch::write_slot(0, s.block, s.pos, s.rot) || !crate::grace_watch::write_slot(1, s.block, s.pos, s.rot) {
+        return false;
+    }
+    // SAFETY: GameMan's slot flags (the bytes `0x14067D040(slot)` sets) and its pending grace / entity picks (cleared
+    // as `0x14067AB30` clears them at every load), on the game thread before the return target reads them.
+    unsafe {
+        ((gm + 0xb28) as *mut u8).write_volatile(1);
+        ((gm + 0xb58) as *mut u8).write_volatile(1);
+        ((gm + 0xb5e) as *mut u8).write_volatile(0);
+        ((gm + 0xb68) as *mut u32).write_volatile(0);
+    }
+    true
+}
+
+/// grace_watch's hook on the return target, when the guest's death step calls it: point the reload at the host.
+pub fn before_death_reload() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !crate::solo_rules::live_reload_at_host() || !crate::boss_rules::in_session_now() {
+            return;
+        }
+        let gm = crate::grace_watch::game_man();
+        if gm < 0x10000 {
+            return;
+        }
+        let n = LOGS.fetch_add(1, Ordering::Relaxed);
+        match choose() {
+            Some(s) if s.alive => {
+                if !point_reload_at(gm, &s) {
+                    return;
+                }
+                if n < 50 {
+                    log::info!(
+                        "respawn_target: the guest's death reload goes to the host's place: block {:#x} ({:.1}, {:.1}, {:.1})",
+                        s.block, s.pos[0], s.pos[1], s.pos[2]
+                    );
+                }
+            }
+            Some(s) => {
+                // SAFETY: GameMan's respawn and slot fields, written as fast travel writes the grace (flag 1) and with
+                // the slot flags cleared, on the game thread before the target is read.
+                unsafe {
+                    ((gm + 0xb60) as *mut u32).write_volatile(s.grace);
+                    ((gm + 0xb5f) as *mut u8).write_volatile(1);
+                    ((gm + 0xb6c) as *mut u32).write_volatile(s.grace);
+                    ((gm + 0xb28) as *mut u8).write_volatile(0);
+                    ((gm + 0xb58) as *mut u8).write_volatile(0);
+                }
+                if n < 50 {
+                    log::info!("respawn_target: everyone is down — the guest's death reload goes to the host's grace {}", s.grace);
+                }
+            }
+            None => {
+                if n < 50 {
+                    log::warn!("respawn_target: no place from another player — the guest's death reload keeps the game's own choice");
+                }
+            }
+        }
+    }));
+}
+
+/// A living player's place is used for the host's respawn only this fresh (sent once a second while the dead host
+/// asks; an older one means that player is loading or gone).
+const HOST_SPOT_FRESH: Duration = Duration::from_secs(3);
+
+/// grace_watch's hook on the return target, when the host's death kick (`0x1405A89A0`) calls it. 2026-12-03 (owner:
+/// "if it happens to the host, it happens to the guest"; test sheet: "comes back next to them"): a held death of the
+/// host that ends while another player lives (a rest, a boss kill, that player's trip) respawns the host next to that
+/// player instead of at its own last grace. Live switch `respawn_near_living`. Static analysis: the kick sets no
+/// slot flag of its own, so the return target takes the grace branch (+0xB5E = 1); with slot 0's flag set it takes
+/// slot 0's block, and the resolver (own world: slot 0) its position. Everyone down: the game's own grace respawn.
+pub fn before_host_death_reload() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !crate::solo_rules::live_respawn_near_living() || !crate::boss_rules::in_session_now() {
+            return;
+        }
+        if !crate::boss_rules::released_from_hold() || crate::boss_rules::other_player_dead() {
+            return;
+        }
+        let gm = crate::grace_watch::game_man();
+        if gm < 0x10000 {
+            return;
+        }
+        let n = LOGS.fetch_add(1, Ordering::Relaxed);
+        let Some(s) = living_spot(HOST_SPOT_FRESH) else {
+            if n < 50 {
+                log::info!("respawn_target: no fresh place from a living player — the host's respawn keeps its own grace");
+            }
+            return;
+        };
+        if point_reload_at(gm, &s) && n < 50 {
+            log::info!(
+                "respawn_target: the host's respawn goes next to a living player: block {:#x} ({:.1}, {:.1}, {:.1})",
+                s.block, s.pos[0], s.pos[1], s.pos[2]
+            );
+        }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_round_trips_as_text() {
+        let s = Spot { block: 0x1200_0000, pos: [-1.27, 6.0, 5.59], rot: [0.0, 1.5, 0.0], grace: 18_002_020, alive: true, fight: true };
+        assert_eq!(decode(&encode(&s)), Some(s));
+        // Build 16's nine fields: no fight.
+        assert_eq!(decode("1 2 3 4 5 6 7 8 1").map(|s| s.fight), Some(false));
+        assert_eq!(decode("1 2 3 4 5 6 7 8 1 7"), None);
+        assert_eq!(decode("1 2 3"), None);
+        assert_eq!(decode("1 2 3 4 5 6 7 8 2"), None);
+        assert_eq!(decode("1 NaN 3 4 5 6 7 8 1"), None);
+    }
+}

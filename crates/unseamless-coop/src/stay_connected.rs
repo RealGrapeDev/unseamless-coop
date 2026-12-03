@@ -232,6 +232,11 @@ fn charted_bytes_ok(name: &str, addr: usize, expected: &[u8]) -> bool {
 /// player choosing to end the session must not be suppressed by our own gate). One-shot; consumed
 /// by whichever gated site fires next.
 /// Used by the leave-session key (`features/session_actions.rs`).
+/// Whether the mod keeps the session through the game's leave paths now (solo_feel.rs quiets the game's messages).
+pub(crate) fn armed() -> bool {
+    ARMED.load(Ordering::Relaxed)
+}
+
 pub fn allow_next_leave() {
     PASS_ONE.store(true, Ordering::Relaxed);
 }

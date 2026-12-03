@@ -39,6 +39,57 @@ use crate::feature::{Feature, Tick};
 /// *during* it gets overridden — acceptable at the title/main-menu, where this feature applies.
 const REASSERT_SECS: f32 = 60.0;
 
+/// Fork (2026-12-02; owner: "find the correct moments ... rather than spamming them"). Static analysis of
+/// 2.7.2.0: the clobber is the settings copy `0x14025C780` (master volume from its source +0x4) run by the
+/// saved-options load. A hook writes the boot volume once right after that copy, then disarms (the
+/// slider is free from then on; later copies, e.g. from the options menu, are left alone). The 60 s
+/// re-assert window stays only as the fallback when the hook cannot be installed.
+const COPY_OFFSET: usize = 0x1_4025_c780 - 0x1_4000_0000;
+const COPY_PROLOGUE: [u8; 14] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB6, 0x02, 0x48, 0x8B, 0xDA, 0x88, 0x01];
+static COPY_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The volume to write after the next settings copy (-1 = disarmed).
+static ARMED_VOLUME: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn after_settings_copy(regs: *mut ilhook::x64::Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only); `ori` is the trampoline of a (dest, src) copy.
+    let r = unsafe { &*regs };
+    let f: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
+    let ret = f(r.rcx, r.rdx, r.r8, r.r9);
+    let vol = ARMED_VOLUME.swap(-1, std::sync::atomic::Ordering::Relaxed);
+    if vol >= 0 {
+        let _ = std::panic::catch_unwind(|| {
+            let before = BootVolume::write_volume(vol as u8);
+            log::info!("boot volume: the saved options loaded ({before:?}); master volume set to {vol} once, slider free");
+        });
+    }
+    ret as usize
+}
+
+fn install_copy_hook() {
+    let base = match unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::PCSTR::null()) } {
+        Ok(h) => h.0 as usize,
+        Err(_) => return,
+    };
+    let site = base + COPY_OFFSET;
+    // SAFETY: reads of the mapped image's .text at a charted function entry.
+    let ok = (0..COPY_PROLOGUE.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == COPY_PROLOGUE[i]);
+    if !ok {
+        log::warn!("boot volume: the settings copy at {site:#x} does not read as expected; using the 60 s window");
+        return;
+    }
+    // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the body
+    // forwards to the original and, once, writes the master volume after it.
+    match unsafe {
+        ilhook::x64::hook_closure_retn(site, after_settings_copy, ilhook::x64::CallbackOption::None, ilhook::x64::HookFlags::empty())
+    } {
+        Ok(h) => {
+            std::mem::forget(h);
+            COPY_HOOKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Err(e) => log::warn!("boot volume: settings copy hook failed: {e:?}"),
+    }
+}
+
 #[derive(Default)]
 pub struct BootVolume {
     /// Set once the first write lands; the re-assert window then runs until [`done`](Self::done).
@@ -56,6 +107,7 @@ pub struct BootVolume {
 
 impl BootVolume {
     pub fn new() -> Self {
+        install_copy_hook();
         Self::default()
     }
 
@@ -99,9 +151,16 @@ impl Feature for BootVolume {
             if let Some(Some(before)) = Self::write_volume(vol) {
                 self.applied = true;
                 self.target = vol;
-                log::info!(
-                    "boot master volume set to {vol}/{MAX_MASTER_VOLUME} (was {before}); re-asserting across main-menu entry"
-                );
+                if COPY_HOOKED.load(std::sync::atomic::Ordering::Relaxed) {
+                    // The saved-options load is the one clobber: written again right after it, once.
+                    ARMED_VOLUME.store(i32::from(vol), std::sync::atomic::Ordering::Relaxed);
+                    self.done = true;
+                    log::info!("boot master volume set to {vol}/{MAX_MASTER_VOLUME} (was {before}); set again once after the saved options load");
+                } else {
+                    log::info!(
+                        "boot master volume set to {vol}/{MAX_MASTER_VOLUME} (was {before}); re-asserting across main-menu entry"
+                    );
+                }
             }
             return;
         }

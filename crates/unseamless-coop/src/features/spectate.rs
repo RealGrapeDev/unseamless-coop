@@ -57,6 +57,9 @@ pub struct SpectateFeature {
     current_target: Option<u64>,
     /// Tracks the toggle so an on→off edge releases the camera (we may be mid-spectate when disabled).
     enabled_edge: Edge,
+    /// Fork (2026-12-02): the camera override last written (`WorldChrManDbg.cam_override_chr_ins`),
+    /// written only when the followed partner changes.
+    cam_written: Option<u64>,
     /// `debug_assertions` only: gate the one-shot camera-state probe to the first confirmed death.
     #[cfg(debug_assertions)]
     probed: bool,
@@ -69,6 +72,7 @@ impl SpectateFeature {
             active: false,
             current_target: None,
             enabled_edge: Edge::new(),
+            cam_written: None,
             #[cfg(debug_assertions)]
             probed: false,
         }
@@ -95,6 +99,9 @@ impl Feature for SpectateFeature {
         // best-effort clear the game camera.
         if self.enabled_edge.update(enabled) == Transition::Falling && self.active {
             self.reset_state();
+            if self.cam_written.take().is_some() {
+                set_cam_override(None);
+            }
             crate::sdk::with_instance_mut::<WorldChrMan, _>(reset_chr_cam);
             log::debug!("spectate: released camera (disabled)");
         }
@@ -124,8 +131,8 @@ impl SpectateFeature {
             // across the gap, but never leave a target pointer installed while we can't refresh it — a
             // partner's `ChrIns` can be freed during the load (the AGENTS.md UAF window). Clearing only
             // the target is safe: during a real load the game isn't running its death cam anyway.
-            if self.active {
-                clear_death_cam_target(wcm);
+            if self.active && self.cam_written.take().is_some() {
+                set_cam_override(None);
             }
             return;
         };
@@ -189,7 +196,21 @@ impl SpectateFeature {
             }
         }
         // Stay `active` even with no target: if a partner revives we pick them up next frame.
-        aim_death_cam(wcm, target);
+        // Fork (2026-12-02; owner: "find the correct moments ... rather than spamming them"): static
+        // analysis of 2.7.2.0 — the ChrCam update (`0x1403B11D0`) rewrites `death_cam_target` and the
+        // death-cam type every frame while the followed character is dead, so the old per-frame write
+        // could never hold. The game's own camera override (`WorldChrManDbg.cam_override_chr_ins`, what
+        // the camera follows) is written only when the chosen partner changes; the first time, the
+        // camera is taken out of the death camera once.
+        let addr = target.map(|t| t.as_ptr() as u64);
+        if addr != self.cam_written {
+            let first = self.cam_written.is_none() && addr.is_some();
+            set_cam_override(target);
+            self.cam_written = addr;
+            if first {
+                reset_chr_cam(wcm);
+            }
+        }
     }
 
     /// Reset the feature's own spectate state (re-arming for the next death). Pure — no game access, so
@@ -204,6 +225,9 @@ impl SpectateFeature {
     /// Stop driving the camera and hand it back to the game's default follow cam. Idempotent.
     fn release(&mut self, wcm: &mut WorldChrMan, reason: &str) {
         self.reset_state();
+        if self.cam_written.take().is_some() {
+            set_cam_override(None);
+        }
         reset_chr_cam(wcm);
         log::debug!("spectate: released camera ({reason})");
     }
@@ -228,32 +252,9 @@ fn reset_chr_cam(wcm: &mut WorldChrMan) {
     }
 }
 
-/// Drop only the death-cam target pointer (not `camera_type`, no reset request). Used on a load/hold
-/// frame while spectating, so a partner `ChrIns` that gets freed during the load can never be left
-/// installed for the game to deref. No-op if the camera isn't wired yet.
-fn clear_death_cam_target(wcm: &mut WorldChrMan) {
-    if let Some(mut cam) = wcm.chr_cam {
-        // SAFETY: `chr_cam` is the live per-character camera singleton pointer; non-null here.
-        unsafe { cam.as_mut() }.death_cam_target = None;
-    }
-}
-
-/// Drive the game's death camera while spectating: with `Some(target)`, point it at that partner and
-/// force `DeathCam` mode; with `None` (no living partner this frame), clear the target so the game never
-/// reads a stale/freed pointer. Re-asserted each frame. The exact minimal write set (does
-/// `death_cam_target` alone suffice, is forcing `camera_type` needed/harmful) is a rig-confirm — see
-/// [module docs](self).
-fn aim_death_cam(wcm: &mut WorldChrMan, target: Option<NonNull<ChrIns>>) {
-    let Some(mut cam) = wcm.chr_cam else {
-        return; // camera not wired yet (early boot / loading)
-    };
-    // SAFETY: `chr_cam` is the live per-character camera singleton pointer; non-null here. We only write
-    // two plain fields (a target pointer + an enum), no deref of `target` (the game reads through it).
-    let cam = unsafe { cam.as_mut() };
-    cam.death_cam_target = target;
-    if target.is_some() {
-        cam.camera_type = ChrCamType::DeathCam;
-    }
+/// The game's camera override (what the camera follows); `None` hands it back to the local player.
+fn set_cam_override(target: Option<NonNull<ChrIns>>) {
+    let _ = crate::sdk::with_instance_mut::<eldenring::cs::WorldChrManDbg, _>(|dbg| dbg.cam_override_chr_ins = target);
 }
 
 /// Diag (debug builds only): on the first confirmed death, log the live camera state so a rig run can

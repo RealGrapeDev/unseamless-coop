@@ -79,6 +79,26 @@ pub unsafe fn apply(addr: *mut u8, bytes: &[u8]) -> Result<Vec<u8>, HookError> {
 /// opcode. Used by [`overwrite_landmark`] / [`nop_landmark`] to place the boot-flow code patches.
 /// (`session_probe`'s hooks resolve their charted entries by fixed offset from the exe base instead,
 /// not through this AOB path.)
+/// Whether the mapped image's code at `site` reads `expected` (a function entry check before hooking or calling it).
+pub(crate) fn code_matches(site: usize, expected: &[u8]) -> bool {
+    // SAFETY: reads of the mapped image's .text at charted function entries.
+    site >= 0x10000 && (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+}
+
+/// Field `offset` of the game object at `obj`, or the default when there is no object (`obj` below 0x10000).
+/// 2026-12-03 (test 1): a read of `[null + 0x1e538]` passed the old "address below 0x10000" guard, because the
+/// offset alone is above it, and crashed the guest during a reload. Read fields through this.
+pub(crate) fn field<T: Copy + Default>(obj: usize, offset: usize) -> T {
+    if obj < 0x10000 {
+        return T::default();
+    }
+    match obj.checked_add(offset) {
+        // SAFETY: callers pass a live game object and the offset of one of its fields.
+        Some(addr) => unsafe { (addr as *const T).read_volatile() },
+        None => T::default(),
+    }
+}
+
 pub(crate) fn resolve_landmark(name: &str, landmark: &[Atom], offset: isize, expect: u8) -> Option<*mut u8> {
     let program = Program::current();
     let mut save = [0u32; 1]; // pelite writes the unique match-start RVA into the implicit Save(0)

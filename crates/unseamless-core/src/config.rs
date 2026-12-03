@@ -597,6 +597,11 @@ pub struct Gameplay {
     /// side channel), so "Quit Game" is usable again without Alt+F4. A key name such as `"F10"`
     /// (F1..F12); empty = no key. Only the game window in front reacts.
     pub leave_session_key: String,
+    /// Fork (2026-12-02; owner: "can we add f9 for a connect button instead of automatically connecting"): with
+    /// `[debug] auto_session = "join"`, the join waits for this key (a press in the game window in front)
+    /// instead of starting by itself; a failed join waits for the next press. A key name such as `"F9"`
+    /// (F1..F12); empty = join automatically as before. The host still opens its world by itself.
+    pub connect_key: String,
     /// **EXPERIMENTAL (fork, 2026-12-01).** Make a co-op session play like a solo game, first set:
     /// lift the multiplayer SpEffect 4271 (travel and items), make a grace's talk script see no
     /// multiplay, and skip the game's go-home call (boss "duty fulfilled", host death, leaving the area,
@@ -730,6 +735,7 @@ impl Default for Gameplay {
             roam_anywhere: true,
             stay_connected: false,
             leave_session_key: "F10".to_string(),
+            connect_key: "F9".to_string(),
             solo_rules: false,
             skip_splash_screens: true,
             enable_offline_multiplayer: true,
@@ -1021,6 +1027,7 @@ mod tests {
     #[test]
     fn the_leave_key_names_a_function_key() {
         assert_eq!(Gameplay::default().leave_session_key, "F10");
+        assert_eq!(Gameplay::default().connect_key, "F9");
         assert_eq!(function_key_code("F10"), Some(0x79));
         assert_eq!(function_key_code(" f1 "), Some(0x70));
         assert_eq!(function_key_code("F12"), Some(0x7B));

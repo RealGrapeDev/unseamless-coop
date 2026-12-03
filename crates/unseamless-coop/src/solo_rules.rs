@@ -114,6 +114,83 @@ pub fn install(config: &unseamless_core::config::Config) {
     // the Tree Sentinel. The `jne` becomes `jmp`, so the wait is skipped.
     const HOST_SYNC_SITE: &[pelite::pattern::Atom] = pelite::pattern!("83 78 0C 06 75 26 E8");
     live_patch(Live::HostSync, "host-synced characters show on a guest", HOST_SYNC_SITE, 4, 0x75, &[0xEB]);
+    // Run 35 (owner: getting on Torrent "instantly kicks me off", the host). Static analysis: the ride code
+    // has no multiplayer checks; the behaviour script's env 365 (env dispatcher 0x140410DE0, case
+    // 0x14041201D) asks 0x1409FA850, true on a host with a guest, and the script dismounts. That one call
+    // reads false (xor al,al) for the behaviour scripts; the function's other caller (a menu reason code,
+    // 0x140A5FB82) is untouched.
+    const RIDE_ENV_SITE: &[pelite::pattern::Atom] = pelite::pattern!("E8 AE 95 26 00 48 8B C8 E8 26 88 5E 00 0F B6 F8");
+    live_patch(Live::RideInSession, "behaviour scripts read 'not in multiplayer' (env 365, riding)", RIDE_ENV_SITE, 8, 0xE8, &[0x30, 0xC0, 0x0F, 0x1F, 0x00]);
+    // Owner: "I want the loading to be as fast as if there wasnt a multiplayer layer." Static analysis: in
+    // a Remote world every map block waits (0x140CB0D50, block-res state 7) for the host's block state
+    // (packet 0x43), which the host sends on the guest's 0x35 claim; the guest's claim queue
+    // (0x140C97EA0: MOM+0x50, timer +0x2080 lowered by 4 x dt) sends at most 4/s and 1 per frame, so the
+    // join's three LOD blocks wait behind the queue (run 35: CurrentLodBlockWait 3.0 s vs 0.6 s solo).
+    // The timer's per-claim `addss xmm0,xmm7` -> nop: every queued claim goes out at once (the gate
+    // itself stays: blocks still wait for the host's state).
+    const CLAIM_THROTTLE_SITE: &[pelite::pattern::Atom] =
+        pelite::pattern!("F6 43 04 01 74 1B F3 0F 10 87 80 20 00 00 F3 0F 58 C7");
+    live_patch(Live::FastBlockClaims, "a guest's block claims are not throttled (0x140C98057)", CLAIM_THROTTLE_SITE, 14, 0xF3, &[0x0F, 0x1F, 0x40, 0x00]);
+    // Run 38 (net_trace): when both games load at once, the guest reads the host's 0x65 "warping" (an
+    // allowed type), reloads (protocol 7, WaitReentryToMap), and the host's arrival — 0x0d [02 ..] and 0x1f,
+    // sent at the host's TexStabilizeWait — sits unread: the per-member read `0x140CB7820` lets a session
+    // outside protocol 6 (or a member still join-waiting) read only the types `0x140CB10D0` allows, from
+    // the byte table at `0x140CB110C` (index type - 3; 0 = allowed), and 0x0d / 0x1f are not. The guest's
+    // own TexStabilizeWait then waits on the host's character (still "warping" here) until a 15 s timeout
+    // (runs 37 and 38: 15.3 / 15.2 s; run 36's sequential trips 0.2-0.4 s). Allow 0x0d and 0x1f there.
+    const READ_ALLOWED_SITE: &[pelite::pattern::Atom] = pelite::pattern!("45 32 C0 83 C2 FD 83 FA 75 77 21");
+    live_patch(Live::ReentryReadsArrivals, "a reloading game reads another's arrival (0x0d)", READ_ALLOWED_SITE, 0x46, 0x01, &[0x00]);
+    live_patch(Live::ReentryReadsArrivals, "a reloading game reads another's arrival (0x1f)", READ_ALLOWED_SITE, 0x58, 0x01, &[0x00]);
+    // Run 40-43: the guest's 15 s TexStabilizeWait on trips beside the host's is the host's area-lighting sync
+    // (packet 0x52) taken during the guest's load as an in-world change — fixed in join_speed.rs (switch
+    // `guest_instant_lighting`). The earlier patch here (`0x14064B5A5`, a client's pending request sent to
+    // `0x140648570`, which refuses lobby 6 and drops it) was the wrong target and is gone.
+    //
+    // Fades (switch `short_fades`): the map exit's fade-out and its sound fade, and the fade-in after a load,
+    // are 0.5 s each (the shared constant [0x1432A3BE0] at five loads, an immediate at 0x140AFC5E3); the exit
+    // states 5/6 wait for both. The loads are pointed at a 0.1 constant of .rdata (0x1429FB2C0, a float
+    // table) and the immediate set to 0.1; the shared 0.5 itself is untouched.
+    const FADE_OUT_A: &[pelite::pattern::Atom] = pelite::pattern!("F3 0F 10 05 AB 76 7A 02 F3 0F 11 45 9F");
+    const FADE_OUT_B: &[pelite::pattern::Atom] = pelite::pattern!("F3 0F 10 05 FB 71 7A 02 F3 0F 11 45 9F");
+    const FADE_OUT_IMM: &[pelite::pattern::Atom] = pelite::pattern!("89 75 97 C7 45 9F 00 00 00 3F 48 8B 0D");
+    const SOUND_FADE_A: &[pelite::pattern::Atom] = pelite::pattern!("F3 0F 10 15 FB 74 7A 02 0F 57 C9 E8 E3");
+    const SOUND_FADE_B: &[pelite::pattern::Atom] = pelite::pattern!("F3 0F 10 0D B1 74 7A 02 E8 8C E3 2A 00");
+    const FADE_IN: &[pelite::pattern::Atom] = pelite::pattern!("F3 0F 10 05 AC A1 7A 02 F3 0F 11 45 B7");
+    live_patch(Live::ShortFades, "the map exit's fade-out 0.1 s (0x140AFC52D)", FADE_OUT_A, 4, 0xAB, &[0x8B, 0xED, 0xEF, 0x01]);
+    live_patch(Live::ShortFades, "the map exit's fade-out 0.1 s (0x140AFC9DD)", FADE_OUT_B, 4, 0xFB, &[0xDB, 0xE8, 0xEF, 0x01]);
+    live_patch(Live::ShortFades, "the map exit's fade-out 0.1 s (0x140AFC5E3)", FADE_OUT_IMM, 6, 0x00, &[0xCD, 0xCC, 0xCC, 0x3D]);
+    live_patch(Live::ShortFades, "the map exit's sound fade 0.1 s (0x140AFC6DD)", SOUND_FADE_A, 4, 0xFB, &[0xDB, 0xEB, 0xEF, 0x01]);
+    live_patch(Live::ShortFades, "the map exit's sound fade 0.1 s (0x140AFC727)", SOUND_FADE_B, 4, 0xB1, &[0x91, 0xEB, 0xEF, 0x01]);
+    live_patch(Live::ShortFades, "the fade-in after a load 0.1 s (0x140AF9A2C)", FADE_IN, 4, 0xAC, &[0x8C, 0x18, 0xF0, 0x01]);
+    // The old map's release (switch `quick_old_map_release`, off): Cleanup (0x140AF6F67) and MoveMap_Finish
+    // (0x140AED8B1) wait until CSDelayDeleteStep ([0x144590748], a 10+1-slot ring shifting a slot a frame) is
+    // empty: ~10 frames. The `je` -> `jmp`: the load goes on while the old map is still being deleted (a higher
+    // memory peak; the ring itself is unchanged, so nothing is freed early).
+    const CLEANUP_DRAIN: &[pelite::pattern::Atom] = pelite::pattern!("48 8B 05 E5 97 A9 03 83 78 40 00 74 0A");
+    const MOVEMAP_FINISH_DRAIN: &[pelite::pattern::Atom] = pelite::pattern!("48 8B 05 9B 2E AA 03 83 78 40 00 74 0A");
+    live_patch(Live::QuickOldMapRelease, "Cleanup does not wait for the old map's deletes (0x140AF6F67)", CLEANUP_DRAIN, 11, 0x74, &[0xEB]);
+    live_patch(Live::QuickOldMapRelease, "MoveMap_Finish does not wait for the old map's deletes (0x140AED8B1)", MOVEMAP_FINISH_DRAIN, 11, 0x74, &[0xEB]);
+    // Owner's rule 4 (2026-12-02): "Dying as a guest should drop their runes in the host world, the host shouldnt be
+    // able to see the guest runes, but the guest should have to run back and pick up their runes like normal single
+    // player session. If they leave while their runes are dropped, in their solo world, they can pickup the runes at the
+    // same spot." Static analysis (docs/PORT-2.7.2.0.md item 61): the guest death step 0x1405A9330 drops runes
+    // (0x1405961D0 -> bloodstain builder 0x1405FD3C0, local only: nothing is sent) for chr type 0 / 8 or a co-op table
+    // type whose mask passes; a white phantom (1) fails the table test at 0x1405A9379 first. The builder places the
+    // stain at the home record (GameMan+0xB00, where the guest was in its own world) unless this is its own world
+    // (0x1405FD44B), and every load's InGameStart (0x140595320) hides a stain for any type but 0 (0x14059537B). So:
+    // the guest's `je` goes to the drop; the stain goes where it died; a load keeps it for types 0 and 1. The death
+    // screen's "runes lost" line follows (0x1405A44CC). BloodstainData is block + position only, so the same stain is
+    // there at home.
+    const RUNE_DROP_TYPE: &[pelite::pattern::Atom] = pelite::pattern!("84 C0 74 22 48 8B CF E8 0D 9D FE FF 0F B6 C0 83 F8 1F");
+    const RUNE_DROP_SCREEN: &[pelite::pattern::Atom] = pelite::pattern!("84 C0 74 D4 48 8B CB E8 BA EB FE FF");
+    const RUNE_DROP_PLACE: &[pelite::pattern::Atom] = pelite::pattern!("E8 47 DE 07 00 84 C0 75 22 BE 01 00 00 00");
+    const RUNE_DROP_KEEP: &[pelite::pattern::Atom] = pelite::pattern!("E8 15 A2 CC FF 83 38 00 74 52 48 8B 0D");
+    live_patch(Live::GuestRuneDrop, "a guest's death drops its runes (0x1405A9379)", RUNE_DROP_TYPE, 3, 0x22, &[0x1A]);
+    live_patch(Live::GuestRuneDrop, "a guest's death screen shows the runes lost (0x1405A44CC)", RUNE_DROP_SCREEN, 3, 0xD4, &[0x1A]);
+    live_patch(Live::GuestRuneDrop, "the lost runes lie where the player died (0x1405FD44B)", RUNE_DROP_PLACE, 7, 0x75, &[0xEB]);
+    // One patch for both bytes: a second patch would look for the landmark the first one changed (run 48: the jbe
+    // was never written, leaving `cmp 1; je`).
+    live_patch(Live::GuestRuneDrop, "a load keeps a phantom's lost runes (cmp 1; jbe, 0x14059537D)", RUNE_DROP_KEEP, 7, 0x00, &[0x01, 0x76]);
     // 3. The go-home wrapper.
     let base = match unsafe { GetModuleHandleA(PCSTR::null()) } {
         Ok(h) => h.0 as usize,
@@ -134,6 +211,8 @@ pub fn install(config: &unseamless_core::config::Config) {
         gate_multiplay_state,
     );
     install_retn("phantom look", base + PHANTOM_LOOK_OFFSET, &PHANTOM_LOOK_PROLOGUE, gate_phantom_look);
+    install_speffect_log(base);
+    install_retn("send all phantoms home", base + SEND_HOME_OFFSET, &SEND_HOME_PROLOGUE, gate_send_home);
     install_retn("co-op client count", base + COOP_COUNT_OFFSET, &COOP_COUNT_PROLOGUE, gate_coop_count);
     install_retn("character type condition", base + CHR_TYPE_TEST_OFFSET, &CHR_TYPE_TEST_PROLOGUE, gate_chr_type);
     // Diagnostics: which world event asks which condition, and what it reads (logged on change).
@@ -142,9 +221,37 @@ pub fn install(config: &unseamless_core::config::Config) {
     install_retn("condition log: is my world (immediate)", base + MY_WORLD_NOW_OFFSET, &MY_WORLD_NOW_PROLOGUE, log_my_world_now);
     install_retn("condition log: map owner", base + MAP_OWNER_TEST_OFFSET, &MAP_OWNER_TEST_PROLOGUE, log_map_owner);
     install_retn("this game's own session id", base + LOCAL_ID_OFFSET, &LOCAL_ID_PROLOGUE, gate_local_id);
+    install_retn("rest respawn wait", base + REST_WAIT_STEP_OFFSET, &REST_WAIT_STEP_PROLOGUE, gate_rest_wait);
+    install_retn("warp core (a guest stays in the session)", base + WARP_CORE_OFFSET, &WARP_CORE_PROLOGUE, gate_warp_core);
+    crate::travel::install(base);
+    crate::talk_sync::install(base);
+    crate::cutscene_watch::install(base);
+    crate::net_watch::install(base);
+    crate::boss_rules::install(base);
+    crate::spectate_hud::install(base);
+    crate::spectate_items::install(base);
+    crate::grace_watch::install(base);
+    crate::partner_motion::install(base);
+    crate::join_speed::install(base);
+    crate::horse_watch::install(base);
+    crate::net_trace::install(base);
+    crate::instant_join::install(base);
+    crate::instant_leave::install(base);
+    crate::spirit_share::install(base);
+    crate::pseudo_multi::install(base);
+    crate::ending::install(base);
+    crate::items_both::install(base);
+    crate::quest_watch::install(base);
+    crate::grace_map::install(base);
+    crate::session_items::install(base);
+    crate::flag_sync::install(base);
+    crate::coop_messages::install(base);
+    crate::door_watch::install(base);
+    crate::solo_feel::install(base);
+    MODULES_INSTALLED.store(true, Ordering::Relaxed);
     install_retn("talk question log", base + TALK_ENV_OFFSET, &TALK_ENV_PROLOGUE, log_talk_env);
     install_retn("grace usable for a guest", base + GRACE_CHECK_OFFSET, &GRACE_CHECK_PROLOGUE, gate_grace_check);
-    install_retn("grace log: usable", base + GRACE_USABLE_OFFSET, &GRACE_QUERY_PROLOGUE, log_grace_usable);
+    install_retn("grace log: usable", base + GRACE_QUERY_OFFSET, &GRACE_QUERY_PROLOGUE, log_grace_usable);
     install_retn("grace log: level", base + GRACE_LEVEL_OFFSET, &GRACE_QUERY_PROLOGUE, log_grace_level);
     let site = base + GO_HOME_OFFSET;
     // SAFETY: a read of the mapped image's .text at a charted function entry.
@@ -180,6 +287,206 @@ const MULTIPLAY_STATE_TEST_PROLOGUE: [u8; 10] = [0x40, 0x57, 0x48, 0x83, 0xEC, 0
 const PHANTOM_LOOK_OFFSET: usize = 0x1_403f_0c20 - 0x1_4000_0000;
 const PHANTOM_LOOK_PROLOGUE: [u8; 12] = [0x40, 0x53, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x8B, 0x81, 0x40];
 const PLAYER_INS_VTABLE_OFFSET: usize = 0x1_42a8_1cb0 - 0x1_4000_0000;
+/// Run 39 (owner: "NPC's like Ranni at church of Elleh and merchants like Kale still had the ghost npc look
+/// like they were a visiter"). Static: past the two explicit looks (`[chr+0x540]`, `[[chr+0x190]+0xB8]+0x44`)
+/// the choice is `0x140D4BC80(row, index)`: the character's param row (`0x1403F1440(chr, &out)`: NpcParam
+/// `[chr+0x20C]`, or `[chr+0x54C]`) holds four look ids (+0x4, +0x4C, +0x50, +0x54) and the index comes from
+/// the character's network state (vtable +0x168 -> `0x14025FB90` / `0x14025FB70`), so a map NPC on a
+/// session member's game can get another look than in single player. Live switch `npc_solo_look`: an
+/// ordinary map character (chr type Local) in a session gets its single-player look (index 0); players,
+/// NPC summons / invaders (other chr types) and the explicit looks are left alone.
+const CHR_ROW_OFFSET: usize = 0x1_403f_1440 - 0x1_4000_0000;
+const CHR_ROW_PROLOGUE: [u8; 17] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30, 0xF6, 0x81, 0x39, 0x05, 0x00, 0x00, 0x20];
+const ROW_LOOK_OFFSET: usize = 0x1_40d4_bc80 - 0x1_4000_0000;
+const ROW_LOOK_HEAD: [u8; 7] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05];
+const ROW_LOOK_TAIL: [u8; 12] = [0x48, 0x33, 0xC4, 0x48, 0x89, 0x44, 0x24, 0x10, 0x4C, 0x8B, 0x41, 0x08];
+static NPC_LOOKS_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// EMEVD 2009[11] SendAllPhantomsHome -> Lua event 4113 -> ReportHostLeaveArea `0x14059F290` (world risk register,
+/// static): on the host it sets member entry +0xEE = 1 on every member, and +0xEE is read only by the cutscene send
+/// `0x140CA39A0`, which then skips that member — nothing clears it again but member setup. So after one such story
+/// event the host's cutscenes (packet 0x68) never reach the guest again, and a guest event waiting for one hangs.
+/// The go-home it queues is already skipped (`gate_go_home`). After the handler runs, the marks are cleared.
+const SEND_HOME_OFFSET: usize = 0x1_4059_f290 - 0x1_4000_0000;
+const SEND_HOME_PROLOGUE: [u8; 11] = [0x48, 0x8B, 0xC4, 0x57, 0x48, 0x81, 0xEC, 0xD0, 0x00, 0x00, 0x00];
+
+fn gate_send_home(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers; the trampoline of the (handler, event, args) Lua handler.
+    let r = unsafe { &*regs };
+    let ori_fn: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
+    let ret = ori_fn(r.rcx, r.rdx, r.r8, r.r9);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !any_session() {
+            return;
+        }
+        let base = IMAGE_BASE.load(Ordering::Relaxed);
+        let sm = peek::<usize>(base + (0x1_43d8_1560 - 0x1_4000_0000));
+        let (first, end) = (peek::<usize>(sm + 0x78), peek::<usize>(sm + 0x80));
+        if first < 0x10000 || end < first || end - first > 0x100 * 8 {
+            return;
+        }
+        let mut cleared = 0;
+        for m in (first..end).step_by(0x100) {
+            if peek::<u8>(m + 0xee) != 0 {
+                // SAFETY: the member entry's own cutscene-skip byte, on the game thread, right after the game set it.
+                unsafe { ((m + 0xee) as *mut u8).write_volatile(0) };
+                cleared += 1;
+            }
+        }
+        log::info!(
+            "solo_rules: an event sent all phantoms home (ReportHostLeaveArea) — the go-home is skipped; {cleared} member(s)' cutscene-skip mark cleared so cutscenes still reach them"
+        );
+    }));
+    ret as usize
+}
+
+/// Characters whose look was logged: (NpcParam, event entity) -> the look last logged.
+static LOOKS_SEEN: std::sync::Mutex<Option<std::collections::HashMap<(i32, u32), i32>>> = std::sync::Mutex::new(None);
+
+/// A non-player character's look in a session and every input of the choice, once per (NpcParam `[chr+0x60]`,
+/// entity `[chr+0x1E8]`) and again when its look changes (up to 400). Run 40-46 keyed this on `[chr+0x20C]`, which
+/// is the role-param override (-1 on almost everyone), so only one line was ever written. The look's runtime input
+/// is the effects module `[[chr+0x190]+0xB8]` +0x44: each frame `0x140488910` resets it to -2 and an active
+/// SpEffect whose SpEffectVfxParam row has phantomParamOverwriteType 2 writes its PhantomParam id there
+/// (`0x140488DBC`). The active SpEffects (`[chr+0x178]`, list head +8; entry id +8, next +0x30) are listed, so a
+/// host/guest diff by entity names the SpEffect that gives an NPC its ghost look on the guest only.
+fn log_npc_look(base: usize, chr: usize, look: i32, code_ok: bool) {
+    let npc = peek::<i32>(chr + 0x60);
+    let entity = peek::<u32>(chr + 0x1e8);
+    let Ok(mut g) = LOOKS_SEEN.try_lock() else { return };
+    let seen = g.get_or_insert_with(Default::default);
+    if seen.get(&(npc, entity)) == Some(&look) || (seen.len() >= 400 && !seen.contains_key(&(npc, entity))) {
+        return;
+    }
+    seen.insert((npc, entity), look);
+    let row_looks = if code_ok {
+        let mut out = [0u64; 2];
+        // SAFETY: as in npc_solo_look (byte-checked, the shapes of the look choice's own calls).
+        unsafe {
+            let row = std::mem::transmute::<usize, extern "win64" fn(usize, *mut [u64; 2]) -> usize>(base + CHR_ROW_OFFSET)(chr, &mut out);
+            let f = std::mem::transmute::<usize, extern "win64" fn(usize, u32) -> i32>(base + ROW_LOOK_OFFSET);
+            format!("{} {} {} {}", f(row, 0), f(row, 1), f(row, 2), f(row, 3))
+        }
+    } else {
+        "?".to_string()
+    };
+    let mut effects = Vec::new();
+    let list = peek::<usize>(chr + 0x178);
+    let mut entry = peek::<usize>(list + 8);
+    while entry >= 0x10000 && effects.len() < 32 {
+        effects.push(peek::<i32>(entry + 8).to_string());
+        entry = peek::<usize>(entry + 0x30);
+    }
+    log::info!(
+        "solo_rules: look of a non-player character in a session — NpcParam {npc}, entity {entity}, chr type {}, team {}, look {look}; +0x540 {}, effects-module look {}, role override +0x20C {}, row looks (index 0-3) {row_looks}; SpEffects [{}]; alpha {:.2} {:.2} {:.2} {:.2}, fade {:#x}",
+        peek::<i32>(chr + 0x68),
+        peek::<u8>(chr + 0x6c),
+        peek::<i32>(chr + 0x540),
+        peek::<i32>(peek::<usize>(peek::<usize>(chr + 0x190) + 0xb8) + 0x44),
+        peek::<i32>(chr + 0x20c),
+        effects.join(" "),
+        peek::<f32>(chr + 0x238),
+        peek::<f32>(chr + 0x240),
+        peek::<f32>(chr + 0x248),
+        peek::<f32>(chr + 0x24c),
+        peek::<u8>(chr + 0x1c0)
+    );
+}
+
+/// The event / talk-script SpEffect apply `0x1405E2E80(&entity id, SpEffect id)` (EMEVD 2004:8 via `0x140569866`,
+/// returns to `0x1405698C2`; talk scripts at `0x140EAAFE4`, return `0x140EAAFE9`): logged in a session (log only),
+/// so the SpEffect a guest's own NPC event applies shows with its caller.
+const SET_SPEFFECT_OFFSET: usize = 0x1_405e_2e80 - 0x1_4000_0000;
+const SET_SPEFFECT_HEAD: [u8; 20] = [
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0xFA, 0xC6, 0x44, 0x24, 0x50, 0x00, 0x48, 0x8B, 0xD9,
+];
+static SPEFFECT_LOGS: AtomicU32 = AtomicU32::new(0);
+
+fn install_speffect_log(base: usize) {
+    let site = base + SET_SPEFFECT_OFFSET;
+    if !(0..SET_SPEFFECT_HEAD.len()).all(|i| peek::<u8>(site + i) == SET_SPEFFECT_HEAD[i]) {
+        log::warn!("solo_rules: the event SpEffect apply at {site:#x} does not read as expected; not logged");
+        return;
+    }
+    // SAFETY: a byte-checked function entry whose stolen bytes (17 to the call at +0x14) hold no relative
+    // instruction; the callback only reads the arguments and logs.
+    let hook = unsafe {
+        ilhook::x64::hook_closure_jmp_back(
+            site,
+            |regs: *mut Registers| {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let r = &*regs;
+                    if !any_session() || SPEFFECT_LOGS.fetch_add(1, Ordering::Relaxed) >= 600 {
+                        return;
+                    }
+                    let base = IMAGE_BASE.load(Ordering::Relaxed);
+                    let caller = peek::<usize>(r.rsp as usize).wrapping_sub(base);
+                    let source = match caller {
+                        0x5_698c2 => "an event script",
+                        0xea_afe9 => "a talk script",
+                        _ => "other",
+                    };
+                    log::info!(
+                        "solo_rules: SpEffect {} applied to entity {} by {source} (caller rva {caller:#x})",
+                        r.rdx as i32,
+                        peek::<u32>(r.rcx as usize)
+                    );
+                }));
+            },
+            CallbackOption::None,
+            HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            log::info!("solo_rules: event SpEffect apply logged at {site:#x}");
+        }
+        Err(e) => log::warn!("solo_rules: SpEffect log hook failed: {e:?}"),
+    }
+}
+
+/// The single-player look of an ordinary map character whose session look differs, if it is one.
+fn npc_solo_look(base: usize, chr: usize, session_look: i32) -> Option<i32> {
+    let vtable = peek::<usize>(chr);
+    let code_ok0 = (0..CHR_ROW_PROLOGUE.len()).all(|i| peek::<u8>(base + CHR_ROW_OFFSET + i) == CHR_ROW_PROLOGUE[i])
+        && (0..ROW_LOOK_HEAD.len()).all(|i| peek::<u8>(base + ROW_LOOK_OFFSET + i) == ROW_LOOK_HEAD[i])
+        && (0..ROW_LOOK_TAIL.len()).all(|i| peek::<u8>(base + ROW_LOOK_OFFSET + 11 + i) == ROW_LOOK_TAIL[i]);
+    if vtable != base + PLAYER_INS_VTABLE_OFFSET {
+        log_npc_look(base, chr, session_look, code_ok0);
+    }
+    if !live(Live::NpcSoloLook) || session_look == -1 {
+        return None;
+    }
+    let code_ok = (0..CHR_ROW_PROLOGUE.len()).all(|i| peek::<u8>(base + CHR_ROW_OFFSET + i) == CHR_ROW_PROLOGUE[i])
+        && (0..ROW_LOOK_HEAD.len()).all(|i| peek::<u8>(base + ROW_LOOK_OFFSET + i) == ROW_LOOK_HEAD[i])
+        && (0..ROW_LOOK_TAIL.len()).all(|i| peek::<u8>(base + ROW_LOOK_OFFSET + 11 + i) == ROW_LOOK_TAIL[i]);
+    if !code_ok {
+        return None;
+    }
+    // The explicit looks (the game returns them before the row's): left alone.
+    let chr_type = peek::<i32>(chr + std::mem::offset_of!(eldenring::cs::ChrIns, chr_type));
+    if chr_type != 0 || peek::<i32>(chr + 0x540) > -1 || peek::<i32>(peek::<usize>(peek::<usize>(chr + 0x190) + 0xb8) + 0x44) != -2 {
+        return None;
+    }
+    let mut out = [0u64; 2];
+    // SAFETY: byte-checked game functions with the shapes the look choice itself uses (`0x1403F0D29`,
+    // `0x1403F0D34`): the row of a live ChrIns into a 16-byte out struct, then its look at index 0.
+    let solo = unsafe {
+        let row = std::mem::transmute::<usize, extern "win64" fn(usize, *mut [u64; 2]) -> usize>(base + CHR_ROW_OFFSET)(chr, &mut out);
+        std::mem::transmute::<usize, extern "win64" fn(usize, u32) -> i32>(base + ROW_LOOK_OFFSET)(row, 0)
+    };
+    if solo == session_look {
+        return None;
+    }
+    if NPC_LOOKS_LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+        log::info!(
+            "solo_rules: a map character (NpcParam {}) had the session look {session_look}; given its single-player look {solo}",
+            peek::<i32>(chr + 0x20c)
+        );
+    }
+    Some(solo)
+}
 
 static IMAGE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static STATE_OVERRIDES: AtomicU32 = AtomicU32::new(0);
@@ -228,10 +535,15 @@ fn gate_multiplay_state(regs: *mut Registers, ori: usize) -> usize {
         // Fifth run: as a Client the guest's events (711, 930, 936, 1704/1705, 1720, 1770, 1790, ...) ask
         // 2 and 3, read true and hide the NPC and the boss; they flip to false while leaving and the NPC
         // appears. So the guest answers 2/3 false too (4 stays vanilla on the guest).
+        // 2026-12-03 (rig run: a fog wall at the opened door on the guest, gone when it left): with 4 left vanilla
+        // the guest read neither "multiplayer" nor "single player", so scripts such as 90005881/90005883 took
+        // their multiplayer branch. The guest now reads 4 true like the host; 5/6 (invasion) read false on both.
         let solo = match (host, state) {
             (true, 2 | 3) => false,
             (false, 2 | 3) if live(Live::GuestPlayersSolo) => false,
             (true, 4) => true,
+            (false, 4) if live(Live::GuestSoloState) => true,
+            (_, 5 | 6) if live(Live::GuestSoloState) => false,
             (false, 1) => false,
             _ => return,
         };
@@ -362,10 +674,13 @@ const MAP_OWNER_TEST_OFFSET: usize = 0x1_4057_f5a0 - 0x1_4000_0000;
 const MAP_OWNER_TEST_PROLOGUE: [u8; 12] = [0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE];
 /// The grace talk queries: env 37 (`0x1401C9BC0`, usable) and env 38 (`0x1401C9AC0`, level); both read
 /// the bonfire database's Local or Remote list by `GameMan+0xBCA` (a Remote-world guest reads Remote).
-const GRACE_USABLE_OFFSET: usize = 0x1_401c_9bc0 - 0x1_4000_0000;
+const GRACE_QUERY_OFFSET: usize = 0x1_401c_9bc0 - 0x1_4000_0000;
 const GRACE_LEVEL_OFFSET: usize = 0x1_401c_9ac0 - 0x1_4000_0000;
 const GRACE_QUERY_PROLOGUE: [u8; 9] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9];
 const CONDITION_LOG_MAX: u32 = 8000;
+/// Talk-question lines, counted apart from [`CONDITION_LOG_MAX`] so they cannot use up the world conditions' log.
+const TALK_LOG_MAX: u32 = 1500;
+static TALK_LOGS: AtomicU32 = AtomicU32::new(0);
 static CONDITION_LOGS: AtomicU32 = AtomicU32::new(0);
 static CONDITION_SEEN: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, u64), u64>>> =
     std::sync::Mutex::new(None);
@@ -395,6 +710,9 @@ fn log_condition(kind: &'static str, event: usize, operands: u64, verdict: u64, 
         return;
     }
     drop(seen);
+    if kind == "talk question" && TALK_LOGS.fetch_add(1, Ordering::Relaxed) >= TALK_LOG_MAX {
+        return;
+    }
     let n = CONDITION_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
     let lobby = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state);
     let asker = match ev {
@@ -437,6 +755,14 @@ fn log_my_world(regs: *mut Registers, ori: usize) -> usize {
         let this = r.rcx as usize;
         if this >= 0x10000 {
             let operand = peek::<u8>(this + 0x28);
+            // A script on the own-world list (door / fog) gets the single-player answer on a guest.
+            if let Some((id, _)) = event_of(r.r8 as usize)
+                && crate::solo_feel::own_world_event(id, r.r8 as usize)
+            {
+                let flags = (this + 0x18) as *mut u8;
+                // SAFETY: the live condition object the game just evaluated (its flags byte).
+                unsafe { flags.write_volatile((flags.read_volatile() & 0xFE) | u8::from(operand == 0)) };
+            }
             let verdict = u64::from(peek::<u8>(this + 0x18) & 1);
             log_condition("is my world", r.r8 as usize, u64::from(operand), verdict, || format!("operand {operand}"));
         }
@@ -447,9 +773,15 @@ fn log_my_world(regs: *mut Registers, ori: usize) -> usize {
 fn log_my_world_now(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
-    let ret = call_original(r, ori);
+    let mut ret = call_original(r, ori);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let operand = r.rdx as u8;
+        // A script on the own-world list (door / fog) gets the single-player answer on a guest: world type 0.
+        if let Some((id, _)) = event_of(r.rcx as usize)
+            && crate::solo_feel::own_world_event(id, r.rcx as usize)
+        {
+            ret = (ret & !0xff) | u64::from(operand == 0);
+        }
         log_condition("is my world (now)", r.rcx as usize, u64::from(operand), ret & 0xff, || format!("operand {operand}"));
     }));
     ret as usize
@@ -487,9 +819,47 @@ fn session_word() -> u64 {
 const TALK_ENV_OFFSET: usize = 0x1_40ea_3b90 - 0x1_4000_0000;
 const TALK_ENV_PROLOGUE: [u8; 14] = [0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
 
+/// Env 56 (static analysis): "the player is in this NPC's talk area and pressed it"; its answer starts a
+/// conversation. The env's talk instance is at `env+0x18`.
+const TALK_START_ENV: u32 = 56;
+/// Env 19: "is this player a client?" (`[talkEnv+0x21]`, see the talk client check in [`tick`]).
+const TALK_CLIENT_ENV: u32 = 19;
+static TALK_CLIENT_ANSWERS: AtomicU32 = AtomicU32::new(0);
+
+/// The question's id (its vtable `+8` getter), if readable.
+fn talk_question_id(question: usize) -> Option<u32> {
+    let vtable = peek::<usize>(question);
+    let getter = if vtable >= 0x10000 { peek::<usize>(vtable + 8) } else { 0 };
+    if question < 0x10000 || getter < 0x10000 {
+        return None;
+    }
+    // SAFETY: the question's own id getter, which the dispatcher itself calls first.
+    Some(unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> u32>(getter)(question) })
+}
+
 fn log_talk_env(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    // One talker at a time: while the other player talks to this NPC, this game's player cannot start a
+    // conversation with it (the area check and the press are not run, so no prompt). Attacks are not
+    // talk questions: hitting the NPC still interrupts the talker's conversation.
+    let blocked = catch_unwind(AssertUnwindSafe(|| {
+        let (env, result) = (r.rcx as usize, r.rdx as usize);
+        env >= 0x10000
+            && result >= 0x10000
+            && talk_question_id(r.r8 as usize) == Some(TALK_START_ENV)
+            && crate::talk_sync::busy_elsewhere(peek::<usize>(env + 0x18))
+    }))
+    .unwrap_or(false);
+    if blocked {
+        let result = r.rdx as usize;
+        // SAFETY: the dispatcher's result slot (i32 value, type at +8), which it writes the same way.
+        unsafe {
+            (result as *mut i32).write_volatile(0);
+            ((result + 8) as *mut u32).write_volatile(2);
+        }
+        return result;
+    }
     let ret = call_original(r, ori);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let (script, result, question) = (r.rcx as usize, r.rdx as usize, r.r8 as usize);
@@ -506,7 +876,24 @@ fn log_talk_env(regs: *mut Registers, ori: usize) -> usize {
         }
         // SAFETY: the question's own id getter, which the dispatcher has just called on it.
         let id = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> u32>(getter)(question) };
+        // Env 19 ("is this player a client?", `[talkEnv+0x21]`): the flag is only ever set, so a script that
+        // read it in the instant before the per-frame switch (tick) kept "client" until it was rebuilt. A
+        // guest in a session gets "no" here too, as the switch intends (live switch `guest_grace_usable`).
+        if id == TALK_CLIENT_ENV && peek::<i32>(result) != 0 && is_client() && live(Live::GuestGraceUsable) {
+            // SAFETY: the dispatcher's result slot (i32 value), just written by the original the same way.
+            unsafe { (result as *mut i32).write_volatile(0) };
+            let n = TALK_CLIENT_ANSWERS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 5 || n.is_multiple_of(10_000) {
+                log::info!("solo_rules: a talk script asked whether this guest is a client: answered no — #{n}");
+            }
+        }
         let (value, kind) = (peek::<i32>(result), peek::<u32>(result + 8));
+        // 2026-12-02: a grace script's env 1 (a number that changes every frame, type 1) and env 15 (asked with
+        // two arguments in turn) filled the whole condition log 85 s into the session, and the door's
+        // conditions were never logged. Number answers are skipped; talk lines have their own budget.
+        if kind == 1 {
+            return;
+        }
         log_condition("talk question", 0, (script as u64) << 8 ^ u64::from(id), u64::from(value as u32), || {
             format!("script {script:#x} env {id} answer {value} (type {kind})")
         });
@@ -530,6 +917,9 @@ static GRACE_LIFTS: AtomicU32 = AtomicU32::new(0);
 fn gate_grace_check(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    if live(Live::GraceMap) {
+        crate::grace_map::on_grace_check(r.rcx as usize);
+    }
     let ret = call_original(r, ori);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let this = r.rcx as usize;
@@ -611,7 +1001,20 @@ fn gate_phantom_look(regs: *mut Registers, ori: usize) -> usize {
     }
     // SAFETY: the trampoline of a one-argument (rcx) function returning an i32 id in eax.
     let ori_fn: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
-    ori_fn(r.rcx, r.rdx, r.r8, r.r9) as usize
+    let look = ori_fn(r.rcx, r.rdx, r.r8, r.r9);
+    let solo = catch_unwind(AssertUnwindSafe(|| {
+        let base = IMAGE_BASE.load(Ordering::Relaxed);
+        if base == 0 || chr < 0x10000 || !any_session() {
+            return None;
+        }
+        npc_solo_look(base, chr, look as u32 as i32)
+    }))
+    .ok()
+    .flatten();
+    match solo {
+        Some(id) => id as u32 as usize,
+        None => look as usize,
+    }
 }
 
 /// 6. **Per-session switches** ([`tick`], from the session-actions feature every frame, acting ~2x/s):
@@ -670,14 +1073,17 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 
 /// The per-session switches; call every frame on the game thread (acts every 30th).
 pub fn tick() {
-    if !ARMED.load(Ordering::Relaxed) || !TICKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(30) {
+    if !ARMED.load(Ordering::Relaxed) {
         return;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let base = IMAGE_BASE.load(Ordering::Relaxed);
+    let _ = catch_unwind(ask_owners);
+    let _ = catch_unwind(role_after_load);
+    // Talk scripts: a white phantom is not "a client" while in a session. Every frame (one byte read): the
+    // 2026-12-02 two-PC guest reached Ingame 0.14 s before the half-second tick switched the check off, its
+    // grace script read "client" at that moment and kept it (no rest prompt for the whole session).
+    let _ = catch_unwind(|| {
         let session = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state);
         let in_session = matches!(session, Some(LobbyState::Host | LobbyState::Client));
-        // Talk scripts: a white phantom is not "a client" while in a session.
         let je = TALK_JE.load(Ordering::Relaxed);
         if je != 0 {
             let want = if in_session { 0xEB } else { 0x74 };
@@ -685,35 +1091,35 @@ pub fn tick() {
                 log::info!("solo_rules: talk scripts' client check {}", if in_session { "off (session)" } else { "back on" });
             }
         }
-        // The rest's respawn wait.
+    });
+    let _ = catch_unwind(crate::solo_feel::tick);
+    if !TICKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(30) {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let base = IMAGE_BASE.load(Ordering::Relaxed);
+        let session = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state);
+        let in_session = matches!(session, Some(LobbyState::Host | LobbyState::Client));
+        // The rest's respawn wait: shortened at the wait step itself (gate_rest_wait); back to vanilla once
+        // the session is over.
         let ctrl = peek::<usize>(peek::<usize>(base + EVENT_MAN_OFFSET) + 0xc0);
-        if ctrl >= 0x10000 {
-            let wait = (ctrl + 0xf8) as *mut f32;
+        if !in_session && ctrl >= 0x10000 && REST_WAIT_CHANGED.swap(false, Ordering::Relaxed) {
             // SAFETY: the live CSEventWorldAreaTimeCtrl's f32 timeout (read by its wait step 0x1406102B0).
-            let current = unsafe { wait.read_volatile() };
-            if in_session && current > REST_WAIT_IN_SESSION {
-                unsafe { wait.write_volatile(REST_WAIT_IN_SESSION) };
-                if !REST_WAIT_CHANGED.swap(true, Ordering::Relaxed) {
-                    log::info!("solo_rules: rest respawn wait {current} s -> {REST_WAIT_IN_SESSION} s (session)");
-                }
-            } else if !in_session && REST_WAIT_CHANGED.swap(false, Ordering::Relaxed) {
-                unsafe { wait.write_volatile(REST_WAIT_VANILLA) };
-                log::info!("solo_rules: rest respawn wait back to {REST_WAIT_VANILLA} s");
-            }
-        }
-        // The joiner's multiplay role.
-        if session == Some(LobbyState::Client) {
-            let pgd = peek::<usize>(peek::<usize>(base + GAME_DATA_MAN_OFFSET) + 8);
-            if pgd >= 0x10000 && peek::<u8>(pgd + 0xe5) == 0 {
-                // SAFETY: our own live PlayerGameData; +0xE5 is its one-byte multiplay role.
-                unsafe { ((pgd + 0xe5) as *mut u8).write_volatile(1) };
-                log::info!("solo_rules: multiplay role 0 -> 1 (WhiteSummon) after the reload reset it");
-            }
+            unsafe { ((ctrl + 0xf8) as *mut f32).write_volatile(REST_WAIT_VANILLA) };
+            log::info!("solo_rules: rest respawn wait back to {REST_WAIT_VANILLA} s");
         }
         // Torrent's whistle.
         whistle_for_session(in_session);
         // Live switches (the text file next to the logs).
         live_poll();
+        // World resets shared through the side channel.
+        world_resets(base, session);
+        // The host's death respawn reset its world: its guests follow (risk P10).
+        host_death_resets(session);
+        // Remote players held inactive (off unless switched on).
+        if in_session && live(Live::ForcePlayersActive) {
+            force_players_active();
+        }
         // Block owners: the host repeats its owner table to each guest; both log the table's size.
         block_owners(base, session);
         // The host left alone in its session.
@@ -778,13 +1184,14 @@ fn in_session() -> bool {
 ///     known, nothing is sent and the characters stay inactive. A guest learns owners only from packet
 ///     0x36, which the host sends once in `AddMember` (`0x140C96A20(MOM, &steam_id)`) and the guest reads
 ///     only in lobby 6 — likely dropped (or cleared by the guest's reload). So the host calls
-///     `0x140C96A20` again for each guest ~25 s and ~45 s after it appears (after its reload, in game).
-///     Both games log the owner map's size on change.
+///     `0x140C96A20` again for a guest the moment that guest finished loading into its world (the guest
+///     asks over the side channel, `Progress` 17), and for every guest when it claims new blocks (run
+///     34+; before, it repeated the table ~25 s and ~45 s after a guest appeared). Both games log the
+///     owner map's size on change.
 const SEND_OWNERS_OFFSET: usize = 0x1_40c9_6a20 - 0x1_4000_0000;
 const SEND_OWNERS_PROLOGUE: [u8; 12] = [0x40, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7, 0x44, 0x24];
-/// Ticks (~2 a second) after a guest appears at which the host repeats its owner table.
-const SEND_OWNERS_AT: [u32; 2] = [50, 90];
-static GUESTS_SEEN: std::sync::Mutex<Vec<(u64, u32)>> = std::sync::Mutex::new(Vec::new());
+/// The owner map's (size, own) when the host last claimed (claims run when it changes).
+static OWNERS_CLAIMED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static OWNERS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 fn block_owners(base: usize, lobby: Option<LobbyState>) {
@@ -803,44 +1210,102 @@ fn block_owners(base: usize, lobby: Option<LobbyState>) {
     if OWNERS_LOGGED.swap(packed, Ordering::Relaxed) != packed {
         log::info!("solo_rules: block owners known {owners}, own blocks {own} (lobby {lobby:?})");
     }
-    let Ok(mut seen) = GUESTS_SEEN.lock() else {
-        return;
-    };
     if lobby != Some(LobbyState::Host) {
-        seen.clear();
         return;
     }
     // Ninth run: claiming with the Steam id while the game's own id read 0 (offline) made the host lose
     // its NPC, boss and grace; tenth run (no claim): the guest loaded none of them. With the own-id hook
-    // (21) the game's own id is the Steam id in a session, so the claim is consistent.
-    let claimed = live(Live::ClaimBlocks) && claim_own_blocks(base, mom, own, owners);
-    seen.retain(|(id, _)| guests.contains(id));
-    for id in guests {
-        let ticks = match seen.iter_mut().find(|(g, _)| *g == id) {
-            Some((_, t)) => {
-                *t += 1;
-                *t
-            }
-            None => {
-                seen.push((id, 0));
-                0
-            }
-        };
-        if !live(Live::ResendOwners) || (!SEND_OWNERS_AT.contains(&ticks) && !(claimed && ticks >= SEND_OWNERS_AT[0])) {
-            continue;
+    // (21) the game's own id is the Steam id in a session, so the claim is consistent. Claimed only when
+    // the owner map changed (a block loaded or unloaded); new claims go to every guest at once.
+    if OWNERS_CLAIMED_AT.swap(packed, Ordering::Relaxed) == packed {
+        return;
+    }
+    if live(Live::ClaimBlocks) && claim_own_blocks(base, mom, own, owners) {
+        for id in guests {
+            send_owners(base, mom, id, "the host claimed new blocks");
         }
-        let send = base + SEND_OWNERS_OFFSET;
-        if !code_reads(send, &SEND_OWNERS_PROLOGUE) {
-            log::warn!("solo_rules: the owner-table send moved; not sent");
-            continue;
-        }
-        let steam_id = id;
-        // SAFETY: byte-checked entry; the call AddMember makes (rcx = the session's block-owner manager,
-        // rdx = the member's SteamID64), on the game thread.
-        unsafe {
-            std::mem::transmute::<usize, extern "win64" fn(usize, *const u64)>(send)(mom, &steam_id);
-        }
-        log::info!("solo_rules: sent the block-owner table to a guest again ({owners} owners, tick {ticks})");
+    }
+}
+
+/// The host's owner table to one guest (`0x140C96A20(MOM, &steam_id)`, what AddMember calls).
+fn send_owners(base: usize, mom: usize, steam_id: u64, why: &str) {
+    if !live(Live::ResendOwners) {
+        return;
+    }
+    let send = base + SEND_OWNERS_OFFSET;
+    if !code_reads(send, &SEND_OWNERS_PROLOGUE) {
+        log::warn!("solo_rules: the owner-table send moved; not sent");
+        return;
+    }
+    // SAFETY: byte-checked entry; the call AddMember makes (rcx = the session's block-owner manager,
+    // rdx = the member's SteamID64), on the game thread.
+    unsafe {
+        std::mem::transmute::<usize, extern "win64" fn(usize, *const u64)>(send)(mom, &steam_id);
+    }
+    log::info!("solo_rules: sent the block-owner table to a guest ({why})");
+}
+
+/// `Progress` kind: a guest finished loading into the host's world and asks for the owner table (it can
+/// read it only then: packet 0x36 is read in lobby 6, and its reload clears what it had).
+pub const KIND_OWNERS_PLEASE: u8 = 17;
+static OWNERS_ASKED_LOAD: AtomicU32 = AtomicU32::new(0);
+
+static ROLE_LOAD: AtomicU32 = AtomicU32::new(0);
+
+/// Per frame: the joiner's multiplay role, set again at the moment its reload (which resets it) is done.
+fn role_after_load() {
+    let load = crate::world_load::seq();
+    if ROLE_LOAD.load(Ordering::Relaxed) == load {
+        return;
+    }
+    ROLE_LOAD.store(load, Ordering::Relaxed);
+    let client = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state == LobbyState::Client)
+        .unwrap_or(false);
+    if !client {
+        return;
+    }
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    let pgd = peek::<usize>(peek::<usize>(base + GAME_DATA_MAN_OFFSET) + 8);
+    if pgd >= 0x10000 && peek::<u8>(pgd + 0xe5) == 0 {
+        // SAFETY: our own live PlayerGameData; +0xE5 is its one-byte multiplay role.
+        unsafe { ((pgd + 0xe5) as *mut u8).write_volatile(1) };
+        log::info!("solo_rules: multiplay role 0 -> 1 (WhiteSummon) after the reload reset it");
+    }
+}
+
+/// Per frame: a guest asks for the owner table the moment it finished loading into the host's world.
+fn ask_owners() {
+    let load = crate::world_load::seq();
+    if OWNERS_ASKED_LOAD.load(Ordering::Relaxed) == load {
+        return;
+    }
+    let (client, ingame) = crate::sdk::with_instance::<CSSessionManager, _>(|s| {
+        (
+            crate::session::read(s).lobby_state == LobbyState::Client,
+            peek::<u32>(s as *const CSSessionManager as usize + 0x10) == 6,
+        )
+    })
+    .unwrap_or((false, false));
+    // A guest whose load finished a moment before its session reached "in game" asks once it has.
+    if client && !ingame {
+        return;
+    }
+    OWNERS_ASKED_LOAD.store(load, Ordering::Relaxed);
+    if client && live(Live::ResendOwners) {
+        log::info!("solo_rules: the guest finished loading — asking the host for its block-owner table");
+        crate::progress::report(KIND_OWNERS_PLEASE, 0, crate::flag_sync::own_name());
+    }
+}
+
+/// From flag_sync's receiver (the host): a guest asked for the owner table.
+pub fn owners_requested(from: u64) {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    let host = crate::sdk::with_instance::<CSSessionManager, _>(|s| {
+        (crate::session::read(s).lobby_state == LobbyState::Host).then(|| peek::<usize>(s as *const CSSessionManager as usize + 0x30))
+    })
+    .flatten();
+    if let Some(mom) = host.filter(|m| *m >= 0x10000) {
+        send_owners(base, mom, from, "the guest finished loading");
     }
 }
 
@@ -1014,7 +1479,7 @@ fn host_alone_check(view: Option<(LobbyState, usize)>) {
 }
 
 /// Whether the local player is alive (`None` = no active player).
-fn player_alive() -> Option<bool> {
+pub(crate) fn player_alive() -> Option<bool> {
     crate::sdk::with_active_main_player(|p| {
         let data = &p.superclass().modules.data;
         data.max_hp > 0 && data.hp > 0
@@ -1085,6 +1550,11 @@ fn gate_go_home(regs: *mut Registers, ori: usize) -> usize {
         if !ARMED.load(Ordering::Relaxed) || !in_session() || player_alive() != Some(true) {
             return false;
         }
+        // A pseudo-multiplayer fight's own return trip (docs/PORT-2.7.2.0.md item 59): skipping it would strand the
+        // player in the NPC's world.
+        if crate::pseudo_multi::go_home_runs() {
+            return false;
+        }
         let caller = if r.rsp != 0 { unsafe { (r.rsp as *const usize).read_volatile() } } else { 0 };
         let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 20 {
@@ -1112,7 +1582,7 @@ fn gate_go_home(regs: *mut Registers, ori: usize) -> usize {
 ///     folder holds `name = on|off` lines (written with the current values when missing) and is read
 ///     about every 2 s; byte patches are applied or put back, hooks check their switch each call.
 #[derive(Clone, Copy)]
-enum Live {
+pub(crate) enum Live {
     NearBits,
     HostSync,
     ClaimBlocks,
@@ -1122,9 +1592,86 @@ enum Live {
     NoCoopPhantoms,
     CoopCountZero,
     ResendOwners,
+    RestResets,
+    ForcePlayersActive,
+    FlagSync,
+    HideCoopMessages,
+    GuestTravel,
+    FollowTravel,
+    RebuildPlayers,
+    StoryFlags,
+    WorldFlags,
+    TalkSync,
+    CutsceneWatch,
+    NpcItemGifts,
+    NetWatch,
+    PartnerFullUpdate,
+    BossRules,
+    BossSpectate,
+    FastSync,
+    PromptIcons,
+    GuestLastGrace,
+    GuestEndPlace,
+    QuickTexWait,
+    QuickWorldSync,
+    QuickLodWait,
+    ShowPlayers,
+    RideInSession,
+    FastBlockClaims,
+    RemoteHorseSummon,
+    ReentryReadsArrivals,
+    NpcSoloLook,
+    ReentryReadsAll,
+    GuestInstantLighting,
+    InstantJoin,
+    ShortFades,
+    QuickOldMapRelease,
+    QuickHorseWait,
+    GuestRuneDrop,
+    ItemsBoth,
+    GraceMap,
+    SessionItems,
+    QuickNetTick,
+    SoloFlasks,
+    CutscenesKept,
+    NoDistanceLimit,
+    FullRunes,
+    OwnProgress,
+    SoloItemsSpells,
+    SpiritAshes,
+    HomeKeepsState,
+    GuestSoloState,
+    DoorFogOwnWorld,
+    PersonalFlags,
+    GuestPassTime,
+    PickupSaves,
+    QuietKeptSession,
+    SpiritSharing,
+    InstantLeave,
+    SpiritCleanup,
+    LeaveEvents,
+    OwnPickups,
+    QuietItems,
+    DeathHold,
+    SpectateHud,
+    ReloadAtHost,
+    MoreDoorsOwnWorld,
+    FollowHostWarps,
+    FollowHostMoves,
+    RespawnNearLiving,
+    SpectateItems,
+    QuitNoCrash,
+    WorldChanges,
+    StoryChoices,
+    GuestGreatRunes,
+    GuestItemEvents,
+    GuestDrops,
+    GuestSpells,
+    NpcSteps,
+    HandinsTogether,
 }
 
-const LIVE_NAMES: [(&str, &str); 9] = [
+const LIVE_NAMES: [(&str, &str); 86] = [
     ("near_bits", "each game works out 'near a player' itself in a session (patch 0x140400DC9)"),
     ("host_sync", "a guest skips the host-sync wait for host-synced characters (patch 0x1403F37AD)"),
     ("claim_blocks", "the host claims its owner map's blocks as its own (0x140C96BB0)"),
@@ -1134,24 +1681,428 @@ const LIVE_NAMES: [(&str, &str); 9] = [
     ("no_coop_phantoms", "world scripts see no co-op phantoms (ChrType test)"),
     ("coop_count_zero", "the co-op client count reads 0 (0x1409FA050)"),
     ("resend_owners", "the host resends its owner table to guests (0x140C96A20)"),
+    ("rest_resets", "a rest resets the world on the host, and its guests follow (0x1405F48C0)"),
+    ("force_players_active", "a remote player held inactive gets the force-active flag (ChrIns+0x53A bit 4); starts OFF"),
+    ("flag_sync", "shared progress: graces, chests/doors/levers, bosses, deaths, NPC gifts (flag_sync.rs)"),
+    ("hide_coop_messages", "the vanilla co-op messages (being summoned, summoned to defeat ...) are hidden in a session"),
+    ("guest_travel", "a guest's fast travel stays in the host's world (warp core 0x1405F8E70 -> protocol 7 first)"),
+    ("follow_travel", "after a trip the partner sees 'press Use to follow' and can warp there (travel.rs)"),
+    ("rebuild_players", "a member's character missing after this game's reload is built again by the game (join_wait, rebuild_players.rs)"),
+    ("story_flags", "shared progress: story/quest flags (talk scripts; event scripts under 10 digits), on and off, both ways"),
+    ("world_flags", "shared progress: a map block's event-script flag that stayed on 20 s (lifts, bridges, NPCs moved)"),
+    ("talk_sync", "NPC dialogue is heard by both players; the talker drives lines and skips; one talker per NPC (talk_sync.rs)"),
+    ("cutscene_watch", "cutscene logs; a fade left black 8 s with no cutscene playing is faded back in (cutscene_watch.rs)"),
+    ("npc_item_gifts", "an item an NPC's conversation gives directly (0x1405EBC80) is copied to the other players"),
+    ("net_watch", "logs game packets per player (rates, gaps), Steam's link state, frame stalls (net_watch.rs)"),
+    ("partner_full_update", "other players' characters are updated every frame (ChrIns force_update; no update omission)"),
+    ("boss_rules", "boss fights: a player who dies spectates until the boss dies or the partner rests; their runes go to the lost runes; each gets the reward"),
+    ("boss_spectate", "while held after a boss-fight death, the camera follows the partner (WorldChrManDbg camera override)"),
+    ("fast_sync", "this game sends its player's movement every frame instead of ~12/s (PlayerIns+0x705)"),
+    ("prompt_icons", "the follow offer is the game's own Yes/No dialog (name, grace, Yes / No); off = a message and the Use button"),
+    ("guest_last_grace", "a guest's rest in the host's world becomes its own last grace (GameMan+0xB60; grace_watch.rs)"),
+    ("guest_end_place", "a guest leaving / reloading comes back where it was in the host's world (home slot 0; grace_watch.rs)"),
+    ("quick_tex_wait", "loads into another's world wait at most 1 s (not 30 s) for textures; starts OFF (join_speed.rs)"),
+    ("quick_world_sync", "a guest's first moment in the host's world makes the characters' sync timers due (join_speed.rs)"),
+    ("quick_lod_wait", "loads skip CurrentLodBlockWait's wait for map blocks; OFF: runs 46-47 the next load crashed freeing a skipped tile's grass (join_speed.rs)"),
+    ("show_players", "another player's character left hidden after a load is shown once its game is in the world (show_players.rs)"),
+    ("ride_in_session", "behaviour scripts read 'not in multiplayer' (env 365), so Torrent can be ridden in a session (patch 0x140412025)"),
+    ("fast_block_claims", "a guest asks the host for every queued map block's state at once, not 4/s (patch 0x140C98057)"),
+    ("remote_horse_summon", "another player's pending mount summons its parked horse here (horse_watch.rs)"),
+    ("reentry_reads_arrivals", "a game reloading in a session reads another game's arrival messages 0x0d / 0x1f (table 0x140CB110C); OFF: the 15 s wait was 0x52, not these"),
+    ("npc_solo_look", "ordinary map NPCs keep their single-player look in a session (no ghost look)"),
+    ("reentry_reads_all", "a trip's reload (protocol 7) reads every message type from its TexStabilizeWait on (join_speed.rs); OFF: not the 15 s wait's cause"),
+    ("guest_instant_lighting", "a lighting change a guest takes during its own load is instant, as the load's own path makes it (join_speed.rs)"),
+    ("instant_join", "a joining guest switches its loaded world to the host's in place (no load), then both rest (instant_join.rs)"),
+    ("short_fades", "the fade-out before a load, its sound fade and the fade-in after it take 0.1 s, not 0.5 s"),
+    ("quick_old_map_release", "a load does not wait for the old map's delayed deletes (~10 frames); OFF (run 46's crash turned out to be quick_lod_wait's; this one is untested)"),
+    ("quick_horse_wait", "HorseWait ends after 300 ms (nearby characters finish appearing after the fade) (join_speed.rs)"),
+    ("guest_rune_drop", "a guest who dies drops its runes where it died, seen only by itself, and finds them again at home (4 patches)"),
+    ("items_both", "unique treasures and event rewards one player gets, the other gets too (per-character ledger, items_both.rs)"),
+    ("grace_map", "a guest's map shows its own graces and the host's while in the host's world; writes go to its own save (grace_map.rs)"),
+    ("session_items", "two items in every inventory: Co-op: Open / Close World (host) and Co-op: Join / Leave World (guest) (session_items.rs)"),
+    ("quick_net_tick", "the game's network thread wakes every 8 ms instead of 33 ms (partner moves smoother; net_watch.rs)"),
+    ("solo_flasks", "a guest's flasks after a load are its single-player ones: no phantom cut, the normal refill (0x140AFDB94, 0x140AFDDAD)"),
+    ("cutscenes_kept", "cutscenes keep reaching a guest after a boss kill or its death (no skip mark: 0x140598899, 0x14059DED9)"),
+    ("no_distance_limit", "no 'too far from the host' warning or countdown for a guest (0x1405AF2CE)"),
+    ("full_runes", "runes from kills and bosses are the single-player amount for both players (0x140653CB4, 0x140652C34, 0x140595B61)"),
+    ("own_progress", "a guest's graces, stakes of Marika, visited regions, map and safe ground are its own (solo_feel.rs)"),
+    ("solo_items_spells", "items and spells are not refused as 'multiplayer' (player count / region checks read single player)"),
+    ("spirit_ashes", "spirit summons work in a session: they follow their own summoner (solo_feel.rs)"),
+    ("home_keeps_state", "a guest gets home with the HP, FP, flasks and items it had when it left (no home record restore)"),
+    ("guest_solo_state", "a guest's world reads 'single player' (MultiplayState 4 true, invasion states false)"),
+    ("door_fog_own_world", "the door and fog scripts that ask 'own world?' get the single-player answer on a guest (90005501, 90005881, 90005883)"),
+    ("personal_flags", "a guest's NPC gift / key item / event item flags (400xxx, 700xxx, 710xxx, 720xxx) go to its own save"),
+    ("guest_pass_time", "a guest's 'pass time' at a grace passes the time in the host's world"),
+    ("pickup_saves", "a pickup is saved at once (the game's 60 s save limit skipped for it)"),
+    ("quiet_kept_session", "no 'room closed' / 'bad connection' messages while the session is kept (stay_connected)"),
+    ("spirit_sharing", "both games see each other's spirit summons (the game's Colosseum buddy packets 0x4E/0x4F, solo_feel.rs)"),
+    ("instant_leave", "a guest that leaves is back in its own world in place, with a world reset instead of a load (instant_leave.rs)"),
+    ("spirit_cleanup", "shared spirits: deletes sent before a load, a create replaces a copy already there, creates re-sent to a member that finished loading (spirit_share.rs)"),
+    ("leave_events", "an instant leave after a load in the host's world starts the own world's events again (common + loaded blocks; instant_leave.rs)"),
+    ("own_pickups", "each player picks up its own map treasures: no copy for the others, the item stays on their ground (items_both.rs)"),
+    ("quiet_items", "copied rewards, NPC gifts and remembrances arrive with only the game's own item popup, no extra message (items_both.rs, flag_sync.rs)"),
+    ("death_hold", "a death in a session while another player lives holds the whole death sequence (no YOU DIED) and spectates after the death animation (boss_rules.rs)"),
+    ("spectate_hud", "while spectating, the HUD's HP/FP/stamina bars show the watched player (spectate_hud.rs)"),
+    ("reload_at_host", "a dead guest's reload goes to the host's place (or the host's grace when it is dead too); a map move waits for the host's place (respawn_target.rs)"),
+    ("more_doors_own_world", "the Chapel doors and the other door/lever scripts seen in test 2 get the single-player 'own world' answer on a guest (solo_feel.rs)"),
+    ("follow_host_warps", "every warp of the living host that is not a fast travel (story warps, waygates, coffins, scripted trips) takes a living guest along without a prompt (travel.rs)"),
+    ("follow_host_moves", "a living player moved by a cutscene without a load (the Grafted Scion's loss) tells the others; a living guest left behind is warped to that spot, a dead player respawns there quietly (follow_host.rs)"),
+    ("respawn_near_living", "a dead player respawns next to a living player when its held death ends, and follows a living player's trip quietly; the host too (follow_host.rs, respawn_target.rs)"),
+    ("spectate_items", "while spectating, the HUD's bottom-left slots (weapons, quick item, spell) show the watched player's items (spectate_items.rs)"),
+    ("quit_no_crash", "at exit the game leaves its still-owned file devices to the process end instead of destroying them (the 0xc0000374 quit crash; solo_feel.rs)"),
+    ("world_changes", "world changes (Erdtree, Ashen Capital, Sealing Tree) reach a guest only if it was there: the host-only grace map in the host world, shared grace-offs, era checks, each change written into the guest's own world when it happens (docs/WORLD-CHANGES-PLAN.md)"),
+    ("story_choices", "the main story's flags (0-999: Frenzied Flame, Melina, Ranni, the world changes) go host -> guest only; a guest's own choice in the host's world stays its own (flag_sync.rs, risk P4)"),
+    ("guest_great_runes", "a guest's active Great Rune works (the rune apply's 'host-like player' test answers yes), and its death ends it as in solo (solo_feel.rs)"),
+    ("guest_item_events", "a guest's Pureblood Knight's Medal and lift medallions (events 920, 922, 930: 'is this my world') work in the host's world (solo_feel.rs)"),
+    ("guest_drops", "a guest's enemy drops and treasure rolls roll as a single player's (the lot filter's co-op test, flag_sync.rs)"),
+    ("guest_spells", "every spell a player may cast may be cast by a guest (MagicParam: the phantom flag follows the player flag, solo_feel.rs)"),
+    ("npc_steps", "an NPC's quest step (a group turned off, one flag turned on) is shared whole: all or nothing, NPC quests only at the same step on both games, the guest's own world too (flag_sync.rs, docs/NPC-STEPS-AND-HANDINS-PLAN.md)"),
+    ("handins_together", "a quest hand-in needs the item on every player at the same NPC step, and takes it from each of them (flag_sync.rs handins, docs/NPC-STEPS-AND-HANDINS-PLAN.md)"),
 ];
 
-static LIVE_ON: [AtomicBool; 9] = [const { AtomicBool::new(true) }; 9];
+static LIVE_ON: [AtomicBool; 86] = [
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+];
+/// The defaults' stamp in the live switch file; bump it whenever a switch's default changes, so every install's file
+/// is rewritten from the new defaults (nobody edits it by hand on a friend's PC).
+const LIVE_FILE_STAMP: &str = "[defaults 2026-12-03o]";
 static LIVE_TICKS: AtomicU32 = AtomicU32::new(0);
+/// The co-op modules (travel ... coop_messages) were installed: their per-frame ticks may run. Without it (a config
+/// with `gameplay.solo_rules` off) their image base is 0 and a tick would read `0 + offset` (run 48: the second PC
+/// crashed 1 s after every start).
+static MODULES_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether solo_rules installed the co-op modules (gates their ticks in the session-actions feature).
+pub fn modules_installed() -> bool {
+    MODULES_INSTALLED.load(Ordering::Relaxed)
+}
 static LIVE_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// Byte patches under a switch: (switch, site, on bytes, off bytes).
 type LivePatch = (usize, usize, Vec<u8>, Vec<u8>);
 static LIVE_PATCHES: std::sync::Mutex<Vec<LivePatch>> = std::sync::Mutex::new(Vec::new());
 
-fn live(which: Live) -> bool {
+/// Live switch `boss_rules` (for boss_rules.rs, flag_sync.rs).
+pub fn live_boss_rules() -> bool {
+    live(Live::BossRules)
+}
+
+/// Live switch `own_pickups` (for items_both.rs).
+pub fn live_own_pickups() -> bool {
+    live(Live::OwnPickups)
+}
+
+/// Live switch `quiet_items` (for items_both.rs, flag_sync.rs).
+pub fn live_quiet_items() -> bool {
+    live(Live::QuietItems)
+}
+
+/// Live switch `death_hold` (for boss_rules.rs).
+pub fn live_death_hold() -> bool {
+    live(Live::DeathHold)
+}
+
+/// Live switch `spectate_hud` (for spectate_hud.rs).
+pub fn live_spectate_hud() -> bool {
+    live(Live::SpectateHud)
+}
+
+/// Live switch `reload_at_host` (for respawn_target.rs, boss_rules.rs).
+pub fn live_reload_at_host() -> bool {
+    live(Live::ReloadAtHost)
+}
+
+/// Live switch `follow_host_warps` (for travel.rs).
+pub fn live_follow_host_warps() -> bool {
+    live(Live::FollowHostWarps)
+}
+
+/// Live switch `follow_host_moves` (for follow_host.rs).
+pub fn live_follow_host_moves() -> bool {
+    live(Live::FollowHostMoves)
+}
+
+/// Live switch `respawn_near_living` (for follow_host.rs, respawn_target.rs, boss_rules.rs).
+pub fn live_respawn_near_living() -> bool {
+    live(Live::RespawnNearLiving)
+}
+
+/// Live switch `world_changes` (docs/WORLD-CHANGES-PLAN.md).
+pub fn live_world_changes() -> bool {
+    live(Live::WorldChanges)
+}
+
+/// Live switch `guest_drops` (flag_sync.rs).
+pub fn live_guest_drops() -> bool {
+    live(Live::GuestDrops)
+}
+
+/// Live switch `npc_steps` (flag_sync.rs).
+pub fn live_npc_steps() -> bool {
+    live(Live::NpcSteps)
+}
+
+/// Live switch `handins_together` (flag_sync.rs).
+pub fn live_handins_together() -> bool {
+    live(Live::HandinsTogether)
+}
+
+/// Live switch `story_choices` (flag_sync.rs, risk P4).
+pub fn live_story_choices() -> bool {
+    live(Live::StoryChoices)
+}
+
+/// Live switch `spectate_items` (for spectate_items.rs).
+pub fn live_spectate_items() -> bool {
+    live(Live::SpectateItems)
+}
+
+/// Live switch `boss_spectate` (for boss_rules.rs).
+pub fn live_boss_spectate() -> bool {
+    live(Live::BossSpectate)
+}
+
+/// Live switch `quick_net_tick` (for net_watch.rs).
+pub fn live_quick_net_tick() -> bool {
+    live(Live::QuickNetTick)
+}
+
+/// Live switch `guest_instant_lighting` (for join_speed.rs's blend hook).
+pub fn live_guest_instant_lighting() -> bool {
+    live(Live::GuestInstantLighting)
+}
+
+/// Live switch `quick_horse_wait` (for join_speed.rs).
+pub fn live_quick_horse_wait() -> bool {
+    live(Live::QuickHorseWait)
+}
+
+/// Live switch `instant_join` (for instant_join.rs).
+pub fn live_instant_join() -> bool {
+    live(Live::InstantJoin)
+}
+
+/// Live switch `reentry_reads_all` (for join_speed.rs).
+pub fn live_reentry_reads_all() -> bool {
+    live(Live::ReentryReadsAll)
+}
+
+/// Live switch `remote_horse_summon` (for horse_watch.rs).
+pub fn live_remote_horse_summon() -> bool {
+    live(Live::RemoteHorseSummon)
+}
+
+/// Live switch `show_players` (for show_players.rs).
+pub fn live_show_players() -> bool {
+    live(Live::ShowPlayers)
+}
+
+/// Live switch `quick_lod_wait` (for join_speed.rs).
+pub fn live_quick_lod_wait() -> bool {
+    live(Live::QuickLodWait)
+}
+
+/// Live switch `quick_tex_wait` (for join_speed.rs).
+pub fn live_quick_tex_wait() -> bool {
+    live(Live::QuickTexWait)
+}
+
+/// Live switch `quick_world_sync` (for join_speed.rs).
+pub fn live_quick_world_sync() -> bool {
+    live(Live::QuickWorldSync)
+}
+
+/// Live switch `guest_end_place` (for grace_watch.rs).
+pub fn live_guest_end_place() -> bool {
+    live(Live::GuestEndPlace)
+}
+
+/// Live switch `guest_last_grace` (for grace_watch.rs).
+pub fn live_guest_last_grace() -> bool {
+    live(Live::GuestLastGrace)
+}
+
+/// Live switch `prompt_icons` (for travel.rs).
+pub fn live_prompt_icons() -> bool {
+    live(Live::PromptIcons)
+}
+
+/// Live switch `fast_sync` (for partner_motion.rs).
+pub fn live_fast_sync() -> bool {
+    live(Live::FastSync)
+}
+
+/// Live switch `partner_full_update` (for partner_motion.rs).
+pub fn live_partner_full_update() -> bool {
+    live(Live::PartnerFullUpdate)
+}
+
+/// Live switch `net_watch` (for net_watch.rs).
+pub fn live_net_watch() -> bool {
+    live(Live::NetWatch)
+}
+
+/// Live switch `talk_sync` (for talk_sync.rs).
+pub fn live_talk_sync() -> bool {
+    live(Live::TalkSync)
+}
+
+/// Live switch `cutscene_watch` (for cutscene_watch.rs).
+pub fn live_cutscene_watch() -> bool {
+    live(Live::CutsceneWatch)
+}
+
+/// Live switch `npc_item_gifts` (for flag_sync.rs).
+pub fn live_npc_item_gifts() -> bool {
+    live(Live::NpcItemGifts)
+}
+
+/// Live switch `story_flags` (for flag_sync.rs).
+pub fn live_story_flags() -> bool {
+    live(Live::StoryFlags)
+}
+
+/// Live switch `world_flags` (for flag_sync.rs).
+pub fn live_world_flags() -> bool {
+    live(Live::WorldFlags)
+}
+
+/// Live switch `rebuild_players` (for rebuild_players.rs).
+pub fn live_rebuild_players() -> bool {
+    live(Live::RebuildPlayers)
+}
+
+/// Live switch `follow_travel` (for travel.rs).
+pub fn live_follow_travel() -> bool {
+    live(Live::FollowTravel)
+}
+
+/// Live switch `hide_coop_messages` (for coop_messages.rs).
+pub fn live_hide_coop_messages() -> bool {
+    live(Live::HideCoopMessages)
+}
+
+/// Live switch `flag_sync` (for flag_sync.rs).
+pub fn live_session_items() -> bool {
+    live(Live::SessionItems)
+}
+
+pub fn live_grace_map() -> bool {
+    live(Live::GraceMap)
+}
+
+pub fn live_items_both() -> bool {
+    live(Live::ItemsBoth)
+}
+
+pub fn live_flag_sync() -> bool {
+    live(Live::FlagSync)
+}
+
+pub(crate) fn live(which: Live) -> bool {
     LIVE_ON[which as usize].load(Ordering::Relaxed)
 }
 
 /// Resolve a landmark patch and apply it now (switches start on); kept for [`live_poll`] to toggle.
-fn live_patch(which: Live, name: &str, landmark: &[pelite::pattern::Atom], offset: isize, expect: u8, bytes: &[u8]) {
+pub(crate) fn live_patch(which: Live, name: &str, landmark: &[pelite::pattern::Atom], offset: isize, expect: u8, bytes: &[u8]) {
     let Some(site) = crate::patch::resolve_landmark(name, landmark, offset, expect) else {
         return;
     };
+    if !LIVE_ON[which as usize].load(Ordering::Relaxed) {
+        // Off at start: the game's bytes stay; the switch file can turn it on later (run 48: off switches were
+        // patched at start and never put back).
+        // SAFETY: a landmark-checked .text site of `bytes.len()` bytes, read only.
+        let orig: Vec<u8> = (0..bytes.len()).map(|i| unsafe { site.add(i).read_volatile() }).collect();
+        log::info!("solo_rules: '{name}' ready, not applied (live switch {} is off)", LIVE_NAMES[which as usize].0);
+        if let Ok(mut list) = LIVE_PATCHES.lock() {
+            list.push((which as usize, site as usize, bytes.to_vec(), orig));
+        }
+        return;
+    }
     // SAFETY: a landmark-checked .text site of `bytes.len()` bytes.
     match unsafe { crate::patch::apply(site, bytes) } {
         Ok(orig) => {
@@ -1176,14 +2127,25 @@ fn live_poll() {
     let Some(path) = live_file() else {
         return;
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        let mut out = String::from("# unseamless-coop live switches: name = on|off (read every ~2 s while the game runs)\n");
-        for (i, (name, what)) in LIVE_NAMES.iter().enumerate() {
-            let on = if LIVE_ON[i].load(Ordering::Relaxed) { "on" } else { "off" };
-            out.push_str(&format!("{name} = {on}    # {what}\n"));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) if text.contains(LIVE_FILE_STAMP) => text,
+        old => {
+            // No file, or one written with older defaults (a switch turned off after a crash would stay on): the
+            // file is rewritten from this build's defaults; an old one is kept beside it.
+            if old.is_ok() {
+                let _ = std::fs::rename(&path, path.with_extension("old.txt"));
+                log::info!("solo_rules: the live switch file had older defaults; rewritten {LIVE_FILE_STAMP}");
+            }
+            let mut out = format!(
+                "# unseamless-coop live switches: name = on|off (read every ~2 s while the game runs) {LIVE_FILE_STAMP}\n"
+            );
+            for (i, (name, what)) in LIVE_NAMES.iter().enumerate() {
+                let on = if LIVE_ON[i].load(Ordering::Relaxed) { "on" } else { "off" };
+                out.push_str(&format!("{name} = {on}    # {what}\n"));
+            }
+            let _ = std::fs::write(&path, out);
+            return;
         }
-        let _ = std::fs::write(&path, out);
-        return;
     };
     let Ok(mut last) = LIVE_TEXT.lock() else {
         return;
@@ -1220,5 +2182,247 @@ fn live_poll() {
                 }
             }
         }
+    }
+}
+
+/// 23. **A rest resets the world in a session.** Solo: a rest sets `CSEventWorldAreaTimeCtrl+0xEC` (the
+///     respawn wait, `0x140610510`), the sit animation's EzState message 20 fires `OnEvent_BonfireRespawn`,
+///     the grace's condition counts down and calls the world reset `0x1405F48C0` (no arguments: clears the
+///     non-active block managers, has WorldChrMan tear down and re-create every chr set, ...) and clears
+///     `+0xEC`. In a session that request never came (static analysis could not say why). Now, during the
+///     wait step (`0x1406102B0`, `+0xEC` = 1):
+///     - the host calls the reset itself, clears the wait, and counts a world reset (side channel
+///       `usc_reset`);
+///     - a guest clears the wait and counts a rest (`usc_rest`), but does not reset its copy of the host's
+///       world itself;
+///     - the host resets when a guest's rest count grows; a guest resets (follows) when the host's reset
+///       count grows. Live switch `rest_resets`.
+const REST_WAIT_STEP_OFFSET: usize = 0x1_4061_02b0 - 0x1_4000_0000;
+const REST_WAIT_STEP_PROLOGUE: [u8; 14] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xF3, 0x0F, 0x10, 0x42, 0x08, 0x48, 0x8B, 0xD9];
+const WORLD_RESET_OFFSET: usize = 0x1_405f_48c0 - 0x1_4000_0000;
+const WORLD_RESET_PROLOGUE: [u8; 11] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x0D, 0x1D, 0x8A, 0x77, 0x03];
+/// The last host reset count a guest followed, and the last guest rest total the host answered
+/// (`u32::MAX` = not seen yet: the first value read is the baseline, not a reset).
+static RESETS_FOLLOWED: AtomicU32 = AtomicU32::new(u32::MAX);
+static RESTS_ANSWERED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Run the game's world reset (game thread). Returns whether it ran.
+fn world_reset(base: usize, why: &str) -> bool {
+    let site = base + WORLD_RESET_OFFSET;
+    if base == 0 || !code_reads(site, &WORLD_RESET_PROLOGUE) {
+        log::warn!("solo_rules: the world reset moved; not run ({why})");
+        return false;
+    }
+    crate::flag_sync::world_reset_now();
+    log::info!("solo_rules: world reset — {why}");
+    // SAFETY: byte-checked entry of a no-argument function the game calls from its rest and warp steps on
+    // this (game) thread.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn()>(site)() };
+    true
+}
+
+fn gate_rest_wait(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
+    let r = unsafe { &*regs };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let ctrl = r.rcx as usize;
+        if ctrl < 0x10000 {
+            return;
+        }
+        // The respawn wait's timeout, at the moment the step reads it (in a session only).
+        if is_host() || is_client() {
+            let wait = (ctrl + 0xf8) as *mut f32;
+            // SAFETY: the live CSEventWorldAreaTimeCtrl's f32 timeout, read by this step.
+            let current = unsafe { wait.read_volatile() };
+            if current > REST_WAIT_IN_SESSION {
+                unsafe { wait.write_volatile(REST_WAIT_IN_SESSION) };
+                if !REST_WAIT_CHANGED.swap(true, Ordering::Relaxed) {
+                    log::info!("solo_rules: rest respawn wait {current} s -> {REST_WAIT_IN_SESSION} s (session)");
+                }
+            }
+        }
+        if peek::<u8>(ctrl + 0xec) == 0 || !live(Live::RestResets) {
+            return;
+        }
+        let base = IMAGE_BASE.load(Ordering::Relaxed);
+        if is_host() {
+            if world_reset(base, "the host rested") {
+                crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if is_client() {
+            let n = crate::steam::GUEST_RESTS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::grace_watch::on_guest_rest();
+            log::info!("solo_rules: the guest rested (#{n}) — asking the host to reset the world");
+        } else {
+            return;
+        }
+        // SAFETY: the live ctrl's respawn-wait byte (what 0x140610510(ctrl, 0) writes).
+        unsafe { ((ctrl + 0xec) as *mut u8).write_volatile(0) };
+    }));
+    call_original(r, ori) as usize
+}
+
+/// The load sequence at the host's death (`u32::MAX`: alive / not tracking).
+static HOST_DEATH_LOAD: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Risk P10 (docs/PLAYTHROUGH-RISKS.md): a host's death respawn reloads its world, which resets the enemies there; a
+/// guest is not reloaded, so its copy of the host's world kept them dead. When the host is alive again after a load
+/// that followed its death, the reset is published like a rest's (the guests run the game's world reset,
+/// `world_resets`).
+fn host_death_resets(session: Option<LobbyState>) {
+    if session != Some(LobbyState::Host) || !live(Live::RestResets) {
+        HOST_DEATH_LOAD.store(u32::MAX, Ordering::Relaxed);
+        return;
+    }
+    let load = crate::world_load::seq();
+    match player_alive() {
+        Some(false) => {
+            if HOST_DEATH_LOAD.load(Ordering::Relaxed) == u32::MAX {
+                HOST_DEATH_LOAD.store(load, Ordering::Relaxed);
+            }
+        }
+        Some(true) => {
+            let at = HOST_DEATH_LOAD.swap(u32::MAX, Ordering::Relaxed);
+            if at != u32::MAX && at != load {
+                crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
+                log::info!("solo_rules: the host respawned after its death (its world was reset) — the guests reset theirs");
+            }
+        }
+        None => {}
+    }
+}
+
+/// Per tick: the host answers its guests' rests; a guest follows the host's resets.
+fn world_resets(base: usize, lobby: Option<LobbyState>) {
+    match lobby {
+        Some(LobbyState::Host) => {
+            RESETS_FOLLOWED.store(u32::MAX, Ordering::Relaxed);
+            let rests = crate::steam::GUEST_RESTS_FROM_GUESTS.load(Ordering::Relaxed);
+            if rests == u32::MAX {
+                return;
+            }
+            let answered = RESTS_ANSWERED.swap(rests, Ordering::Relaxed);
+            if answered != u32::MAX && rests != answered && live(Live::RestResets) && world_reset(base, "a guest rested") {
+                crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Some(LobbyState::Client) => {
+            RESTS_ANSWERED.store(u32::MAX, Ordering::Relaxed);
+            let resets = crate::steam::WORLD_RESETS_FROM_HOST.load(Ordering::Relaxed);
+            if resets == u32::MAX {
+                return;
+            }
+            let followed = RESETS_FOLLOWED.swap(resets, Ordering::Relaxed);
+            if followed != u32::MAX && resets != followed && live(Live::RestResets) {
+                world_reset(base, "following the host's world reset");
+            }
+        }
+        _ => {
+            RESETS_FOLLOWED.store(u32::MAX, Ordering::Relaxed);
+            RESTS_ANSWERED.store(u32::MAX, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 24. **A remote player held inactive.** Seventh run: after the guest's stay-in-session respawn the host
+///     kept the guest's PlayerIns at status 2 / target 2 (invisible). The target decision `0x140400CF0`
+///     forces target 4 (mask 0xFFF) when `ChrIns+0x53A` bit 4 is set (`0x14040141D`). With the live switch
+///     `force_players_active` on (off by default), every non-local player entry with target 2 gets it.
+static FORCED_PLAYERS: AtomicU32 = AtomicU32::new(0);
+
+fn force_players_active() {
+    use eldenring::cs::WorldChrMan;
+    let _ = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize).unwrap_or(0);
+        let set = &wcm.player_chr_set;
+        for i in 0..set.capacity as usize {
+            // SAFETY: an index inside the set's entry array; plain field reads of the entry.
+            let entry = unsafe { set.entries.as_ptr().add(i) } as usize;
+            let chr = peek::<usize>(entry);
+            if chr < 0x10000 || chr == main || peek::<u8>(entry + 9) != 2 {
+                continue;
+            }
+            let flags = (chr + 0x53a) as *mut u8;
+            // SAFETY: a byte of the entry's live ChrIns (the game's own force-active flag).
+            unsafe { flags.write_volatile(flags.read_volatile() | 0x10) };
+            let n = FORCED_PLAYERS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 10 {
+                log::info!("solo_rules: remote player entry {i} held inactive — force-active flag set (#{n})");
+            }
+        }
+    });
+}
+
+/// 25. **A guest's fast travel stays in the host's world** (owner: "Each player should be able to travel
+///     to graces on their own while still staying in the hosts world"). The warp core `0x1405F8E70`
+///     requests the load (`0x14067C1A0(1)`) and then leaves the session unless the protocol is 7 or this
+///     is its own world (`0x14067B290`). For a guest (lobby 6, protocol 6, a Remote world) it first makes
+///     the two calls of the game's own stay-in-the-host's-world reload (`0x140CB2A60(G, 0)`,
+///     `0x140CA0FD0(_, 1)`; see 12), so the warp reloads at its target inside the host's world. A death
+///     already switched to protocol 7 in the go-home hook and is left alone. Live switch `guest_travel`.
+const WARP_CORE_OFFSET: usize = 0x1_405f_8e70 - 0x1_4000_0000;
+const WARP_CORE_PROLOGUE: [u8; 12] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xB1, 0x01];
+static TRAVELS: AtomicU32 = AtomicU32::new(0);
+
+fn gate_warp_core(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
+    let r = unsafe { &*regs };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let base = IMAGE_BASE.load(Ordering::Relaxed);
+        let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(base) } else { 0 };
+        let Some(manager) = crate::sdk::with_instance::<CSSessionManager, _>(|s| s as *const CSSessionManager as usize)
+        else {
+            return;
+        };
+        let (lobby, protocol) = (peek::<u32>(manager + 0xc), peek::<u32>(manager + 0x10));
+        let gm = peek::<usize>(base + GAME_MAN_OFFSET);
+        let remote = peek::<u8>(gm + 0xbca) != 0;
+        log::info!("solo_rules: warp requested (caller rva {caller:#x}, lobby {lobby}, protocol {protocol}, remote world {remote})");
+        // Travel together: a trip of a living player is offered to the partner once it arrives.
+        crate::travel::on_warp_requested(player_alive() == Some(true), caller);
+        // A guest's warp that leaves the host's world (it stays only as a client in protocol 7, or 6 with
+        // guest travel): its home point is where it stands now (owner: "The guest should spawn where they
+        // ended in the host world").
+        // (A guest's home point for the trip home is written before the trip's target is read: grace_watch's hook on
+        // 0x140595BF0. Here it came after it, so the spot was converted against the old block.)
+        if lobby != 6 || protocol != 6 || !remote || !live(Live::GuestTravel) {
+            return;
+        }
+        let (set_reentry, send_warping) = (base + SET_REENTRY_OFFSET, base + SEND_WARPING_OFFSET);
+        if !code_reads(set_reentry, &SET_REENTRY_PROLOGUE) || !code_reads(send_warping, &SEND_WARPING_PROLOGUE) {
+            log::warn!("solo_rules: the stay-in-session reload's functions moved; the guest's warp leaves the session");
+            return;
+        }
+        type SetReentry = unsafe extern "win64" fn(usize, u8);
+        type SendWarping = unsafe extern "win64" fn(*mut u8, u8);
+        // SAFETY: byte-checked entries; the calls the game's own 0x1405F3950 makes before this same warp
+        // core, on the game thread.
+        unsafe {
+            std::mem::transmute::<usize, SetReentry>(set_reentry)(manager, 0);
+            let mut scratch = [0u8; 16];
+            std::mem::transmute::<usize, SendWarping>(send_warping)(scratch.as_mut_ptr(), 1);
+        }
+        let n = TRAVELS.fetch_add(1, Ordering::Relaxed) + 1;
+        log::info!("solo_rules: the guest travels on its own and stays in the host's world (#{n})");
+    }));
+    call_original(r, ori) as usize
+}
+
+#[cfg(test)]
+mod live_default_tests {
+    use super::*;
+
+    /// A switch is off by default exactly when its description says it starts OFF (2026-12-03: the defaults had
+    /// slipped two places against the names, which would have turned instant_join off and quick_old_map_release on).
+    #[test]
+    fn only_the_switches_that_say_they_start_off_are_off() {
+        let off: Vec<&str> =
+            LIVE_NAMES.iter().enumerate().filter(|(i, _)| !LIVE_ON[*i].load(Ordering::Relaxed)).map(|(_, (n, _))| *n).collect();
+        let says_off: Vec<&str> = LIVE_NAMES.iter().filter(|(_, what)| what.contains("OFF")).map(|(n, _)| *n).collect();
+        assert_eq!(off, says_off);
+        assert_eq!(
+            off,
+            ["force_players_active", "quick_tex_wait", "quick_lod_wait", "reentry_reads_arrivals", "reentry_reads_all", "quick_old_map_release"]
+        );
     }
 }

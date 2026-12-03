@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use eldenring::cs::CSTaskGroupIndex;
 use unseamless_core::config::{AutoSession, Config};
 
+use unseamless_core::notifications::{DEFAULT_TOAST_SECS, Severity};
+
 use crate::feature::{Feature, Tick};
 
 /// Wait this long after a host/join attempt that ended (failed, or a session that dropped) before
@@ -31,7 +33,7 @@ const MAX_ATTEMPTS: u32 = 120;
 pub fn feature(config: &Config) -> Vec<Box<dyn Feature>> {
     match config.debug.auto_session {
         AutoSession::Off => Vec::new(),
-        intent => vec![Box::new(AutoSessionFeature { intent, attempts: 0, last: None })],
+        intent => vec![Box::new(AutoSessionFeature { intent, attempts: 0, last: None, armed: false, key_down: false, told: false })],
     }
 }
 
@@ -41,6 +43,37 @@ pub struct AutoSessionFeature {
     intent: AutoSession,
     attempts: u32,
     last: Option<Instant>,
+    /// Join only: the connect key was pressed and a join waits for its gate (fork, 2026-12-02).
+    armed: bool,
+    /// The connect key's state last frame (one join per press).
+    key_down: bool,
+    /// Whether "press the key to join" was shown since the last attempt.
+    told: bool,
+}
+
+impl AutoSessionFeature {
+    /// Join only: whether to go ahead now. With `gameplay.connect_key` set, a join waits for a press of it
+    /// in the game window in front (each failed join waits for the next press); empty joins by itself.
+    fn join_wanted(&mut self) -> bool {
+        let key = crate::state::with(|c| unseamless_core::config::function_key_code(&c.gameplay.connect_key));
+        let Some(vk) = key else { return true };
+        // SAFETY: a plain Win32 key-state query.
+        let down = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+        let pressed = down && !self.key_down && crate::features::session_actions::this_game_in_front();
+        self.key_down = down;
+        if pressed && !self.armed {
+            self.armed = true;
+            log::info!("auto-session: the connect key was pressed — joining");
+            crate::notify::with_mut(|n| n.toast(Severity::Info, "Joining the co-op session...".to_string(), DEFAULT_TOAST_SECS));
+        }
+        if !self.armed && !self.told {
+            self.told = true;
+            let name = crate::state::with(|c| c.gameplay.connect_key.trim().to_ascii_uppercase());
+            log::info!("auto-session: ready to join — waiting for {name}");
+            crate::notify::with_mut(|n| n.toast(Severity::Info, format!("Press {name} to join the co-op session"), DEFAULT_TOAST_SECS));
+        }
+        self.armed
+    }
 }
 
 impl Feature for AutoSessionFeature {
@@ -68,7 +101,15 @@ impl Feature for AutoSessionFeature {
         if crate::coop::session_flags().in_session {
             return;
         }
-        if self.last.is_some_and(|t| t.elapsed() < RETRY_GAP) {
+        if self.intent == AutoSession::Join {
+            // Joining waits for the connect key (no retry gap after a press: the press is the retry).
+            if !self.join_wanted() {
+                return;
+            }
+            self.armed = false;
+            self.told = false;
+        } else if self.last.is_some_and(|t| t.elapsed() < RETRY_GAP) || crate::session_items::world_closed() {
+            // A world closed with the session item stays closed until the item opens it again.
             return;
         }
         self.attempts += 1;

@@ -1,0 +1,164 @@
+//! Fork (2026-12-02): another player's character is never left invisible. Owner: "Could you check if there
+//! are any other moments in the game this could happen" (an invisible character after a load).
+//!
+//! Static analysis of 2.7.2.0 (read-only): the remote-player creator `0x140B091A0` (`0x140B09282`) clears a
+//! co-op phantom's draw flag (ChrIns+0x1C5 bit 3, chr types 1 / 17 / 19 and the +0xA group); it is shown
+//! again only by event 4069 OnEnableDraw (handler `0x14059D220`), which the arriving player's OWN game
+//! raises once per load (STEP_HorseWait -> InGameStart `0x14059A690` -> SummonMotion_wait `0x1405A1540`).
+//! In-area warps (ladders, coffins, lifts) send packet 0x60 (`0x140CA3DB0`): 1 hides the sender and puts it
+//! in the session's fade list with a timer, 0 or the timer shows it again (`0x140CBC8B0`). So a character
+//! this game creates after its player's 4069 (a rebuild, a world reset, a late join, a creation mid-warp)
+//! stays invisible.
+//!
+//! The moments here (no per-frame writes):
+//! - each game tells the others the moment it finished a load in a session (`Progress` [`KIND_LOADED`];
+//!   `world_load`) — its player is in the world;
+//! - a character of a player whose game said so, hidden on this game and not in the in-area warp fade
+//!   list, is shown once, when it is created (or when that word arrives, whichever is later), and its
+//!   spawn invincibility (bit 4, cleared by event 4064 normally) cleared with it.
+//!
+//! Live switch `show_players`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use eldenring::cs::{CSSessionManager, LobbyState, PlayerIns, WorldChrMan};
+use fromsoftware_shared::Subclass;
+
+/// `Progress` kind: "this game finished loading and its player is in the world".
+pub const KIND_LOADED: u8 = 18;
+
+static REPORTED_LOAD: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Default)]
+struct State {
+    /// Players whose game said it finished a load (by Steam id).
+    in_world: HashSet<u64>,
+    /// Characters already shown (address -> Steam id), so each creation is handled once.
+    shown: HashMap<usize, u64>,
+}
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn session() -> Option<(LobbyState, u32)> {
+    crate::sdk::with_instance::<CSSessionManager, _>(|s| {
+        (crate::session::read(s).lobby_state, {
+            let addr = s as *const CSSessionManager as usize;
+            // SAFETY: the live session manager's protocol word.
+            unsafe { ((addr + 0x10) as *const u32).read_volatile() }
+        })
+    })
+}
+
+/// From flag_sync's receiver: `from`'s game finished a load.
+pub fn on_loaded(from: u64) {
+    // If this game's player is riding, its mount is sent again so that game shows the horse (horse_watch).
+    crate::horse_watch::resend_mount_soon();
+    // The host's lit graces for the guest's map (grace_map).
+    crate::grace_map::send_to_guests();
+    crate::net_trace::detail_for(20, "another game finished loading");
+    // Torrent (static analysis): a mount is sent once, when it starts (type-3 packet, ride node vtable
+    // +0x48); a game that loads in later never gets it and shows the rider without a horse. Before a
+    // re-send is built, log this game's ride state at this moment (ChrIns+0x190 -> +0xE8 -> +0x10 -> +0x50).
+    let ride = crate::sdk::with_active_main_player(|p| {
+        let chr = p as *mut PlayerIns as usize;
+        let peek = |a: usize| if a < 0x10000 { 0 } else { unsafe { (a as *const usize).read_volatile() } };
+        let node = peek(peek(peek(chr + 0x190) + 0xe8) + 0x10);
+        // SAFETY: a read of the ride node's state word (null-checked chain above).
+        let state = if node < 0x10000 { -1 } else { unsafe { ((node + 0x50) as *const i32).read_volatile() } };
+        (node, state)
+    });
+    log::info!("show_players: another game finished loading; this player's ride node {:#x}, state {:?}", ride.map_or(0, |r| r.0), ride.map(|r| r.1));
+    if let Ok(mut g) = STATE.lock() {
+        g.get_or_insert_with(State::default).in_world.insert(from);
+    }
+}
+
+fn fading_ids() -> Vec<u64> {
+    crate::sdk::with_instance::<CSSessionManager, _>(|s| {
+        if s.stay_in_multiplay_area_warp_data.as_ptr().is_null() {
+            return Vec::new();
+        }
+        s.stay_in_multiplay_area_warp_data.player_fade_tracker.iter().map(|e| e.steam_id).collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Every frame on the game thread (reads; writes only at the moments above).
+pub fn tick() {
+    let _ = std::panic::catch_unwind(frame);
+}
+
+fn frame() {
+    let Some((lobby, protocol)) = session() else { return };
+    let in_session = matches!(lobby, LobbyState::Host | LobbyState::Client);
+    let Ok(mut guard) = STATE.lock() else { return };
+    let state = guard.get_or_insert_with(State::default);
+    if !in_session {
+        state.in_world.clear();
+        state.shown.clear();
+        return;
+    }
+    if !crate::solo_rules::live_show_players() {
+        return;
+    }
+    // This game finished a load in the world: tell the others once.
+    let load = crate::world_load::seq();
+    if protocol == 6 && REPORTED_LOAD.swap(load, Ordering::Relaxed) != load {
+        crate::progress::report(KIND_LOADED, 0, crate::flag_sync::own_name());
+    }
+    // Other players' characters here: (address, Steam id, hidden).
+    let others: Vec<(usize, u64, bool)> = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize);
+        let set = &wcm.player_chr_set;
+        let mut out = Vec::new();
+        for i in 0..set.capacity as usize {
+            // SAFETY: an index inside the set's entry array; a plain read of its pointer.
+            let chr = unsafe { std::ptr::read(std::ptr::addr_of!((*set.entries.as_ptr().add(i)).chr_ins)) };
+            let Some(chr) = chr else { continue };
+            let addr = chr.as_ptr() as usize;
+            if Some(addr) == main {
+                continue;
+            }
+            // SAFETY: a PlayerIns of the set; its session entry pointer is null-checked.
+            let (steam_id, hidden) = unsafe {
+                let p: &PlayerIns = chr.as_ref();
+                let entry = p.session_manager_player_entry.as_ptr();
+                let id = if entry.is_null() { 0 } else { (*entry).steam_id };
+                (id, !p.superclass().chr_flags1c5.enable_render())
+            };
+            if steam_id != 0 {
+                out.push((addr, steam_id, hidden));
+            }
+        }
+        out
+    })
+    .unwrap_or_default();
+    // A shown character that is gone: its player is reloading; wait for its next "finished loading".
+    let gone: Vec<u64> = state.shown.iter().filter(|(a, _)| !others.iter().any(|(o, _, _)| o == *a)).map(|(_, id)| *id).collect();
+    for id in gone {
+        state.in_world.remove(&id);
+    }
+    state.shown.retain(|addr, _| others.iter().any(|(a, _, _)| a == addr));
+    let mut fading: Option<Vec<u64>> = None;
+    for (addr, id, hidden) in others {
+        if state.shown.contains_key(&addr) || !state.in_world.contains(&id) {
+            continue;
+        }
+        state.shown.insert(addr, id);
+        if !hidden {
+            continue;
+        }
+        if fading.get_or_insert_with(fading_ids).contains(&id) {
+            // Mid in-area warp: its own fade shows it; handle it again if it is still hidden later.
+            state.shown.remove(&addr);
+            continue;
+        }
+        // SAFETY: a PlayerIns of this game's player set (found this frame), on the game thread; its own
+        // draw / spawn-invincibility flag byte (ChrIns+0x1C5).
+        let flags = unsafe { &mut (*(addr as *mut PlayerIns)).superclass_mut().chr_flags1c5 };
+        flags.set_enable_render(true);
+        flags.set_is_invincible(false);
+        log::info!("show_players: another player's character was left hidden; shown (its game is in the world)");
+    }
+}

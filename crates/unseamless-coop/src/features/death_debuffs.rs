@@ -27,7 +27,7 @@ use fromsoftware_shared::Subclass;
 use unseamless_core::death_debuffs::{
     APPLY_DONT_SYNC, DeathDebounce, DeathDebuffs, DebuffTier, ITEM_DROP_STATE_INFO, PERMANENT_ENDURANCE, SpEffectRates,
 };
-use unseamless_core::util::{Edge, FrameThrottle, Transition};
+use unseamless_core::util::{Edge, Transition};
 
 use crate::feature::{Feature, Tick};
 
@@ -88,9 +88,9 @@ pub struct DeathDebuffsFeature {
     /// synced, so a disable can land mid-load with no active player to remove from; we retry each frame
     /// until one appears, so the permanent rows can't outlive the toggle.
     pending_disable_cleanup: bool,
-    /// Throttles the per-frame self-heal (re-applying rows the game dropped across a load) — a couple
-    /// times a second is ample to restore a stripped debuff without per-frame `entries()` reads.
-    heal_throttle: FrameThrottle,
+    /// The load (`world_load::seq`) after which the self-heal last ran (re-applying rows the game dropped
+    /// across that load).
+    healed_load: u32,
     /// `debug_assertions` only: gate the one-time startup probe dump (the static rows+rates table).
     #[cfg(debug_assertions)]
     probe_announced: bool,
@@ -101,8 +101,6 @@ pub struct DeathDebuffsFeature {
 }
 
 impl DeathDebuffsFeature {
-    /// Self-heal cadence: ~2 Hz at 60fps. Catching a load-strip a few hundred ms late is invisible.
-    const HEAL_PERIOD: u64 = 30;
 
     pub fn new() -> Self {
         Self {
@@ -111,7 +109,7 @@ impl DeathDebuffsFeature {
             grace_edge: Edge::new(),
             enabled_edge: Edge::new(),
             pending_disable_cleanup: false,
-            heal_throttle: FrameThrottle::every(Self::HEAL_PERIOD),
+            healed_load: 0,
             #[cfg(debug_assertions)]
             probe_announced: false,
             #[cfg(debug_assertions)]
@@ -185,7 +183,12 @@ impl Feature for DeathDebuffsFeature {
         // engine doesn't surface a just-applied SpEffect in `entries()` synchronously. Waiting one
         // throttle period to heal a freshly-applied row is invisible, and makes correctness independent
         // of that apply-timing assumption.
-        if !died_this_frame && rows_defined() && self.heal_throttle.tick() {
+        // Fork (2026-12-02; owner: "find the correct moments ... rather than spamming them"): the moment
+        // to re-apply is when a load finished (the load is what strips the player's SpEffects; respawns
+        // are loads too), not a 30-frame throttle.
+        let load = crate::world_load::seq();
+        if !died_this_frame && rows_defined() && self.healed_load != load {
+            self.healed_load = load;
             self.self_heal();
         }
 

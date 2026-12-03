@@ -145,6 +145,19 @@ pub const PEER_RETURNED_MESSAGE: &str = "A cooperator has returned to your world
 /// seen from that sender, so a duplicated or reordered-old frame is rejected. The session-action
 /// and log-forward dedups share this one tested concept rather than open-coding the comparison
 /// (in two easily-skewed directions) at each site.
+/// Fork: a piece of shared progress another game reported (see [`ModMessage::Progress`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressEvent {
+    pub from: PeerId,
+    pub kind: u8,
+    pub id: u32,
+    pub who: String,
+}
+
+/// Fork: how many `maintain` ticks a progress frame is re-asserted on, and the most queued at once.
+pub const PROGRESS_RESENDS: u8 = 4;
+const MAX_PROGRESS_QUEUE: usize = 256;
+
 #[derive(Default)]
 struct SeqGate {
     seen: BTreeMap<PeerId, u32>,
@@ -238,6 +251,10 @@ pub struct Peer {
     out_action_seq: u32,
     /// Monotonic sequence for our own outbound log records.
     out_log_seq: u32,
+    /// Fork: monotonic sequence for our own outbound progress, and the frames still being
+    /// re-asserted (with how many more `maintain` ticks each gets).
+    out_progress_seq: u32,
+    progress_resend: Vec<(ModMessage, u8)>,
     /// Our heartbeat counter, advertised in `Ping`.
     ping_frame: u64,
 
@@ -259,6 +276,9 @@ pub struct Peer {
     action_gate: SeqGate,
     /// Dedup gate for inbound forwarded logs (host-side, exactly-once aggregation per sender).
     log_gate: SeqGate,
+    /// Fork: dedup gate for inbound progress, and the accepted progress not yet taken by the game.
+    progress_gate: SeqGate,
+    progress_in: Vec<ProgressEvent>,
 
     // --- liveness ---
     /// Maintenance-tick clock; advances once per `maintain()`.
@@ -322,6 +342,10 @@ impl Peer {
             applied_config_gen: None,
             action_gate: SeqGate::default(),
             log_gate: SeqGate::default(),
+            out_progress_seq: 0,
+            progress_resend: Vec::new(),
+            progress_gate: SeqGate::default(),
+            progress_in: Vec::new(),
             local_tick: 0,
             last_seen: BTreeMap::new(),
             stale_peers: BTreeSet::new(),
@@ -482,6 +506,12 @@ impl Peer {
             }
             // Ping is liveness-only; `last_seen` was already refreshed above.
             ModMessage::Ping { .. } => vec![],
+            ModMessage::Progress { seq, kind, id, who } => {
+                if self.is_linked(from) && self.progress_gate.accept(from, seq) && self.progress_in.len() < MAX_PROGRESS_QUEUE {
+                    self.progress_in.push(ProgressEvent { from, kind, id, who });
+                }
+                vec![]
+            }
             ModMessage::Log(record) => {
                 // Only the host aggregates forwarded logs, only from linked peers (so a stranger can't
                 // inject lines into the host's shareable diagnostic bundle), and only newer records.
@@ -587,6 +617,22 @@ impl Peer {
         self.broadcast_config()
     }
 
+    /// Fork: report a piece of shared progress (see [`ModMessage::Progress`]): returns the frame to send
+    /// now; it is also re-asserted on the next [`PROGRESS_RESENDS`] `maintain` ticks.
+    pub fn progress(&mut self, kind: u8, id: u32, who: impl Into<String>) -> Vec<ModMessage> {
+        self.out_progress_seq = self.out_progress_seq.wrapping_add(1);
+        let msg = ModMessage::Progress { seq: self.out_progress_seq, kind, id, who: who.into() };
+        if self.progress_resend.len() < MAX_PROGRESS_QUEUE {
+            self.progress_resend.push((msg.clone(), PROGRESS_RESENDS));
+        }
+        vec![msg]
+    }
+
+    /// Fork: take the progress other games reported (each accepted once).
+    pub fn take_progress(&mut self) -> Vec<ProgressEvent> {
+        std::mem::take(&mut self.progress_in)
+    }
+
     /// Produce an outbound session action stamped with the next sequence (so receivers dedup it).
     ///
     /// The host also applies the action's toggle transition to its own authoritative state here (it
@@ -633,6 +679,12 @@ impl Peer {
         self.log_limiter.refill(LOG_FORWARD_REFILL_PER_TICK);
 
         let mut out = Vec::new();
+        // Fork: re-assert recent progress (receivers dedup by seq).
+        for (msg, left) in &mut self.progress_resend {
+            out.push(msg.clone());
+            *left = left.saturating_sub(1);
+        }
+        self.progress_resend.retain(|(_, left)| *left > 0);
         self.ping_frame = self.ping_frame.wrapping_add(1);
         out.push(ModMessage::Ping { frame: self.ping_frame });
         // Re-assert our `Hello` so a peer eventually learns our nonce (and re-triggers our proof
@@ -712,6 +764,7 @@ impl Peer {
         known |= self.stale_peers.remove(&peer);
         known |= self.action_gate.forget(peer);
         known |= self.log_gate.forget(peer);
+        known |= self.progress_gate.forget(peer);
         known |= self.game_roster.remove_peer(peer);
         if self.last_action.map(|(p, _)| p) == Some(peer) {
             self.last_action = None;
@@ -2361,6 +2414,28 @@ mod tests {
     // --- roster bound (MAX_TRACKED_PEERS) ---------------------------------------------------------
 
     /// Stranger ids guaranteed disjoint from the fixture peers (HOST=1, CLIENT=2, CLIENT2=4).
+    #[test]
+    fn progress_from_a_linked_peer_is_taken_once_and_resent_on_maintain() {
+        let v = crate::protocol::PROTOCOL_VERSION;
+        let mut host = linked_host(v);
+        let frame = ModMessage::Progress { seq: 1, kind: 1, id: 71_000, who: "Guest".into() };
+        host.handle(CLIENT, frame.clone());
+        host.handle(CLIENT, frame); // a re-asserted duplicate
+        host.handle(CLIENT2, ModMessage::Progress { seq: 1, kind: 1, id: 1, who: "x".into() }); // not linked
+        let got = host.take_progress();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].from, got[0].id, got[0].who.as_str()), (CLIENT, 71_000, "Guest"));
+        assert!(host.take_progress().is_empty());
+
+        let mut client = linked_client(v);
+        let sent = client.progress(1, 72_000, "Guest");
+        assert_eq!(sent.len(), 1);
+        let resends = (0..PROGRESS_RESENDS + 2)
+            .map(|_| client.maintain().into_iter().filter(|m| matches!(m, ModMessage::Progress { .. })).count())
+            .sum::<usize>();
+        assert_eq!(resends, PROGRESS_RESENDS as usize);
+    }
+
     fn stranger_id(i: usize) -> PeerId {
         1000 + i as u64
     }

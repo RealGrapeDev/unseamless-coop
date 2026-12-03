@@ -2155,6 +2155,9 @@ fn log_host_send_phase(_name: &'static str, regs: *mut Registers) {
 /// direct iface call, so a fire here means the GAME's session/transport code emitted a real DLNW3D
 /// packet. `rdx` = the destination SteamID64.
 fn log_game_send(_name: &'static str, regs: *mut Registers) {
+    // Fork (2026-12-02): every game packet is counted per player (net_watch).
+    // SAFETY: ilhook entry registers (read only): rdx = the destination Steam id, r9d = the length.
+    let _ = std::panic::catch_unwind(|| unsafe { crate::net_watch::on_send((*regs).rdx, (*regs).r9 as u32) });
     let n = GAME_SEND_LOGS.fetch_add(1, Ordering::Relaxed);
     if n >= 12 {
         return;
@@ -2669,6 +2672,36 @@ fn log_session_fail(_name: &'static str, regs: *mut Registers) {
 const LEAVE_REQUEST_OFFSET: usize = 0x1_423f_f380 - 0x1_4000_0000;
 const LEAVE_REQUEST_NOW_OFFSET: usize = 0x1_423f_f320 - 0x1_4000_0000;
 const LEAVE_BY_ID_OFFSET: usize = 0x1_423f_a4a0 - 0x1_4000_0000;
+/// Fork (2026-12-02, two-PC run): a session member's connection reset `0x142404A30` (writes the state
+/// `[member+0x68] = 0`; called by the member's constructor and by its `Reset` virtual `0x142404410`, which the
+/// Steam member's `0x142406CF0` reaches after ending its auth session). A joiner leaves with the timeout code
+/// 0x81040006 once the host's member (`+0x150`) reads state 0 (`0x1423FF6DF`): the guest left 17 s after both
+/// games began Steam's ticket check, with traffic still flowing. Log-only, with the caller trail, to name what
+/// reset the host's member.
+const MEMBER_RESET_OFFSET: usize = 0x1_4240_4a30 - 0x1_4000_0000;
+static MEMBER_RESET_LOGS: AtomicU32 = AtomicU32::new(0);
+
+fn log_member_reset(_name: &'static str, regs: *mut Registers) {
+    if MEMBER_RESET_LOGS.fetch_add(1, Ordering::Relaxed) >= 40 {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the member (its fields read only).
+        let r = unsafe { &*regs };
+        let member = r.rcx as usize;
+        let (state, owner, identity, authed) = if member >= 0x10000 {
+            (peek::<u32>(member + 0x68), peek::<u8>(member + 0x150), peek::<u64>(member + 0x80), peek::<u8>(member + 0x168))
+        } else {
+            (0, 0, 0, 0)
+        };
+        let (rva, trail) = caller_of(r);
+        log::info!(
+            "session-probe: ★ MEMBER-RESET — member={member:#x} state(+0x68)={state} host member(+0x150)={owner} identity(+0x80)={} authed(+0x168)={authed} caller rva={rva:#x} stack code rvas:{trail}",
+            unseamless_core::diagnostics::peer_tag(identity)
+        );
+        crate::net_watch::log_links_now("a session member's connection was reset");
+    }));
+}
 static LEAVE_REQUEST_LOGS: AtomicU32 = AtomicU32::new(0);
 /// An id no session has (the swallowed `LeaveSession` finds nothing and returns 0).
 const NO_SESSION_ID: u64 = 0xffff_fff0;
@@ -2691,6 +2724,8 @@ fn log_leave_request(name: &'static str, regs: *mut Registers) {
             r.rdx,
             this_game_joins(),
         );
+        // Fork (2026-12-02): each link's last packets and Steam's view, at the moment of the leave.
+        crate::net_watch::log_links_now("a session leave was requested");
     }));
 }
 
@@ -3139,6 +3174,7 @@ fn install_stall_b_trace(config: &Config) {
     install_offset_hook("leave-request", exe_base + LEAVE_REQUEST_OFFSET, log_leave_request);
     install_offset_hook("leave-request-now", exe_base + LEAVE_REQUEST_NOW_OFFSET, log_leave_request);
     install_offset_hook("leave-by-id", exe_base + LEAVE_BY_ID_OFFSET, log_leave_by_id);
+    install_offset_hook("member-reset", exe_base + MEMBER_RESET_OFFSET, log_member_reset);
     // Fork: the reload into the host's world (join9). Log-only, per-frame ones log on change.
     JOIN_TYPE_FIX.store(config.debug.probes.join_type_fix, Ordering::Relaxed);
     JOIN_DEST_FROM_HOST.store(config.debug.probes.join_dest_from_host, Ordering::Relaxed);
@@ -3158,10 +3194,11 @@ fn install_stall_b_trace(config: &Config) {
     install_offset_hook("summon-reload-start", exe_base + SUMMON_RELOAD_START_OFFSET, log_script_step);
     RIG_SAME_CHARACTER_OK.store(config.debug.probes.rig_same_character_ok, Ordering::Relaxed);
     install_offset_hook("base-data-id-check", exe_base + BASE_DATA_ID_CHECK_OFFSET, rig_base_data_id);
-    install_offset_hook("return-home", exe_base + RETURN_HOME_OFFSET, log_return_home);
-    // (The go-home wrapper 0x140596450 itself belongs to solo_rules' skip hook, which refuses to stack on
-    // another hook: only the routine it calls is traced here.)
+    // (The go-home wrapper 0x140596450 and, run 33, the warp core 0x1405F8E70 itself belong to solo_rules'
+    // hooks, which refuse to stack on another hook: this log-only trace took the warp core first and
+    // solo_rules' gate never installed — no guest travel, no trip reports. solo_rules logs its callers.)
     if !config.gameplay.solo_rules {
+        install_offset_hook("return-home", exe_base + RETURN_HOME_OFFSET, log_return_home);
         install_offset_hook("return-home-event", exe_base + RETURN_HOME_EVENT_OFFSET, log_return_home);
     }
     install_offset_hook("send-character", exe_base + SEND_CHR_OFFSET, log_spawn_step);
@@ -4526,7 +4563,7 @@ fn log_spawn_step(name: &'static str, regs: *mut Registers) {
 /// 0 on both games (offline mode), so each game threw the other's base data away (data state stuck at
 /// 0xD on both sides). `[debug.probes] rig_same_character_ok` (named after a first, wrong, copied-save
 /// guess): at that compare, when the ids are equal, hand the check a different local id so the packet is
-/// accepted. Real players in offline mode hit this too: a stopgap until an always-on fix.
+/// accepted. Real players in offline mode hit this too, so equal ids of 0 (offline) are always accepted.
 const BASE_DATA_ID_CHECK_OFFSET: usize = 0x1_40ca_52b2 - 0x1_4000_0000;
 static RIG_SAME_CHARACTER_OK: AtomicBool = AtomicBool::new(false);
 static RIG_SAME_CHARACTER_LOGS: AtomicU32 = AtomicU32::new(0);
@@ -4540,11 +4577,14 @@ fn rig_base_data_id(_name: &'static str, regs: *mut Registers) {
         if sender != local {
             return;
         }
-        let swap = RIG_SAME_CHARACTER_OK.load(Ordering::Relaxed);
+        // Both ids read 0 when the games run offline (every Unseamless game does): that is not this game's
+        // own packet, so it is always accepted (2026-12-02 two-PC run: the guest's settings lacked the
+        // switch, rejected the host's base data and never built the host's character).
+        let swap = RIG_SAME_CHARACTER_OK.load(Ordering::Relaxed) || local == 0;
         if RIG_SAME_CHARACTER_LOGS.fetch_add(1, Ordering::Relaxed) < 10 {
             log::info!(
                 "session-probe: base-data 0x08 sender id {sender:#x} == own id ({}): {}",
-                if swap { "rig_same_character_ok" } else { "rejected by the game" },
+                if local == 0 { "offline: both 0" } else if swap { "rig_same_character_ok" } else { "rejected by the game" },
                 if swap { "accepted" } else { "set rig_same_character_ok" }
             );
         }
@@ -4731,14 +4771,14 @@ impl Feature for SessionJoinDriver {
         let linked_since = *self.linked_since.get_or_insert_with(|| {
             let trigger = if self.fire_solo { "solo (drive_fire_solo)" } else { "side-channel linked" };
             log::info!(
-                "session-probe: drive-join armed @frame {} — {trigger}; firing after {LINK_SETTLE_FRAMES}-frame settle",
+                "session-probe: drive-join armed @frame {} — {trigger}; firing once the host game's session lobby id is known",
                 tick.frame,
             );
             tick.frame
         });
-        if tick.frame.saturating_sub(linked_since) < LINK_SETTLE_FRAMES {
-            return;
-        }
+        // Fork (2026-12-02): no fixed settle before a join (it cost ~3 s at 30 fps; owner: the guest's
+        // load is too long). The join needs the side-channel link (the password check) and the host
+        // game's session lobby id, which the wait below already gates on.
         let Some((base, lobby)) = crate::sdk::with_instance::<CSSessionManager, _>(|s| {
             (s as *const CSSessionManager as usize, crate::session::read(s).lobby_state)
         }) else {
@@ -5160,6 +5200,57 @@ const ISTEAM_SEND_SLOT: usize = 0x0;
 const ISTEAM_ISAVAIL_SLOT: usize = 0x8;
 const ISTEAM_READ_SLOT: usize = 0x10;
 const ISTEAM_ACCEPT_SLOT: usize = 0x18;
+/// `GetP2PSessionState` (+0x30; after `CloseP2PSessionWithUser` +0x20 and `CloseP2PChannelWithUser` +0x28).
+const ISTEAM_STATE_SLOT: usize = 0x30;
+
+/// The game's own Steam P2P link to the partner, as Steam reports it: (peer, linked at, last state, lines logged).
+type P2pLinkState = (u64, std::time::Instant, [u8; 4], u32);
+static P2P_STATE: Mutex<Option<P2pLinkState>> = Mutex::new(None);
+
+/// Log every change of the game's legacy Steam P2P session with the partner (active, connecting, error, relay),
+/// timed from our side-channel link. 2026-12-02 two-PC run: F9 to in the world took ~5 s, and both games sent
+/// their first game packet at once and got no answer for ~4.5 s; this tells whether that is Steam setting up the
+/// link or the host's game not yet accepting it. Read-only (a query; it opens nothing).
+fn log_p2p_state(iface: usize, peer: u64) {
+    let Ok(mut guard) = P2P_STATE.lock() else {
+        return;
+    };
+    if guard.as_ref().is_none_or(|g| g.0 != peer) {
+        *guard = Some((peer, std::time::Instant::now(), [0xff; 4], 0));
+    }
+    let Some(entry) = guard.as_mut() else {
+        return;
+    };
+    if entry.3 >= 40 {
+        return;
+    }
+    let mut st = [0u8; 32];
+    // SAFETY: `iface` is the resolved ISteamNetworking006; slot +0x30 is
+    // `bool GetP2PSessionState(CSteamID, P2PSessionState_t*)` (20-byte struct; the buffer is larger).
+    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let vtable = (iface as *const usize).read_volatile();
+        let f: extern "win64" fn(usize, u64, *mut u8) -> bool =
+            std::mem::transmute(((vtable + ISTEAM_STATE_SLOT) as *const usize).read_volatile());
+        f(iface, peer, st.as_mut_ptr())
+    }))
+    .unwrap_or(false);
+    let now = if got { [st[0], st[1], st[2], st[3]] } else { [0xfe; 4] };
+    if now == entry.2 {
+        return;
+    }
+    entry.2 = now;
+    entry.3 += 1;
+    let queued = i32::from_le_bytes([st[4], st[5], st[6], st[7]]);
+    log::info!(
+        "game-p2p link: {} ms after our link — session {} active {} connecting {} error {} relay {} queued {queued} B",
+        entry.1.elapsed().as_millis(),
+        if got { "known" } else { "none" },
+        now[0],
+        now[1],
+        now[2],
+        now[3],
+    );
+}
 /// `k_EP2PSendReliable`.
 const P2P_SEND_RELIABLE: u32 = 2;
 /// P2P channel for our game-transport probe pings (0; the game's own transport is dormant offline).
@@ -5445,6 +5536,7 @@ impl TransportStandupDriver {
             TYPE5_PEER_ID.store(peer, Ordering::Relaxed);
         }
         let iface = self.iface;
+        log_p2p_state(iface, peer);
         // Accept-unmask: the host role leaves the inbound session un-accepted so the game's own
         // P2PSessionRequest callback dispatch (the registered 0x1423fd5xx callbacks) sees the request.
         let unmask = self.skip_accept && self.is_host;

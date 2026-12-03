@@ -781,6 +781,9 @@ fn run_session(
     // outbound send also implicitly opens the session from our side.
     net.accept_session(peer_id);
     with_report(|r| r.session_accepted_at = Some(elapsed()));
+    // Fork (2026-12-02): the side channel's Steam link status every few seconds (connection logs).
+    let link_status = crate::steam::LinkStatus::resolve();
+    let mut last_link_log = Instant::now();
 
     log::info!(
         "coop: side-channel up as {} with partner {} (Steam P2P)",
@@ -846,13 +849,27 @@ fn run_session(
             });
         }
 
+        // Fork: shared progress, game thread -> side channel.
+        for (kind, id, who) in crate::progress::drain_outgoing() {
+            let out = session.peer_mut().progress(kind, id, who);
+            session.broadcast(out);
+        }
         session.pump();
+        // Fork: shared progress, side channel -> game thread.
+        crate::progress::deliver(session.peer_mut().take_progress());
         // The host game's session lobby id, host -> joiner, over our lobby's data (see the steam module).
         discovery.exchange_game_lobby();
         if is_host {
             stage_forwarded_logs(session.peer(), &run_id, &mut last_forwarded_stage_revision);
         }
 
+        if let Some(ls) = &link_status
+            && last_link_log.elapsed() >= Duration::from_secs(2)
+            && crate::solo_rules::live_net_watch()
+        {
+            last_link_log = Instant::now();
+            log::info!("net: side channel to {} — {}", peer_tag(peer_id), ls.describe(peer_id));
+        }
         if last_maintain.elapsed() >= MAINTAIN_INTERVAL {
             session.maintain();
             last_maintain = Instant::now();

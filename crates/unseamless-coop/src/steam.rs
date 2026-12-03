@@ -27,7 +27,7 @@
 //! Present thread. The only shared state is one [`AtomicU64`].
 
 use std::ffi::{CString, c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use unseamless_core::diagnostics::{LobbyRole, peer_tag};
@@ -411,6 +411,83 @@ type ReceiveMessagesFn =
 /// `bool AcceptSessionWithUser(self, const SteamNetworkingIdentity&)`.
 type AcceptSessionFn = unsafe extern "C" fn(*mut c_void, *const SteamNetworkingIdentity) -> bool;
 
+/// `SteamNetConnectionRealTimeStatus_t` (`steamnetworkingtypes.h`, 120 bytes): the live status of a
+/// connection. Fork (2026-12-02): read for the connection logs.
+#[repr(C)]
+#[derive(Default)]
+struct RealTimeStatus {
+    state: i32,
+    ping: i32,
+    quality_local: f32,
+    quality_remote: f32,
+    out_packets_per_sec: f32,
+    out_bytes_per_sec: f32,
+    in_packets_per_sec: f32,
+    in_bytes_per_sec: f32,
+    send_rate: i32,
+    pending_unreliable: i32,
+    pending_reliable: i32,
+    sent_unacked_reliable: i32,
+    queue_time_us: i64,
+    reserved: [u32; 16],
+}
+const _: () = assert!(size_of::<RealTimeStatus>() == 120);
+
+/// `ESteamNetworkingConnectionState GetSessionConnectionInfo(self, const SteamNetworkingIdentity&,
+/// SteamNetConnectionInfo_t* (optional), SteamNetConnectionRealTimeStatus_t* (optional))`.
+type GetSessionInfoFn = unsafe extern "C" fn(*mut c_void, *const SteamNetworkingIdentity, *mut c_void, *mut RealTimeStatus) -> i32;
+
+/// Fork (2026-12-02): read-only status of our side channel's Steam session with a peer (ping, quality,
+/// queues) for the connection logs. Owned by the co-op driver thread like [`Networking`].
+pub struct LinkStatus {
+    iface: *mut c_void,
+    get: GetSessionInfoFn,
+}
+
+impl LinkStatus {
+    pub fn resolve() -> Option<LinkStatus> {
+        // SAFETY: plain lookups in the already-loaded steam_api64.dll (same as `Networking::resolve`).
+        let module = unsafe { GetModuleHandleA(s!("steam_api64.dll")) }.ok()?;
+        let (accessor, _) = resolve_net_accessor(module)?;
+        // SAFETY: the resolved no-argument interface accessor.
+        let iface = unsafe { accessor() };
+        if iface.is_null() {
+            return None;
+        }
+        // SAFETY: the resolved flat method has this signature (Steamworks SDK).
+        let get: GetSessionInfoFn = unsafe {
+            std::mem::transmute(resolve_method(
+                module,
+                "GetSessionConnectionInfo",
+                s!("SteamAPI_ISteamNetworkingMessages_GetSessionConnectionInfo"),
+            )?)
+        };
+        Some(LinkStatus { iface, get })
+    }
+
+    /// One line: state, ping, quality both ends, rates, queues.
+    pub fn describe(&self, peer: u64) -> String {
+        let identity = SteamNetworkingIdentity::for_steam_id(peer);
+        let mut st = RealTimeStatus::default();
+        // SAFETY: the resolved flat method; `identity` is a valid SteamID identity; info is optional
+        // (null); `st` is ours, written by Steam.
+        let state = unsafe { (self.get)(self.iface, &identity, std::ptr::null_mut(), &mut st) };
+        format!(
+            "state {state} ping {} ms quality here {:.2} there {:.2} | out {:.1} pk/s {:.0} B/s in {:.1} pk/s {:.0} B/s | pending {} B reliable {} B unreliable, queue {} us",
+            st.ping,
+            st.quality_local,
+            st.quality_remote,
+            st.out_packets_per_sec,
+            st.out_bytes_per_sec,
+            st.in_packets_per_sec,
+            st.in_bytes_per_sec,
+            st.pending_reliable,
+            st.pending_unreliable,
+            st.queue_time_us
+        )
+    }
+}
+
 /// The resolved `ISteamNetworkingMessages` interface plus the flat methods we use. Created once on
 /// the co-op driver thread ([`crate::coop`]) and used only there — it holds raw pointers, so it is
 /// `!Send` and must never cross threads.
@@ -492,6 +569,7 @@ impl Networking {
             log::debug!("steam: SendMessageToUser -> EResult {result} (peer {})", peer_tag(peer));
             return false;
         }
+        crate::net_trace::on_side_frame(false, peer, bytes);
         true
     }
 
@@ -526,6 +604,7 @@ impl Networking {
                     {
                         let bytes =
                             std::slice::from_raw_parts(data as *const u8, size as usize).to_vec();
+                        crate::net_trace::on_side_frame(true, sender, &bytes);
                         out.push((sender, bytes));
                     }
                     match release {
@@ -699,6 +778,35 @@ pub static HOST_DEST_TO_PUBLISH: std::sync::Mutex<Option<String>> = std::sync::M
 /// Joiner: the host's place read off our lobby (written by the co-op driver thread, read by the game
 /// thread's join hooks).
 pub static HOST_DEST_FROM_HOST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Fork (2026-12-01): world resets. The host publishes how many world resets it has done
+/// (`usc_reset`, lobby data); each guest publishes how many times it rested (`usc_rest`, its member
+/// data). The game thread (solo_rules) bumps the `_TO_PUBLISH` counters and reads the `_FROM_` ones.
+const LOBBY_KEY_RESET: &str = "usc_reset";
+const MEMBER_KEY_REST: &str = "usc_rest";
+pub static WORLD_RESETS_TO_PUBLISH: AtomicU32 = AtomicU32::new(0);
+pub static WORLD_RESETS_FROM_HOST: AtomicU32 = AtomicU32::new(u32::MAX);
+pub static GUEST_RESTS_TO_PUBLISH: AtomicU32 = AtomicU32::new(0);
+/// Host: the sum of every guest's published rest count (u32::MAX = none read yet).
+pub static GUEST_RESTS_FROM_GUESTS: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Fork (2026-12-03; owner: "Passing time at a grace as the guest should pass the time on the host's world"): a
+/// guest publishes its last "pass time" request (`usc_time`, member data, text `"<seq>:<hour>:<minute>:<second>"`);
+/// the host's game sets that time (solo_feel.rs), and the game's own clock packet 0x53 brings it to every guest.
+const MEMBER_KEY_TIME: &str = "usc_time";
+/// Guest: the request to publish (written by the game thread).
+pub static PASS_TIME_TO_PUBLISH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Host: requests read off the guests' member data, not yet applied: (hour, minute, second).
+pub static PASS_TIME_FROM_GUESTS: std::sync::Mutex<Vec<(u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+/// Host: the last `usc_time` text seen per guest (a changed text is a new request).
+static PASS_TIME_SEEN: std::sync::Mutex<Option<std::collections::HashMap<u64, String>>> = std::sync::Mutex::new(None);
+/// Guest: the last `usc_time` text published.
+static PASS_TIME_PUBLISHED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// `"<seq>:<hour>:<minute>:<second>"` -> (hour, minute, second), each in range.
+fn parse_pass_time(text: &str) -> Option<(u32, u32, u32)> {
+    let mut it = text.trim().split(':').skip(1).map(|v| v.parse::<u32>().ok());
+    let (h, m, s) = (it.next()??, it.next()??, it.next()??);
+    (h < 24 && m < 60 && s < 60).then_some((h, m, s))
+}
 /// How often the session loop exchanges [`LOBBY_KEY_GAME`].
 const GAME_LOBBY_EXCHANGE: Duration = Duration::from_secs(1);
 
@@ -767,6 +875,8 @@ type LeaveLobbyFn = unsafe extern "C" fn(*mut c_void, u64);
 type GetLobbyOwnerFn = unsafe extern "C" fn(*mut c_void, u64) -> u64;
 type GetNumLobbyMembersFn = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type GetLobbyMemberByIndexFn = unsafe extern "C" fn(*mut c_void, u64, i32) -> u64;
+type SetLobbyMemberDataFn = unsafe extern "C" fn(*mut c_void, u64, *const c_char, *const c_char);
+type GetLobbyMemberDataFn = unsafe extern "C" fn(*mut c_void, u64, u64, *const c_char) -> *const c_char;
 
 /// The resolved `ISteamMatchmaking` interface + the flat methods rung 4 uses. The whole poll-based
 /// lobby flow lives on the single co-op driver thread (see [`LobbyDiscovery`]), so this never crosses
@@ -784,6 +894,8 @@ struct Matchmaking {
     get_lobby_owner: GetLobbyOwnerFn,
     get_num_members: GetNumLobbyMembersFn,
     get_member_by_index: GetLobbyMemberByIndexFn,
+    set_member_data: SetLobbyMemberDataFn,
+    get_member_data: GetLobbyMemberDataFn,
 }
 
 impl Matchmaking {
@@ -812,6 +924,8 @@ impl Matchmaking {
         let get_lobby_owner = unsafe { std::mem::transmute::<usize, GetLobbyOwnerFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_GetLobbyOwner", s!("SteamAPI_ISteamMatchmaking_GetLobbyOwner"))?) };
         let get_num_members = unsafe { std::mem::transmute::<usize, GetNumLobbyMembersFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers", s!("SteamAPI_ISteamMatchmaking_GetNumLobbyMembers"))?) };
         let get_member_by_index = unsafe { std::mem::transmute::<usize, GetLobbyMemberByIndexFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex", s!("SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex"))?) };
+        let set_member_data = unsafe { std::mem::transmute::<usize, SetLobbyMemberDataFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_SetLobbyMemberData", s!("SteamAPI_ISteamMatchmaking_SetLobbyMemberData"))?) };
+        let get_member_data = unsafe { std::mem::transmute::<usize, GetLobbyMemberDataFn>(resolve_required(module, "SteamAPI_ISteamMatchmaking_GetLobbyMemberData", s!("SteamAPI_ISteamMatchmaking_GetLobbyMemberData"))?) };
         log::info!("steam: matchmaking ready (SteamAPI_SteamMatchmaking_v{version:03})");
         Some(Matchmaking {
             iface,
@@ -826,6 +940,8 @@ impl Matchmaking {
             get_lobby_owner,
             get_num_members,
             get_member_by_index,
+            set_member_data,
+            get_member_data,
         })
     }
 }
@@ -925,6 +1041,9 @@ pub struct LobbyDiscovery {
     game_lobby_at: Option<Instant>,
     /// The last [`LOBBY_KEY_DEST`] published (host) or read (joiner).
     dest_last: String,
+    /// The last `usc_reset` published (host) and `usc_rest` published (joiner).
+    resets_last: u32,
+    rests_last: u32,
 }
 
 /// Leaving the Steam lobby is tied to the value's lifetime: the co-op driver owns the `LobbyDiscovery`
@@ -969,6 +1088,8 @@ impl LobbyDiscovery {
             game_lobby_last: 0,
             game_lobby_at: None,
             dest_last: String::new(),
+            resets_last: u32::MAX,
+            rests_last: u32::MAX,
         })
     }
 
@@ -992,6 +1113,66 @@ impl LobbyDiscovery {
                         self.game_lobby_last = id;
                     }
                 }
+                let resets = WORLD_RESETS_TO_PUBLISH.load(Ordering::Relaxed);
+                if resets != self.resets_last && set_lobby_data(&self.mm, lobby, LOBBY_KEY_RESET, &resets.to_string()) {
+                    self.resets_last = resets;
+                }
+                // Each guest's rest count (member data), summed.
+                if let Ok(key) = CString::new(MEMBER_KEY_REST) {
+                    // SAFETY: resolved flat methods on our own lobby; strings copied out at once.
+                    let n = unsafe { (self.mm.get_num_members)(self.mm.iface, lobby) };
+                    let mut total = 0u32;
+                    let mut seen = false;
+                    for i in 0..n.max(0) {
+                        let user = unsafe { (self.mm.get_member_by_index)(self.mm.iface, lobby, i) };
+                        if user == self.self_id {
+                            continue;
+                        }
+                        let p = unsafe { (self.mm.get_member_data)(self.mm.iface, lobby, user, key.as_ptr()) };
+                        if !p.is_null() {
+                            let text = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy();
+                            if let Ok(v) = text.trim().parse::<u32>() {
+                                total = total.wrapping_add(v);
+                                seen = true;
+                            }
+                        }
+                    }
+                    if seen {
+                        GUEST_RESTS_FROM_GUESTS.store(total, Ordering::Relaxed);
+                    }
+                }
+                // Each guest's "pass time" request (member data): a changed text is a new request.
+                if let Ok(key) = CString::new(MEMBER_KEY_TIME) {
+                    // SAFETY: resolved flat methods on our own lobby; strings copied out at once.
+                    let n = unsafe { (self.mm.get_num_members)(self.mm.iface, lobby) };
+                    for i in 0..n.max(0) {
+                        let user = unsafe { (self.mm.get_member_by_index)(self.mm.iface, lobby, i) };
+                        if user == self.self_id {
+                            continue;
+                        }
+                        let p = unsafe { (self.mm.get_member_data)(self.mm.iface, lobby, user, key.as_ptr()) };
+                        if p.is_null() {
+                            continue;
+                        }
+                        let text = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let Ok(mut seen) = PASS_TIME_SEEN.lock() else { continue };
+                        let map = seen.get_or_insert_with(Default::default);
+                        if map.get(&user) == Some(&text) {
+                            continue;
+                        }
+                        map.insert(user, text.clone());
+                        drop(seen);
+                        if let Some(t) = parse_pass_time(&text)
+                            && let Ok(mut q) = PASS_TIME_FROM_GUESTS.lock()
+                        {
+                            log::info!("coop: a guest asked to pass the time to {:02}:{:02}:{:02} ({MEMBER_KEY_TIME})", t.0, t.1, t.2);
+                            q.push(t);
+                        }
+                    }
+                }
                 let dest = HOST_DEST_TO_PUBLISH.lock().ok().and_then(|d| d.clone());
                 if let Some(dest) = dest
                     && dest != self.dest_last
@@ -1006,6 +1187,36 @@ impl LobbyDiscovery {
                 }
             }
             Role::Joined { lobby } => {
+                let rests = GUEST_RESTS_TO_PUBLISH.load(Ordering::Relaxed);
+                if rests != self.rests_last
+                    && let (Ok(k), Ok(v)) = (CString::new(MEMBER_KEY_REST), CString::new(rests.to_string()))
+                {
+                    // SAFETY: resolved flat method on our own lobby; strings outlive the call.
+                    unsafe { (self.mm.set_member_data)(self.mm.iface, lobby, k.as_ptr(), v.as_ptr()) };
+                    self.rests_last = rests;
+                }
+                let want = PASS_TIME_TO_PUBLISH.lock().ok().and_then(|t| t.clone());
+                if let Some(want) = want
+                    && PASS_TIME_PUBLISHED.lock().is_ok_and(|last| *last != want)
+                    && let (Ok(k), Ok(v)) = (CString::new(MEMBER_KEY_TIME), CString::new(want.clone()))
+                {
+                    // SAFETY: resolved flat method on our own lobby; strings outlive the call.
+                    unsafe { (self.mm.set_member_data)(self.mm.iface, lobby, k.as_ptr(), v.as_ptr()) };
+                    log::info!("coop: published a 'pass time' request for the host ({MEMBER_KEY_TIME}={want})");
+                    if let Ok(mut last) = PASS_TIME_PUBLISHED.lock() {
+                        *last = want;
+                    }
+                }
+                if let Ok(key) = CString::new(LOBBY_KEY_RESET) {
+                    // SAFETY: as for `usc_game` below.
+                    let p = unsafe { (self.mm.get_lobby_data)(self.mm.iface, lobby, key.as_ptr()) };
+                    if !p.is_null() {
+                        let text = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy();
+                        if let Ok(v) = text.trim().parse::<u32>() {
+                            WORLD_RESETS_FROM_HOST.store(v, Ordering::Relaxed);
+                        }
+                    }
+                }
                 if let Ok(key) = CString::new(LOBBY_KEY_DEST) {
                     // SAFETY: as for `usc_game` below; the text is copied out at once.
                     let p = unsafe { (self.mm.get_lobby_data)(self.mm.iface, lobby, key.as_ptr()) };

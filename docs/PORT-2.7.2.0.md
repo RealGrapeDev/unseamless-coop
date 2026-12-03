@@ -745,6 +745,916 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
       ~2 s, written with the defaults when missing): near_bits, host_sync, claim_blocks, own_id_steam,
       guest_grace_usable, guest_players_solo, no_coop_phantoms, coop_count_zero, resend_owners (all on),
       so one launch can compare variants without a relaunch.
+    - **Eleventh run: MILESTONE (ae07bf3).** Own id = Steam id; the host's own blocks filled by the game
+      itself (23 at load, claim added 1). **The guest sees the grace NPC and the Tree Sentinel and can use
+      the grace; the host keeps its NPC, boss and grace.** Neither game's rest respawns the world.
+    - **Twelfth set (built, NOT live-tested):** rest respawn map (static): sit = talk command c1_42
+      (`0x140EA967D`, Lua `BonfireLoopAnimBegin` imitation `0x14059AC90`; respawn arg -> `0x140610510(ctrl,
+      1)` = `+0xEC`); pass time c1_135 (`0x1406103F0`, ApplyTime resets only with `+C4`); EzState message
+      20 -> `OnEvent_BonfireRespawn` (`0x14059D620`, pending slot `[0x143D61EC8]`, latched to
+      `[0x143D61ED0]` by `0x1401C9C90`) -> the grace's condition counts down and calls the world reset
+      **`0x1405F48C0`** (no arguments) then `0x140610510(ctrl, 0)`. In a session the request never came
+      (cause not found statically). Change (live switch `rest_resets`): in the wait step `0x1406102B0` with
+      `+0xEC` = 1 the host calls `0x1405F48C0` itself and clears the wait; a guest clears the wait and
+      bumps its rest count (member data `usc_rest`); the host resets when a guest's count grows and
+      publishes its reset count (`usc_reset`); a guest calls `0x1405F48C0` when the host's count grows.
+      Also a live switch (off) `force_players_active`: `ChrIns+0x53A` bit 4 on remote players at target 2.
+    - **Twelfth run:** a rest (host or guest) respawned the enemies for both (guest rest -> host reset
+      -> guest follows, ~4 s). Going to a new grace did not discover it for the other player.
+
+23. **Shared progress (2026-12-01; owner's rules; built, NOT live-tested).** Static map: every flag
+    change goes through `0x1405D3410(flagman [0x143D6F4D8], &id, state, &tag, log, 0)` (88 callers;
+    save load / game init bypass it); tag kind 1 = C string, 2 = EMEVD, 3 = talk ESD, 6 = ObjAct;
+    getter `0x1405FA700(flagman, id)`; the game's own sync `0x1405D3540` (packet 0x1A, host-only class)
+    and its receivers (returns `0x1405D3876`, `0x140C9CC0A`, `0x140C9CD1D`, `0x1405CEBEF`). Graces:
+    `check_condition` sets BonfireWarpParam `eventflagId` (+0x04, matched by `bonfireEntityId` +0x08)
+    unless lobby 6; name `0x140D13990([0x143D84588], textId1 +0x30)`; banner `0x1407676A0(_, 11)`. Chest
+    open state = its ObjAct flag (kind 6), loot = ItemLotParam `getItemFlagId` (+0x80, set at pickup,
+    return `0x140564488`): two different flags. NPC gifts: talk command 104 -> `0x140564170(MapItemMan
+    [0x143D6EAE0], lot, 4, 2)` (return `0x140EAA689`); EMEVD awards return `0x14056DFED`. Map-block (10
+    digit) flags on a Remote guest go to a per-world set (`flagman+0x78` world type).
+    - Owner's rules: SYNC both ways graces (notice), chests' open state (loot stays), doors, levers,
+      lifts, imp seals, summoning pools, NPC deaths and hostility, story and quest steps, NPC gifts (a
+      copy); PER PLAYER loot, map fragments, merchant stock, seeds/tears, respec; boss rewards: each
+      gets a remembrance copy and the runes; a player dead in the fight spectates until the boss dies
+      or the other touches a grace, then gets the boss runes in their death runes; endings follow the
+      host; a late guest catches up.
+    - Built (`flag_sync.rs`, live switch `flag_sync`): a hook on the setter classifies each flag set
+      in a session (graces / bosses / loot from the params; ObjAct by tag; deaths by the caller
+      `0x1403FD09A`; the game's own synced flags skipped) and sends graces, ObjAct states, boss kills
+      and deaths as `ModMessage::Progress` (new side-channel message, re-asserted on 4 maintain ticks,
+      deduped by seq); NPC gifts by the award hook. The receiver sets the flag with the game's setter
+      (grace: notice "<who> discovered <grace>" + the banner; gift: the same item lot). A guest keeps the
+      10-digit flags from the host's world in `unseamless-coop/pending-world-flags.txt` and writes them
+      ~5 s after it is back home. EMEVD and talk-script flags (story / quest steps) are logged
+      (`flag: ...`) for the next step, not yet synced.
+
+24. **Co-op messages and the partner meter (2026-12-01; built, NOT live-tested).** Static map: every
+    multiplayer message goes into CSFeMan's (`[0x143D72910]`) summon-message queue (`+0x62B0`,
+    `CS::SummonMsgData`) through `0x14076F640(feman, prio, force, MenuString*, flag)` or
+    `0x14076F5C0(feman, MenuString*, flag)`; text from the NetworkMessage FMG (category 31; DLC 364/464),
+    mostly NetworkMsgParam rows gated by `0x1405F9180(row, role)` (1 = skip). Rows (by their tags, not
+    read): 201 guest arrival / objective (host name + target), 200/202/203 the host's "<joiner> has
+    arrived" family, 104 likely "being summoned", 230-234 deaths, 240-303 leaves. Our own text:
+    `0x140676BA0(MenuString* out, const u16* text)` + `0x1408122D0(prio, force, &ms, 0)` (the queue keeps
+    the text pointer). Built (`coop_messages.rs`, live switch `hide_coop_messages`): both queue entries
+    log every message (text + caller) and drop it in any session lobby state; the host queues "<steam
+    name> has joined your Unseamless session" for each new guest. `partner_motion.rs`: every 5 s while
+    the partner moves, frames/s, position updates/s, holds, step mean/spread/max (log only; judge with
+    a second PC).
+    - **Thirteenth run (2026-12-01, this batch):** the guest's "Being summoned to another world as a
+      cooperator..." and both "summoned as a cooperator" messages were hidden; the host showed "<guest>
+      has joined your Unseamless session". **Grace sharing worked:** the guest discovered Gatefront
+      (flag 76111, tag "CS::CSLuaEventConditionBonfire::ConditionCheck", world 1) and the host showed
+      "<guest> discovered Gatefront" on screen. **Open (owner):** after the host fast-travelled to that
+      grace it no longer saw the guest (the host's warp moved it away; the guest stayed: no travel
+      together yet, and the guest's character on the host was not re-shown). Motion meter: windows
+      with exactly 32.00 / 32.98 m single steps are most likely a block-origin shift in the Havok
+      position (ignore steps over ~10 m); otherwise ~27-57 frames/s with 3-57 position updates/s and
+      holds of up to ~3 s on the slower (sandboxed) game. Stopped here at the owner's request.
+    - Owner: the 32 m jumps are the map moving its coordinate origin back to zero to keep the numbers
+      small; the meter now skips steps over 10 m and counts them as origin shifts.
+
+25. **Travelling separately (2026-12-01; built, NOT live-tested).** Owner: "Each player should be able to
+    travel to graces on their own while still staying in the hosts world." The host's warps never left
+    the session (its own world). The guest's warp core `0x1405F8E70` (load request `0x14067C1A0(1)`, then
+    `0x1409F9F10` leave unless protocol 7 or own world `0x14067B290`) now first makes the game's own
+    stay-in-the-host's-world calls (`0x140CB2A60(G, 0)`, `0x140CA0FD0(_, 1)`) for a guest in protocol 6
+    (live switch `guest_travel`); every warp logs its caller. Not done: travel together (the trigger is
+    the owner's choice), and whether the host sees the guest again once they meet after travelling apart.
+    - **Travel together (built, lints clean, NOT built into a tested run):** `travel.rs` (live switch
+      `follow_travel`). After a living player's trip, once it has been back in the world ~2 s, its game
+      reports the place (`current_block_id` + `block_position` + yaw) as `Progress` kind 6; the partner
+      sees "<name> travelled — press E / Y to follow" for 4 s; E (this game in front) or an XInput pad's Y
+      warps it there: a guest `0x140CB2A60(G, 0)` + `0x140CA0FD0(_, 1)` first, then `0x14067BED0(&slot,
+      &block)`, `0x14067BE20(&pos, &rot)` (16-byte aligned vectors) and the warp core. Cargo feature
+      `Win32_UI_Input_XboxController` added (no new crate). Owner wants the game's own Use binding
+      instead of E / Y: a static pass on the game's Use action was started and stopped at the owner's
+      request (not mapped yet).
+    - **The game's own Use button (2026-12-01; built, NOT live-tested).** No static pass was needed:
+      the pinned SDK's `FD4PadManager` (found by its DLRF singleton name) gives the in-game pad
+      (`CSInGamePad_UserInput1`), and `poll_digital_input(UserInputKey::EventAction)` reads the
+      Event Action input through the player's own key assignment, keyboard and controller alike; the
+      game ignores input while its window is in the background, so the two games on the rig don't
+      answer each other's prompt. E / an XInput pad's Y stay only as a fallback when the pad manager
+      can't be read (logged once). A Use button already held when the prompt appears must be let go
+      first. The prompt text still says "E / Y" (the defaults). Release build clean; core tests 463.
+      Not launched. Pressing Use near a grace or an NPC while the prompt is up also does the game's
+      own action there.
+
+26. **Run 33 (2026-12-02, DLL 5034ff51; live, two games on the rig).** Passed: the host's "<name> has
+    joined your Unseamless session"; every vanilla summon message hidden on both games; both games'
+    shared-progress tables loaded. Owner: "After the host teleported, the host couldnt see the guest
+    anymore. the guest still could see the host. The guest also didn't recieve any prompt after the
+    host teleported to a site of grace to follow."
+    - **No trip report, no guest travel:** solo_rules' warp-core gate never installed ("reads [ff, 25,
+      ...] ... not hooked"): session_probe's log-only `return-home` trace had hooked `0x1405F8E70`
+      first (it installs earlier). So no run since that trace was added had the guest-travel gate or
+      the trip report. Fix: the trace is installed only without solo_rules (solo_rules logs the
+      callers itself).
+    - **The guest gone from the host after the host's trip — why:** the host's reload despawned the
+      guest's PlayerIns, but the host still held all of the guest's data (member entry: game data index
+      0, data state 0xF, join_wait 0, unchanged through the reload). The game builds a remote player's
+      character in one place, `TestNetStep` `0x140CB1AC0` (protocol 6/7): the first member entry with
+      join_wait (+0xEA) set, a game data index (+0xD0) not -1 and that data ready (`0x140256980`) is
+      taken, its join_wait cleared (host's entry: also `G+0x160`), and its caller creates the PlayerIns
+      (`0x140B091A0`). join_wait is set once, on join; vanilla never reloads a world with another
+      player in it, so nothing sets it again. (Sending is not the problem: `0x140CB2420(G)` ->
+      `0x140CA1DD0` -> `0x140CA1B40` sends this game's character once per member, +0xEF.)
+    - **Fix:** `rebuild_players.rs` (live switch `rebuild_players`): with this game's player active in
+      protocol 6, a member (not local, game data index set, not already join_wait) with no character in
+      the player set for ~2 s gets join_wait set again, so the game's own TestNetStep builds it from the
+      data it holds. A member is present when a remote PlayerIns has its character id (PlayerGameData
+      `character_event_id` = member +0xD4) or Steam id (`session_manager_player_entry` = member +0x10).
+      At most once per member per 10 s. Nothing is sent over the network. (A first version re-sent the
+      guest's character over the network; replaced at the owner's request: "can we look into why the
+      player isnt showing up?") Probably also the old "guest invisible on the host after the guest's
+      respawn". Build a446cbf7; NOT live-tested.
+    - **Guest black screen at Melina (not explained yet).** The host rested at 13:10 (world reset sent
+      to the guest; host talk flags 4698/9000/9020 at 13:08-13:09, the whistle 4651-4653 / loot 9800 at
+      13:18). The guest followed the reset at 13:10.6, stayed in place on a black screen and its game
+      left the session itself at 13:25.3 (~15 s later; no leave key). Leading idea: the guest's own
+      world (told "solo" by solo_rules) starts its own first-Melina event on the rest, which can't run
+      in the host's world. Next: story/quest flag sync (Melina met, the whistle copy), and keep the
+      guest's own story events from starting in the host's world.
+    - **Choppiness (meter, the guest watching the host):** 23-35 frames/s, but the host's position
+      changed only 2-14 times a second (holds up to 60-166 frames, the long ones during the host's
+      reload). Two games on one PC; still to be judged on a second PC before smoothing.
+    - **Owner's new rules (2026-12-02):** dialogue syncs — any NPC dialogue that plays is played for
+      the guest too so they hear it; if the host skips dialogue it skips for the guest. Cutscenes: if
+      the host skips one it skips for the guest; only the host can skip cutscenes.
+    - Owner: "There are cutscenes in the game that move the player, so make sure that the host rebuilds
+      the guest after these moments too." rebuild_players does not depend on the cause: whenever this
+      game's player is in the world (protocol 6) and a member's character is missing ~2 s, it is rebuilt
+      (grace trips, death respawns, a cutscene's warp, the guest's own reloads).
+
+27. **Every flag family (2026-12-02; owner: "Check all of the flags and if they are syncable or sharable
+    lets make them sharable"; built, lint clean, NOT live-tested).** Survey of every flag the run 32-33
+    logs saw turn on in a session (grouped by number band and setter; only two runs near the start of
+    the game, so a sample): see the table below. Rules now in `flag_sync.rs`:
+
+    | Family | How it is found | Shared? |
+    | --- | --- | --- |
+    | Graces | BonfireWarpParam `eventflagId` | both ways, with the notice |
+    | Chests, doors, levers | ObjAct tag (kind 6) | both ways; the loot stays per player |
+    | Bosses | GameAreaParam `defeatBossFlagId` | both ways |
+    | NPC deaths | ChrIns death caller | both ways |
+    | NPC gifts | talk give-item -> `0x140564170` | the other gets the same lot |
+    | Story / quest steps | talk-script flags (kind 3, any length); event-script flags under 10 digits | **new:** both ways, turned on AND off (an NPC's quest state moving on clears the old state) |
+    | Map block world state | event-script flags of 10 digits | **new:** both ways once on for 20 s; a guest also keeps it for its own world |
+    | Loot pickups (incl. map fragments, Golden Seeds, Sacred Tears, Bell Bearings found) | ItemLotParam `getItemFlagId`, the pickup caller | never (per player) |
+    | Merchant stock, Bell Bearings given to the Twin Maiden Husks | ShopLineupParam (+ _Recipe) `eventFlag_forStock` / `_forRelease` | never (per player), even when a talk script sets them |
+    | Map points (62xxx), time of day (2200), map-move / system (2000, 2030), DLC ownership (6951) | set by game code (C-string tag) | never |
+    | Flags the game syncs itself | net receive callers | left to the game |
+
+    Guards: **temporary state** is never shared — 58 flags the logs saw turn on twice in one session
+    (`TRANSIENT_SEED`; mostly map-block flags ending in 37xx, 2290-2340, 5000-5005, plus 3626, 4160, 4320),
+    and any flag that turns on a second time in a run from then on (appended to
+    `unseamless-coop/transient-flags.txt`, read at the next start). **Load bursts:** event-script flags set
+    in the first 10 s after this game's player came (back) into the world are not shared (area setup
+    from the game's own save; a save that is behind would push old quest states onto the other player).
+    Live switches `story_flags`, `world_flags` (and `flag_sync` for all of it). Open: a late-joining
+    guest catching up on the host's flags; sharing at the moment of joining.
+    - **Melina's whistle (static analysis):** not an item lot. The direct give `0x1405EBC80(category, id,
+      quantity)` has five callers: talk command 52 (return rva `0xEA9CF5`; the ESD item type converted
+      by `0x140EA31A0`), EMEVD 2003:43 (`0x56E09B`) and 2003:24 (`0x56DF6B`), and two unknown
+      (`0xC98E88`, `0xC98FA7`). Flags 961-968 were events 961-968 ending (EMEVD marks its own id as a
+      flag), 9800 the random-flag command `0x1405F6E20`. Now: the direct give is hooked; a talk-command
+      give is copied to the other players (`Progress` kind 13, the same category/id/quantity through the
+      same function; live switch `npc_item_gifts`); event-script gives are logged only (each game runs
+      those scripts itself).
+
+28. **NPC dialogue for both players (2026-12-02; built, lint clean, NOT live-tested).** Owner: dialogue
+    that plays is heard by the guest, the host's skips skip for the guest; "If the guest talks to any NPC,
+    the host should also be able to hear"; "Only one person should be able to talk / interact with the
+    NPC at any given time", except "if one person starts killing the NPC while he other is talking to
+    it, interrupting the dialogue and causing him to go hostile". Static analysis (read-only): a
+    conversation runs only in the talker's game; each NPC's `TalkScript` (talk ESD id +0x20, map block
+    +0x58) owns a `CSNpcTalkIns` at +0x28 (+0x04 base talk id, +0x08 line, +0x2D active, +0x2F
+    unskippable, +0x50 fixed time, +0x54 elapsed, +0x58 duration); `TalkScript::Update` `0x140EA2B10`
+    runs per frame near the player; `0x140E9CE20(ti, id, a2, flag, unskippable, style)` starts a talk
+    (voice from the NPC, subtitle) without the "heard" flags; `0x140E9D380(ti)` ends it; the line driver
+    moves on when elapsed reaches the duration or the player skips (WorldTalkMan `[0x144592C28]`+0x92C0).
+    Env 56 starts a conversation (talk area + press). `talk_sync.rs` (live switch `talk_sync`), a
+    register-preserving hook before `TalkScript::Update`: the talker reports each (base, line) change
+    and the end (`Progress` 11/12, keyed by talk ESD id + block); the listener starts the same talk on
+    its own instance, unskippable, and moves it on until it is at the talker's line (so the talker's skips
+    skip there too), and ends it; a listener in its own conversation with that NPC is left alone; lines
+    both games already play (ambient) are not followed. One talker: solo_rules' talk-question hook answers
+    env 56 with 0 (without running it: no prompt, no press) while the other player talks to that NPC;
+    attacks are not talk questions, so hitting the NPC still breaks the conversation through the game.
+
+29. **Cutscenes (2026-12-02; static analysis + logging; NOT live-tested).** Vanilla already plays the
+    host's cutscenes on the guests and lets only the host skip: EMEVD bank 2002 (`0x140573960`) on the
+    host (lobby 3) plays and sends packet 0x68 (`0x140CA39A0`); on a guest (lobby 6) the event waits for
+    0x68 (no timeout; one stored slot `[0x143D6EC60]+0xE0`), and a 0x68 for no waiting event plays the id
+    directly (`0x1405F4CD0`); with more than one member a request is unskippable locally and host-synced;
+    the skip key (`0x140A9E5D0`) only counts on the host (packet 0x39), the end is sent (0x66). Run 33's
+    guest leave came from the network library's per-connection deadline (`0x1423FF640`, connection
+    +0x558), not the cutscene code. `cutscene_watch.rs` (live switch `cutscene_watch`): logs plays, the
+    host's 0x68 sends, skip requests and the cutscene manager's state (`[[0x143D75AE8]+8]+0x14C`, bit 0
+    playing); a CSFade plate black for 8 s while no cutscene plays and this game's player is in the world
+    (in a session) is faded back in (once per 30 s). Next run: see where the guest's Melina scene stops.
+
+30. **Connection and choppiness evidence (2026-12-02; log only; NOT live-tested).** Owner: "I also wanna
+    go more in depth on the connection logs", "Is the data being sent every frame? Because it really does
+    feel visually like its updated in 30fps". Static analysis of 2.7.2.0 (read-only): the network
+    session's per-frame update `0x1423FF640(session, now)` walks its connections (`[+0x4F0..+0x4F8)`):
+    one with +0x150 set refreshes the session's last-alive time (+0x550); one whose state +0x68 is 0
+    while the session state +0x3CC is 2 (and +0x60 bit 1 clear) leaves through `0x1423FF380(session,
+    0x8104000600000000)` — run 33's guest leave code. A connection's events come from a queue
+    (`0x142404790`); deadlines from a timer scheduler (`0x142403CB0`). The socket worker `0x142644B70`
+    reads each game packet (`ReadP2PPacket`, channel 30), finds the connection by sender (+0x138) and
+    hands it to `0x142647D60` -> `0x142646810(conn + 0x20, data, len)`; it also runs a 1 s per-connection
+    step (`0x142647DB0`). Vanilla does not send positions every frame: run 33's guest saw the host's
+    character move on ~14 of its 26 frames a second while running, with 2 s holds; whether the packets
+    themselves are uneven is what the new logs answer. `net_watch.rs` (live switch `net_watch`):
+    - per player every 2 s (in a session): game packets and bytes in/out per second, the longest gap
+      each way, seconds since the last packet, Steam's P2P state of the game's link
+      (`GetP2PSessionState`: active, connecting, error, relayed, queued; never the address);
+    - a gap over 1 s logged when the next packet comes; frames over 250 ms with the session and
+      cutscene state; at every session leave request, each link's last packet times and Steam state;
+    - once: NetworkParam's timeouts (host_time_out_time, guest/host_player_no_time_out_time,
+      terminate_timeout_time; one may be run 33's ~15 s);
+    - the side channel's Steam link every 2 s (coop.rs; `GetSessionConnectionInfo`: state, ping,
+      quality both ends, rates, pending bytes, queue time).
+    Receive hook at `0x142646810` (14 clean bytes); sends counted in session_probe's existing hook on
+    `0x142644AD0`. Build 55029825.
+
+31. **Runes and boss fights (2026-12-02; built, lint clean, NOT live-tested).** Owner's corrections:
+    "Using rune items are player separate"; no late-join catch-up ("If the guest is in the world while
+    the host does it, then the guest will get the flags"). Static analysis (read-only):
+    - Runes: PlayerGameData +0x6C count, +0x70 memory (u64), +0x94 an unpaid boss reward (f32). Base add
+      `0x14025E0E0(pgd, delta)`; player add `0x140652B40(PlayerIns, amount, apply_rate)` (local player
+      only; kills return at `0x652D16` / `0x652D2B` from `0x140652BB0`, called by every death's
+      `ChrIns::DropRunes` `0x1403FE030` with no check of the killer; bosses: the defeat event stores the
+      reward in +0x94, `0x1405EBB90` pays it through the add; rune items return at `0x65CE9E`). The
+      lost-runes pickup (`0x1405B1060`) and selling bypass the add. **Vanilla credits every game's own
+      player for every death it simulates**, so kill and boss runes are not forwarded (that would double
+      them); a live run confirms it with the new rune logs.
+    - Boss fights: the cross-game "fight on" signal is CSFeMan `[0x143D72910]` +0x5BF0 boss bars (a
+      guest's GameDataMan never marks a fight). Death: the host's chain reaches `0x1405A8590`, a guest's
+      `0x1405A9330`; no built-in spectating; `WorldChrManDbg.cam_override_chr_ins` (SDK) moves the
+      camera; ChrCam `[[0x143D6D018]+0x1ECF0]` +0x7C type 7 = death camera. Rewards: EMEVD AwardItemLot
+      (`0x140564170`, return `0x56DFED`) has no host/guest check; which game awards is in the event data.
+    - `boss_rules.rs` (live switches `boss_rules`, `boss_spectate`): a death within 15 s of a boss bar
+      with the partner alive holds the death step; while held the camera follows the partner; released
+      (the step called with the current death event `[[0x143D6EED8]+0x18]+0x58` / proxy `+0x8`) on a
+      boss defeat (own flag or the partner's), the partner's rest, the partner down/gone 3 s, the
+      session's end, or 15 min; kill and boss runes gained while held go into the lost runes
+      (BloodstainData `rune_count`); every rune gain is logged with its cause.
+    - Remembrance (flag_sync, `boss_rules`; owner: "Instead of detecting the boss defeat, shouldn't we
+      detect the flag that gives the remembrance?"): the flag tables list every reward lot holding a
+      remembrance (ItemLotParam_map/_enemy rows with a goods item whose EquipParamGoods `goodsType` is 3,
+      per the community param docs; the start-up log prints how many and a few, to confirm) by its
+      `getItemFlagId`. When that flag turns on here (the lot was given), `Progress` 15 tells the other
+      games; each gives its own player the same lot unless its copy of that flag is already set (a guest
+      in the host's world with a 10-digit flag uses `unseamless-coop/remembrances.txt` instead, since
+      those flags live in the host's world there). (A first version used a 20 s window after a boss
+      defeat; replaced.) Boss defeats still count for the spectator release. Build cbaa6c57.
+    - `runes.rs` logs every change of the rune count / memory in a session.
+
+32. **Update omission (2026-12-02; built, NOT live-tested).** The SDK documents per-character update
+    omission: ChrIns `omission_mode` (0 every frame; 1/5/20/30 = reduced update levels; -2 none) and
+    `ChrInsFlags1c4` (+0x1C4) bit 1 `force_update` ("reset every frame"); WorldChrManDbg holds the
+    budgets (LVL5 / LVL30 distance levels). A partner updated at a reduced level would look like 30 fps
+    or worse whatever the network does. partner_motion now logs the partner's mode per window, and
+    (live switch `partner_full_update`, on) sets `force_update` on every other player's character each
+    frame. Build ec31e773.
+    - **The send rate and the apply (static analysis; owner: "can we look into the game code ... If it's
+      truly a low rate like 14 per second can we manually adjust that ourselves with the mod?"):** the
+      local player's PadManipulator (vtable `0x142A30798`, `0x1403D99F0`) sends its sync message when
+      `0x140CB1360(CSSessionManager)` says the session's 67 ms timer is due (+0x1CC >= 0.067 at
+      `0x142B9F820`; `0x140CB7EB0` resets it to 0 and drops the remainder, so ceil(0.067 / dt) frames:
+      12/s at 60 fps, 13/s at 26 fps) or when PlayerIns+0x705 is set (read and cleared at `0x1403D9A84`);
+      no movement threshold, no param. The receiver's NetworkManipulator (vtable `0x142A301C8`, update
+      `0x1403D5AA0`) keeps the newest message, sets a target and a velocity error / (1.05 x the time since
+      the last message), and chases it over about one interval (`0x1403D6720`); it snaps when the gap is
+      over 2 s or the implied speed over 20 m/s (run 33's 2 s holds). The chase runs inside the
+      character's update, so update omission decides how often it moves: `CalcOmissionLevel`
+      `0x140510120` gives a remote player 0 while the near budget lasts, then 2 (every other frame), 5 or
+      30 (the SDK enum lacks 2 and -1); `omission_mode_override` +0xB8 = 0 is honoured by every path (the
+      game resets it to -2, so it is written each frame); `force_update` is cleared mid-frame.
+    - **Now:** `partner_full_update` also writes `omission_mode_override` = 0 on every other player each
+      frame; new live switch `fast_sync` (on) sets this game's PlayerIns+0x705 every 2nd frame in a
+      session (~30 sync messages/s at 60 fps, 2.5x the traffic; message size and reliability not
+      charted). The run's net_watch packet rates show the cost. Build a54f8da2.
+
+33. **Run 34 (2026-12-02, DLL a54f8da2; live).** Passed: every hook installed on both games (the warp
+    core too, fixed); 25 remembrance lots found (goodsType 3 confirmed; flags 6 digits: 510010...);
+    story/quest flags applied and cleared both ways, map-block flags after 20 s; network healthy (~25
+    game packets/s each way, gaps <= ~100 ms, direct, nothing queued; side channel ping 0, quality
+    1.0); NetworkParam timeouts host 30 s, guest player 55 s, host player 45 s, terminate 30 (not run
+    33's ~15 s drop); the partner at update mode 0 every window (omission no longer skips it). The host
+    (60 fps) saw the running guest move on 42-52 of 60 frames; the guest's game ran ~30 fps and sent ~15
+    syncs/s (timer every 3rd frame + fast_sync every 2nd), the ceiling being the sender's frame rate.
+    Owner: the follow prompt came only after the host arrived; E did nothing; the guest vanished from
+    the host after the host's trip and came back after a rest with a nameplate but no model; movement
+    "smoother, but still looked 30fps" (host 60 fps, guest ~30 fps).
+    - **E did nothing:** the press registered (29:36) but `follow` refused: its entry-byte check failed on
+      the warp core, which now carries solo_rules' own hook. Fix: a hook's jump (`FF 25` / `E9`) counts.
+    - **Prompt timing:** a trip is now announced when it starts (`Progress` 16, from the warp-core hook);
+      accepting it follows as soon as the arrival is reported; the arrival prompt still shows if the
+      first was missed. Prompt text in the game's style: `<?kgStartAction?>  Follow <name>` (the game's
+      own key-guide tag for Use; live switch `prompt_icons`, off = plain text).
+    - **The invisible rebuilt guest (static analysis):** the remote-player creator clears a co-op
+      phantom's draw flag (ChrIns+0x1C5 bit 3; `0x140B09268`..) and the arriving player's own game turns
+      it on when its world finishes loading (InGameStart -> event 4069 OnEnableDraw, handler `0x14059D220`;
+      4064 clears the spawn invincibility, bit 4). A rebuild repeats only the creation. Fix
+      (rebuild_players): for 3 s after a rebuilt member's character appears, this game sets its draw flag
+      and clears its invincibility, unless that player is in the session's in-area warp fade list.
+    - `fast_sync` now every frame (every 2nd frame added nothing at ~30 fps).
+    - The black-screen rescue fired during the guest's join load (26:40): it now acts only in normal play
+      (protocol 6, this game's player in the world, no cutscene) and restarts its clock otherwise; 10 s.
+    - 8-digit flags (3201xxxx...: dungeon map-block flags) were shared as story; story is now 7 digits or
+      fewer, 8+ digits follow the map-block rule (on only, after 20 s; kept for a guest's own world).
+    - **A guest's last grace (owner: "The guests last grace they sat at should also match if they sat at
+      a grace in the hosts world"; static analysis):** the saved respawn point is GameMan +0xB60 (a
+      grace's bonfireEntityId + 1000; +0xB5F a flag; +0xB6C the same id, unsaved), set on a rest by talk
+      command 101 (`0x1405F57E0` -> `0x14067BF60` = `+0xB60 = id; +0xB5F = flag`, `0x14067BA30` =
+      `+0xB6C = id`; fast travel uses flag 1). No guest/world check on that path (the grace's talk script
+      may skip it for a client). Leaving the session and a save reload use home slot 0 (+0xB00 block,
+      +0xB04 position, +0xB28 flag; the save header keeps slot 0's block while Remote), so those still
+      return a guest to its pre-join spot (not changed yet: risky save fields; to decide after a live
+      look). `grace_watch.rs`: logs those fields on change in a session (both games); after a guest's
+      rest in the host's world (solo_rules' rest hook) it finds the grace (BonfireWarpParam rows of the
+      player's map block, nearest within 25 m) and, if +0xB60 is not it 2 s later, writes it as fast
+      travel does (live switch `guest_last_grace`). Build 02bf6062.
+    - **Where a guest comes back (owner: "The guest should spawn where they ended in the host world"):**
+      the game records home slot 0 at the world switch (`0x140AFEED0`: the player's block / position /
+      rotation from its replay recorder PlayerIns+0x5C8 through `0x140656630` / `0x1406566A0` /
+      `0x1406565B0`; setters `0x14067C0A0` block +0xB00, `0x14067C100` position +0xB04, `0x14067C030`
+      rotation +0xB10, `0x14067C070` +0xB20 = `[GameMan+0xBF0]`, `0x14067C0D0` +0xB24 = 0; slot index in
+      cl). grace_watch now does the same for slot 0 once a second while this game is a guest in the host's
+      world (lobby Client, protocol 6, its player alive with a replay recorder, not held as a spectator),
+      so leaving the session and a save reload put it where it ended (live switch `guest_end_place`).
+      Build abec990a.
+
+34. **Correct moments instead of timers (2026-12-02; owner: "We should be finding the correct moments to
+    update / fix any values we set rather than spamming them"; the newer fork code only, as chosen; built,
+    NOT live-tested).** A shared `world_load.rs` marks the moment this game finished loading (its player
+    became active again: `seq`). Changes:
+    - Home slot 0 (where a guest comes back): recorded just before its save (the save entry `0x14067CC40`,
+      log-free jmp-back hook) and just before its trip home (the warp-core hook: a guest's warp that is
+      not "staying" = client in protocol 7, or 6 with guest travel). No timer.
+    - partner_full_update: the update-rate override (+0xB8 = 0) and force_update (+0x1C4 bit 1) are
+      written on entry to `CalcOmissionLevel` (`0x140510120`), the moment the game reads them.
+    - fast_sync: PlayerIns+0x705 set on entry to the player's sync send (`0x1403D99F0`), which reads it.
+    - rebuild_players: a missing member is rebuilt the moment this game finishes a load (its reload is what
+      removed it); a character that went away without a load here gets 5 s for the game's own re-entry;
+      a failed rebuild is retried after 10 s; the rebuilt character is shown once, on the first frame it
+      exists.
+    - boss spectating: the camera override is written only when its target changes.
+    - A guest's last grace: written at the rest itself (the rest-wait step), not 2 s later; a log-only hook
+      on the rest's own setter (`0x1405F57E0`) shows whether the game sets it for a guest.
+    - Flags kept for a guest's own world: written the moment its own world finished loading (was ~5 s).
+    - The rest respawn wait: shortened in the rest-wait step that reads it (was re-written every 30 frames).
+    - The guest's multiplay role: set again the moment its reload (which resets it) is done.
+    - The host's block-owner table: the guest asks for it (`Progress` 17) the moment it finished loading
+      into the host's world (it can read packet 0x36 only then); the host sends it then, and to every guest
+      when it claims new blocks; claims run only when the owner map changed (was: every 30 frames, and the
+      table repeated ~25 s / ~45 s after a guest appeared).
+    - Left as they are (they already write only on a change): the talk scripts' client check (session
+      start/end), the whistle's param flags (session start/end), the rest counters; the black-screen rescue
+      is a timed safety net by design. Build dbe8ed3d.
+    - The join driver no longer waits a fixed 90-frame settle before joining (~3 s at 30 fps); it joins
+      once linked and the host game's session lobby id is known (the create driver keeps its settle).
+
+35. **Upstream features: when they should write (2026-12-02; static analysis, NOT changed — owner asked
+    to investigate).**
+    | Feature | Now | What resets it | Correct moment |
+    | --- | --- | --- | --- |
+    | session_limit | CSSessionManager+0x25C compared each frame | only its constructor `0x140CAE8B0` (once at boot); read by the session builder `0x140CB4F00` | once when the singleton is live, and on a config change |
+    | seamless (tether) | warp data +0x104 each frame | only its constructor `0x140CB9500` (zeroes +0x104/+0x105); the tether step `0x140CBB110` only reads it (the "re-initialised per session" comment is wrong) | once, and on a config change |
+    | world_time | request_time each frame | WorldAreaTimeImp::Update `0x140644EC0` applies a target, resets it to -1, and **on a host sends packet 0x53 to every guest each time** (a per-frame network flood while locked) | hook Update (entry `48 89 5C 24 10 48 89 6C 24 20 56 57 41 56 48 83 EC 50`, clean): replace a pending target / set it once when the clock differs |
+    | crit_coop | clears CSChrActionFlagModule+0x40 bit 3 each frame | `0x140406140` zeroes the word every frame; TAE event 0 sets it again | every frame is right (or the damage-side reader, unconfirmed `0x140398EBD`) |
+    | scaling | rows on config change, party-size change, every 10 s | regulation re-apply (CSRegulationStep STEP_Applay `0x140E0DD90`, entry `40 53 48 83 EC 20 80 B9 D9 00 00 00 00 48 8B D9`, clean; `0x140E0B850` not clean) | when params load, on config change, after a re-apply; no party trigger, no timer |
+    | death_debuffs | rows as scaling; applied effects checked every 30 frames | each load rebuilds the player (effects dropped) | on each `world_load` bump, at death and at a grace |
+    | spectate (upstream, off) | ChrCam +0x7C / +0x1128 each frame | ChrCam update `0x1403B11D0` rewrites them each frame while the followed character is dead | WorldChrManDbg.cam_override_chr_ins on change (as boss_rules), or hook `0x1403B11D0` (entry `4C 8B DC 55 56 57 41 54 41 55 41 56 49 8D 6B A1`, clean) and swap the followed character |
+    | boot_volume | GameSettings+0x20 each frame for 60 s | the settings copy `0x14025C780` at the options load | hook it (entry `40 53 48 83 EC 20 0F B6 02 48 8B DA 88 01`, clean), write once after it, disarm |
+    | native_nameplates (off) | immediate-mode debug draws each frame | — | every frame is right (drawing) |
+
+    **Applied (2026-12-02, owner: "Yes, apply them"; built b029f38c, NOT live-tested):** world_time hooks
+    `0x140644EC0` (a pending target other than the lock becomes the lock; the lock is requested once when
+    the clock is off it; the per-frame write only as a fallback); session_limit and seamless act once and
+    again only when the setting or the manager / warp data changes; death_debuffs' self-heal runs once per
+    finished load (`world_load`), not every 30 frames; scaling re-stamps on a config change and after a
+    regulation re-apply (hook on STEP_Applay `0x140E0DD90`), no timer or party trigger; boot_volume writes
+    once right after the saved-options settings copy (`0x14025C780`, retn hook), then disarms (the 60 s
+    window only as a fallback); upstream spectate follows the partner through
+    `WorldChrManDbg.cam_override_chr_ins`, written only when the chosen partner changes (leaving the death
+    camera once at the start). crit_coop and native_nameplates unchanged (every frame is right).
+
+36. **The guest's loading screen after the summon (2026-12-02; owner: "the loading screen for the guest
+    after they get summoned takes very long"; static analysis + run 34's timeline).** Run 34: summon
+    connected 26:40.2, Ingame 26:51.1, fade-in done ~26:52. No network wait and no fixed minimum gates it:
+    WaitReload is the host's map load (MoveMapStep BeginInit..CreateDrawPlan, 26:40.95-26:47.14, disk/CPU
+    bound, 300-760 ms frames on the rig); WaitReload2 (26:47.14-26:51.12) is local stabilisation —
+    InitAnim, FixedGridInitPos, EscapeDeathLoop, three HitStabilizeWait, TexStabilizeWait `0x140AFAE50`,
+    which sets Ingame (`0x140CB2950`) only when collision around the player (`0x14061CAE0`), every
+    map-resource entry (`0x14066E620`) and several managers (`0x140622270`, incl. `0x140647CF0`) are ready.
+    The host's data had arrived 2.5 s earlier (the host answers the joiner's 0x0A at once with
+    `0x140CA1B40`; TestNetStep builds the host on the first protocol-6 frame). The session timers
+    (67 ms / 1 / 3 / 5 s) pace the characters' net sync, not the load. Caps only: MoveMapStep+0x2A4 = 30.0
+    (constructor `0x140AF4306`), after which TexStabilizeWait skips `0x140647CF0` in a Remote world; two
+    30 s handshake timeouts (`0x143B41C38` / `C40`; skipped on a join; a protocol-7 guest reload could wait
+    on 0x55 if the host never answers). A guest cannot join without first being in its own world.
+    `join_speed.rs`: logs each step advance (`0x140AFB570`, `[rcx+0x48]`) with its time; live switch
+    `quick_tex_wait` (OFF: the 30 s cap -> 1 s, patch at the constructor's immediate; textures may pop in;
+    to try after the step log shows the split); live switch `quick_world_sync` (on: the 3 s / 5 s timers
+    made due the moment a guest reaches Ingame). With the join driver's settle removed (item 34) the join
+    fires as soon as the guest is in its world and linked. Build d9a06460.
+
+37. **Run 35 (2026-12-02, DLL d9a06460; live).** Owner: "The guest sees two hosts right now." The guest's
+    game built the host for the join (create-remote-player 24:28.330, TestNetStep cleared join_wait);
+    rebuild_players ran on the join's load-done moment (24:28.345), before the new character was in the
+    player set (24:28.357, first frame at status 0, which its check ignored), and set join_wait again: a
+    second host. Fix (rebuild_players): a finished load counts only when this game was already in the world
+    in this session (the join is the game's own build); characters at any status count as present; while
+    an unidentifiable character (being built) is in the set, nothing is rebuilt and the load stays pending.
+    Build 23f21163 (not in the running games).
+    - **Run 35's load steps (join_speed log)** and the step table (`0x143D778F0`; the logged index is the
+      finished step minus one): the join spent ~3.0 s in **CurrentLodBlockWait** (`0x140AF70D0`: advances
+      when `0x140625F50(loader, dt)` says up to 3 LOD block lists are loaded; 0.6 s in the guest's own load)
+      and ~3.0 s in **HitStabilizeWait** (collision, 2.7 s in its own load too: ordinary, never skipped —
+      item 15). No 3.0 constant, timer or packet wait was found behind either (static); the LOD streaming
+      being slow in a Remote world is untraced. The join itself fired the frame the guest's own load
+      finished (the settle removal worked). Now: the step log names the finished step; live switch
+      `quick_lod_wait` (OFF; `74 17` -> `90 90` at `0x140AF7130`, landmark `E8 20 EE B2 FF 84 C0 74 17`,
+      unique) skips the block wait on every load of that game while on (try it on the guest only).
+    - **Other players' characters left invisible (owner: "Could you check if there are any other moments
+      in the game this could happen"; static analysis):** the creator's hide rule (types 1/17/19 and the
+      +0xA group) is undone only by the arriving player's own 4069 OnEnableDraw (once per load) or by
+      packet 0x60 / its fade-list timer (in-area warps). Missed by: any re-creation (rebuild, world reset,
+      the other player's reload), a late creation after the 4069, and a character created mid in-area warp
+      (hidden by the creator, never in the fade list). Not player-owned: EMEVD/Lua set-draw (each game
+      only for its own entities), CSDisplayGhost. Fades: a tint fade-out on a staying member would stay
+      (inferred, not seen). Not mapped: a late game's view of the other's spirit ash (likely absent, not
+      hidden) and of active invisibility SpEffects (not in the data packets). `show_players.rs` (live
+      switch `show_players`): each game reports the moment it finished a load in a session (`Progress`
+      18); a character of a player whose game said so, hidden here and not in the in-area warp fade list,
+      is shown once (its creation or that word, whichever is later), spawn invincibility cleared with it;
+      when that character goes away, the word is dropped until the player's next load.
+    - Owner: "I want the loading to be as fast as if there wasnt a multiplayer layer." Solo load ~6.8 s,
+      the load into the host's world ~9.5 s; the gap is CurrentLodBlockWait (a pass is tracing why).
+    - **Torrent (owner: getting on Torrent "instantly kicks me off" — the host; static analysis):** the
+      native ride code (ride module update `0x140475CE0`, mount check `0x140474940`, mount start
+      `0x1404751C0` / `0x140478A50`, dismount `0x140475720`, unride `0x1404758A0`, RideCheck task
+      `0x14050FB90`) has no multiplayer checks; mounting is driven by the behaviour script (HKS act
+      dispatcher `0x14040D190`: 3000 ride request .. 3005 unride). Its env dispatcher `0x140410DE0` reads
+      multiplayer state only in env 365 (`0x1409FA850([GameMan+0xD90])`: the session's player list
+      non-empty — true on a host with a guest) and env 316 (`0x1409FA6D0`, a client). Fix (live switch
+      `ride_in_session`, on): env 365's call at `0x140412025` (`E8 26 88 5E 00`, landmark `E8 AE 95 26 00 48
+      8B C8 E8 26 88 5E 00 0F B6 F8`, unique) -> `30 C0 0F 1F 00` (reads false); `0x1409FA850`'s other
+      caller (`0x140A5FB82`, a menu reason code) untouched. Risk: other behaviour-script logic using env 365
+      acts solo too. The guest may need env 316 as well (riskier; not done; the guest has not ridden yet).
+    - **Torrent invisible to a game that loads in while the other is mounted (static):** a mount is sent once
+      (type-3 packet from the ride node's vtable +0x48 `0x140478BF0`; then only transitions 4/5/6); the
+      receiver `0x140478580` pairs at once or stores a pending pair restored by `0x1404752F0`. A game loading
+      later never gets type 3. Fix to build after a live check of the argument order: the rider re-sends
+      type 3 (idempotent: the receiver skips states 1/3) when the other game reports it finished loading.
+      For now show_players logs this player's ride node and state at that moment. Build c6a945a3.
+    - **Why map blocks load slower in the host's world (static; the throttle's share is inferred):** a
+      block counts as loaded at block-res +0x2D set and state +0x35 == 10 (`0x14066E6E0`); state 7
+      (`0x140616E80`) moves on only when `0x140CB0D50(&block)` is true — always outside lobby 3/6 and in a
+      guest's own world, otherwise only when the block's tracker node (`[SM+0x38]`) +0x28 == 1, which needs
+      +0x38 and +0x39 from packet 0x43 (the host's block state: FieldArea data, characters, NetChrSync,
+      geometry/object state, two event-flag sets). +0x39 comes only from the host's answer to the guest's
+      0x35 claim (`0x140C97A40`). The guest's claim queue `0x140C97EA0` (MOM+0x50, 256 x 32 B; count
+      +0x2054; timer +0x2080 lowered by `[0x143B41C20]` = 4 x dt, +1.0 per claim) sends at most 4/s and 1 per
+      frame; the host answers at once. Skipping the gate would activate blocks with the guest's own state
+      (wrong chests/doors/enemies): not done. Fix: live switch `fast_block_claims` (on): the per-claim
+      `addss xmm0,xmm7` at `0x140C98057` (landmark `F6 43 04 01 74 1B F3 0F 10 87 80 20 00 00 F3 0F 58 C7`,
+      unique) -> `0F 1F 40 00`: every queued claim goes out at once (bursts of 8-byte 0x35s; the host replies
+      2-3 0x43s per block). The step log now shows the queued claims (count, timer) at each step. Prefetching
+      at the summon is not possible (0x43s for blocks without a tracker node are dropped). Build 2b1f22b8.
+
+38. **Run 36 (2026-12-02, DLL 2b1f22b8; live).** Owner: the guest "loaded in faster and only sees one
+    host now. The host saw the guest after the teleport as well"; Torrent ridable for the host, "but torrent
+    was invisible for the guest, even without teleporting", "It was just invisible when I got on torrent in
+    front of the guest"; "teleporting to each grace also has the same long delay ... the main annoyance is
+    the host waiting for the guest". Step logs, a grace trip: the host warp -> in 5.0 s (Finish 0.72, WorldRes
+    0.85, LOD 0.62, Hit 1.3, Tex 0.37, Horse 0.38); the guest 6.5 s (Finish 1.22, WorldRes 0.84, **LOD 0.64**
+    — was 3.0 s at run 35's join, fast_block_claims worked —, Hit 2.3, Tex 0.2, Horse 0.58): the guest's
+    load is now close to a solo one (the rest is streaming; the guest runs at ~30 fps on the rig). Each
+    load in the host's world does re-request every block's state from the host (it must: the tracker nodes
+    are dropped on a reload; caching them would risk a stale world); unthrottled it costs about a round
+    trip. The real wait: the guest's follow began only once the host had arrived (+~2 s settle): host warp
+    54:13.6, guest warp 54:20.1 — the loads ran one after the other.
+    - **Follow at the trip's start (built, NOT live-tested):** WarpNextStage_Bonfire (`0x140596470`) sets
+      GameMan +0x14 (target block, `0x14067BED0`), +0xB68 (`0x14067BB20`), +0x3C (`0x14067BEB0`), +0xB60 /
+      +0xB5F (`0x14067BF60`), +0xB6C (`0x14067BA30`) and the clock +0x20/+0x28 (`0x14067BE50`), then the
+      warp core (return rva `0x596686`). The warp-core hook now sends those values (and +0xB5E / +0xB64)
+      with the trip's start (`Progress` 16, "name|G|..."); accepting the prompt writes the same values
+      (not the clock; +0xCB0, the explicit-position flag, cleared) and calls the warp core at once (a guest
+      takes the stay-in-session steps first), so both games load in parallel; no arrival prompt after
+      that. Other warps keep the follow-on-arrival. Build 450e1346.
+    - Owner: "Following should not wait for their arrival ... Following should instantly send them to the
+      grace". travel.rs rewritten: every trip of a living player (any warp, not only a grace) sends its
+      whole GameMan warp target at the warp-core hook — +0x14 (through the block setter on the follower),
+      +0x3C, +0xB5E, +0xB5F, +0xB60, +0xB64, +0xB68, +0xB6C, +0xC90..+0xCAC (explicit position / rotation)
+      and +0xCB0 (their flag) — as `Progress` 16 "name|T|<17 hex values>"; pressing Use within 4 s writes
+      them and warps at once; the follow-on-arrival (kind 6, the 2 s settle, the second prompt) is gone.
+      The progress text cap (MAX_PROGRESS_NAME) is 256 (was 64: the grace target would have been cut,
+      dropping the earlier version back to waiting). The guest's in-world loads vs its own solo load (run 36,
+      the same sandboxed game): WorldRes 0.84-0.91 vs 0.94 s, LOD 0.64-0.67 vs 0.68, Hit 1.9-2.3 vs 3.9, Tex
+      0.2-0.4 vs 0.45, Horse 0.56-0.58 vs 0.81 — the multiplayer layer no longer adds load time (the block
+      state is still re-requested on every load, overlapped now). Not traced: the 1.2-1.6 s "Finish" before
+      a guest's trip (the host's is ~0.7 s). Build e30b6861.
+    - **Another player's Torrent (built, NOT live-tested; `horse_watch.rs`).** Static analysis: every
+      player's horse exists on every game ahead of time (PlayerGameData +0x950 its handle; the remote-player
+      creator makes the remote player's at `0x140B09413`, parked in backread, ChrIns +0x20 = 1). Only the
+      summon `0x14065ACB0` brings a horse out, and the PlayerIns update `0x140661030` runs it for this game's
+      own main player only. A rider's mount packet (0x12) finds the remote horse still parked and stores a
+      pending pair (rider `[chr+0x18]+0x84` = 5, horse 6): on the other game the horse never appears, so the
+      rider floats. The module logs each remote player's horse on change (found, backread, +0x1C4/+0x1C5/
+      +0x1C8, both pending states, both games' handles). Live switch `remote_horse_summon` (starts OFF; two
+      arguments are inferred): at the frame a remote rider's mount turns pending with its horse parked, this
+      game runs the game's own summon for that rider (`0x14065ED90(player,&pos,&rot,horse)` then
+      `0x14065ACB0(player,&pos,&rot,1,0)`). To try it: `remote_horse_summon = on` in the guest's
+      live-switches.txt while the host mounts in view. Build 0fe71f25.
+    - **The guest's "Finish" (traced statically, timing built).** From Cleanup's advance to the next BeginInit's:
+      MoveMapStep Finish `0x140AF71F0` (needs two frames, `[+0xB0]` > 1; waits for its child step at
+      +0x108/+0x110 and for CSRemo `0x140A9E460` idle; at protocol 4 a guest also records home slot 0
+      `0x140AFEED0` and runs `0x1405CF270`; the rapid-reentry helper `0x1402A6970` runs in a Local world only),
+      then InGameStep (table `0x1400A3710`): MoveMap_Finish `0x140AED820` (waits for `[0x144590748]+0x40`
+      = 0, also Cleanup's gate: a pending count, likely the old map's release), RequestWait `0x140AEE3E0`
+      (sound volume, no wait), LoadlistInit / LoadlistWait `0x140AEDE30` (load-list reads +0xB3610, CSSoundImp
+      +0x3A4/+0x3A5), MoveMap_Init `0x140AED8F0` (the next MoveMapStep). No session timer, no reply to a
+      packet, no fixed fade. So it is frames (the guest runs ~30 fps, loading frames longer) plus waits on
+      the old map's release and the load list. `join_speed` now logs one "Finish split" line per load:
+      when RequestWait, LoadlistWait, MoveMap_Init, the home record and `0x1405CF270` are first entered (ms,
+      frame, calls), the frame count, and when the pending count last read non-zero. Levers once that names
+      the slow stage: Finish's second frame (`jle` at `0x140AF727A`, ~33 ms); the others are unknown-risk.
+      Build 687cbb80.
+39. **Run 37 (2026-12-02, DLL 687cbb80; live).** Owner: "I got on torrent in front of the guest, still
+    invisible. The load time for the guest was VERY long after teleporting to a grace this time as well."
+    - **Follow at the trip's start: works.** The guest started a trip at 29.94; the host's prompt came at once
+      and it followed at 30.88 — both loads ran side by side.
+    - **Torrent:** the guest's log showed exactly the chain predicted from the code: the host's horse found
+      on the guest but parked (backread 1); at the mount, rider pending 5 / horse pending 6, the horse still
+      parked. Checking the summon call against the game's own (`0x14066112F..0x14066115D`): the last two
+      arguments are r9 = 0 and the stack byte = 1 (the earlier build had them the other way round), and the
+      game summons only when the prep call `0x14065ED90` returns true. Fixed, and `remote_horse_summon` now
+      starts ON (both games).
+    - **The slow load:** the guest's TexStabilizeWait took 15.3 s (normally 0.2-0.4 s; every other step as
+      usual). The host had arrived and sent its character at 35.1 s; the guest's copy of the host stayed
+      Unloaded until the guest's step ended (50.69), then initialized at once (50.74). So the step held on
+      one of its own checks, not on the host. Not the 30 s cap (+0x2A4 counts down only inside the step).
+      The step's checks are listed in join_speed.rs; an entry hook now makes the same queries once more and
+      logs which are false whenever that set changes. The Finish split (item 38) measured too: the guest's
+      Finish is 12 frames like the host's, but its first 9 take ~1.1 s against the host's ~0.4 s (the
+      MoveMapStep Finish + MoveMap_Finish part; the home record and `0x1405CF270` run only on the join).
+      Build b959d4fa.
+    - **Network trace (owner: "Let's add logs to everything the networking part can run").** The game's
+      session messages are typed (one byte, below 0x7C) and all pass two functions of CSSessionManager: every
+      send helper (to all `0x140CB2450`, to the members in the world `0x140CB2500`, ...) sends to one member
+      with `0x140CB2130(manager, member, type, data, len)`, and every handler's poll (`0x140CB1EE0`,
+      `0x140CB1F70`, `0x140CB2018`) reads one member's queue with `0x140CB7820(manager, member, type, buffer,
+      size, in_world_only) -> length`. `net_trace.rs` hooks both (log only; the read is wrapped and forwards
+      all six arguments). Every 2 s in a session: per player and type, messages and bytes each way, our side
+      channel's frames included. While a load is near — this game loading (each step), a trip starting here or
+      elsewhere, another game finishing a load, a session change — every message is logged with its type,
+      length, first 8 bytes and the session state (up to 40,000 lines a session). With the existing raw-packet
+      counts, link state and frame stalls (net_watch) and the load steps (join_speed). Build a0106aa0.
+40. **Run 38 (2026-12-02, DLL a0106aa0; live).** Owner: "Torrent is still invisible. Check the logs for grace
+    load. It was very bad again."
+    - **The slow load, found (net_trace + the Tex checks).** The host started a trip (37:58.99), the guest
+      followed 1.1 s later. The guest's TexStabilizeWait held 15.2 s on checks c4 (`0x1406D2310`) and c6
+      (`0x140647CF0`), which cleared within 22 ms of each other — the same 15.2-15.3 s as run 37, so a
+      timeout. Every block claim had its 0x43 by 02.77, and the host's 0x37 block data ended at 10.2 s; after
+      that only 3 s pings until the wait ran out. The host had sent its arrival, 0x0d `[02 00 00 00 ff ff ff
+      ff]` and 0x1f, at its own TexStabilizeWait (03.23); the guest read them only at 21.63, the moment it
+      was back in protocol 6. Static: the per-member read `0x140CB7820` lets a session outside protocol 6 (or
+      a member still join-waiting) read only the types `0x140CB10D0` allows, a byte table at `0x140CB110C`
+      (index type - 3, 0 = allowed): 0x65 "warping" is allowed, 0x0d and 0x1f are not. So when both games
+      load at once, the guest knows the host is warping, reloads (protocol 7), and cannot read the host's
+      arrival until its own load is over; its load waits on the host's character (still "warping") until
+      the timeout. Run 36's trips were one after the other (the host had arrived, and its 0x0d had been
+      read, before the guest left): 0.2-0.4 s. Fix: live switch `reentry_reads_arrivals` (on) makes 0x0d and
+      0x1f readable there (two table bytes, landmark `45 32 C0 83 C2 FD 83 FA 75 77 21`, +0x46 / +0x58).
+    - **Torrent:** the summon ran this time ("summoned at (4.7, 7.2, 6.4)"); the horse left backread and the
+      pending mount completed, but it stayed invisible. The place looks wrong (the players are at ~(15, 110,
+      108)). The summon now logs both vectors the prep returned and the rider's position, and the horse is
+      looked at again 0.5, 2 and 5 s later (position, active, draw flag, block, backread). Build e41d9f4e.
+41. **Run 39 (2026-12-02, DLL e41d9f4e; live).** Owner: "Torrent was invisible when I mounted, but after about
+    5 seconds it showed up." The summon placed the horse right beside its rider (place (3.8, 7.2, 5.5), rider
+    (3.8, 6.8, 5.5), the same block), drawn but not active for 5.5 s; it went active (and the pending mount
+    completed) at 49.66, right after this game's periodic wanted-characters list (0x16, sent at ~49.3; the
+    previous one ~6 s before, the session's ~5 s timer +0x1D8). So the delay was waiting for the next list
+    to name the new horse. Fix: the moment a summon succeeds, the session's 3 s / 5 s sync timers are made
+    due (`join_speed::sync_now`, the same write `quick_world_sync` makes at a guest's arrival), once.
+    Build 8dafd934.
+42. **Run 39, more (2026-12-02).** Owner: "NPC's like Ranni at church of Elleh and merchants like Kale still had
+    the ghost npc look like they were a visiter. The load times still at times were very long."
+    - **Loads:** with `reentry_reads_arrivals` on, the guest read the host's 0x0d / 0x1f during its reload
+      (23.66, 25.13, 29.03) and still waited 15.4 s (host trip 53:19.9, the guest followed 1.5 s later); its
+      two trips alone took Tex 1.9 s and under 0.9 s. net_trace, the host's sends vs the guest's reads: the
+      host's character sync — 0x01 (1107), 0x04, 0x24, 0x46, 0x1a, 0x31, 0x34, 0x29, 0x18, 0x0e, 0x26 ... —
+      was all held unread until the wait ran out (protocol 7 reads only the table's types); 0x43 / 0x37 /
+      0x5e / 0x0d / 0x1f were read during it. A join's session moves to protocol 6 during TexStabilizeWait
+      (~0.3 s there); a trip's reload stays in 7 until after HorseWait. When the host is steady nothing new
+      has to come; when it reloaded too, its characters are new and their sync cannot be read. Fix: live
+      switch `reentry_reads_all` (on, join_speed.rs): when a protocol-7 load reaches TexStabilizeWait the
+      read table (0x76 bytes) reads all-allowed, and its bytes go back the moment the session leaves
+      protocol 7 (or after 60 s).
+    - **NPC ghost look:** `0x1403F0C20` past its two explicit looks takes the character's param row
+      (`0x1403F1440`: NpcParam `[chr+0x20C]`, or `[chr+0x54C]`), which holds four look ids (+0x4, +0x4C, +0x50,
+      +0x54), at an index from the character's network state (vtable +0x168 -> `0x14025FB90` /
+      `0x14025FB70`): a map NPC on a session member's game can take a phantom look. Live switch
+      `npc_solo_look` (on): an ordinary map character (chr type Local) in a session gets index 0, its
+      single-player look; players, NPC summons / invaders (other chr types) and the explicit looks are left
+      alone; each change is logged (first 40). Build ed31fcfe.
+43. **Run 40 (2026-12-02, DLL ed31fcfe; live).** Owner: "Check the logs for the grace loads. Ranni also was still
+    ghost like from the guest view."
+    - **Loads, the real cause.** With every type readable (`reentry_reads_all` opened at 04:03:07.17), the
+      guest's trip beside the host's still held 15.3 s — and read almost nothing meanwhile (0x1a, 0x37, 0x5f,
+      0x6f, 0x2e, 0x53: its character handlers do not poll while it loads), so messages were never it. The
+      check left at the end, c6 `0x140647CF0([0x143D70410])`, waits for CSWorldSceneDrawParamManagerImp
+      (`[0x143D765E8]`, `0x140ABB0F0`: every lighting-parameter blend finished). c4 is CSWorldGeomManImp
+      (`0x1406D2310`), c2 WorldHitManImp. The area's lighting change `0x14064B400` (called from
+      `0x140648FAD`) is instant (`0x140648570`) when the session has at most one member or this game is the
+      Host (`cmp dword [CSSessionManager+0xC],3` at `0x14064B5A1`), and otherwise blended over 15 s
+      (`[0x143B3ABEC]`, `0x140ABB2E0(manager, id, 15.0)`): only a guest blends, and a guest whose load
+      changes the lighting waits the whole blend. That is the 15.2-15.4 s of runs 37-40 (the trips that
+      changed area lighting). Fix: live switch `guest_instant_lighting` (on): the `je` at `0x14064B5A5` ->
+      `jmp` (landmark `83 79 0C 03 74 05 40 32 FF EB 03 40 B7 01`), a guest switches lighting as the host and
+      single player do. `reentry_reads_all` and `reentry_reads_arrivals` are not needed for this; kept as
+      switches.
+    - **Ranni:** no "single-player look" line: her look does not come through the row index (her chr type is
+      not Local, or one of the explicit looks gives it). Every non-player character in a session is now
+      logged once per NpcParam id (up to 200) with its chr type, look, the two explicit looks, flag +0x539 and
+      its row's four looks. Build ff3f041e.
+44. **The instant join (2026-12-02, built, NOT run).** Owner: "Research on the near instant join please", then
+    "Build the prototype" and "No, we don't need to have the falback, let's work on the making the first load
+    into the world be near instant". Research and the full recipe: docs/INWORLD-JOIN-RESEARCH.md. Module
+    `instant_join.rs` (live switch `instant_join`, on): at InGameStep's update `0x140AFBEB0`, a guest at
+    protocol 4 in its own world does the join's world setup and session steps itself, hands its loaded blocks
+    to the host, and both games then do a world reset (a rest without the grace). Build 67a954df.
+    - **Run 42 (DLL 11f43f7c; live): it works.** Join start to in the host's world 6.1 ms, blocks handed over and
+      ready in 0.2 s, both world resets done ~0.35 s after the join started; the same character states as a
+      normal join; no errors (docs/INWORLD-JOIN-RESEARCH.md, "Run 42"). The NPC look log fired only for one
+      character with no NpcParam (chr type 5): `0x1403F0C20` is not called for map NPCs at all, so Ranni's
+      ghost look on the guest comes from somewhere else (not traced yet).
+    - **Run 42, grace trips after the instant join.** The guest's trip with the host following: Tex 1.8 s. The host's
+      trip with the guest following 1.1 s later: the guest's Tex 15.4 s again on c6 — the `guest_instant_lighting`
+      patch (`0x14064B5A5`) only steers the immediate path; the two blend starts (`0x14064B943`, `0x14064BAC5`)
+      pick 15 s from other flags (bl; dil reloaded from `[[0x143D70268]+0x682]`). Fix: a hook on the blend start
+      itself, `0x140ABB2E0(manager, id, seconds)` (its only callers are those two): on a session's Client (switch
+      `guest_instant_lighting`) the blend becomes 0.01 s (not 0: the blend may divide by it); every call is
+      logged with its id, time and caller (first 200). Build c6c5e158.
+45. **Root cause of the guest's 15 s load wait (static, 2026-12-02; owner: "Let's try to get ahold of the initial
+    problem at first before writing the fix").** Not time of day: the host's **area-lighting sync, packet 0x52**.
+    - The host's own trip load makes a one-shot lighting request at HitStabilizeWaitPostPost (`0x140AF8070` ->
+      `0x140622790` -> `0x140647FB0` -> `0x140648660` / `0x140648570`, instant). `0x140648570` stores it and sends
+      0x52 to the members (`0x140CA0F70`): 4 bytes, the area word and the lighting id — the instant byte is not
+      sent. (A client's own requests are refused there: lobby 6.)
+    - 0x52 is in the per-member read table's allowed set, so a guest reads it even while reloading. It has two
+      readers: in MsbLoadWait (`0x14061FB00`, from `0x140AFAD26`) it drains every queued 0x52 and applies the last
+      through `0x140648800`, which forces instant (`mov byte [rbp-50h],1`) — the vanilla load path; in the world,
+      the area-lighting controller update (`0x140648E80` -> `0x14064BBF0`, a client in a Remote world) rebuilds the
+      request with the instant byte 0 — an in-world change, blended.
+    - TexStabilizeWait calls that controller update itself (`0x140AFAECC` -> `0x140624710` -> `0x14062485C`), so a
+      0x52 that arrived after the guest's MsbLoadWait is taken on the wait's first frame with instant 0: site 1
+      (`0x14064B943`) blends the draw params over 15 s (`[0x143B3ABEC]`) and `0x1406D3750(geom, id, 0)` starts the
+      geometry crossfade (`0x1406A72C0` per block; `0x1406B2270`: state 3, +0x240 counts to 15 s, instant only
+      with +0x235 / +0x236). The geometry checks (c4 `0x1406D2310`, c6's `0x1406D23A0`) need every block idle, so
+      the load waits the whole 15 s. Run 43: the change at 39.0566, the wait's first frame.
+    - Only overlapping trips: a 0x52 reaching the guest in the world just blends there; one reaching it before its
+      MsbLoadWait is drained instantly; only one between MsbLoadWait and Ingame lands in the wait. Vanilla never
+      reloads a guest while it stays in a session, so the case does not exist there.
+    - The earlier patches were wrong targets: `0x14064B5A5` (guest_instant_lighting) sends a client's pending
+      request into `0x140648570`, which refuses lobby 6 and drops it — harmful when it fires, irrelevant to the trip;
+      the 0.01 s override at `0x140ABB2E0` only shortened the draw-param blend, not the geometry's.
+    - The intent-preserving fix (not built yet): a request taken while this client's own load is running is made
+      instant, as the load path `0x140648800` does; in-world changes keep their 15 s blend.
+46. **Where a guest's loading screen goes (static, 2026-12-02; owner: "I want to eliminate as much time we can for
+    the guest in the loading screen").** Full notes in the session scratchpad (load-anatomy.md).
+    - The step machine runs several steps in one frame when a step sets +0x50 (executor `0x140AF6300`, up to
+      0x80); BeginInit..EscapeDeathLoop and Cleanup chain, the stabilize waits, TexStabilizeWait and HorseWait
+      cost a frame each at least, Finish at least two. No loading-screen frame cap and no minimum display timer
+      in the gates. The rig's guest runs ~30 fps because two games share one PC: the ~25 frame-paced frames of a
+      load cost ~0.8 s there, ~0.4 s on its own PC.
+    - **Fixed time:** the map-exit fade-out 0.5 s (`0x140AFBEB0`, state +0x12A; `[0x1432A3BE0]` at `0x140AFC52D` /
+      `0x140AFC9DD`, immediate at `0x140AFC5E3`) and its 0.5 s sound fade (`0x140AFC6DD` / `0x140AFC727`), both
+      waited on in states 5/6; the fade-in 0.5 s after the load (`0x140AF9A2C`; probably not blocking input).
+    - **Frame-count minimum:** Cleanup and MoveMap_Finish wait for CSDelayDeleteStep (`[0x144590748]`: a 10+1 slot
+      ring shifting one slot a frame, `0x140E7C8D9`) to empty: ~10 frames (the "RequestWait at frame 9-12").
+    - **Real work:** WorldResWait (the target block, `0x140625ED0`), CurrentLodBlockWait (the tile and up to 2 LOD
+      parents), HitStabilizeWait (world update `0x14061CAE0`: `0x140711270`, `0x140732280`, geom `0x1406D0CF0`,
+      WCM+0x1E530 — the longest guest stage, 1.25-2.7 s), HorseWait (world ready again plus, at protocol 7, the
+      others' PlayerIns existing / ready and the 0x55 exchange; its horse check is dead in retail, `0x140E66030`).
+    - **Guest-only:** the block-claim budget (`0x140C97EA0`, 4 / s at `[0x143B41C20]`) — already removed by
+      `fast_block_claims` (run 36: CurrentLodBlockWait 3.0 -> 0.64 s); and the 0x52 lighting change of item 45.
+    - Levers by guest seconds: the 0x52 fix (15 s on overlapping trips); fade-out 0.5 -> ~0.1 s (0.4 s, cosmetic);
+      CurrentLodBlockWait skip (`quick_lod_wait`, ~0.6 s, distant pop-in); the delete-ring waits (~0.3 s at 30 fps,
+      a memory peak); HitStabilizeWait / HorseWait only after measuring which condition is late (skipping collision
+      risks falling through the floor).
+47. **The guest-load set (2026-12-02, built, NOT run; owner: "Build that set", "I'm not gonna enable/disable any
+    tests myself, make sure what we need is on for testing").**
+    - **0x52 fix** (switch `guest_instant_lighting`, on; join_speed.rs): a hook at the area-lighting update's entry
+      `0x14064B400`: on a session's Client while its own load runs (from BeginInit's advance to HorseWait's end),
+      the queued (+0..+8) and pending (+0xC..+0x14) lighting requests get their instant byte set, as the load path
+      `0x140648800` does — draw params and geometry switch at once; in the world they still blend. The wrong
+      `0x14064B5A5` patch and the 0.01 s override at `0x140ABB2E0` are removed; that hook only logs now.
+    - **Short fades** (switch `short_fades`, on): the map exit's fade-out (`0x140AFC52D`, `0x140AFC9DD`, the
+      immediate at `0x140AFC5E3`), its sound fade (`0x140AFC6DD`, `0x140AFC727`) and the fade-in after a load
+      (`0x140AF9A2C`) take 0.1 s: the five loads point at a 0.1 constant (`0x1429FB2C0`), the immediate is 0.1.
+    - **Old map's release** (switch `quick_old_map_release`, on for testing): Cleanup (`0x140AF6F67`) and
+      MoveMap_Finish (`0x140AED8B1`) no longer wait for CSDelayDeleteStep's ring to empty (~10 frames).
+    - `quick_lod_wait` (CurrentLodBlockWait) is on for testing too.
+    - **Measuring (log only):** HitStabilizeWait's four checks (`0x140711270`, `0x140732280`, `0x1406D0CF0`,
+      WCM+0x1E530) and HorseWait's protocol / other players' character states, logged on change while each runs;
+      the map exit's state (+0x12A) durations; every lighting change with "loading" true/false. Build 9e7cc32d.
+48. **Connect key (2026-12-02; owner: "can we add f9 for a connect button instead of automatically connecting").**
+    `gameplay.connect_key` (default "F9"): with `[debug] auto_session = "join"` the guest no longer joins by itself
+    every 15 s; it shows "Press F9 to join the co-op session" once it is ready (Steam up, in the game, not in a
+    session) and joins on a press in its own game window; a failed join waits for the next press. Empty = the
+    old automatic join. The host still opens its world by itself. Build ffc4822b.
+49. **Run 44 (2026-12-02, DLL ffc4822b; live): the host crashed in its first load** (an access violation at
+    `eldenring.exe+0x70EDD3`, backtrace `0x14070C87C`, `0x14071163F` — inside `0x140711270`) 18 s after starting,
+    in HitStabilizeWait: item 47's measuring logs called that readiness query (and two others) from this game's
+    frame task every frame while the step ran; they are not safe outside the step's own call. Those calls are
+    removed; HitStabilizeWait's log now reads only WCM+0x1E530. (TexStabilizeWait's queries are made inside the
+    step's own call, at its entry, and have run since run 38 without trouble.) Build f6b3b314.
+50. **Run 46 (DLL f6b3b314; live): both games crashed together** (05:51:11 / 05:51:12, an access violation reading
+    0x68 at `eldenring.exe+0xBA946C`, the same in both) 1.4-1.6 s after a load's Cleanup, in the next step (Finish),
+    which is the window `quick_old_map_release` changes (the load goes on while CSDelayDeleteStep still deletes the
+    old map). That switch now starts OFF.
+51. **Run 47 (DLL d3c531de; live): the guest crashed at the same address** (`eldenring.exe+0xBA946C`) 1.7 s into its
+    trip home after F10, with `quick_old_map_release` already off — so that was not run 46's cause. `0x140BA9420`
+    is the destructor of `CSGrassResourceState<CSGrassRenderClusterModel::Buffers>` (vtable `0x142B81C30`): it frees
+    a vector through an allocator whose vtable reads null. The load analysis had warned that `quick_lod_wait` lets
+    a load finish before the skipped LOD tiles' activation (`0x14066E910`); all three crashes were on the load after
+    one with that skip on (on since run 44). `quick_lod_wait` now starts OFF again (both skips off).
+52. **Cleanup (2026-12-02, no run needed).** `reentry_reads_arrivals` (items 40-41) and `reentry_reads_all` (item 42)
+    came from a hypothesis item 45 disproved (the 15 s wait was the 0x52 lighting change taken mid-load, not unread
+    messages); both change what a reloading game reads, so both now start OFF. Off by default now:
+    force_players_active, quick_tex_wait, quick_lod_wait, reentry_reads_arrivals, reentry_reads_all,
+    quick_old_map_release. Build 9d77dd1e.
+53. **Torrent when one game loads in beside a rider (static, built, NOT run).** The mount is sent once, when it starts
+    (CSRideNode vtable `0x142A3F458` +0x48 = `0x140478BF0(horse node, rider node)`: packet 0x12 type 3 to every
+    member, from the ride manager's flush `0x1404EEFD7` only); nothing re-sends it, and a loading game has no other
+    sign of the mount (ride node state +0x50: rider 3, horse 4; the pending pair). Fix: when another game says it
+    finished loading (progress 18), the rider's game sends its mount again, at 0, 1.5 and 4 s (horse_watch
+    `resend_mount_soon`): rider node state 3, the horse by the node's partner lookup `0x1404F0A60`, its node state 4,
+    naming this player, the vtable slot checked; the receiver skips a mount it already shows. The loading game then
+    runs the summon path of run 39. horse_watch's summon now waits for the rider to be active (+0x1C8 bit 0x10) and
+    needs the horse alive (HP > 0: a dead horse would take the flask-revive path, `0x140659D10`), once per pending
+    mount. (For the guest's own riding, env 316's read is at `0x140412DDE`; not patched.) Build 6f578f2a.
+54. **Graces and the guest's own save (static, built, NOT run).** The flag store divides an id by 1000 into a group
+    (getter `0x1405FA700`, writer `0x1405FAEF0`); flag world mode 1 (`0x1405D20C0` -> `0x1405D1AF0` / `0x1405D24E0`)
+    sends groups 60..99 (ids 60,000-99,999, every grace flag 71xxx / 73xxx / 76xxx) and the map-block flags to the
+    per-world buffers at flagman+0x158, which mode 0 drops at home. flag_sync queued only ids >= 10,000,000 for the
+    guest's own world, so no grace found in a session reached the guest's save. `keep_for_own_world` now also queues
+    60,000-99,999, on the guest's own reports and on the host's graces / world flags it applies. Build c6d404ed.
+    **Corrected by item 65:** mode 1 sets groups 60..89 back to the guest's own save; only 90..99 are per-world.
+55. **Boss runes while spectating (static, built, NOT run).** A held death's rune drop (`0x1405961D0` -> bloodstain
+    builder `0x1405FD3C0`) runs in the host's respawn kick (`0x1405A8D2F`), after boss_rules releases the death step
+    `0x1405A8590`; boss_rules had added runes earned while held to the existing bloodstain — the previous death's —
+    which that drop then replaced. They are now credited to the rune count as usual, so the drop takes them into the
+    new lost runes (owner: "Boss runes go into the dead player's lost runes"). A guest never drops runes: a white
+    phantom is not in the drop's chr-type mask 0xCC1E003C (`0x1405A938B`), so a guest keeps them. (Whether a guest
+    should drop runes at all is the owner's call; not changed.)
+56. **NPC ghost look, the real mechanism (static; logs built).** The run-40 log keyed on `[chr+0x20C]` (the role-param
+    override, -1 on nearly everyone), so it wrote one line; NpcParam is `[chr+0x60]`, chr type `+0x68`, the event
+    entity `+0x1E8`. Every character reaches `0x1403F0C20` (EnemyIns vtable +0xE8 -> the look update `0x1403F8210`
+    -> +0x4D0 at `0x1403F83DA`). Its second input, the effects module `[[chr+0x190]+0xB8]` +0x44, is set each frame
+    by `0x140488910` from the character's active SpEffects: an SpEffectVfxParam row with phantomParamOverwriteType 2
+    (`0x140488DBC`) gives a PhantomParam look; `npc_solo_look` bails out exactly then. For chr type 0 nothing reads
+    the world type, so the guest-only look must be per-character data — most likely an SpEffect a guest-side NPC
+    event or talk script applies (the fork answers some multiplay states as "not", state 4 stays false). The look log
+    is now keyed by (NpcParam, entity), logs on each look change with every active SpEffect id, +0x540, the effects
+    look, alpha and fade; the event/talk SpEffect apply `0x1405E2E80` is logged with its caller. One run on both
+    games names the SpEffect; then the fix is to skip that SpEffect on the guest for chr-type-0 NPCs at
+    `0x1405E2E80`, or to return the row look in `gate_phantom_look`.
+57. **Guest loading, part 2 (static).** HorseWait's 0x55 barrier never runs on the fork's trips or respawns (SM+0x1C1
+    is written only by `0x140CB2A60`, always with dl = 0), so HorseWait (0.4-1.1 s) waits for the world update
+    `0x14061CAE0` to see what TexStabilizeWait's snapshot restore re-created (characters, assets, geometry). New live
+    switch `quick_horse_wait` (on): once HorseWait has run 300 ms, its readiness store at `0x140AF8342` (`movzx
+    edi,al` -> `mov dil,1`, landmark `89 F0 00 00 00 E8 9E 47 B2 FF 0F B6 F8`) reads ready; the bytes go back as soon
+    as the step ends (a cap, not a skip). HorseWait's log adds the readiness counters (WCM+0x1E528/30/31, WorldHitMan
+    +0x15240.., WorldMapMan +0x19F84..). Other levers (not built): a smaller collision box during loads
+    (`0x143B3B960/964`, 40 x 0.5 m), uncapped loading frames (CSFlipper's no-wait byte `0x140E86A20`, little gain on
+    a shared PC), an in-map death respawn (FadeWarp, research). The guest's death respawn takes the same load as a
+    trip. Build 9e4199a1.
+58. **Two world-risk fixes (static, built, NOT run).**
+    - **SendAllPhantomsHome silencing cutscenes:** EMEVD 2009[11] -> Lua event 4113 -> ReportHostLeaveArea
+      `0x14059F290` sets member +0xEE = 1 on every member on the host; only the cutscene send `0x140CA39A0` reads it
+      (and then skips that member), and nothing clears it but member setup — after one such story event the guest
+      would never get the host's cutscenes (0x68) again. A return hook clears the marks right after the handler; the
+      go-home it queues is already skipped.
+    - **Follow offers:** open 30 s (was 4 s), shown again every 10 s, dropped once this game's own player leaves
+      the world (its own warp or load), so a Use press during a warp both games make natively starts nothing.
+    Build be0e6c08. The full risk register is docs/PLAYTHROUGH-RISKS.md.
+59. **Pseudo-multiplayer in a session (static; logs and the return trip built, NOT run).** Owner's rule 6: the signs
+    appear, the guest sees only the host's, and using one takes both into the fight. The start `0x1409FC780(PMI =
+    [GameMan+0xD90], req, out)` refuses a sign (req[0] == 0) for a session host (lobby 3) or guest (6); the team path
+    (req[0] != 0: join types -29 host / -30 guest, packet 0x74 `0x140CA11D0`, read by the guest in `0x1409FEBA0`,
+    whose area whitelist `0x1409FEC4E` takes only m20_01 on normal maps) keeps the session (SummonReloadStart
+    `0x1405F83A0`: protocol 7). World type 2 is a session guest inside a ceremony (MoveMapStep ctor), not "the pseudo
+    world". The end `0x140599950` (FinishDmyMulti) -> ForceJoinSuccess_1 `0x140599D50` tail-jumps to the go-home
+    wrapper, which the fork skips for a living session player: both would be stranded. Built (`pseudo_multi.rs`):
+    the go-home skip lets the return run while PMI +0x174 (state), +0x178 (NPC host entity) or +0x1A2 (returning) is
+    non-zero; log-only hooks on the start (request fields, lobby, result), the end, the team-join read, the NPC host
+    registration `0x1409F9990` and the load's cleanup `0x1409FC150`. Next, from that log: steer the host's sign onto
+    the team path, open the guest's whitelist, hide the guest's own signs. Notes: scratchpad `pseudo-multi.md`.
+60. **Endings and NG+ in a session (static, built, NOT run).** `MoveMapStep::_CheckEndingRequest` `0x140AFB7E0` runs
+    every frame, reads the ending requests (flags 20-24) and the next-journey request (30), acts only when
+    `[CSSessionManager+8]` is 0 and clears all six either way: in the fork's kept session the host's ending, credits
+    and NG+ were lost. After a request: TitleStep GameStepWait `0x140B0E9B0` -> EndingStep (movie, NextLapQuestion
+    `0x140AE6C70`, byte `0x143D76A50`) -> next lap `0x140B10350` (bulk flag reset `0x1405D2BF0` keeping 6000-6999 and
+    60000-69999, GDM+0x120 + 1) or continue `0x140B10220`. Built (`ending.rs`): on the host in a session the check is
+    skipped while a request is on (the flag stays), the guests get progress kind 20, the session is left 5 s later
+    (again after 30 s if it did not take), then the game's own check runs the credits / next journey. A guest that was
+    in the host's world keeps the request (`pending-ending.txt`, per character) and sets it once home, out of the
+    session, settled 8 s and with GDM+0x139 (the host's NG level swapped in) clear: its own game runs the same ending
+    and its own "next journey?" answer, or NG+. flag_sync never shares 20-24 / 30. Not built: matching the host's
+    post-credits answer; dropping the queued world flags on the guest's NextLap. Notes: scratchpad `ending-ngplus.md`.
+61. **A guest's lost runes (static, built, NOT run).** Owner's rule 4. The guest death step `0x1405A9330` drops runes
+    (`0x1405961D0` -> bloodstain builder `0x1405FD3C0`: BloodstainData `[GDM+0x48]` block / position / runes, the
+    glow object; nothing is sent to the others) for chr type 0 / 8, or a co-op table type whose mask passes; a white
+    phantom fails the table test at `0x1405A9379` first (the mask `0x1405A938B` named in item 55 was the wrong gate).
+    The builder places the stain at the home record (GameMan+0xB00, where the guest was in its own world) unless this
+    is its own world (`0x1405FD44B`), and every load's InGameStart `0x140595320` hides a stain for every type but 0
+    (`0x14059537B`). Live switch `guest_rune_drop`, 5 byte patches: the `je` -> the drop; the death screen's line
+    (`0x1405A44CC`); the stain where the player died; a load keeps it for types 0 and 1 (`cmp 1` / `jbe`). The
+    pickup `0x1405B1060` has no world check. Side effect: a stain left unrecovered at home also shows in the host's
+    world at the same map spot. Notes: scratchpad `guest-runes.md`.
+62. **Unique items to both players (static, built, NOT run).** Owner's rule 1. Every lot roll reads the player's chr
+    type (PlayerGameData+0x98 via `0x14025F590`) and, for a co-op type, gives only rows with ItemLotParam
+    `canExecByFriendlyGhost` (+0x95 bit 0) (`0x140D3F660`): a white-phantom guest got nothing from boss rewards, NPC
+    gifts or the fork's own copies. Built: (a) every lot award on a guest in another's world rolls as a single player
+    (the type reads 0 for the call, restored after it); (b) `items_both.rs` hooks the map pickup `0x14055CD10(MapItemMan,
+    handle)` (nodes by `0x1405645D0`, deepest child +0x10, siblings +0x18, `getItemFlagId` +0x28; a guest's pickup
+    sets no flag, `0x140562080`): a unique treasure (a flagged map lot that is not only crafting materials, base lot =
+    the lowest row holding the flag) is reported (progress 21) and the other player gets the same lot; (c) event-script
+    rewards (EMEVD 2003:4, return `0x14056DFED`; not remembrances) are reported (22) and copied the same way; (d) a
+    per-character ledger (`unseamless-coop/ledger/<name>.txt`): every lot flag the character's game sets (solo too),
+    its copies, and at each own-world load every treasure flag already on; a copy or pickup of something already
+    taken is skipped, a guest's own award of a lot it already has is skipped, and on a guest every lot flag set goes to
+    its own world's queue. Copies wait for the player to be in the world, one per 0.6 s. Live switch `items_both`.
+    Not built: an exclusion list for quest hand-in items (P15). Notes: scratchpad `items-both.md`.
+63. **Going home: the spot or the last grace (static, built, NOT run).** Owner's rule 5. The trip home's target
+    `0x140595BF0(proxy)` reads home slot 0 (+0xB28 -> block +0xB00), slot 1, then the last grace (+0xB60, +0xB5F) and
+    copies the block to the load; the warp-core hook wrote slot 0 after that, so the spot was converted against the
+    old block (off by 256 m steps in the open world). Fixed: a hook at the target's entry decides first. Reachable =
+    the nearest grace of the spot's map block (within 150 m, 400 m on open-world tiles) is lit in the character's own
+    world (a snapshot taken at every own-world load and every ~10 s there, plus the session's queued graces); then
+    slot 0 is written there. Otherwise the last grace if lit at home, else the own world's last grace, written as fast
+    travel writes it, with the slot flags cleared, so the game takes its own grace branch. A save in the host's world
+    writes slot 0 only for a reachable spot. The game itself has no reachability check. Notes: scratchpad
+    `home-spawn.md`.
+64. **Quests at the same step (static; log built).** Owner's rule 3. Each quest NPC keeps a 20-flag block in 3100-4999
+    (disposition X0..X4, phase X5..; every move: the whole phase range off, then one on); vanilla packet 0x1A already
+    writes the host's step changes into a guest's flags (receiver `0x1405D3720`, return `0x1405D3876`), whatever the
+    guest's step. Where a guest's groups 0-9 live in flag mode 1 (its own save or the host's per-world copy) decides
+    the design; `quest_watch.rs` logs the group map (flagman+0x38) at every mode switch `0x1405D20C0`. Then: a
+    per-NPC step compare, sharing a step only when both were at the old step, and gating 0x1A for NPC block flags.
+    Notes: scratchpad `quests-same-step.md`.
+65. **Graces per player (static, built, NOT run).** Owner's rule 10. The map's pins (`CS::WorldMapWarpPinData::IsOpen`
+    `0x14088D210`, built by `0x140886A50` from every BonfireWarpParam row) read the grace's `eventflagId` through the
+    getter; CSNetBonfireDb only feeds the talk queries. In flag mode 1, `0x1405D1AF0` first points groups 60..99 at the
+    +0x158 buffers, then a second loop (`0x1405D1C20..0x1405D1D1C`) points 60..89 back to the own save: every grace,
+    map piece (62xxx) and 82001 stays the guest's own, so the host's graces flag_sync applies already reached the guest's
+    save, and nothing in 60..89 needs the own-world queue (`keep_for_own_world` now 90,000-99,999 and block flags). The
+    host never sends graces: packet 0x10 (AddMember -> `0x1405CF7B0`, group list `0x142A72070`) carries groups 0, 1, 3,
+    4, 5, 9, 90..99, and the flag broadcast's receiver filter `0x1405CC240` drops 60,000-99,999. Built (`grace_map.rs`,
+    switch `grace_map`): the host sends its lit graces (one 1000-bit set per grace group, progress 23) whenever a guest
+    has loaded in; on the guest in mode 1 each grace group is pointed (`0x1405FAE70(flagman, group, buffer)`, the game's
+    kind-2 setter) at a buffer of ours holding its own bits OR the host's, after every mode switch (counted by
+    quest_watch's hook) and host update; each write the game makes to an overlaid group is mirrored into the own save
+    block (the kind-1 index read from the group's node first); a rest or touch (`[0x143D61ED0]` / `[0x143D61EB0]` ==
+    the condition's entity, in solo_rules' `0x1405AB070` hook) at a grace lit only in the host's world sets its own bit.
+    At home mode 0 points the groups back at the save by itself. GUESS to check live: a save made in the host's world
+    writes the main block array, not the overlay. Notes: scratchpad `graces-map.md`.
+66. **Story flags a guest sees set in the host's world reach its own world (built, NOT run).** Item 65 showed which
+    groups are per-world on a guest in mode 1: 0-5999 (except the NPC quest blocks 3100-4999, rule 3) and 9000-9999
+    point at the host's data, so a story flag set or applied there would be gone at home. `keep_for_own_world` now
+    queues them too (ending requests 20-24/30 excluded: ending.rs owns those); the queue takes `-id` lines for a flag
+    turned off, and the trip home applies the last state of each id in order (`set_flag_to`).
+67. **The host's death reset (built, NOT run; risk P10).** A host that died and came back through a load reset its world
+    (enemies back); `host_death_resets` sees "alive after a death, then a load" and publishes a world reset, so its
+    guests follow as after a rest.
+68. **Session items (static, built, NOT run).** Owner's rule 11: an in-game item to open and close the host's world,
+    and one to join and leave. The goods getter `0x140D3CCA0` binary-searches the param file's own lookup table (no
+    cache), so no new id can be added without rebuilding the file: two cut, unobtainable goods rows are reused (host
+    8189, else 8192 / 8860; guest 8156, else 8181 / 8861; names Paramdex, "cut" wiki.gg). Each is a copy of row 100
+    (Tarnished's Furled Finger) with goodsType 0 (CanUseItem `0x14068F310` refuses 1/2/5/11/16; 7/8 take the sign path
+    in `0x1403C0930`), refCategory 0 and no ref id (the runner `0x1403C05C0` does a bullet for 1, a SpEffect for 2, and
+    nothing else for any other category, then the common done step `0x1403C0E70`), every character type, enable_multi,
+    is_use_multi_play_preparation (CanUseItem refuses without it while the session manager's +0x10 is 1/2 or +0xC is
+    1/4), never consumed, sold, dropped, stored or shared. Stamped in memory; checked every 2 s and stamped again when
+    a regulation re-apply put the row back. Text: the goods name / info / caption getters (`0x140D13430`,
+    `0x140D134B0`, `0x140D133B0`, `0x140D13260`, `wchar_t*(MsgRepositoryImp*, id)`, no relative instruction in 15
+    bytes) answer our ids ("Co-op: Open World" / "Close World" while in a session; "Co-op: Join World" / "Leave
+    World"). Use: the TAE item event 65 handler `0x14042CAD0` calls PlayerIns vt+0x2C8 = `0x140654590(chr, &item)`
+    only once the behaviour succeeded (its one call site 0x14042CE76); the local player's (`[WorldChrMan+0x1E508]`)
+    use queues the action for the game-thread tick: host item open (`coop::host`) / close (`leave_session_now`, and
+    auto_session's host start waits until the item opens it again), guest item join (`coop::join`) / leave. Give:
+    `0x1405EBC80(0x40000000, id, 1)` (it keeps only the category's top nibble) when the inventory find
+    `0x14024C560(PlayerGameData+0x2B0+0x158, &item)` returns -1; both players get both items. Without the mod the
+    save shows the cut items, unusable. Switch `session_items`. Notes: scratchpad `session-items.md`.
 
 ## What changed in the project
 
@@ -929,3 +1839,549 @@ distributed build must carry the library's licence notice.
 - **The 52 doc-only addresses** in the table's last section.
 - **The design docs** were not rewritten to 2.7.2.0.
 - **The in-world join** (docs/STATE.md): untouched by this port.
+
+69. **First two-PC run (2026-12-02, builds 9/10, host this PC, guest the friend's PC, both logs read).** The F9 join
+    worked (guest Client at 19:48:00 guest time = 19:47:41 host time; clocks 18.6 s apart). Three faults:
+    - **Host invisible on the guest.** The guest's settings lacked `rig_same_character_ok` (left out of the friend
+      settings as rig-only), so its game threw the host's base data (0x08) away: both games run offline, so the
+      sender id and the own id both read 0 (item 18). The guest's spawn status kept the host at join_wait 1,
+      got_08 0, data state 0xD. Fix (build 11): equal ids of 0 are always accepted (offline), switch or not.
+    - **The guest could not rest.** Its grace script asked env 19 ("client?", `[talkEnv+0x21]`) at Ingame
+      (00.40), 0.14 s before the half-second tick switched the talk client check off (00.54); the flag is only
+      ever set, so it read "client" for the rest of the session and never reached env 37/38. Fix: the check is
+      switched every frame, and env 19 answers 0 for a guest in a session (`guest_grace_usable`).
+    - **The guest left 17 s after joining**, 0.85 s after the host's rest reset its world: `0x1423FF640` (per
+      member, each session update) asks a joiner's leave with the timeout code 0x81040006 when the host's member
+      (`+0x150`, set by `0x142402160`) has connection state `[+0x68]` 0, which only `0x142404A30` writes (the
+      member constructor `0x1424041C0` and its Reset virtual `0x142404410`; the Steam member's `0x142406CF0` gets
+      there after `0x142406D30`, CancelAuthTicket + EndAuthSession). Traffic was flowing (last packet 0.01 s
+      before). Both games had begun Steam's ticket check at the join, 17.3 s before. Three older guest logs
+      (forwarded, host invisible: phantoms=0) left the same way after 21 s and 70 s; rig runs with both players
+      visible kept sessions for minutes with rests. Not settled; build 11 logs `MEMBER-RESET` (the member, its
+      host flag, identity, auth flag and caller trail) to name what resets it.
+    - Both PCs closed normally this time (no 0xc0000374 heap crash on exit).
+
+70. **Second two-PC run (2026-12-02, build 11, both logs read).** The host was seen, the guest rested, no 17 s
+    leave (about 3 min together). The owner's report and what the logs show:
+    - **Doors would not open on either game.** The host opened the door (18000510/18000511/18001510 at 20:03:53);
+      about 20 s later flag_sync applied the guest's stale copies back on both games ("applied map block flag
+      18001510 from test 2"). The game already shares these flags itself (`NetSynced`). Fix (build 12): world
+      flags the game syncs are never shared by `world_flags_tick`; a door, story or world flag this game changed
+      in the last 90 s is not overwritten by another's ("not applied — this game changed it in the last 90 s");
+      a door/lever flag is shared only once this player has settled (10 s), since an instant join (no load) runs
+      the world's start-up events, which set every door's start state.
+    - **An instant join counted the world's start-up as progress.** At each join the host applied ~151
+      "story/quest" flags from the guest (NPC quest 4139-4933 and more) and ~65 map flags 20 s later. The settle
+      clock (`ACTIVE_SINCE`, `LOAD_SETTLE` 10 s) only restarted on a load; an instant join has none. Fix:
+      `flag_sync::world_reset_now()` at the flag world-mode switch (`quest_watch`), at the instant join and at
+      each followed world reset.
+    - **F10 home killed the guest** (both runs with flag writes; a rig run with no home write did not die):
+      "wrote 72 of 159 world flags" at 20:06:58.75 during the home load, death #1 at 59.22. Of the 159, only 9
+      came from the host (9801-9806, 18000022, 18000510, 18001510, 18005029, 18005031); the rest were the
+      guest's own start-up burst in the host's world. Fix: nothing is queued for home before the player has
+      settled; the home write now names every flag it writes ("back home — written: ...") in case it recurs.
+    - **F9 to in the world ~5 s** (5.4 s in the run before). F9 29.97 (guest time), partner found 30.73, linked
+      31.44, join driven 31.45; both games sent their first 14-byte DLNW3D packet at the same moment (guest
+      31.68, host 13.03 = 31.63), resent it 3 s later, and both handshakes moved at 36.11, then connected 36.51.
+      Steam reported the session request to the host's game 0.16 s after the guest's first packet. Whether the
+      4.5 s is Steam setting up the legacy P2P link or the host's game holding the accept is not settled; build
+      12 logs `game-p2p link: N ms after our link — session ... active ... connecting ... relay ...` on both
+      games (GetP2PSessionState, a query) before changing the handshake.
+    - **The guest played the summon motion after every trip together** (grace travel followed). Static analysis
+      (a research pass over 2.7.2.0): every load ends in the Lua handler InGameStart (`0x14059A690`, called from
+      HorseWait via `0x1405E5980` -> `0x14058F050`). For the local player's chr type 1/17/19 (and red types, 13)
+      it starts "SummonMotion_wait" (0.3 s, `0x1405A1540`): OnEnableDraw (event 4069, the phantom is hidden
+      until then), then the RoleParam arrival animation through SynchroAnim_4014 (seen by every player), unless
+      the script object's byte +0x16 is set (`0x1405A15B4`: `cmp byte [rsi+16h],0; jne`). The constructor
+      `0x140597D00` copies +0x16 from GameMan+0xBF4 (getter `0x14067AFD0`) and clears it (setter `0x14067BB50`,
+      cl 0); the game sets it itself before cutscene warps (`0x1405FEA70`) and event warps (`0x1405F3B90`). The
+      join type +0xD84 and +0xAC4 (no rest refill) play no part. Fix (build 12, `join_speed::skip_arrival`):
+      while this game is a session's Client and its own load runs, GameMan+0xBF4 is set to 1 (the setter's bytes
+      checked first); out of the session an unused mark is put back. Log: `join_speed: this guest's load took
+      the no-arrival-motion mark (step N)`. Untested in game; if the motion remains, the fallback is `75 16` ->
+      `EB 16` at `0x1405A15B8` for the guest only.
+
+71. **The door with no prompt (2026-12-02, owner: the door at the end of the Stranded Graveyard, after the lift,
+    into Limgrave; no "Open" prompt on either game; not tried alone).** Static analysis of the EMEVD action-button
+    condition `CS::EcTestActionButtonRegion` (RTTI `0x143C8C168`, vtable `0x142A5FEA8`, test `0x140577F90(cond, _,
+    CSEmkEventIns*)`; condition +0x28 ActionButtonParam id, +0x2C entity, +0x18 bit 0 verdict, +0x19 group):
+    - The test first walks the earlier conditions of its group (`0x140584DF0` -> `0x140583360` -> `0x140583050`):
+      in an AND group one false earlier condition, in an OR group one true one, ends it with nothing registered,
+      so no prompt.
+    - Then the player (entity 20000) and the target (asset `0x1405E5FD0`, else character); none found -> false.
+    - Then the region system `0x140A67800(sys [0x143D75558], player, target, abp id, key)` (only caller; geometry
+      by row+0 shape, ride override row+0x40, nearest candidate per category row+1).
+    - Then the button manager `0x140A674B0` -> `0x140A64680(man [0x143D75498], abp id)`: riding / crouching
+      (row+0x33 bits), the HUD state, global disables (ActionButtonMan+0x85, CSDistViewManager+0xF9, EventMan
+      +0xC8 -> +0xC5), **invalidFlag** row+0x38 (flag on -> no prompt), greyoutFlag row+0x3C; `0x140A65870`
+      registers the prompt.
+    - Nothing in this path reads the session, the world owner or the chr type. So the cause is the door event's own
+      earlier conditions, an invalidFlag that is on, or the door object not found on that game. Candidates from
+      the logs: the guest's start-up burst put ~216 flags into the host's world at the join (item 70), including
+      map flags of this map (18001510, 18002410-18002415, 18002640-18002663); one of them may be the button's
+      invalidFlag, and if so the host's save keeps it after the session.
+    - Build 13 (`door_watch.rs`, read only) logs per (event, slot, button, entity) whether the region was reached
+      and the verdict ("not reached" = an earlier condition or a missing entity), and once per event its EMEVD
+      instructions (`[event+0xA0]+8` data, `[event+0xA8]` header; instruction i at data + `[data+0x28]` + offset +
+      i*0x20; raw arguments at data + `[data+0x78]`). The host's talk questions no longer use up the condition log
+      (number answers skipped, 1500 lines of their own); in the last run it was full 85 s in.
+
+72. **The follow offer as the game's own Yes/No dialog (2026-12-02, owner: "PlayerName fast-traveled to <grace
+    name>. / Would you like to follow? / Use Key", centred line by line, the key at the foot as the game shows
+    its own; the summon-message box showed no icon for `<?kgStartAction?>`).** Static analysis of 2.7.2.0:
+    - EMEVD bank 2007 (`0x140571820`, table `0x1405722D4`): 2007[1] DisplayGenericDialog (case `0x14057188B`) and
+      2007[10] DisplayGenericDialogAndSetEventFlags (case `0x140571A90`; 2007[2] is DisplayBanner) both open the
+      dialog through `0x1408107B0(out16, msg id, prompt type, options)`, which queues it on the popup menu
+      `[[0x143D72840]+0x80]` (null-safe). Prompt 0 = Yes / No (GR_Dialogues 3 / 4), 1 = OK / Cancel; options 1,
+      2, or 6 (none).
+    - The text is EventTextForMap `msg id` (> 0), through `0x140D12F50(MsgRepository [0x143D84588], id)` (only
+      reference: `0x14076128F`, the menu's text lookup), copied when the dialog is built; `<?...?>` tags are
+      expanded on this path.
+    - The answer is the i32 at popup+0x1A0 (-1 none, 1 = first button, 2 = second, 0 = closed; reset to -1 only
+      when the widget is built); a dialog is up while `[[popup+8]+0x104]` or `[[popup+8]+0x340]` is non-zero
+      (`0x1407EEA50`); `0x1407EE9B0(popup)` closes it. Closing on distance or on being hit is the event script's
+      watcher (`0x14057BB60`), not the dialog's.
+    - Build 13 (travel.rs): the text lookup answers message id 0x7FFFFF01 with "<name> fast-traveled to <grace>.\n
+      Would you like to follow?" (the grace from the trip's respawn id +0xB60 and block +0x14 in BonfireWarpParam,
+      its text_id1 through the place-name lookup); on an offer the game thread resets the answer to -1, opens the
+      dialog (Yes / No, 2 options) and, once it has been seen and closes, follows on Yes. It is closed when the
+      offer runs out (30 s) or this player leaves the world. If a dialog is already up, or the game does not
+      show it within 2 s, the message box and the Use button are used ("... Press Use to follow"). The game stops
+      the player while the dialog is open. Live switch `prompt_icons` now picks the dialog. Untested in game.
+
+73. **Partner stutter (2026-12-02 two-PC session; owner: "definitely smoother, but there was some stutters /
+    choppiness"). Log analysis of both games (host 20:02-20:07):**
+    - Both games ran a steady 60 fps (median 16.7 ms, 99th percentile 24-25 ms where frames could be timed); no
+      frame of 250 ms or more outside loads and world resets.
+    - **Main cause, both games:** the game's DLNW3D socket worker (`0x142644B70`, channel 30) ticks at ~30 Hz
+      (host 33.54 ms, guest 33.80 ms per tick, from the worker-drain counter). Every arrival gap is a multiple of
+      ~33.5 ms; the per-frame player syncs (`fast_sync`, 60 a second) go out two per packet and are read in pairs.
+      The 0.26 ms rate difference slides the two ticks past each other every ~4.3 s, and around that moment
+      alternate packets miss the read: runs of 67 ms holes, then four syncs at once (24 of 32 host 2 s windows had
+      one). Folding the 67 ms holes by period peaks at 4.1 s (host) and 4.65 s (guest).
+    - **Our logging, mostly the host:** each log line cost ~80-100 us on the game thread (the release logger wrote
+      every record to the file directly). Inside `net_trace` detail windows the guest's bursts of 486 type-0x02
+      messages made ~70 lines a frame for ~8 frames: 21-22 ms frames every 3 s. Reset and load frames carried
+      450-850 lines.
+    - Also: world resets on rests (the game's own resends, 140-220 ms hitches), a one-off network hole at host
+      20:03:49 (~200-235 ms both ways, the side channel's reliable data pending ~6 s), the follow loads.
+    - Build 13: release logs are written by a writer thread (`logger.rs` `ThreadedLog`; a record is one channel
+      send); `net_trace` never traces types 0x01, 0x02, 0x04, 0x1a, 0x24, 0x31 line by line (still counted);
+      `net_watch` logs per 2 s window "this game had N frame(s) of 25 ms or more ..., the longest N ms".
+    - **The network thread's period (static analysis, build 13 `net_watch::quick_net_tick`):** the
+      `NWMTSocketManager` thread (`DLNW3D::MTInternalThreadSteamSocketManager`, vtable `0x14327C238`, created at
+      `0x14263EA8C`; run `0x14263EC90` = `while (on) tick()`) ticks in `0x14263F180`: the game thread's queued
+      sends (lock-free queue +0xC0; type 6 drain, type 7 drain + flush), then `0x14263C900`: `Sleep([mgr+0x6C])`
+      ms (`imul ecx,[rcx+6Ch],3E8h` at `0x14263C917`, then `0x141EDA300` -> `0x141F0DFF0`, no sleep for <= 0),
+      then every socket's receive drain `0x142644B70` and the reliable layer (FsdpConnectionManager). `[mgr+0x6C]`
+      = 33 from the caller's immediate at `0x140CAD682` (constructor default `0x142640B71`), copied in by Init.
+      Timeouts are absolute QPC deadlines. The game thread's pump `0x142404790` has no rate gate of its own.
+      Build 13 sets `[mgr+0x6C]` to 8 ms about once a second for each initialised network singleton
+      (`[0x143D814A8]+0x60`, `[0x143D806F0]+0x18`, `[0x143D81560]+0x48`: `[sub+0x10]` == 1 -> `+0x18` -> `+0x708`
+      -> `+0x10` -> `+8`, vtable checked); only the game's 33 or our 8 is changed; switch `quick_net_tick` off puts
+      33 back. Log: `net: network thread N (...) now sleeps 8 ms per tick (was 33 ms)`. Untested in game: both
+      games need it.
+
+74. **One-PC rig run on build 13 (2026-12-02, host test1 + the boxed second account).**
+    - The door at the end of the Stranded Graveyard opens for the host alone: the missing prompt is co-op state, not
+      the save. `door_watch` in a session is the next reading.
+    - F9 linked but never joined: `stage-run-p2.ps1` wrote a bare config (every join lever off; the friend's copy
+      runs the join11 joiner settings). It now builds run-p2's config from `scripts/win/experiments/join11-client.toml`
+      plus the local keys.
+    - **A taken pickup lay on the host's ground again:** the Stranded Graveyard corpse (lots 18000080/81, Tarnished's
+      Furled Finger flag 60220 + Finger Severer flag 60310). The host took it in a session at 20:05:54 (flags set via
+      `MapItemManImpl::_PacketReceive_NotifyRemove`, world 0, group 60 = own save per quest_watch) and still holds both
+      items; at 21:28:27 the pickup was there again and `items_both` refused it from the ledger ("You already have this
+      item"). No logged change turned the flags off, but `after_set` logs only in a session; the game quit to the
+      title 40 s after the pickup. Local build (DLL 1eb3b828, not published) logs every item-lot flag change outside
+      a session (`flag_sync: item flag N on/off outside a session — ... caller rva`) and, at each own-world load, the
+      ledger's treasure flags that are off (`items_both: own world loaded — N treasure flag(s) this character took
+      are off`). Test: the host takes a new pickup in a session, quits, reloads alone.
+
+75. **Single-player feel in a session (2026-12-03, owner: "Fix all the problems the survey found", with the answers
+    in docs/SEAMLESS-PLAN.md).** New module `solo_feel.rs`; every change has its own live switch, all on.
+    - `solo_flasks`: the flask setup's two multiplayer checks (`0x140AFDB94`, `0x140AFDDAD`) answer "solo", so a
+      guest keeps its full charges after a join, a death reload or a re-entry.
+    - `cutscenes_kept`: the host's two "skip cutscenes" marks on a guest (`0x140598899` boss kill, `0x14059DED9`
+      guest death) are not written.
+    - `no_distance_limit`: the "too far from the host" warning and countdown (`0x1405AF2CE`) never start.
+    - `full_runes`: the rune multiplier jumps past the co-op rate (`0x140653CB4`, the multiplier starts at 1.0), a
+      guest's kill (`0x140652C34`) and boss (`0x140595B61`) runes take the solo path.
+    - `own_progress`: the nearest-grace search and grace level (`0x1401CA0BB`, `0x1401C9A93`), Stakes of Marika
+      (`0x1406094BC`, `0x14060994E`), visited regions (`0x14062BE87`), the world map's markers and place list
+      (`0x1408881CB`, `0x1409C369D`) and the safe-ground position (`0x1404E61F8`) read the guest's own world.
+    - `solo_items_spells`: the player count in the spell and item checks (`0x140690A50`, `0x14068F3C0`) reads 0;
+      the area restriction getters (`0x1406F38A0`, `0x1406F38B0`) answer "no restriction".
+    - `guest_solo_state`: no phantom level-correction effect (`0x1404ABCBB`), behaviour scripts read "not a guest"
+      (`0x140412DE6`); `gate_multiplay_state` answers "single player" on the guest (states 5/6 too).
+    - `home_keeps_state`: at the load's draw plan (`0x140AFD940`) in the own world with `GameMan+0xB29` set (back
+      from another's world), B29 = 0 and B59 = 1: the game neither restores the home record (empty after our
+      instant join: the 0 HP death at home) nor refills; HP, FP, flasks and items stay as they were on leaving.
+    - `door_fog_own_world`: events 90005501, 90005881, 90005883 get "own world" on a guest (the door's action, the
+      fog walls); their instructions are logged once (door_watch).
+    - `personal_flags`: after each flag world mode switch into another's world (modes 1, 3) on a guest, groups
+      400/700/710/720 point at its own save again (`0x1405FADF0(flagman, group, own index)`, the index noted in
+      mode 0, else 40 + group/10); those flags are no longer shared as story flags either way.
+    - `guest_pass_time`: a guest's set-time request (`0x140644750`, dropped by the game on a guest) goes to the host
+      in the lobby data (`usc_time` = "seq:h:m:s"); the host's game sets the time and syncs it to everyone.
+    - `pickup_saves`: 0.5 s after an item-lot flag turns on in the own world, the save request without the 60 s
+      limit (`0x14067B720(0)`). Every save written is logged (`0x14067CC40`).
+    - `quiet_kept_session`: while stay-connected holds the session, the room-closed and bad-link message calls
+      (`0x140CB37A8`, `0x140CB37DD`) do nothing; put back when it is disarmed.
+    - `spirit_ashes`: the summon reads no session. A guest's item check refuses goods not marked for white
+      phantoms (`0x14069003C`, the cmove dropped) and, belt and braces, the multiplayer gate (`0x14068F8AE`). In
+      multiplay the spirit's leader is the session host (`0x1409FA7E0` at `0x1404C2A81`, `0x1404C37ED`,
+      `0x1404C397D`, `0x1404C3B27`); answered "solo", it follows its own player. Outside the Colosseum a spirit is
+      created only in its owner's game (create/delete packets and NetChrSync only under the arena check
+      `0x1404B77F0`): the other player does not see it. Not changed: Furlcalling dismissing spirits on a host.
+    - `spirit_sharing` (owner: "Try the spirit sharing idea too"): five callers of the arena check answer "yes":
+      NetChrSync authority (`0x1404BC5AD`), create 0x4E sent (`0x1404BC6B4`), delete 0x4F sent on removal
+      (`0x1404BBBF5`), 0x4E/0x4F read (`0x14050E48E`), dismissed when the owner dies (`0x1404B9694`). The check and its
+      other nine callers (arena SpEffects, teams, arena spawn spot, AI targets) are unchanged. Packets go to every
+      member, so both games send and read. The receiver spawns the copy with the normal spawn under the owner's id
+      (none if the owner is not loaded); an owner that leaves is cleaned up by the game's per-owner check
+      (`0x1404B94B0`). Known gap: a travel or death reload of the owner sends no delete (ghost until the owner stops
+      resolving). Logs: every create sent / read and delete read (`0x140CA1030`, `0x1404B7D80`, `0x1404B7080`), and
+      the net slot (`SessionManager+0x230`) at each session state change (a shared slot would collide handles).
+    - Not changed (owner kept or not yet understood): enemy scaling, the guest's boss-fight record
+      (`0x140255B05` / `0x14025875C`, readers unknown), event flag 2004[66], the co-op banners. Untested in game.
+
+76. **Instant leave, Experiment A (2026-12-03, owner: "couldnt we run the same grace reload on leave like we do on
+    the join?", "Yes, add it"; plan docs/INSTANT-LEAVE-PLAN.md).** New module `instant_leave.rs`, switch
+    `instant_leave` (on). From instant_join's hook at InGameStep's update (game thread): two frames after the session
+    is gone (SessionManager +0x0C and +0x10 both 0) in a Remote world (GameMan+0xBCA = 1), with no load requested
+    (GameMan+0x10), no map exit (InGameStep+0x12A), no MoveMapStep load, the player alive, not riding, no boss fight
+    or ceremony, the spot reachable in its own world (grace_watch) and the home type stash `[[0x143D75410]+4]` = 0:
+    - the MoveMapStep constructor's Local branch: world type 0 (`0x14067C1B0`), roles 0 (`0x14067BCF0`,
+      `0x14067BD90`), PlayerGameData+0xE5 = 0, phantom container off (`0x140247780(PGD+0x2B0)`), flag world mode 0
+      (`0x1405D20C0`, `0x1405D0920`, `0x1405D0610`, `0x1405CEC10`), own NG+ (`0x140257DE0`), session goods out
+      (`0x140257940`, `0x140257A50`);
+    - the home character type: `0x1405F5A50(0)` (as the go-home's thunk), `0x140AFE540()`, then the live character
+      (`0x1403F62F0(player, type)`, the type clamped as `0x14025F590` does);
+    - the arrival marks cleared (`0x14067AB30`, `0x14067C150(0,0)`, `0x14067C150(1,0)`);
+    - on a later frame instant_join's world reset (`0x1405F48C0`, as a rest at a grace) and world_load::bump (flags
+      kept for home, the ledger, rebuilds act as after a load);
+    - the Lua "OnLeave_Limit" (`0x14059E490`, the trip home ~5 s after the leave) is skipped once within 30 s.
+    Events (static): a rest destroys End-on-rest instances, drains the pending list and restarts Restart-on-rest
+    ones (`0x140589C30`, inside the world reset); Default events restart only with their block's unload + load
+    (`0x140588290` / `0x140587D60`, common.emevd `0x140588730` / `0x140588200`). Of the 134 common events that end
+    when they start outside the own world, 120 are Restart (back with the world reset at world type 0); 14 are Default
+    (0, 50, 700-703, 900, 910, 945, 1400, 1401, 3040, 4612, 9930). After an instant join with no load since, those were
+    started in the own world and are alive; after a load in the host's world common event 0 ended early (grace and
+    tutorial items, respawn and warp handlers, NPC quest managers). Owner: the leave should work like the join (same
+    place, nothing new to load), not only straight after a join. So when join_speed's load count differs from the
+    instant join's (or there was none), a frame after the world reset the own events start again as at a load (switch
+    `leave_events`): every loaded block's events unloaded and loaded (`0x140588290` / `0x140587D60(EvSys, &block)`,
+    the pair open-world streaming runs in play) and the common events (`0x140588730` / `0x140588200(EvSys)`, EvSys
+    `[0x143D6EC60]`), only with `0x14067A2E0()` false. Risk (static, medium-low for the common pair): one-shot effects
+    of start-up events (weather, time) run again.
+    Snapshots (static): the restorers (characters `0x14050D490`, assets `0x1406D5480` / `0x1406D5620`, area
+    `0x140626C00`) run only inside the load and are not safe live; kept, the next load would put the own world back as
+    at the join. Discarded right after the switch (world type 0), as the game's own Lua go-home `0x1405A89A0` does:
+    `0x140592DA0()` and `0x1406799F0(0)`; slots 0/1 logged before and after (`0x14067B0F0` / `0x14067B190` /
+    `0x14067B1D0`), with the event hold `0x14067A2E0()`. Left as the world reset leaves them until the next load:
+    doors, lifts and breakables opened in the host's world. Untested in game.
+
+77. **Shared spirits without ghosts (2026-12-03, owner: "Look into the known gap", "Add the gap fixes once the
+    research is in").** New module `spirit_share.rs`, switch `spirit_cleanup` (on). Static analysis: every load
+    tears the whole WorldChrMan down (`0x14050C560`, from the FieldArea destructor), freeing BuddyMan and its spirits
+    without the per-spirit removal `0x1404BBB80` (its only callers are in BuddyMan's update), so no delete 0x4F left
+    on a travel, warp, death reload or quit. The receiver removes copies only when no PlayerIns carries the owner's
+    key (`0x1404B94B0`); a member's "warping" packet 0x65 does not touch BuddyMan. Worse, the receiver's spawn at a
+    handle already taken returns the existing character (`0x1404932F0`), so a re-used handle re-initialised a ghost
+    and filed it twice (a freed entry after one delete). Fixes:
+    - the owner's spirit handles are noted every frame (BuddyMan `[WCM+0x1E538]+0x78`: a map from owner key
+      `[[player+0x580]+8]` to a list of ChrIns, handle at ChrIns+8); at the teardown's entry a delete
+      (`0x140CA1110(_, &handle)`) is sent for each, only with a session manager that has members;
+    - at the create read (`0x1404B7D80(BuddyMan, packet)`): a character already at the packet's handle
+      (`0x140508CD0(WCM, &handle)`) is deleted first (`0x1404B7080`, spirits only); if the handle still names a
+      character, the create is dropped;
+    - the creates this game sent (`0x140CA1030(_, &record)`, 0x48 bytes) are kept by handle; 3 s after another
+      member's "finished a load" notice (show_players) the ones whose spirit is still alive are sent again.
+    Untested in game.
+
+78. **Seamless test 1 fixes (2026-12-03, two PCs, build 14; plan docs/TEST-1-FIX-PLAN.md, owner: "Yes build it").**
+    - **Guest crash (ours):** `spirit_share::own_handles` read `[WCM+0x1E538]` before checking WCM; during the guest's
+      death reload WCM is null and `0 + 0x1E538` passed the "below 0x10000" guard (crash at `unseamless_coop.dll+0x95691`).
+      New `patch::field(obj, offset)` checks the object first; used there and in join_speed's readiness log.
+    - **Per-player pickups** (switch `own_pickups`): map treasures are no longer copied to the other players (owner:
+      "the guest picks it up, and the host can also pick it up"); the ledger still refuses a second copy for one
+      character. **Quiet copies** (switch `quiet_items`): event rewards, NPC gifts and remembrances arrive with only the
+      game's own item popup (no "you got yours / a copy" message).
+    - **Death hold at the first step** (switch `death_hold`, boss_rules.rs). Static analysis: a death is noticed by
+      the event watcher for event 4006 on entity 10000 (registered by `0x1405A9410`, once = 0), which calls the death
+      sequence's first step `0x14059FB20(this, proxy, args)` on every poll while the player is dead; that step asks
+      for the banner (`0x140595F50` -> `0x1407676A0` -> CSFeMan+0x3760) and starts the chain. Skipping it holds
+      everything (no banner, no on-death event, no fade, no load); the death animation and the camera are not part of
+      it. Owner: "id like the player death animation to play out for them still", "the you died shouldnt show for the
+      new host game moves script. it should only show when someone touches a grace, or when the boss is defeated."
+      Any death in a session while another player lives is held; spectating starts 4 s later. Normal release (the
+      first step runs: YOU DIED, the usual respawn): a living player rests, the boss is defeated, every other player
+      is down or gone, the session ends, 15 min. Quiet release (the late step `0x1405A9330` / `0x1405A8590` from
+      here, the first step skipped until the load; no banner): this player's map block changed while held, i.e. the
+      host's world moved on by script (test 1: the Grafted Scion's loss carried the dead guest to m18 and it stayed
+      held). If the first step's watcher stops calling it after a normal release, it is run once from here (2 s).
+      Without the first-step hook (prologue mismatch) the late boss hold (boss_rules, 2026-12-02) stays in use.
+    - **Spectator HUD** (switch `spectate_hud`, spectate_hud.rs). Static analysis: the HUD update `0x140772F00` calls
+      the gauge fill `0x140773DB0(hud, xmm1, r8)` (only caller), which copies the local player's gauges into the HUD
+      copy (i32 +0x84, +0x88, +0x8C, +0x90 HP parts, +0x98 / +0xA4 FP, +0xAC / +0xB8 stamina); the view reads it right
+      after. A post-hook overwrites them while spectating. The values come from the watched player's own game
+      (progress kind 24, eight numbers, every 250 ms while another player in the session is dead); without a fresh
+      message the watched character's data module here (`[[chr+0x190]]` +0x138...) is used. Equipment icons (filled by
+      the same function from EquipGameData) are a later step.
+    - Not changed: the host's quit crash `0xc0000374` (5th time; the dump shows the fail-fast in the game's own heap
+      code on the main thread, our DLL not on that stack); the guest's fall at the Chapel after its crash (no log).
+    Untested in game.
+
+79. **Test 2 fixes (2026-12-03, two PCs, build 15; plan docs/TEST-2-FIX-PLAN.md, owner: "Build the fixes").**
+    - **The host held the guest's death:** the death sequence's first step `0x14059FB20` also runs on the host when a
+      guest dies. The hold now starts only when this game's own player is dead (HP 0); other calls go to the game.
+      Other players' characters never get the death flag in this game (the host "spectated" the guest at HP 0), so
+      "alive" is death flag off and HP above 0 (spectating, "everyone else down", the HUD's sender).
+    - **Spectator HUD** (`spectate_hud`): a dead player's game asks (progress kind 26, once a second while dead); a
+      game asked within 2 s sends its gauges (kind 24). Without a fresh message only HP comes from the watched
+      character (this game holds no FP/stamina for other players: maximum 1); FP/stamina keep the last message's. The
+      quick slots and equipment are built each frame from the player's own EquipGameData and inventory (`0x140775E40`
+      per slot, inventory lookups), not plain ids: not overwritten; this build logs what this game holds for the
+      watched player (equipment param ids, spells, quick slot indexes) once per target.
+    - **A dead guest's reload goes to the host** (`reload_at_host`, respawn_target.rs). Static analysis: the guest's
+      death step `0x1405A9330` sets slot 0's flag (`0x140595F30(proxy, 0)`, +0xB28) and the return target
+      `0x140595BF0` takes the load's block from slot 0 (+0xB00, 0xFFFFFFFF after our instant join: test 2 loaded the
+      save's own spot, the Chapel); the start position resolver `0x140AFE740` reads the slot of the world type
+      (`0x14067B4E0` / `0x14067AA60` with world type 1: +0xB58, +0xB54, +0xB30, +0xB40). At the return target for that
+      caller (grace_watch's hook, return rva 0x5A93C5), slots 0 and 1 get a living player's last safe spot (its replay
+      recorder; progress kind 25, sent once a second while asked or another player is dead) and +0xB58 = 1; everyone
+      dead: the host's last grace (+0xB60/+0xB5F/+0xB6C, slot flags cleared). A held guest's map move (quiet release)
+      waits until a living player's spot in the new block has arrived.
+    - **Doors** (`more_doors_own_world`): 90005620/90005621 (the Chapel doors 10001570/10001575), 90005632 (10001681),
+      90005510, 90005512, 90005570 asked "is this my world" on the guest after the join and got no (alone: yes): no
+      prompt. They get the single-player answer on a guest. door_watch's per-door counts start over when the session
+      state changes.
+    Untested in game.
+
+80. **What moves the host moves the guest (2026-12-03, no test; plan docs/FOLLOW-HOST-PLAN.md, owner: "if it happens
+    to the host, it happens to the guest ... can this be a broader fix rather than a targeted one").**
+    - **Warps** (`follow_host_warps`, travel.rs): the warp-core hook already sent every living player's trip. A fast
+      travel is the warp core called from WarpNextStage_Bonfire (`0x140596470`, return rva 0x596686, the only rva
+      seen for trips in the logs so far) and keeps the follow prompt ("T"). Any other warp of the living host is sent
+      as "A"; a living guest takes it 1.5 s later once no cutscene of its own plays, unless it loaded by itself
+      meanwhile. A dead player is never offered a trip.
+    - **Moves with no load** (`follow_host_moves`, follow_host.rs, progress kind 27): test 2's Scion loss played
+      cutscenes 10010000 and 60430000 back to back with no load and no warp; the host stood in m18. Each game keeps its
+      player's live place (`PlayerIns.current_block_id` + `block_position`, level-00 block, refreshed every frame by
+      `0x14065B1B0`) while no cutscene plays and compares it 1.5 s after one ends with no load: over 40 m or another
+      map (open-world tiles compared on one 256 m grid) is a move, sent "H|"/"G|" + the place. A living guest of a
+      moved host that is still elsewhere once its own cutscene ended warps there through the home slots (both slots,
+      +0xB28/+0xB58 = 1, +0xB5E/+0xB68 cleared, +0x14 through `0x14067BED0`, the stay-in-the-host's-world steps, the
+      warp core): the resolver `0x140AFE740` reads the slot of the world type. Static only for a living player.
+    - **Held deaths and trips** (`respawn_near_living`, boss_rules + follow_host): a trip or move drops the traveller's
+      last place (respawn_target), the hold does not count it as gone for up to 60 s, and once its place in the new
+      map arrives (the target block, any other map, or 15 s on) the dead player is released quietly (no YOU DIED).
+      Kind 25 places use the live place when the replay recorder still reads another map.
+    - **The host's death respawn** (same switch): at the return target for the host's death kick (`0x1405A89A0`,
+      return rva 0x5A8CD5), after a held death and with no other player dead, both home slots get a living player's
+      place (at most 3 s old) and both flags are set: the return target takes slot 0's block instead of the grace
+      branch, and the resolver the own world's slot 0.
+    Untested in game.
+
+81. **Boss phases, the spectator's items, the quit crash (2026-12-03, no test; owner: "Yes build both", and on boss
+    phases: "If the guest is dead while that happens, would our current rule make the guest alive again").**
+    - **Boss phases:** boss_rules `fight_on()`: set while a boss bar shows (CSFeMan +0x5BF0) and through a cutscene that
+      began within 15 s of it, dropped when this player dies (a lost fight: the Scion). Sent as a 10th field of every
+      place (kinds 25, 27; 9 fields still read as "no fight"). A move inside a fight does not release a held death (the
+      map-change release and follow_host's arrival) and does not warp a living guest.
+    - **Spectator items** (`spectate_items`, spectate_items.rs, progress kind 28): each game sends its right/left
+      weapon param ids (ChrAsm by arm style), selected spell (EquipMagicData) and quick item (the HUD's own builder
+      `0x1407C6530(0x1407C6F70(), desc, selected + 0x16)`: id +0x4C, count +0x54, destroyed by `0x140245AB0`) once a
+      second with its gauges. In the gauge post-hook while spectating, each slot gets a descriptor from
+      `0x140848B70(desc, &id, count, &0)` (spell: id & 0xFFFFFFF | 0x40000000) or the empty `0x14076F470`, formatted by
+      `0x140775E40(hud + slot, [hud + select], 1, desc, FP, PGD)` and destroyed: quick +0x2C0/+0x4E68, spell
+      +0xD0/+0x4E69, right +0x4B0/+0x4E6A, left +0x600/+0x4E6D; +0x141 cleared; the "next" icons (+0x408, +0x458,
+      +0x218, +0x268) hidden. No message: weapons from the watched character's ChrAsm (packet 0x0C keeps it), the rest
+      empty. Another player's spells, quick items and pouch never reach this game (no packet writes them).
+    - **No flicker** (owner: "Look into the flicker case and make sure can't happen"; replaces the post-hook format
+      above): the formatter `0x140775E40` has 8 callers, all in the HUD step (each slot with an item / empty), and keeps
+      no state (it rewrites the slot and returns at `0x14077607B`). spectate_hud's hook now runs the step inside
+      `spectate_items::around_hud_step`: the four descriptors are built before the step; a jmp-back hook at the
+      formatter's entry (19 stolen bytes: pushes and `sub rsp,0x80`), only on that thread inside that step and only for
+      rcx = hud + one of the four slots, puts our descriptor in r9, 1 in r8 and the watched FP in the fifth argument
+      (entry rsp+0x28). Each slot is formatted once per frame; the descriptors are destroyed after the step (Drop). The
+      +0x141 and "next" bytes are still written after the step (plain bytes; the HUD's readers run later in the same
+      frame on the same thread). What is shown is kept per watched character (`Shown`): the game picked for a
+      character stays picked while it sends (a weapon switch reaching the message and the game's copy at different
+      times never swaps it), a late message or missed read keeps the last items, the FP is kept. Items are sent at once
+      when they change (at most 4 a second). boss_rules `spectating()` keeps its last answer when its lock is busy.
+      Tests the_watched_players_game_stays_picked_through_a_weapon_switch, a_slot_never_falls_back_once_items_were_shown.
+    - **Only on change** (owner: "why not once when they die, and whenever the host switches the item it should
+      update"): the HUD step has no "changed?" check (its only early exits are a missing player), so the slots are
+      rewritten from this player's own items every frame; the per-frame hand-off stays, as a pointer swap. Everything
+      else is per change. Sender: the formatter hook, outside spectating, reads the game's own descriptor of each slot
+      (+0x4C id, +0x54 count; weapons come from builder `0x140848EC0`, the spell from `0x140848B70` with
+      id | 0x40000000) and sends the four pairs (kind 28, now 8 numbers) once when a watch begins and then only when
+      one changes; no HUD capture for 2 s: the equipment read once a second. The side channel is Steam reliable
+      (ordered; the peer also re-sends each progress 4 times, deduplicated), so nothing is repeated while unchanged.
+      Spectator: the four descriptors are built once per change of items or watched character and kept (destroyed on
+      a change or when spectating ends); a frame with no new message touches no lock. Gauges: sent when changed (at
+      most every 0.25 s) and at least once a second (HP/FP/stamina change constantly in a fight; FRESH 1.5 s).
+    - **Quit crash** (`quit_no_crash`, solo_feel.rs): five host dumps (Nov 30 to Dec 2): the main thread after WinMain,
+      in the runtime's finalizer pass, the file-device manager finalizer `0x141F4CE50` (registered at `0x141F4D542`)
+      -> `0x141F4A370` destroying its still-owned devices (`DLEncryptedBinderLightFileDevice`), one of them from a game
+      heap already destroyed: the free reaches the CRT with garbage (0xc0000374). The owned-device loop's `jne` at
+      `0x141F4A3A8` (landmark `48 83 EB 40 80 7B 38 01 75 2F 4C 8B 73 30 4D 85 F6`, unique) becomes `jmp`: those devices
+      are left to the process end. Root cause (which archive stays mounted) not found: the dumps hold no heap memory.
+    Untested in game.
+82. **Following the host: a guest's own script warp, facing after a move (2026-12-03, no test; owner: "Work on 4 and
+    5. In the future if you are aware of the risks, do further research on it and make it unrisky and seamless").**
+    - **A guest's own script warp:** EMEVD WarpPlayer (case `0x14056DDB2`, call `0x14056DE04` -> `0x1405F8DD0` ->
+      warp core `0x1405F8E70`) has no multiplayer check, so a guest's copy of a script can warp it too. The side
+      channel is ordered, so every flag the host set before its warp is applied on the guest before the trip arrives.
+      flag_sync `since_flag_from(from)` (LAST_APPLIED per sender): a trip within SCRIPT_LINK 15 s of a flag from the
+      host waits AUTO_DELAY_SCRIPTED 5 s instead of 1.5 s (travel `follow_wait`); the guest's own load or move in that
+      time still cancels the follow. `second_load_check`: a warp of this game into the map it followed the host to,
+      within SECOND_LOAD_WINDOW 60 s, is logged as "a second load". Not stopped in the warp function (a new untested
+      change for a case the research says does not happen). Test a_trip_right_after_the_hosts_flags_waits_for_this_
+      games_own_script.
+    - **Facing after a move:** follow_host's moved spot paired the live position with the recorder's facing (possibly
+      from before a move in the same tile). Now the live y angle (`0x1403EEBF0`, PlayerIns +0x6CC) in the recorder's own
+      (0, y, 0) form (`0x1404E5730`).
+    - Plan for rule 2's world changes (Erdtree, Ashen Capital, Sealing Tree): docs/WORLD-CHANGES-PLAN.md (not built).
+    Untested in game.
+83. **World changes done together (2026-12-03, no test; plan docs/WORLD-CHANGES-PLAN.md, owner: "Yes build it he
+    plan"; live switch `world_changes`, on).** Static, from common.emevd: 901/902 burn the Erdtree (110, warp to Farum
+    Azula), 900 turns Leyndell to ash after 9116 (300, 301, 302 off, 71100-71110 off, 118, warp to m11_05), the Sealing
+    Tree sets 20010196 then 330 (Enir-Ilim); all run only in the player's own world. The host can do them with a guest
+    there: the "not in multiplayer" test (`0x1405806A0`) already reads single player on the host.
+    - **Host-only grace map:** in another's world a guest's map pin test `CS::WorldMapWarpPinData::IsOpen` (`0x14088D210`,
+      vtable `0x142ADD398` +0x68, rcx = pin, row [pin+0x240], eventflagId [row+4]; 13-byte retn hook) answers closed for
+      a grace lit only in its own world (not in the host's last bits, not lit there this session). No flag data
+      changes (a save made there cannot lose the guest's own graces).
+    - **Grace-offs:** a grace an event script (tag kind 2) turns off in the world owner's game, settled, is sent (kind
+      29); a guest turns it off (overlay buffer, mirrored into its own save), clears it from the host's bits and queues
+      `-id`.
+    - **Eras:** a grace lit on a guest in another's world is queued; the home write lights a queued grace only if its
+      map's era matches that world (m13_00: 110, m11_05: 300, m20_01: 330, 71100-71110: 300 off), else it writes it off
+      and logs "era graces held back". grace_watch's lit-at-home reads the queue first, then its snapshot (which now
+      keeps 110/300/330), with the same era test.
+    - **Home write in the load:** a retn hook on the group-index rebuild `0x1405D0610` (18-byte prologue; callers only
+      `0x140AF490B` own world and `0x140AF49DF` join, in MoveMapStep `0x140AF40A0`) writes the queue when it returns to
+      `0x140AF4910`, after `0x1405D20C0(fm, 0)` and `0x1405D0920`; the map's event scripts start later, so 900 ends at
+      118, 901 at 110. The after-load write stays for what the store did not take. instant_leave refuses while a
+      world-change flag (110, 111, 112, 118, 300, 301, 330, 9116, 20010196, 1054539200/201/205/206) is queued.
+    - **Per-character queue:** lines `name|id` / `name|-id`; other characters' lines stay; unnamed (older) lines go to
+      whoever comes home first.
+    - **Trip home:** its own last grace only if still lit at home; else the lit grace nearest to it in the same area
+      (Leyndell and Ashen Leyndell share coordinates).
+    Tests each_world_era_map_needs_its_own_change, the_queue_belongs_to_its_character_and_the_last_state_wins,
+    a_waiting_world_change_refuses_the_leave_in_place. Untested in game.
+84. **World changes applied when they happen, no backup file (2026-12-03, no test; owner: "It should apply them to the
+    guest world when it happens like the host", "Yes build it. I ideally would not like a crash backup").** Replaces
+    item 83's queue. A guest writes each own-world flag (story steps, map-block states, item flags, quest flags off,
+    remembrances) into its own world when it changes. This uses the game's home-world setter `0x1405D3600(flagman,
+    &id, state, &tag)` (21-byte prologue): `0x1405D5380` own? / `0x1405D5690` point at the own block (main array
+    `[flagman+0x28]` index from `0x1405D4B90` / `0x1405D4CC0`, or the `+0x188` tile buffer, asserting on a missing
+    tile) / normal setter `0x1405D3410` / `0x1405D5890` point back. Each write is read back with `0x1405D2660(flagman,
+    &id)` (19-byte prologue).
+    - Grace groups 60-89 are excluded: the setter would point grace_map's overlay away.
+    - Era graces are checked on the next frame with the home getter's 110/300/330. One that does not match is cleared
+      in the own save only through the overlay (`grace_map::set_own`, which overlays a group if needed), and lit again
+      if a later world change brings its era.
+    - Lit-at-home reads the own bits (`grace_map::own_value`).
+    - instant_leave refuses after a world-change flag was written this session (in memory).
+    - `pending-world-flags.txt` is no longer written; an old one is drained in the next home load.
+    Test only_the_other_worlds_flags_are_written_home_and_world_changes_are_known. Untested in game; the autosave
+    carrying the own array is inferred.
+85. **Main-story flags host -> guest only (2026-12-03, no test; risk P4; owner: "For #3, do your fix"; live switch
+    `story_choices`, on).** Group 0 (ids 0-999: the Frenzied Flame 108/109, Melina 111/112, Ranni 114, the world
+    changes 110/300/330, the ending requests) is the main story's own state. A guest that sets one in the host's world
+    (a choice it made there) no longer reports it: it is written into its own world only (`home_write`, same gates as
+    any own-world change). A host ignores KIND_STORY / KIND_STORY_OFF under 1000 from a guest (an older build). The
+    host's own changes still reach a guest that is there at that moment (no late-join catch-up, owner's rule). The NPC
+    quests' choices (Ranni's ring, Dung Eater, Volcano Manor) sit in the NPC blocks 3100-4999, already held by the
+    same-step rule. Test a_host_never_takes_a_main_story_flag_from_a_guest.
+86. **Review of the untested builds, fixes (2026-12-03, no test; owner: "Complete #6").** A read-only review of
+    builds 16-18 found 11 problems; fixed:
+    - **Live switch defaults were two places off their names** (since this build's new switches): instant_join,
+      ride_in_session, hide_coop_messages and guest_rune_drop would have started off, quick_old_map_release (the
+      crash suspect), force_players_active, quick_tex_wait and reentry_reads_arrivals on. The defaults are now written
+      by name. Test only_the_switches_that_say_they_start_off_are_off.
+    - **Grafted Scion** (test 2's log: the loss cutscene came only after the hold let go): the world owner's death in
+      a scripted loss (map m10_01_00_00) is never held. A held player there waits 60 s, not 3 s, for the host's
+      scripted move, then respawns beside it.
+    - **A held death's "map changed" release:**
+      - open-world tiles of one grid are one map;
+      - the release waits inside the living player's boss fight on the host too.
+    - **A grace lit in the host's world during the session** (the host's, or another guest's) joins grace_map's copy
+      of the host's graces, so the map offers it even when the guest had it already.
+    - **instant_leave:**
+      - a Done stage expires (30 s or a load);
+      - STAGE is unlocked around the world reset and the event restart.
+    - **spectate_items:** a new watch forgets the last items sent.
+    - **follow_host:** a trip's arrival compares places on the open-world grid. Its moves split by switch: the held
+      death's follow needs `respawn_near_living`, the living guest's warp `follow_host_moves`.
+    - **boss_rules:** the first step's "ran" mark is set only by this game's own death.
+    - **grace_watch's nearest lit grace:** only graces in one coordinate frame (open-world tiles on one grid, Leyndell
+      with Ashen Leyndell, every other map alone). Test graces_are_compared_only_in_a_shared_coordinate_frame.
+    - **A hand-in was copied as a gift** (talk command 52 with a negative amount: the partner gained the handed-in
+      item; found by the hand-in research). Only gifts are copied now.
+87. **Nothing blocked because it's multiplayer (2026-12-03, no test; owner: "No item should be blocked ... make sure
+    nothing will be blocked because it's multiplayer"; static, scratchpad mp-blocks.md).**
+    - **Already handled:** SpEffect 4271, the MultiplayState conditions, the items' multiplayer / phantom / player-count
+      / area checks, flasks, phantom level, Torrent, spirit ashes and Mimic Tear, Physick, the grace menu, warps,
+      Memory of Grace.
+    - **Built** (four new live switches, on):
+      - `guest_great_runes`: the Great Rune apply's "host-like player" test (call at `0x1404A73EA`) answers yes. The
+        death handler's test (`0x14068F0A8`) does too, so a death ends the rune as in solo.
+      - `guest_item_events`: events 920, 922 (Pureblood Knight's Medal) and 930 (lift medallions) get the solo
+        answer to "is this my world" on a guest (solo_feel's own-world event list).
+      - `guest_drops`: the item-lot filter `0x140D3F660(row, &chr type)` is asked for type 0 on a guest in another's
+        world, so its enemy drops and treasure rolls roll as at home (each game its own).
+      - `guest_spells`: every MagicParam row with `enable_live` gets `enable_white`, in memory, once the params load.
+      - Log only: CSPlayerMenuCtrl +0x68 (`0x1407C2700`), which entry it greys out is unknown; each caller and
+        answer in a session is logged once.
+    - **Not built:**
+      - NPC summon signs (`0x1409FC780`, lobby 3/6): that is pseudo-multiplayer with two players (item 59, owner's
+        rule 6), a feature of its own.
+      - Online-only items (Furlcalling Finger Remedy, Finger Severer, cipher rings) do nothing offline, alone too.
+    - **Phantom rules (#5):** nothing else limits the guest. Still seen, judged harmless:
+      - SpEffect 106 skipped at a guest's load (meaning unknown);
+      - enemy HP scaling (owner: "Scale for COOP");
+      - own-world bookkeeping events (1460-1462, 1750, 1752, 3050/3051, 6800, 6901, 6906) skip on the guest and run
+        at home.
+    - **Risks:**
+      - a guest's treasure rolls now show map treasure to it; unique items stay deduplicated by items_both's ledger;
+      - the medal's and the lifts' warps move only the guest (like its own trip).
+
+88. **NPC steps and hand-ins together (2026-12-03, no test; owner: "Yes please" to docs/NPC-STEPS-AND-HANDINS-PLAN.md;
+    static, scratchpad npc-state-groups.md, handin-items.md).** Two new live switches, on.
+    - **`npc_steps`** (flag_sync/npc_steps.rs): a step = a group turned off, then one flag of it on.
+      - Caught three ways: the event scripts' batch setter (its two calls into the setter, return `0x14056D339` with the
+        last id in r12d and `0x14056D3FC` with it in r13d; the calls and the loop compares are byte-checked, else
+        only the other two ways); offs of one NPC block (20 flags) or of 100 map / story flags in the same or the last
+        frame as the "on"; a lone "on" in a known NPC group whose other flags are all off (the step from "none").
+      - Offs wait up to two frames for their "on"; offs no step takes are shared as before (story flags), map-block
+        offs only inside a step. A map-block step waits for its flag's 20 s settle, like the flag did.
+      - Sent as one message (kind 14: "name|mode|lo|hi|old,..."). Applied whole: NPC blocks 3100-4999 only at the
+        same step (the flags on in the group equal the ones the sender left), others cleared the way the script
+        cleared them, then set. Held when this game's scripts changed a flag of it in the last 90 s (the game's own
+        network sync does not count: it writes a host's NPC step on a guest just before our message).
+      - A guest's own world: the same, read and written with the home getter / setter (an NPC block only at the same
+        step in its own world).
+      - 117 known groups (numbers only) plus groups learned from live batches (`npc-groups.txt`).
+    - **`handins_together`** (flag_sync/handins.rs): the inventory count `0x14024C1B0` is hooked (prologue checked, and
+      the talk condition's call at `0x140EA5420` must still call it); only the talk call (return `0x140EA5425`) is
+      changed.
+      - Each game sends its count of each hand-in item and its step at the item's NPC (the block's flags 0-17 in its
+        own world) every 6 s and on a change (kind 30).
+      - The talk check sees the smallest count of the games at the same step (fresh within 20 s); a notice when that
+        is 0.
+      - A hand-in (talk command 52, quantity < 0) is sent (kind 31); every game at the step the talker was at takes the
+        same number, at most what it holds, with the game's own give and a negative quantity.
+      - Items: Rya's Necklace, the Academy Glintstone Keys, Deathroot, the Seedbed Curse, plus every hand-in seen
+        (solo too: its NPC is the next talk flag of an NPC block within 2 s; `handin-items.txt`), plus the ones
+        another game announces.
+    - **Risks:**
+      - the batch registers and the "same frame" grouping are static readings: the first test logs every step and
+        every hand-in check;
+      - a step's NPC flags that differ only in a flag outside the group (a "talked once" flag) still count as the same
+        step for steps, but not for hand-ins (the whole 18-flag block is compared there): such a hand-in goes alone;
+      - lone NPC flags outside a known group are shared as before (no same-step rule).

@@ -24,6 +24,10 @@ pub struct SessionLimit {
     /// Classifies each apply (first / re-assert / change). The classification is the host-tested
     /// shared bit (`Latch::classify`); the debug/info/toast mapping below stays local.
     latch: Latch<u32>,
+    /// Fork (2026-12-02): (value, session manager address) last applied. Static analysis of 2.7.2.0:
+    /// only CSSessionManager's constructor (`0x140CAE8B0`, once at boot) resets the override, so it is
+    /// applied once and again only when the setting (or the manager) changes.
+    applied: Option<(u32, usize)>,
 }
 
 impl SessionLimit {
@@ -48,6 +52,10 @@ impl Feature for SessionLimit {
 
         // `Some(true)` = we just wrote it; `Some(false)` = already correct; `None` = no session
         // manager live yet (pre-init / between loads) — retry next frame.
+        let manager = crate::sdk::with_instance::<CSSessionManager, _>(|s| s as *const CSSessionManager as usize);
+        if manager.is_none() || self.applied == manager.map(|m| (desired, m)) {
+            return;
+        }
         let wrote = crate::sdk::with_instance_mut::<CSSessionManager, _>(|s| {
             if s.session_player_limit_override == desired {
                 return false;
@@ -55,6 +63,7 @@ impl Feature for SessionLimit {
             s.session_player_limit_override = desired;
             true
         });
+        self.applied = manager.map(|m| (desired, m));
 
         if wrote == Some(true) {
             // Shared announce policy (info on First/Changed, toast only on Changed); we add the

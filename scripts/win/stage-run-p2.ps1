@@ -35,8 +35,28 @@ $hostConfig = Get-Content (Join-Path $run 'unseamless-coop\unseamless_coop.toml'
 if ($hostConfig -notmatch '(?m)^\s*password\s*=\s*"([^"]+)"') { throw 'run\ has no co-op password' }
 $password = $matches[1]
 $config = Join-Path $p2 'unseamless-coop\unseamless_coop.toml'
+# The joiner settings the friend's copy runs with (the join experiment that works: drive_join and the rest),
+# read from the experiment file so the two stay in step. Before 2026-12-02 this wrote only [debug] and
+# [debug.probes] snapshot_secs, so every join lever was off and F9 linked but never joined (build 13 rig run).
+$joiner = Join-Path $root 'scripts\win\experiments\join11-client.toml'
+if (-not (Test-Path $joiner)) { throw "the joiner settings are missing: $joiner" }
+$body = (Get-Content $joiner -Raw) -replace "`r`n", "`n"
+# Its own comment header goes; this file's header and the local-only keys go in instead.
+$body = ($body -split "`n" | Where-Object { $_ -notmatch '^# (Experiment|grace talk|join_type_fix)' }) -join "`n"
+$local = @"
+[debug]
+enabled = true
+level = "debug"
+overlay = false
+# On here: the sandboxed second game has ended in heap corruption (0xc0000374) at quit twice.
+heap_check = true
+forward_to_host = true
+"@
+if ($body -notmatch '(?m)^\[debug\]\s*$') { throw 'the joiner settings have no [debug] table' }
+$body = $body -replace '(?m)^\[debug\]\s*$', ($local -replace "`r`n", "`n")
 $text = @"
 # The second player's local test folder (staged by scripts\win\stage-run-p2.ps1; rewritten each time).
+# Joiner settings from scripts\win\experiments\join11-client.toml.
 
 [session]
 password = "$password"
@@ -45,17 +65,7 @@ password = "$password"
 # The mod's own save file (ER0000.uco), in the second account's own save folder inside the box.
 file_extension = "uco"
 
-[debug]
-enabled = true
-level = "debug"
-overlay = false
-# On here: the sandboxed second game has ended in heap corruption (0xc0000374) at quit twice.
-heap_check = true
-auto_session = "join"
-forward_to_host = true
-
-[debug.probes]
-snapshot_secs = 30
+$body
 "@
 [IO.File]::WriteAllText($config, ($text -replace "`r`n", "`n"), $utf8)
 & cargo run -q -p unseamless-core --example check_config -- $config
