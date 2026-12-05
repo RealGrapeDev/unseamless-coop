@@ -1,0 +1,66 @@
+serial = 18
+label = "build 18 (b743c18-dirty-7efd6587)"
+game_version = "2.7.2.0"
+trusted_keys = ["45435331200000000c5f55393ce38c765119eaf9a3bcdc69391c0ec396220d18181bd7cd50f65cf0d8ff4050b56177c58066b0b2008f41dadd0f57d69f4416a44eadec5d1cb4d83a", "454353312000000058cbbd93ffa3600435f96a260b21f0e5d44f86b3ea5c8efbfeeb1d5647b236075e7c8343049343ebd9aa6f19bb384efbda01df7525842f1fd254d726513ed0d2"]
+
+[[file]]
+name = "unseamless_coop.dll"
+sha256 = "6bc963cf0e6215ccff091891770ffbba3d78712ea4d53e042021bc98a4a55983"
+size = 3200000
+
+[[file]]
+name = "unseamless_launcher.exe"
+sha256 = "005788dcbfb89bb205fdf659056b7606257e047e5b5ffa9aaa6dd78927fdc362"
+size = 898048
+
+[[file]]
+name = "THIRD-PARTY-NOTICES.txt"
+sha256 = "24209c7b80bdaedd5593971a6825795bc873aba5e21722cdef461e64db41313c"
+size = 317624
+
+[settings.set.debug]
+auto_session = "join"
+enabled = true
+forward_to_host = true
+heap_check = false
+level = "debug"
+overlay = false
+
+[settings.set.debug.probes]
+drive_add_peer_joiner = false
+drive_establish_handler = false
+drive_join = true
+drive_session_established = false
+instrument_host_accept = true
+instrument_type5_recv = true
+join_attempts = 6
+join_dest_from_host = true
+join_force_poll_after = 0
+join_keep_blob_gate = true
+join_keep_poll = true
+join_set_established_bit = true
+join_set_online_bit = true
+join_swallow_fail = true
+join_type_fix = -1
+join_write_identity = true
+land_socket_holder = true
+presence_probe = true
+register_peer_connection = false
+send_type5 = false
+session_probe = false
+snapshot_secs = 30
+stand_up_transport = true
+suppress_leave = true
+suppress_syn = true
+symmetric_peer = false
+
+[settings.set.gameplay]
+bypass_session_create_gate = true
+enable_offline_multiplayer = true
+solo_rules = true
+stay_connected = true
+
+[settings.sealed]
+salt = "ea6b3e1b4853373ff3cc1106544d89cf"
+nonce = "d8aa51cc95f9787056392968"
+data = "159814a51ca306e011a071dd96c7722862b71ec3b6a921767db609a60e1983b8cd13dddb263f20d662637ce3c5999a0c758cdb277c16f04c41e280fc3109b471e65e47db3c3d528d7445ead51774e77b8ed207f97633bd14e3a0df44fd974cb6c2252b5e8e24003297a5ec0036d43a731b822d39deb1a18fe13d24fce779389f9df91d50a223286aca6f244ccfeee4fe63c5f1914a8b09afdb6c"
