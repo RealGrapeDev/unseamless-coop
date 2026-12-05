@@ -765,8 +765,8 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
 23. **Shared progress (2026-12-01; owner's rules; built, NOT live-tested).** Static map: every flag
     change goes through `0x1405D3410(flagman [0x143D6F4D8], &id, state, &tag, log, 0)` (88 callers;
     save load / game init bypass it); tag kind 1 = C string, 2 = EMEVD, 3 = talk ESD, 6 = ObjAct;
-    getter `0x1405FA700(flagman, id)`; the game's own sync `0x1405D3540` (packet 0x1A, host-only class)
-    and its receivers (returns `0x1405D3876`, `0x140C9CC0A`, `0x140C9CD1D`, `0x1405CEBEF`). Graces:
+    getter `0x1405FA700(flagman, id)`; the game's own sync `0x1405D3540` (packet 0x1A; "host-only class"
+    was wrong, see the correction below) and its receivers (returns `0x1405D3876`, `0x140C9CC0A`, `0x140C9CD1D`, `0x1405CEBEF`). Graces:
     `check_condition` sets BonfireWarpParam `eventflagId` (+0x04, matched by `bonfireEntityId` +0x08)
     unless lobby 6; name `0x140D13990([0x143D84588], textId1 +0x30)`; banner `0x1407676A0(_, 11)`. Chest
     open state = its ObjAct flag (kind 6), loot = ItemLotParam `getItemFlagId` (+0x80, set at pickup,
@@ -788,6 +788,13 @@ or a function start the game calls / points to / `lea`s (the 12 without an unwin
       10-digit flags from the host's world in `unseamless-coop/pending-world-flags.txt` and writes them
       ~5 s after it is back home. EMEVD and talk-script flags (story / quest steps) are logged
       (`flag: ...`) for the next step, not yet synced.
+    - **Corrected 2026-12-04 (item 92).** Packet 0x1A is not host-only: an event script's networked set calls
+      the setter and then the sender `0x140CA03D0` every time, also when the flag did not change, and the
+      sender's class test lets class 0 go out from any game (static; live: a guest sent it and the host logged
+      the flag as `[NetSynced]`). There is no pending file any more: a guest's flags are written into its own
+      save at once (item 84) and an older build's file is only set aside. Event-script flags are shared (story
+      / quest flags under 8 digits, map-block flags once they stayed on for 20 s); talk-script flags since
+      run 33.
 
 24. **Co-op messages and the partner meter (2026-12-01; built, NOT live-tested).** Static map: every
     multiplayer message goes into CSFeMan's (`[0x143D72910]`) summon-message queue (`+0x62B0`,
@@ -1823,6 +1830,16 @@ Using the library as a dependency of this mod is within the grant. **Owner's dec
 library's source into this repo, its docs or any chat (it is fetched by cargo, never vendored). A
 distributed build must carry the library's licence notice.
 
+**The notice is carried (2026-12-04, built, not yet published).** `unseamless_release pack` builds
+`THIRD-PARTY-NOTICES.txt` (`crates/launcher/src/notices.rs`) and puts it in every release and every
+friend folder: the library's two NON-AI licence texts, taken from the checkout of the pinned
+revision in the cargo cache (only directory names and licence files are read there), and the
+licence texts of everything else that is linked into the two shipped files. The file is never
+committed, so nothing of the library enters the repo; `pack` writes nothing when either of the
+library's two texts, or any other licence source, cannot be found. The first release that carries
+the file is the first one published from this change (build 18, published 2026-12-05; item 93
+below).
+
 ## Not done
 
 - **No in-game run.** Solo first: boot, co-op saves, then the overlay and the read-only probes.
@@ -1976,11 +1993,17 @@ distributed build must carry the library's licence notice.
       then every socket's receive drain `0x142644B70` and the reliable layer (FsdpConnectionManager). `[mgr+0x6C]`
       = 33 from the caller's immediate at `0x140CAD682` (constructor default `0x142640B71`), copied in by Init.
       Timeouts are absolute QPC deadlines. The game thread's pump `0x142404790` has no rate gate of its own.
-      Build 13 sets `[mgr+0x6C]` to 8 ms about once a second for each initialised network singleton
-      (`[0x143D814A8]+0x60`, `[0x143D806F0]+0x18`, `[0x143D81560]+0x48`: `[sub+0x10]` == 1 -> `+0x18` -> `+0x708`
-      -> `+0x10` -> `+8`, vtable checked); only the game's 33 or our 8 is changed; switch `quick_net_tick` off puts
-      33 back. Log: `net: network thread N (...) now sleeps 8 ms per tick (was 33 ms)`. Untested in game: both
-      games need it.
+      Build 13 meant to set `[mgr+0x6C]` to 8 ms, but its walk asked for the bring-up state `[sub+0x10]` == 1,
+      which only the game's own bring-up sets: the period never changed (no `net: network thread` line in any
+      log). Since item 90 the chain is the session's own singleton only: `[[0x143D81560]+0x60]` (the container the
+      drivers use) -> `+0x708` -> `+0x10` the wrapper (vtable `0x14327BF80` checked) -> `+8` the thread's manager
+      (vtable `0x14327C238` checked), and 8 ms is held only while the session is settled (lobby Host or Client,
+      protocol 6, two or more players, this game not loading, no instant join running, the other players'
+      characters in this game) and has been for 10 s, counted again from every world reset; a join and this
+      game's loads keep 33 (on a host a guest's join runs until the world reset the host runs for it, or 15 s
+      after the roster grew). Only the game's 33 or our 8 is changed; switch `quick_net_tick` off puts 33 back.
+      Log: `net: the session's network thread (0x...) now sleeps 8 ms per tick (was 33 ms): ...`. Untested in
+      game: both games need it.
 
 74. **One-PC rig run on build 13 (2026-12-02, host test1 + the boxed second account).**
     - The door at the end of the Stranded Graveyard opens for the host alone: the missing prompt is co-op state, not
@@ -2011,7 +2034,8 @@ distributed build must carry the library's licence notice.
       (`0x1406094BC`, `0x14060994E`), visited regions (`0x14062BE87`), the world map's markers and place list
       (`0x1408881CB`, `0x1409C369D`) and the safe-ground position (`0x1404E61F8`) read the guest's own world.
     - `solo_items_spells`: the player count in the spell and item checks (`0x140690A50`, `0x14068F3C0`) reads 0;
-      the area restriction getters (`0x1406F38A0`, `0x1406F38B0`) answer "no restriction".
+      the area restriction getter (`0x1406F38A0`) answers "no restriction" (three patches; the fourth, on the
+      `+0x2F` getter, never applied and was removed: item 90).
     - `guest_solo_state`: no phantom level-correction effect (`0x1404ABCBB`), behaviour scripts read "not a guest"
       (`0x140412DE6`); `gate_multiplay_state` answers "single player" on the guest (states 5/6 too).
     - `home_keeps_state`: at the load's draw plan (`0x140AFD940`) in the own world with `GameMan+0xB29` set (back
@@ -2385,3 +2409,571 @@ distributed build must carry the library's licence notice.
       - a step's NPC flags that differ only in a flag outside the group (a "talked once" flag) still count as the same
         step for steps, but not for hand-ins (the whole 18-flag block is compared there): such a hand-in goes alone;
       - lone NPC flags outside a known group are shared as before (no same-step rule).
+89. **Test 3 fixes: doors, levers and graces for the guest in every area (2026-12-04, no test; owner: "I do not want
+    to run into this issue in future areas of the game. Look into the underlying problem and fix it please").**
+    Findings and design: docs/TEST-3-FIX-PLAN.md; sheet docs/SEAMLESS-TEST-4.md.
+    - The old own-world queue `pending-world-flags.txt` (builds before 12-03, lines without a character name) put 26
+      flags into a brand-new guest character (a door open on the guest only). It is now renamed
+      `pending-world-flags.retired.txt` on sight and never written into a character.
+    - **`guest_interactions`** (solo_feel `interactive_event`, solo_rules `log_map_owner`): on a guest, any event
+      script with an action button in an area (3[24]), an ObjAct use (5[2]) or an ObjAct state (2005[5]/[6]/[14]),
+      and no boss authority instruction (2009[6], 2004[28]), answers "my own world" and "may update this map" as in
+      solo. Read from the script's instructions once per event id (`door_watch::instruction_ids`), so it covers
+      every area.
+    - **`grace_list_repair`** (solo_rules, around `check_condition` `0x1405AB070`): a grace that reads lit (the host's
+      overlay) but is at level 0 in this game's own list (`0x1401C9B50`) gets the game's own lighting path for one
+      call (touch request `0x143D61EB0` set to it, then restored), once per grace per load, era-checked on a guest.
+    - **`guest_boss_fog_first`** (solo_feel `boss_fog_own_world`; owner: "Guests should also be able to go through boss
+      fog walls first"): on a guest, the boss fog script 9005800 answers "own world" to its 3[26] conditions and to
+      the gotos before the walk (instructions 15, 22; `door_watch::current_index` reads `[event+0xD0]`, the 1003
+      handler's r15 = r8 = the event). After the walk (43) the true answer skips the boss room entry and the network
+      authority; the guest sets the networked "traversed" flag X12 like a summon, the boss starts and the host follows
+      through its own prompt (its entry takes the authority). Shape-checked once; argument meanings from the Souls
+      Modding wiki's commented 9005800.
+    - **`guest_world_drawing`** (solo_feel `drawing_event`): on a guest, a script that only reads the world and only
+      shows or hides assets and effects (the white walls that keep a summon in the host's area, e.g. 90005621)
+      answers "own world". Every script that asks "is this my world" is dumped once per id on both games
+      (`DUMP_MAX` 600) to find the Stranded Graveyard wall's script.
+    - **Risks:** the interaction rule is a static reading of which instructions mean "the player's own hands"; the
+      first test logs every script it answers for. Not done: flag_sync's 90-second rule and door-script resets,
+      per-character files keyed by name.
+
+90. **Hook collisions, the patch that never applied, silent no-ops (2026-12-04, built, NOT run in game; spec
+    docs/plans/2026-12-04/04-hooks-and-patches.md, from the build-16 host and guest logs).**
+    - **Two hooks on the session's `Fail(code)` `0x1423FF8B0`.** `session_probe` installed a "wait handler" tracer
+      and a fail tracer on the same address, neither byte-checked. The second install decodes the first hook's jump
+      as code: it either fails (the build-16 guest: `failed to hook session-fail: Disassemble`) or rebuilds the
+      jump so that it lands in its own trampoline, and the first call of `Fail` never returns (the build-16 host
+      ran in that state). Now one hook, label `session-wait`, guarded by `SESSION_FAIL_PROLOGUE` (the 16 bytes a
+      hook moves), log-only (`on_fail_call`: the session and a new code, then the SESSION-FAIL line). The swallow
+      of `Fail` (the stand-in session, its counters, the 600 cap) is removed: no log ever showed it running, and
+      the join-check step `0x142402A70` would have re-run every frame under it. `join_swallow_fail` keeps only the
+      leave-by-id swap at `0x1423FA4A0`.
+    - **One hook in the helper `0x1423FEF10`.** The hook at `0x1423FEF74` overlapped the one at `0x1423FEF7C` and
+      worked only in one install order. It is gone; the verdict hook is guarded by the whole 18-byte window it
+      moves (`GATE4_VMETHOD_PROLOGUE`, both rel32 values recomputed in a unit test) and reads the live vmethod
+      target itself from the session the helper keeps in `rdi` (`vmethod_target`: `[[session+0x58]]`, slot +8).
+    - **Shared sites, one owner each.** `0x1409FC780` / `0x1409FC150` (session_probe's `move-arm` / `move-run`,
+      pseudo_multi's ceremony start / cleanup): with `gameplay.solo_rules` on pseudo_multi hooks them and passes
+      each call to `session_probe::on_move_arm` / `on_move_run` (only once the stall-B trace is installed); with
+      it off session_probe hooks them after a check with pseudo_multi's two guards. The save entry `0x14067CC40`:
+      grace_watch's hook also calls `solo_feel::save_entry` (the save log); solo_feel's own hook is gone.
+    - **`suppress_leave` checks before it writes.** The three bytes at the host-validity gate `0x140DE5B80` go in
+      only over `HOST_VALIDITY_GATE_PROLOGUE`; a mismatch logs `host-validity gate NOT forced ...` and writes
+      nothing.
+    - **The `+0x2F` area getter patch is removed, not repaired.** Its landmark began inside the 8-byte address in
+      the padding at `0x1406F38A8`, which the loader relocates: it matched in the file and never in a running game
+      (`check-source.cjs`: `retired 'areas: +0x2F getter': one match at 0x1406f38ac, fixed bytes on a relocated
+      address: yes`). Static: the getter `0x1406F38B0` has one caller, the predicate `0x1409FAB60`, which is true
+      for two or more players anyway (`[PMI+0x20]`, the roster count written at `0x1409FE006`); alone it would
+      only change whether goods 150 may be used (`0x14068F4B4`) and a `PlayerGameData+0xDF` cancel / refund path
+      (`0x140C98C00`, `0x1409FAC10`). A boot line records the padding in a running game:
+      `solo_feel: the address in the padding at 0x1406f38a8 reads ... relocated: yes|no`.
+    - **Relocation rule for landmarks and guards.** `scripts/port/pe.cjs` reads the base relocation table
+      (`relocs()`, `relocatedAt()`; 455004 slots in 2.7.2.0); `check-source.cjs` fails a `*_PROLOGUE` byte or a
+      fixed pattern byte that lies on bytes +2..+5 of a relocated address, and prints `relocations` and `retired`.
+      Every guard and pattern of this build passes.
+    - **`quick_net_tick` takes effect for the first time, and only in a settled session** (net_watch.rs; item 73
+      has the chain and the rule). `net_manager` walks the session's own singleton without the bring-up state;
+      the walk is silent before Host / Client, and names the missing link once (`net: ... not reachable: the
+      chain stops at <link> (...)`). The settle clock restarts at every world reset this mod runs
+      (`instant_join::rest` -> `net_watch::world_reset_seen`). When the session ends while the period is 8, a
+      manager inside the game image gets 33 back (vtable and value checked); one outside the image is never
+      touched after its session. `show_players::others_here` and `instant_join::busy` feed the rule. A line after
+      60 s with two players and no 8 ms names the reason.
+      Review fixes of the same day: on a host a guest's join counts as running from the roster's growth to the
+      world reset the host runs for it (`joins_open`; given up after `NET_JOIN_WAIT` = the guest's block wait
+      + 5 s, with a line), because the block wait is as long as the settle time; the put-back line says which
+      case held (`put_back_case`: 33 written / not in the image / another vtable / `already sleeps N ms`, the
+      game wrote its own value back first) and says `the session's chain is no longer reachable` when the walk
+      fails while the lobby stands; the `now sleeps` lines and the session's other lines each have 40 lines per
+      10 minutes (`Lines`) instead of one cap of 40 per process, which about 20 loads would have used up.
+    - **Owner table at an instant join.** An instant join runs no load, so the load-time ask never ran for it.
+      `solo_rules::owners_after_instant_join` (from `instant_join::frame`, before the world reset) logs the
+      guest's owner counts and asks the host (`Progress` 17 with id 1) only when the table is missing or has
+      blocks with no owner; the host logs the reason `the guest's instant join found no usable owner table`. Live
+      switch **`ask_owners_at_join`** (on). No new game call: the answer is the existing byte-checked
+      `0x140C96A20`.
+    - Switches: `ask_owners_at_join` (new, on), `quick_net_tick` (existing, new text); defaults stamp
+      `2026-12-04d`. Nothing here is shown to a player: every new line is a log line.
+    - **Not done / unknown:** how 8 ms feels in play; whether the other player's character is always in this
+      game's player set while both stand in the world (the settled rule needs it); whether the guest's thread
+      manager is the same static object in every session; the hook registry (the session spec adds it).
+91. **Repeatable sessions and the session items (2026-12-04, built, NOT run in game; spec
+    docs/plans/2026-12-04/01-session-reopen-and-items.md).** Until now one game start gave one session: the host's
+    create driver fired once, the guest's join driver stopped after its first Client or after any F10, and a second
+    try did nothing, silently. `G` = CSSessionManager (`[0x143D81560]`), `C` = the network container `[G+0x60]`,
+    `NS` = the session registry `C+0x710`.
+    - **Static findings (2.7.2.0) the build rests on.** A host's leave: `leave_session` `0x140CB1560` writes lobby
+      state 7 and queues the leave by handle into `G+0x2C`; the update task `0x140CB2B40` polls it and runs the
+      reset `0x140CB69B0` (lobby 0, the registry closed by handle, `G+8 = 0`). The registry update `0x1423FABA0`
+      removes a session whose `+0x3D0 == 0` and `+0x3CC == 5`: swapped with the last slot, count down, destructor,
+      freed through `[C+0x48]`. The registry array is the game's inline one (`NS+0x28`, 16 slots) once the registry
+      init `0x1423FA1F0` ran. The holder `[C+0x708]` (constructor `0x1423FB130`, vtable `0x1431FE7E0` =
+      `SocketManagerHolder@DLNR3D` by RTTI, a count at `+8`, the wrapped connection at `+0x10`) is written only by
+      the container's constructor, the establish handler `0x1423F67D0` and the cleanup `0x1423F6EE0`; a session end
+      does not touch it, each session adds a reference and drops it in its destructor. A new session's init helper
+      `0x1423FEF10` calls the veto `0x1423F82E0` (bit 2 of `C+0x7C0`, then a Steam call) and builds from
+      `[C+0x708]` with no null check: a later create needs no lever while the container is established, and must
+      never run with a null holder. The create inner `0x140CB4DA0` does not refuse lobby 7; the join inner
+      `0x140CB52A0` answers true without acting in lobby 4 / 6 or during a ceremony, false in lobby 1 / 3 or with
+      `G+8` or `G+0x1A` set. A false wrapper return leaves lobby 5 (join) or 2 (create) and nothing moves those
+      back to 0; the reset `0x140CB69B0(G, flag)` is what the update task itself calls with flag 1 after a failed
+      create poll (`0x140CB2CFD`) or join poll (`0x140CB2EE3`). `G+0x1C4` is -1.0 from the constructor
+      (`0x140CAEA52`) and is armed only for the end code `0x81040007` (`0x140CB302C`). The message call
+      `0x1408122D0` returns the queue's answer in `al`, and 0 when the menu manager does not exist. Live, 24 host
+      leave requests: the host's session object read `+0x3C8 == G+8` and `+0x3CC == 2` each time.
+    - **Boot check and hook registry (`session_probe.rs`, no switch).** First thing in `install_hooks`, before any
+      hook of any module: the image base and size, then the entries the mod calls by address are compared:
+      create wrapper `0x140CB0210`, join wrapper `0x140CB1470`, the reset `0x140CB69B0`
+      (`SESSION_RESET_PROLOGUE`, read off the executable with `peek.cjs`), and the leave entry `0x140CB1560`
+      (`stay_connected::check_leave_entry`, so the answer no longer depends on `gameplay.stay_connected` or on who
+      hooked the entry first). A driver never calls an entry that did not read as charted. `place_jmp_back_hook`
+      refuses an address this module already hooked, a relative jump out of the game image and the hook library's
+      own absolute jump (`hook refused — <name> at <addr>: already hooked | entry is a jump out of the game`);
+      no address it is given today is given twice (every install call of the file was listed and compared), so
+      nothing that worked is refused. What was left of `join_swallow_fail` (the
+      leave-by-id swap at `0x1423FA4A0`) is gone: the key still parses and logs `join_swallow_fail is retired
+      (ignored)`.
+    - **Host: the create driver makes a session again (`session_repeat`).** `create_step` is a pure function over
+      a frame's readings; `on_frame_repeat` carries its answer out. Create #1 runs the path of before (in game,
+      active player, link or solo start, 90-frame settle, lobby None, the same call block), plus the wrapper's
+      byte check and "the world is not closed". After a session ended the driver drains until `session_gone`
+      holds (lobby, protocol, `G+8`, the three requests, the deferred leave byte, players and the registry count
+      all 0; warned at 600 frames, stopped at 1800), then a later create needs every gate for 90 frames in a row:
+      not closed, linked or solo, the old session gone, no load / death / boss / cutscene / NPC fight / ending
+      request / riding (`create_quiet`), and the container established (holder with the right vtable, a count of
+      1 or more, bit 2 of `C+0x7C0`); anything else stops it (`rehost — stopped: ...`), as do three creates that
+      returned false or three sessions in a row that ended by themselves (both cleared by Open World). A create
+      whose wrapper returned false is reset with the game's own `0x140CB69B0(G, 1)` (only with nothing of a
+      session left) and tried again 600 frames later. The published lobby id is found through the registry (the
+      entry whose handle is `G+8`, state 2), and withdrawn when the session ends (`usc_game=0`, an empty
+      `usc_dest`).
+    - **Host keeps its session and its lobby (`host_keeps_session`).** With stay_connected armed, a host alone
+      after its guest left is no longer ended after 3 s (`solo_rules: the host is alone ... (session kept)`): the
+      same guest walks back in with no new create. The side channel keeps its password lobby too: `run_session`
+      returns `PeerLeft` when the partner is gone from the lobby (three checks, a second apart) and from the game
+      session, and `run_discovery` waits for the next partner in the same lobby. `rests_step` makes "no guest's
+      rest count" a new baseline, so the next guest's lower count resets nothing.
+    - **Guest: a join per request (`session_repeat`).** `coop::join` makes a request (`request_join`, tagged with
+      the side-channel generation); `join_step` is the pure decision. Request 1 keeps the gates of before plus the
+      inner join's own tests (lobby 0, `G+8`, `G+0x1A`, no ceremony); after the first Client a join also needs
+      `session_gone` and this game settled at home for 60 frames (world type, no load, the in-place return idle,
+      `G+0x1C`, `G+0x1D`, the countdown). The holder gate: null before the first lever passes (the first join
+      lands it), null after it blocks always, another reading is printed before the first Client and blocks after
+      it; nothing is ever written to the holder or its count. Two attempts per request, 3 s apart, always with the
+      host game's lobby id (the host-SteamID fallback after 30 s is gone); a failed attempt is reset as on the
+      host. A request made while a join is in flight adopts it; any frame with lobby Client puts the driver in
+      `InSession`; what the host published is believed only in the generation that read it (`steam::FROM_HOST`).
+      `join_type_fix` no longer needs the join type to read 0 and writes each of its two values only when it
+      differs.
+    - **The leave (`features/session_actions.rs`).** `leave_session_now(why)` ("F10", "item", "ending", "host
+      alone"): a host's leave closes its world (not "host alone"), a guest's cancels its request; the game call is
+      made in lobby Host / Client, **held** in lobby 1 / 4 (where `leave_session` only sets the deferred byte that
+      stay_connected's site B drops) and issued once the session is up, and refused when the leave entry did not
+      read as charted. The partner is told why by one goodbye on the side channel (`Progress` kind 40: left / host
+      closed / quit), sent by the driver thread on its way out; a goodbye never starts anything, it only picks a
+      sentence. A re-linked peer with a new nonce gets fresh sequence gates (`unseamless-core` `peer.rs`).
+    - **What the player sees (`session_flow.rs`, `session_flow`).** The role is the config's (`auto_session`); the
+      view is a pure function of facts read each frame (host: Closed / CannotOpen / Opening / Open / WithGuest;
+      guest: Home / Searching / Joining / InWorld / Returning) plus one stored fact, the closed world. Each change
+      is logged (`session_flow: host Opening -> Open`) and said on the game's message line through
+      `coop_messages::show`, which now needs only its own two byte checks, returns whether the queue took the
+      message and is tried again for 10 s. The items' names follow the view; the wrong item says why it does
+      nothing; the connect key does what the own item does while out of a session (the host opens a closed world,
+      the guest joins). A closed world stays closed until Open World / the connect key or a restart; an ending
+      request on the host closes it. A host that finds its password lobby still listed waits up to 8 s before it
+      gives up, and blanks `usc_pw` before it leaves a lobby. The direct item give `0x1405EBC80` is compared
+      before flag_sync hooks it (`session_items: the direct item give ... does not read as expected; the items are
+      not given`), and the stamped rows' use bytes are logged.
+    - Switches (new, on): `session_repeat`, `host_keeps_session`, `session_flow`; defaults stamp `2026-12-04e`.
+      With `session_repeat` off each changed function runs the body of before. Not behind a switch: the boot byte
+      checks, the hook registry, the retired swallow, the nonce reset, `show`'s answer, `rests_step`.
+    - **Second look (2026-12-05, built, NOT run in game).** (a) A host ends a link only when the partner is
+      gone from the lobby (three checks), out of the game session **and** silent on the side channel for 3 s
+      (`coop::absence`); a link that still answers is kept (`coop: the partner is not in our lobby's member
+      list but its link still answers; link kept`). Build 17 never ended a link on lobby membership. (b) A held
+      leave is issued one frame after the session is first read up (`held_leave_for(.., seen_up)`):
+      `leave_session` writes lobby OnLeave at once for Host / Client and ran before every other module, so the
+      join driver never saw that Client session (no session counted, the join logged as a failed attempt, none
+      of the gates of a later join) and no end was stamped. (c) A join request that was linked ends 60 s
+      after its first link also when the link went silent since (`wanted_step`); it waited for ever, in a view
+      where the connect key does nothing.
+    - **Not done / unknown (the spec's one-run proof settles each):** a second create and a second join in one
+      process have never run in a game, nor has an item been used in any log; whether the guest's registry slot
+      and the holder's count come back as the static reading says (`clear to join #2 | ... count 0 ... holder ok
+      refs=1`); whether the game queues its trip home after a guest's own leave; whether the message line shows a
+      message with no session; whether Alt+F4 still reaches `SteamAPI_Shutdown` (the "quit" goodbye). Not built:
+      rebuilding the container after the game's own cleanup (the driver stops and the host is told to restart),
+      a role swap at run time, more than one guest.
+92. **World state drifting apart between the two games and the guest's own save (2026-12-04, built, NOT run in
+    game; spec docs/plans/2026-12-04/02-world-state-drift.md).** The two build-16 logs of 2026-12-04 showed
+    flags dropped that both games agreed on, flags skipped for a whole run because the game's own sync had
+    carried them once, a guest's map pickups setting no flag anywhere but a name-keyed ledger, the host's
+    key-item flags landing in the guest's save as "map flags", and a guest's stale temp map flags re-sent to the
+    host after a followed world reset. No new hook and no new game function: everything is in `flag_sync.rs`
+    (and `flag_sync/npc_steps.rs`, `items_both.rs`), on the setter hook `0x1405D3410` that was there.
+    - **Static findings (2.7.2.0) the build rests on.** The setter `0x1405D3410(flagman, &id, state, &tag, log,
+      _)` writes the bit and, only with a non-zero 5th argument, appends `{id, state}` to the flag manager's list
+      of changes to send (`+0xC0`, count `+0xD0`), changed or not; it never calls the 0x1A sender itself. That
+      list's filter `0x1405CC240` passes an id whose thousands digit is 2, 3 or 5 and that is 10,000-59,999 or at
+      least 100,000. The game's own 0x1A receiver `0x1405D3720` applies through the setter with 5th argument 0
+      (return `0x1405D3876`); the home setter `0x1405D3600` always ends in the setter with 5th argument 1. An
+      event script's networked set (call at `0x14056D25D`, return `0x14056D262`; batch form return `0x14056D3FC`)
+      calls the setter and then the sender `0x140CA03D0`, changed or not. The getter `0x1405FA700` divides every
+      id by 1000 into a group and finds its node in the tree at `flagman+0x38` (type `+0x28`: 1 = a block of the
+      save's own array, 2 = a per-world buffer). A guest's map pickup sets no flag (`0x140562080` skips it); the
+      item-lot award `0x140564170` sets its flag on any game (return `0x140564488`).
+    - **The call-site guard (no switch).** `check_return_sites` (install, after the setter hook): the seven
+      return sites the new code compares against (network receive `0x5D3876`, `0xC9CC0A`, `0xC9CD1D`, `0x5CEBEF`;
+      item award `0x564488`; networked event set `0x56D262`, `0x56D3FC`) must each read as "the 5 bytes before
+      it are a direct call to the setter" (confirmed against the executable with `peek.cjs`; no game byte is
+      stored). A mismatch logs one line and that part runs the code of before.
+    - **Held flags (`held_flags`).** A flag another game shares while this game changed it in the last 90 s is
+      no longer dropped. Both read the same: a guest's own world gets it (`already on here — own world
+      written`). This game's own scripts set it differently in those 90 s (new record `by_script`): never
+      applied, now or later. It differs only because of the game's own sync: the sender is asked 3 s later
+      (`Progress` kinds 44 ask / 45 answer; three asks 5 s apart) and the flag is applied only if the sender still
+      has that state and this game's scripts are still quiet. A crossed ask ends with the host's state. The
+      session's end logs the counts.
+    - **Flags the game synced once (`net_flags_home`).** `world_flags_tick` no longer skips an id for the rest
+      of the run because the game's own sync wrote it once: a settled map flag is sent, and written into a
+      guest's own world, whatever the sync did.
+    - **Pickups (`pickup_flags`).** `pickup_kept` (items_both's pickup hook and item copy): a guest's pickup
+      sets its item flag with a quiet setter call (5th argument 0: nothing reaches the other game) — the whole
+      write where the group is the guest's own save in another's world (node type 1, or a grace_map overlay),
+      else this world's copy plus the home setter; an id the game's flag list carries is kept out of the home
+      write (one start-up line counts such item flags). `already_taken` and `award_is_double` follow the
+      character's own save; the ledger (keyed by character name only: a new character with an old name inherited
+      an old ledger) decides only when the save cannot be read; a pickup whose own-save write was not confirmed
+      is refused again for the run, in memory only. Item flags written by the game's own sync are no longer
+      noted as taken; the flag of a lot the game awards to a guest goes home whatever its id range. Nothing is
+      ever written into a save from a file.
+      Review fixes (same day): an award whose home write was not taken is remembered for the run by the setter
+      hook too (`items_both::remember_unconfirmed`), so a copy arriving later is not given on top of it; with
+      the older switch `world_changes` off the own save can never get a per-world flag
+      (`flag_sync::home_writes_off`), so for those flags the ledger still decides for a guest, as before this
+      item; the "this world's copy only" pickup line is used only when the own save does not read the flag on
+      (an item copy's award of a carried id is written home by the setter hook).
+    - **Personal flags (`map_flags_only`).** An event-script flag under 8 digits that is not a shared story flag
+      is never sent as a map flag; one that arrives (an older peer) is refused, as is a step holding a personal
+      or per-player shop flag.
+    - **A followed world reset (`reset_temp_flags`).** Every setter call for a temp map flag (map id, thousands
+      digit 2 or 5) in a session is recorded. A guest that follows the host's reset turns the ones that are on
+      off quietly, in the same call as the reset, except those the other game set on in the last 3 s; then it
+      asks the host about all of them (kinds 46 / 47, 14 ids per message, at most 56 per reset, two asks) and
+      takes the host's value both ways unless its own code touched the flag since. `solo_rules::world_reset`
+      takes `followed`; `instant_join::rest` calls the same two functions.
+    - **Not behind a switch (they log, read, or drop what could not be acted on):** the session's end no longer
+      empties the settle queue silently (`session over — N map flag(s) still settling are not carried`; nothing
+      younger than 20 s is sent or written at a leave); the reset sample (`world reset — C of W seen temp map
+      flags ...`) and a 60-frame watch on both games; the re-send line (`flag: N on again [networked, no
+      change] event E`); the proof file `home-written.txt` (every own-save write made from co-op, checked at the
+      first own-world load of a later process: `first load of a new run (in the load) — K of M flags ... still
+      read as written`; never read to write a flag); answering another game's ask. `write_home_queue` became
+      `retire_old_queue`; the "Your world caught up" notice, which could never show, is gone.
+    - Switches (new, on): `held_flags`, `net_flags_home`, `pickup_flags`, `map_flags_only`, `reset_temp_flags`;
+      defaults stamp `2026-12-04f`. With one off, that part runs the code of before.
+    - **Second look (2026-12-05, built, NOT run in game).** The setter hook's item-flag tail stands back while
+      `temp_write` sets a temp flag to the host's value (`TEMP_WRITING`): the host's state is not this
+      character's pickup (no item-lot flag with a temp id is known; the start-up line `N of M item flags have
+      ids the game's own flag list carries` says whether one can exist). Left as the spec decided, and open:
+      a temp id (thousands digit 2 or 5) is written into a guest's own save like any other map flag (it was
+      before this item too, by the normal apply arm); and a followed reset's quiet clears stay when the host
+      never answers (a host on a build without kinds 46 / 47), in the guest's copy of the host's world only.
+      Both wait for what a run shows about which flags the owner's reset and load clear.
+    - **Temp-flag read back (2026-12-05, a log-only probe; built and unit-tested, NOT run in game).** For the
+      first of those: `home_write` remembers the temp ids it turned on in the own save (at most 64, kept past the
+      session's end) and they are read at home, once right after the world reset of a return in place and once
+      after the first load at home (then dropped): `flag_sync: temp flags written home last session, read at home
+      after <an in-place return|a load>: on [..] off [..]` (` unread [..]`, ` (+N more not kept)`); a session that
+      begins at home first logs `..., never read at home (a new session began): [..]` (or `not read at home after
+      a load`). No write, hook, switch or message; a rest at home is not seen and is not an occasion.
+    - **Not done / unknown (the spec's one-run proof settles each):** none of it has run in a game. Which game
+      code clears the temp map flags on the world's owner, and whether digit 3 is cleared too; whether a save
+      made in another's world keeps own-save writes; whether the group-rebuild hook has the character name at
+      the first load; temp flags that reached a guest in a join or block snapshot never pass the setter and are
+      not in the seen list (the re-send line says whether that matters). Not built: any write at a session's
+      end, a block on packet 0x1A, an import of old ledger entries, a save request after a guest's pickup.
+93. **Build identity, the mismatch warning, the licence notices, and a publish that also updates `run\`
+    (2026-12-04, built, NOT run in game and NOT published; spec
+    docs/plans/2026-12-04/05-build-identity-licence-publish.md).** The host log and the guest log of
+    2026-12-04 both read `build_id = b743c18` while the two games ran different DLL files; a friend's folder
+    carried no licence text; "Publish build" left `run\` on whatever was staged last.
+    - **Identity.** `crates/unseamless-coop/build.rs` now re-runs on every build input (the mod's and the
+      core's `src`, the assets, the manifests, `Cargo.lock`, the toolchain and cargo config files; `.git/HEAD`,
+      its log, `packed-refs` and the branch ref, never the index) and bakes `UNSEAMLESS_BUILD_ID =
+      <sha7>[-dirty]-<src8>` (`src8`: FNV-1a 64 over those files, folded to 32 bits; `-dirty` from `git status`
+      scoped to the same paths) and `UNSEAMLESS_RELEASE` (the number `publish.ps1` passes in
+      `UNSEAMLESS_RELEASE_SERIAL`, else `dev`). `build_info::init` (new `build_info.rs`, called right after
+      the logger) hashes the DLL file that is loaded and logs one line, never the path:
+      `build: USC-STAMP release=<N|dev> id=<id>; dll_sha256=<16 hex> size=<bytes>`. The diag report gets
+      `release` and `dll_sha256`. `unseamless_release pack` reads the stamp out of the built DLL (`stamp_of`)
+      and refuses a DLL whose release is not the serial it signs; the label is `build <N> (<id>)`, or
+      `build <N>: <text>` with `--label` (no git call any more).
+    - **Mismatch warning.** Each game publishes the token `1|<release>|<id>|<dll 16 hex>` on the co-op lobby
+      under `usc_build`: the host as lobby data at creation (next to `usc_ver`, repeated once a second until
+      `SetLobbyData` answers true, also while it waits for a guest), a guest as its member data (re-written
+      until it reads back: 10 ticks, then every 30 s). `LobbyDiscovery::exchange_build` (own 1 s timer, called
+      from `run_session` linked or not, separate from `exchange_game_lobby`) reads the partner's. "An older
+      build" is decided only with a control key from the same path present for 5 readings (`usc_rest` on the
+      host's side, `usc_ver` on the guest's); otherwise the partner's build is unknown and nothing is shown.
+      `unseamless_core::build_check` (pure, 19 tests) holds the token, `observe`, `verdict` (same DLL id =
+      same build; an unknown id falls back to release and id), the texts (ASCII, at most 60 characters, the
+      older number first, numbers dropped when they do not fit) and `Delivery`. `coop.rs` judges every change
+      of the reading (`coop: builds match ...` / `coop: BUILD MISMATCH - ...`), names the mismatch as the
+      likely cause when the handshake times out, and sets the overlay banner `coop-build`. `build_info::tick`
+      (game thread, in `module_ticks` after `coop_messages::tick`) shows the text through
+      `coop_messages::show`: twice (again after 20 s in a game session, or after 45 s), retried every 2 s
+      while the game's queue refuses it (30 tries), the same text not armed again within 60 s, a report from
+      an older session generation ignored, cleared by a later "builds match". Wire `VERSION`, `Hello` and
+      `PROTOCOL_VERSION` are untouched; a session is never refused.
+    - **What the partner's PC cannot drive (review fix, 2026-12-04).** The token is the other PC's to set once
+      a second, so two limits do not depend on it: a session follows at most 12 changes of the partner's
+      reading (`build_check::count_change`, `CHANGES_MAX`; then one warn line
+      `coop: the partner's build reading changed 12 times in this session; it is not followed any further`
+      and the reading stays what it was), and any two notices' first tries are at least 10 s apart
+      (`Delivery`, `ARM_GAP_MS`: counted from a notice's first hand-over to the game's queue, whatever the
+      texts are and whether a "builds match" came in between; a text that replaces a waiting one takes over
+      its moment). Every `show` leaves its text with the game for good, which is why the tries are what is
+      limited.
+    - **No new game function.** The only game calls are the two `coop_messages::show` already byte-checks
+      before every call (`0x1408122D0`, `0x140676BA0`); `coop_messages::can_show()` is that same test for a
+      caller that would otherwise retry, and `any_session` became `pub(crate) in_any_session`. `show` already
+      returned the queue's answer (item 91).
+    - **Licence notices.** See "The game library's licence" above: `notices.rs` walks the lock's dependency
+      closure of the two shipped packages, takes every licence-named file of each package's folder in the cargo
+      cache (identical texts printed once), the pinned checkout's licence files, MinHook (in `hudhook`), Dear
+      ImGui (in `imgui-sys`), the menu font, a paragraph for the Rust standard library, and the MIT text for
+      the packages that ship no file (each must offer MIT). A package missing from the cache is an error unless
+      it is on `NEVER_BUILT_HERE` and no compiled library of it lies in `target/`. Output is LF-only with no
+      date, serial or path. On this PC today: 133 components, 9 skipped, about 318 KB (an ignored test,
+      `the_real_tree_builds_its_notices`, prints these). The file is the third entry of the release
+      description; launchers friends already have install any listed file.
+    - **Settings.** `update::merge_settings` is the loop that was in `apply_settings` (a key that holds a
+      table, `debug.probes`, replaces the whole table; the comments said "merged key by key"). `pack` now
+      requires `dist/friend-settings.toml` and refuses (`check_friend_config`) settings without a
+      `[set.debug.probes]` table, a plain `session.password`, a merged config whose `debug.auto_session` is
+      not `join`, or one with a session-creating probe set true.
+    - **Publishing.** `scripts/win/stage-run.ps1` takes `-From`, `-Manifest`, `-Label`: with a manifest it
+      copies every listed file and requires each file in `run\` to have the listed SHA-256; `check_config`
+      runs `--offline`. `scripts/win/publish.ps1`: guards first, the serial before the build, the build with
+      `UNSEAMLESS_RELEASE_SERIAL` set (removed again before the tests), `run\`'s build files and update state
+      saved to `%TEMP%`, `run\` staged from `dist\release-<N>` before the push, `.gitattributes` `* -text` on
+      the updates branch and a blob-by-blob comparison with the signed files before the push, `run\` put back
+      (only what differs, then verified) when anything fails before the push is confirmed, the state of `run\`
+      printed after the push, in the cache-lag exit and at the end, and a friend check that compares every
+      listed file, gives the launcher 3 minutes, and is skipped (not failed) when the game is running.
+      The guard stops at once for a running game; a launcher without a game is waited for, up to 90 s (it
+      outlives its game by some seconds while it sends that session's logs, with no window to close), and
+      only then counts as still open.
+    - **`scripts/rig.sh package` (upstream's bundle path, not used by this fork's publishing; not run).** It
+      no longer works the build id out again from git (that gave `<sha7>[-dirty]` with a whole-tree dirty
+      flag, which is not what the DLL prints any more): `dll_build_id` reads the id out of the built DLL's
+      stamp for the zip name and MANIFEST, and the `touch build.rs` before the build is gone.
+    - Switch (new, on): `build_warning` (gates only the on-screen notice; every log line is written either
+      way); defaults stamp `2026-12-04g`. Identity, the lobby exchange, the notices file and the publish
+      changes are not behind a switch.
+    - **Second look (2026-12-05; neither script was run).** `publish.ps1` puts `run\` back in its `finally`
+      block whenever the push was not confirmed, so also when the script is stopped with Ctrl+C between the
+      staging and the push (no `catch` block runs then, and `run\` stayed on a build that is not published,
+      without a word). A confirmed push writes `dist\last-published.txt`; `stage-run.ps1`'s note reads that
+      file, not `dist\last-serial.txt`, which also counts a build that was signed but not published (the note
+      then named that build and gave the command that stages it). Parse-checked; step 7 and the note's
+      function were run on made-up folders outside the repo.
+    - **Not done / unknown (the spec's one-run proof settles each):** nothing here has run in a game and no
+      publish was made with it, so the scripts' new paths (staging from a manifest, the blob comparison, the
+      put-back, the timed friend check) have only been parse-checked, and `Read-ManifestFiles` run on made-up
+      files. Whether the stamp literal survives the release build whole was checked on a local release build
+      (`release=dev`), not on a published one. Whether a message the queue accepted is always drawn, how fast
+      Steam delivers member data to the host, and whether a guest's own member data reads back at once are
+      open; the design does not depend on the last two. Two builds with different wire versions were not
+      produced.
+94. **Steam IDs and the Windows user name in logs that leave the PC (2026-12-04, built, NOT run in game and
+    NOT published; spec docs/plans/2026-12-04/03-log-privacy.md).** Every run log, every line forwarded to the
+    host and every `launcher.log` went out unchanged (the launcher zips and posts them): raw Steam IDs in
+    decimal, hex and byte dumps, user folder names in paths, a guest's Steam persona name. The tag
+    (`peer-xxxxxxxx`) was the low half of an unkeyed hash and could be run backwards to the id. The two
+    shipped files held the builder's profile path (cargo registry source paths, also as UTF-16 in C++ asserts).
+    No game function is hooked or called by this work: there is no address and no guard to check. The only
+    game-memory reads it touches are three existing byte dumps, which may read up to 7 bytes more of the same
+    message, never past the message's own length.
+    - **The rules (`unseamless-core/src/scrub.rs`, new).** Byte-wise on whole lines, in this order: the value
+      after a key that ends in `password` / `passwd` / `webhook` / `token` / `secret` and an `=` becomes
+      `<redacted>`; the tail of a `/api/webhooks/` link likewise; a secret literal (the lobby token) becomes
+      `<lobby-token>`; this PC's own profile folders become `%APPDATA%` / `%LOCALAPPDATA%` / `%USERPROFILE%`;
+      the folder under a drive's or a share's `Users`, and under `/home`, `/var/home`, `/run/media`, `/media`
+      (also behind a drive letter), becomes `<user>` (`Public`, `Default`, `Default User`, `All Users` stay);
+      a 17-digit decimal run, a word of 15 or 16 hex digits with or without `0x`, and a byte list in either
+      byte order that is a Steam ID becomes the player's tag (in a byte list the account bytes become `..`
+      and the tag follows); an old-shape tag becomes the new tag of the same player. An id is recognised by
+      its range (`value >> 32 == 0x0110_0001`), not by a decimal prefix. Idempotent. A line over 64 KiB is
+      replaced by a placeholder, never cut.
+    - **Containment.** Every sink calls only `scrub::contained_line_bytes` / `contained_text`: a panic inside
+      the rules costs that one line (`<line dropped by the privacy scrub: N bytes>`), is counted
+      (`scrub_panics`), and the DLL's panic hook stays silent while a thread is inside the rules
+      (`scrub::in_scrub`), so nothing re-enters the sink. `scrub::objection` is an independent, broader check
+      of a finished line (`id-digits`, `id-hex`, `id-bytes`, `old-tag`, `user-folder`).
+    - **The tag.** `diagnostics::peer_tag` is now `peer-k` + 8 hex: the first four bytes of
+      `SHA-256(key || fnv_low32(id))`. The key is `crypto::peer_tag_key(password)` (its own domain; a third
+      value derived from the co-op password), set once by `privacy::init` before the logger is up, so both
+      PCs of a session print the same tag and nobody without the password can turn one back. An old tag and
+      its raw id map to the same new tag (`tag_from_low32`). A password that is too short, or a tag made
+      before start-up, gives a random key for the run. `kf=` (4 hex, `crypto::key_fingerprint`, or `random`)
+      is printed in the run header (`privacy     = keyed-1 kf=..., user folders masked`), the start line, the
+      diag section and the forwarded-file header, all from `diagnostics::tag_key_fingerprint`.
+    - **The sinks.** `logger.rs`: `ScrubWrite` joins the fragments simplelog writes into whole lines and
+      scrubs each; the release writer thread, its direct fallback and the debug-assertions writer are all
+      built on it. The logging thread now does one allocation and one channel send per record (it was one
+      per fragment) and never scrubs. `forward.rs` scrubs each record before it is sent
+      (`privacy::forward_text`); the host scrubs again on arrival (`LogBundle::add`, always on, counted per
+      peer; `forwarded_artifacts` no longer re-scrubs the whole bundle on every change) and logs
+      `forwarded logs: <n> record(s), privacy rewrites on arrival: <n>`. The overlay's export goes through
+      `privacy::text`. New `privacy.rs`: the key, this PC's scrubber, the counters, `word` (a 64-bit value
+      as its tag when it is an id, else hex) and the rule for new code (a statement that prints a player id
+      uses `peer_tag`, `privacy::word` or `scrub::hex_head`; a bare 32-bit account id is never printed).
+    - **Statements.** `steam.rs` (own id as its tag; the implausible-id error without the value; the lobby
+      probe's verdict without the lobby id), `saves.rs` (the redirect line through `privacy::path`),
+      `net_trace.rs` and three `session_probe.rs` dumps (`scrub::hex_head`: ids masked, with look-ahead reads
+      of `min(len, shown + 7)`; the fixed 0x20-byte object dump reads nothing more), the other
+      `session_probe.rs` register and field prints (`privacy::word`, tags only for ADD-PEER, conn-table and
+      peer-register FAILED, `0` / `nonzero` for the base-data sender id), `diag.rs` (`own_tag` in place of
+      `own_id`, new section `log privacy`), `coop_messages.rs` (`show_logged_as`: the join announcement shows
+      the persona name on screen and logs the tag), `config.rs` and the launcher's `update.rs` /
+      `release.rs` (a TOML error is printed through `scrub::toml_error`: line, column and the message
+      without anything quoted; a release setting with a secret-named key logs `<redacted>`).
+    - **The launcher.** `launcher.log` lines are scrubbed as they are written (no key there: an id becomes
+      `<steam-id>`). `logsend.rs` never zips an original: `stage` copies this session's part of
+      `launcher.log` (from the second-last `launcher start`, at most 400 lines) and each
+      `logs/*-<game pid>.log` through the scrub into `unseamless-coop/send-<pid>/`, replaces a line the check
+      still objects to (`<line N withheld by the privacy check: RULE>`), keys the tags with the password read
+      at send time, masks instead when a run log's header names another key, and writes
+      `logs: scrubbed <F> file(s) before sending (ids .., user folders .., old tags .., secrets .., withheld
+      ..; key kf=....|none, key mismatch .., skipped ..)`. Only a staging failure refuses the send.
+    - **The release tool and the scripts.** `unseamless_release pack` has a release gate: a DLL or launcher
+      that holds a `<drive>:\Users\` shape, the builder's profile folder or the bare user name, in single-byte
+      text or UTF-16, is refused before anything is written. `scripts/win/publish.ps1` (parameter
+      `-CargoHome`) mirrors the cargo registry and git checkouts to `target\publish-cargo-home` (robocopy,
+      nothing downloaded; a folder it did not create is refused) and builds the published files from there
+      into `target\publish`; the tool is found from either target folder (`repo_from`), and the notices
+      check also looks in the publish build's `deps`. New `unseamless_release scrub <in> (--out <dir> |
+      --count) [--config FILE] [--no-tag-map]` makes scrubbed copies of a folder of logs (never in place,
+      nothing deleted; a private `<dir>.tag-map.txt` beside it) or counts what the scrub would change (exit
+      code 3 when anything). `scripts/win/fetch-logs.cjs` downloads into `dist/session-logs/.incoming/`,
+      unpacks there and puts only the tool's scrubbed copies into the session folder; when the tool is not
+      built or fails, the download is held and nothing raw is unpacked. The friend README's sentence about
+      logs is corrected.
+    - Switch (new, on): `log_privacy` (gates the run file's sink and the forward sink only; the key, the
+      header, the statements, the host's scrub on arrival and the launcher's scrub are not switchable);
+      defaults stamp `2026-12-04h`.
+    - **Review fixes (2026-12-04, after three reviews of the change).** `logger.rs` `ScrubWrite`: with
+      `log_privacy` off the bytes are written as they come, without framing, so a line over 64 KiB is
+      written whole again (it got the placeholder whatever the switch said); what the framer still holds
+      from the time the switch was on is settled first (`LineFramer::skipping`). `net_trace.rs`: the head of
+      a message that was read is taken no further than the handler's buffer (`head_len`: the answered
+      length, the buffer size passed to the game's read, and the shown 8 + 7 bytes bound it; if the heads in
+      `net: ... read ...` lines ever come out shorter than the message, that size argument is what to
+      look at). `publish.ps1` refuses a mirror folder path over 110 characters before it copies anything
+      (the git checkouts lie deep; cargo's "path too long" reads like a missing crate). `stage-run.ps1`
+      without `-Manifest` prints a note when the DLL it staged is not the one the last release lists
+      (`dist\last-serial.txt`, `dist\release-<N>\update.toml`): the published files exist only in
+      `target\publish` and `dist\release-<N>`, so the plain call takes `run\` off the published build.
+    - **Second look (2026-12-05, built, NOT run in game).** The session sentences of item 91 name the partner
+      by the roster's Steam name, and `coop_messages::show` logs what it shows: `coop_messages: shown
+      (queued=true): You joined <persona name>'s world.` went into the run log, the forwarded log and the
+      upload. Each sentence now carries a second text for the log with the partner's tag in place of the name
+      (`session_flow::Line`, shown through `show_logged_as`); `session_flow`'s own two lines use it too.
+    - **Not done / unknown (the spec's one-run proof and the first publish settle each):** nothing here has
+      run in a game and no publish was made with it. The scrubber's real cost per line on the writer thread
+      (`scrub_avg_ns`, `slow_lines`); `publish.ps1` itself was parse-checked, not run (a reviewer built the
+      release offline from scratch copies of the `registry` and `git` folders made with the script's
+      robocopy flags, behind the rustup proxy, and found no profile path left in either file; that is a
+      scratch test, not the script; the release gate was run only on made-up bytes, and the files of a
+      plain local build still hold the profile path, so `pack` refuses them by design); whether the
+      bare-user-name search ever fires on a
+      string that is not a path; `fetch-logs.cjs` was syntax-checked, not run. The on-screen log ring is not
+      passed through the sink (both shipped configs have the overlay off; its export is scrubbed). Old logs
+      on disk and in the log channel are untouched: the tool exists, the owner decides.
+95. **PlayStation button pictures, chosen in the game's own prompt-device row (2026-12-04, built, NOT run in
+    game; spec docs/plans/2026-12-04/06-playstation-button-icons.md).** A player with a DualShock 4 or DualSense
+    saw Xbox pictures in every prompt. The PC layout already lists a `KG_PS4_*` and a `KG_PS5_*` picture
+    beside each of the 21 pad pictures (public copies up to March 2024; whether the installed 2.7.2.0 layout
+    still does is settled by the first run's `layout check` lines), so no artwork and no game file is shipped
+    and nothing is written to the game folder. New `unseamless-core/src/pad_glyphs.rs` (names, indexes,
+    decisions; host-tested) and `unseamless-coop/src/pad_glyphs.rs` (the hooks). Installed from `app.rs`
+    after `solo_rules::install` and ticked from the session-actions feature outside the co-op module gate: it
+    does not depend on `gameplay.solo_rules`.
+    - **G1, the picture name.** One getter turns a prompt's button into a picture name:
+      `0x140D13DF0(text repository, id) -> wide string`, whose only caller is the call at `0x1407641A3`; the
+      pointer is stored as it is (`0x140676BC6`) and copied into the tag. The caller then asks the layout
+      repository (`[0x143D895A0]`, pinned by the load at `0x140752827`) for the size through
+      `0x140D675A0(repository, out {i32; 4}, name)`, which leaves zeros for a name the layout lacks. The
+      hook (ilhook, returning) calls the original first; for a name that is `KG_` + one of the 21 pad
+      suffixes, and a style of DualShock 4 or DualSense, it makes that same size lookup for our
+      `KG_PS4_*` / `KG_PS5_*` name (Back becomes `TP`, the touchpad) and returns our immortal string only
+      when the live layout has it. A missing picture is the game's own name, never a blank. On first use per
+      layout and style a census of all 21 standard and 21 style names is logged
+      (`layout check (dualsense): standard 21 of 21, dualsense 21 of 21[; missing: ..][; not in the layout:
+      ..]`, at most 8 lines), every later answer is checked against the layout again (a differing answer
+      makes the next call count again), each swap is logged once (`KG_x -> KG_PSn_x (first use)`) and every
+      other `KG_` name once (`other glyph name left alone`). The `KG_` text at `0x142A9A468` is a guard.
+    - **H1 / H2, the options row.** The row "Device for On-Screen Prompts" is a controller (vtable
+      `0x142B175E8`: update `0x140959300`, restore default `0x140959000`) with an embedded list at `+0x8C8`
+      (vtable `0x142B16B88` behind its type record `0x143321C28`: destructor `0x1409536C0`, count
+      `0x140967390`, four item-at slots `0x14094ED60`, `0x14094ED80`, `0x140953CD0`, `0x140953CB0`; two
+      inline items of 0x48 bytes at `+0x08` / `+0x50` with vtable `0x142B16B30`, value byte at `+8`, text
+      pointer at `+0x10`; count at `+0xA0`), the setting pointer at `+0x8B8` and the on-change object at
+      `+0xE8`. The constructor calls find `0x140963E90(controller, *value) -> index` at `0x14094D182`
+      before the view is handed the list (`0x14094D1AF`), and the view asks the count once. H1 hooks find:
+      only when its return address is that constructor call, the list still carries the game's vtable, is
+      as charted (count 2, two items of the game's class with values 0 and 1) and the entries are active, it
+      writes our table into the list's vtable word (count 4; items: the game's two, then ours "DualShock 4"
+      and "DualSense", both with the game's pad value 0); for a list that carries our table it answers value
+      0 with the entry of the current style (0, 2 or 3) and leaves value 1 to the game. H2 hooks the
+      selection callback `0x140962A20` (call slot of the table `0x142B18498`): on a row with our table it
+      sets the style from the picked index, runs the game's function exactly once (which writes only 0 or 1
+      to its setting, `0x140962A3D`), and when the game saw no change of its own value calls the row's
+      on-change itself if it is the charted one (`0x140962F40`, call slot of `0x142B17628`; the game's own
+      call is at `0x140962A60`). The destructor (`0x14094E551` -> `0x14094E050`) writes the game's vtable
+      back and frees only the two inline items by the stored count (`0x14094E087`); nothing of ours is
+      freed or written. Further guards: the per-frame compare `0x14095932A`, the item's text use
+      `0x140959175`, the page passing `false` to the row adder `0x14095E3A9`. H2 is placed first and is
+      inert without H1.
+    - **P0 / P1 / P2, the controller picture probe (log only; showing the PS4/PS5 controller pictures in
+      Key Bindings and Controller Settings is NOT built).** `CS::KeyConfigDialog` (constructor
+      `0x14093E8E0`, mode in its third argument) and `CS::PadSettingDialog` (`0x1409692E0`) hide
+      per-platform picture nodes by name through `0x140734640(node, false)`, which jumps on to
+      `0x140D87970` only for a node that exists (type field `[value+0x20] & 0x8F` of 2 or more;
+      `0x14073464F`). Twelve of those calls are known by the node name each passes (`0x14093EBA3`
+      SelectKey, `0x14093EBE8` Help, `0x14093EDFA` SelectKey/Win64, `0x14093EE3F` SelectKey/PS4,
+      `0x14093EE84` SelectKey/PS5, `0x14093EF61` Help/Win64, `0x14093EFA6` Help/PS4, `0x14093EFEB`
+      Help/PS5, `0x140969361` PS4, `0x14096938B` PS5, `0x1409693B5` XboxOne, `0x1409693DF` Scarlette); at
+      install each site must be a call to `0x140734640` preceded by the load of exactly that name. The hook
+      at `0x140D87970` recognises them by return address and notes which arrived and whether the node is a
+      display object (type 10); the tick logs one line per dialog opening (`pad picture probe:
+      KeyConfigDialog built (pad mode): SelectKey/Win64 yes, SelectKey/PS4 ..`, at most 6 per dialog).
+    - **The style.** Remembered per PC in `unseamless-coop\pad-glyphs.txt` (written by the game-thread tick
+      after a pick and read back). It counts only while the row entries are active (both row hooks in, both
+      switches on); otherwise the new config key `[input] pad_glyphs` (`xbox` | `dualshock4` |
+      `dualsense`, read leniently) decides, and it is the start value before the first pick. The key is
+      read by a deserializer that takes any TOML value, so a wrong value can no longer fail the whole file
+      (which would read as the default config and close the game on the empty password): unknown text is
+      a config warning, Xbox, and one line on the game's message line. `unseamless_release pack` takes
+      `input.pad_glyphs` out of the copied friend config and out of `[set]` of the friend settings.
+    - **On screen** (through `coop_messages::show`, each at most once per run, 60 characters or fewer):
+      `<Label> button pictures not found. Standard ones shown.`, `Some <Label> button pictures not found.`,
+      `pad_glyphs in unseamless_coop.toml is not a known pad style.`
+    - Switches (new, on): `pad_glyphs`, `pad_menu_entries`, `pad_picture_probe`; defaults stamp
+      `2026-12-04i`. Every address above is byte-checked or word-checked at install; a failed G1 check
+      leaves glyphs and row vanilla, a failed row check leaves the row vanilla (the config key decides), a
+      failed probe check only the probe; one log line each. `scripts/port/check-source.cjs` passes with the
+      new constants.
+    - **Second look (2026-12-05).** `pad-glyphs.txt` is read 65 bytes far at most (`sidecar_bytes`); it was
+      read whole before its length was looked at. Same verdict, same log lines.
+    - **Not done / unknown (the spec's one-run proof settles each from one log):** nothing here ran in a
+      game. Whether the installed layout lists all 42 PlayStation names; whether every pad prompt goes
+      through the one getter; whether the row's grid takes four entries (a fault or a broken row right
+      after `menu: row built` means the build ships with `pad_menu_entries` starting off); whether prompts
+      already on screen refresh on a pick; whether the game's code protection leaves these sites alone;
+      whether the PC menus contain the PS4/PS5 controller picture nodes (the probe's answer decides whether
+      a second stage gets its own spec). No automatic pad detection; the entry labels are not translated.

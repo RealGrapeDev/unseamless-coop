@@ -1,8 +1,11 @@
 'use strict';
 // Port tooling: checks the Rust sources AS THEY ARE against a game executable.
 // Run it after a port, and again after any game update, before trusting a build:
-//   1. every `*_PROLOGUE` byte guard must match the bytes at its address constant;
-//   2. every boot-patch pattern (`pelite::pattern!`) must match exactly once;
+//   1. every `*_PROLOGUE` byte guard must match the bytes at its address constant,
+//      and none of its bytes may lie on an address the loader relocates;
+//   2. every boot-patch pattern (`pelite::pattern!`) must match exactly once, with
+//      no fixed byte on a relocated address (the scan here reads the file, the mod
+//      scans the loaded image: such a byte matches here and never in a game);
 //   3. every named address constant must point at the right kind of thing
 //      (code / a named RTTI vtable / data), and the Steam import slots the code
 //      reads by offset must carry the expected import names;
@@ -41,6 +44,16 @@ const sources = files.map((f) => ({ file: f.replace(/\\/g, '/'), text: fs.readFi
 
 const failures = [];
 const out = { exe: path.basename(exe), constants: 0, guards: [], patterns: [], kinds: {}, imports: [], leftovers: [] };
+// The 8-byte slots the loader rewrites when the game is not at its preferred base (it never is: ASLR).
+out.relocations = pe.relocs().length;
+// The relocated slot under any of the listed image offsets, or -1.
+const relocatedIn = (rvas) => {
+  for (const rva of rvas) {
+    const slot = pe.relocatedAt(rva);
+    if (slot !== -1) return slot;
+  }
+  return -1;
+};
 
 // ---- named constants --------------------------------------------------------
 const consts = new Map();
@@ -83,37 +96,64 @@ for (const { text } of sources) {
     const same = bytes.every((b, i) => b === now[i]);
     out.guards.push(`${m[1]} at ${hex(BASE + c.rva)}: ${same ? 'matches' : 'DOES NOT MATCH'}`);
     if (!same) failures.push(`${m[1]} does not match the bytes at ${site} (${hex(BASE + c.rva)})`);
+    const slot = relocatedIn(bytes.map((_, i) => c.rva + i));
+    if (slot !== -1)
+      failures.push(`${m[1]} covers a relocated address at ${hex(BASE + slot)}: those bytes change when the game loads at another base`);
   }
 }
 
 // ---- boot-patch patterns --------------------------------------------------------
 const execSections = pe.sections.filter((s) => s.exec);
-for (const { file, text } of sources) {
-  for (const m of text.matchAll(/pelite::pattern!\("([^"]+)"\)/g)) {
-    const atoms = m[1].trim().split(/\s+/).map((t) => (t === '?' ? -1 : parseInt(t, 16)));
-    let hits = 0;
-    let first = null;
-    for (const s of execSections) {
-      const end = s.rva + s.size - atoms.length;
-      for (let at = s.rva; at <= end && hits < 3; at++) {
-        if (atoms[0] >= 0 && pe.image[at] !== atoms[0]) continue;
-        let ok = true;
-        for (let i = 1; i < atoms.length; i++)
-          if (atoms[i] >= 0 && pe.image[at + i] !== atoms[i]) {
-            ok = false;
-            break;
-          }
-        if (ok) {
-          hits++;
-          if (first === null) first = at;
+const parsePattern = (text) => text.trim().split(/\s+/).map((t) => (t === '?' ? -1 : parseInt(t, 16)));
+// Matches of a pattern in the executable sections of the file: { hits (counted up to 3), first }.
+function scanPattern(atoms) {
+  let hits = 0;
+  let first = null;
+  for (const s of execSections) {
+    const end = s.rva + s.size - atoms.length;
+    for (let at = s.rva; at <= end && hits < 3; at++) {
+      if (atoms[0] >= 0 && pe.image[at] !== atoms[0]) continue;
+      let ok = true;
+      for (let i = 1; i < atoms.length; i++)
+        if (atoms[i] >= 0 && pe.image[at + i] !== atoms[i]) {
+          ok = false;
+          break;
         }
+      if (ok) {
+        hits++;
+        if (first === null) first = at;
       }
     }
+  }
+  return { hits, first };
+}
+// The relocated slot under a fixed (non-wildcard) byte of a pattern matched at `at`, or -1.
+const relocatedUnder = (atoms, at) => relocatedIn(atoms.map((a, i) => (a >= 0 ? at + i : -1)).filter((rva) => rva >= 0));
+for (const { file, text } of sources) {
+  for (const m of text.matchAll(/pelite::pattern!\("([^"]+)"\)/g)) {
+    const atoms = parsePattern(m[1]);
+    const { hits, first } = scanPattern(atoms);
     const line = text.slice(0, m.index).split('\n').length;
     out.patterns.push(`${file}:${line}: ${hits === 1 ? 'one match at ' + hex(BASE + first) : hits === 0 ? 'NO MATCH' : 'AMBIGUOUS (2+ matches)'}`);
     if (hits !== 1) failures.push(`${file}:${line}: pattern matches ${hits === 0 ? 'nowhere' : 'more than once'}`);
+    else {
+      const slot = relocatedUnder(atoms, first);
+      if (slot !== -1) failures.push(`${file}:${line}: pattern has a fixed byte on a relocated address at ${hex(BASE + slot)}; make it a wildcard`);
+    }
   }
 }
+
+// ---- retired landmarks (informational, never a failure) ------------------------------
+// A landmark that was removed from the sources because it never matched in a running game: this
+// shows the cause without a game run.
+const RETIRED = [{ name: 'areas: +0x2F getter', pattern: '01 00 00 00 80 79 2F 00 0F 95 C0 C3 C1 C5' }];
+out.retired = RETIRED.map(({ name, pattern }) => {
+  const atoms = parsePattern(pattern);
+  const { hits, first } = scanPattern(atoms);
+  const where = hits === 1 ? 'one match at ' + hex(BASE + first) : hits === 0 ? 'no match' : '2+ matches';
+  const relocated = hits > 0 && relocatedUnder(atoms, first) !== -1;
+  return `retired '${name}': ${where}, fixed bytes on a relocated address: ${relocated ? 'yes' : 'no'}`;
+});
 
 // ---- import slots read by offset ---------------------------------------------------
 const WANT = { ctxinit_ptr: 'SteamInternal_ContextInit', iata4: 'SteamInternal_ContextInit' };

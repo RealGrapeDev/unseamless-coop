@@ -135,11 +135,30 @@ fn session_text() -> String {
     .unwrap_or_else(|| "no session manager".to_string())
 }
 
-fn head(data: usize, len: u32) -> String {
-    (0..len.min(8) as usize).map(|i| format!("{:02x}", peek::<u8>(data + i))).collect::<Vec<_>>().join(" ")
+/// The first 8 bytes of a message as hex, with a Steam ID in them masked (`scrub::hex_head`: type 0x36
+/// starts with one). Up to 7 bytes more of the same message are read, so an id that starts inside the shown
+/// 8 bytes is seen whole; never past the message's own length and never past `readable`, the bytes the
+/// caller's buffer is known to hold ([`head_len`]).
+fn head(data: usize, len: u32, readable: u32) -> String {
+    let bytes: Vec<u8> = (0..head_len(len, readable)).map(|i| peek::<u8>(data + i)).collect();
+    unseamless_core::scrub::hex_head(&bytes, HEAD_SHOWN)
 }
 
-fn on_message(inbound: bool, member: usize, kind: u32, data: usize, len: u32) {
+/// How many bytes [`head`] reads of a message of `len` bytes lying in memory of which `readable` bytes are
+/// known to be the caller's: the shown bytes and the look-ahead, bounded by both. A read handler's buffer
+/// can be smaller than the look-ahead, and nothing here shows that the game's read never answers with more
+/// than the buffer holds, so the buffer's size bounds the read as well.
+fn head_len(len: u32, readable: u32) -> usize {
+    (len.min(readable) as usize).min(HEAD_SHOWN + 7)
+}
+
+/// How many bytes of a message a trace line shows.
+const HEAD_SHOWN: usize = 8;
+
+/// One message to or from a member. `len` is the message's length (counted and printed); `readable` is how
+/// many bytes at `data` may be read for the line's head (a send: the same; a read: no more than the
+/// handler's buffer).
+fn on_message(inbound: bool, member: usize, kind: u32, data: usize, len: u32, readable: u32) {
     if !crate::solo_rules::live_net_watch() {
         return;
     }
@@ -159,7 +178,7 @@ fn on_message(inbound: bool, member: usize, kind: u32, data: usize, len: u32) {
             type_name(kind),
             if inbound { "from" } else { "to" },
             peer_tag(peer),
-            head(data, len),
+            head(data, len, readable),
             session_text()
         );
     }
@@ -173,14 +192,15 @@ pub fn on_side_frame(inbound: bool, peer: u64, bytes: &[u8]) {
     let tag = bytes.first().copied().unwrap_or(0);
     count(peer, inbound, SIDE_BASE + u16::from(tag), bytes.len() as u32);
     if let Some(ms) = detail_ms() {
-        let head: Vec<String> = bytes.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        // Never the whole frame: the helper looks at everything it is given.
+        let head = unseamless_core::scrub::hex_head(&bytes[..bytes.len().min(HEAD_SHOWN + 7)], HEAD_SHOWN);
         log::info!(
             "net: +{ms:.0} ms side channel {} tag {tag:#04x} {} B {} {} [{}]",
             if inbound { "read" } else { "sent" },
             bytes.len(),
             if inbound { "from" } else { "to" },
             peer_tag(peer),
-            head.join(" ")
+            head
         );
     }
 }
@@ -198,7 +218,8 @@ fn gate_read(regs: *mut Registers, ori: usize) -> usize {
         std::mem::transmute::<usize, extern "win64" fn(usize, usize, u32, usize, u32, u8) -> u32>(ori)(mgr, member, kind, buf, size, flag)
     };
     if len != 0 {
-        let _ = catch_unwind(AssertUnwindSafe(|| on_message(true, member, kind, buf, len)));
+        // The head is read from the handler's buffer: no further than that buffer goes.
+        let _ = catch_unwind(AssertUnwindSafe(|| on_message(true, member, kind, buf, len, len.min(size))));
     }
     len as usize
 }
@@ -215,7 +236,8 @@ pub fn install(base: usize) {
                 |regs: *mut Registers| {
                     let r = &*regs;
                     let (member, kind, data, len) = (r.rdx as usize, r.r8 as u32, r.r9 as usize, r.get_stack(5) as u32);
-                    let _ = catch_unwind(AssertUnwindSafe(|| on_message(false, member, kind, data, len)));
+                    // A send's length is the caller's own data length.
+                    let _ = catch_unwind(AssertUnwindSafe(|| on_message(false, member, kind, data, len, len)));
                 },
                 CallbackOption::None,
                 HookFlags::empty(),
@@ -293,5 +315,26 @@ fn frame() {
             (now - began).as_secs_f32(),
             text.join(", ")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_head_is_read_no_further_than_the_message_and_the_buffer() {
+        // A send (the caller's own length): the shown bytes and up to 7 more.
+        assert_eq!(head_len(0, 0), 0);
+        assert_eq!(head_len(5, 5), 5);
+        assert_eq!(head_len(15, 15), 15);
+        assert_eq!(head_len(4096, 4096), HEAD_SHOWN + 7);
+        // A read into a buffer smaller than the answered length: the buffer bounds it.
+        assert_eq!(head_len(40, 8), 8);
+        assert_eq!(head_len(40, 12), 12);
+        assert_eq!(head_len(40, 0), 0);
+        // A buffer larger than the message: the message bounds it.
+        assert_eq!(head_len(3, 256), 3);
+        assert_eq!(head_len(u32::MAX, u32::MAX), HEAD_SHOWN + 7);
     }
 }

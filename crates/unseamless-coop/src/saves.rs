@@ -256,7 +256,13 @@ unsafe fn redirect_arg(regs: *mut Registers, second: bool, api: &str, ext: &str)
     // deadlock on this mutex.
     let first_time = LOGGED_REDIRECTS.lock().unwrap_or_else(|p| p.into_inner()).insert(format!("{api} {path}"));
     if first_time {
-        log::info!("co-op saves: redirecting {path} -> {coop} ({api})");
+        // The save folder lies under the player's profile and is named after the Steam ID: both are
+        // masked in what is printed (text only; the redirect above is already staged).
+        log::info!(
+            "co-op saves: redirecting {} -> {} ({api})",
+            crate::privacy::path(&path),
+            crate::privacy::path(&coop)
+        );
     }
 }
 

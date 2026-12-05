@@ -38,9 +38,15 @@ pub fn load(base: &Path) -> (Config, Vec<Note>) {
                 (cfg, notes)
             }
             Err(e) => {
+                // Not `{e}`: a TOML error prints the offending source line, and that line can be the
+                // password's (docs/plans/2026-12-04/03-log-privacy.md).
                 notes.push((
                     Level::Error,
-                    format!("config at {} is malformed ({e}); using defaults", path.display()),
+                    format!(
+                        "config at {} is malformed ({}); using defaults",
+                        path.display(),
+                        unseamless_core::scrub::toml_error(&e, &text)
+                    ),
                 ));
                 (Config::default(), notes)
             }
@@ -91,6 +97,16 @@ pub(crate) fn fresh_auth_nonce() -> AuthNonce {
 /// plenty. Same binding-layer split as the nonce: core has no entropy source.
 pub(crate) fn fresh_config_epoch() -> u32 {
     u32::from_be_bytes(random_bytes(4).try_into().expect("random_bytes(4) returns exactly 4 bytes"))
+}
+
+/// A random key for the log tags of a run whose co-op password cannot key them (too short): from the
+/// same OS CSPRNG. See `privacy::init`.
+pub(crate) fn random_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    for (to, from) in key.iter_mut().zip(random_bytes(32)) {
+        *to = from;
+    }
+    key
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {

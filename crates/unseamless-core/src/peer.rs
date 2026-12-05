@@ -296,6 +296,9 @@ pub struct Peer {
     /// Frames dropped because their (new, untracked) sender arrived with the roster at
     /// [`MAX_TRACKED_PEERS`] (for diagnostics, like `dropped_logs`).
     roster_overflow_drops: u64,
+    /// Fork: how often a known peer came back with a new `Hello` nonce (a new side-channel session of
+    /// the same player); each one put that peer's three sequence gates back to their start.
+    relinks: u64,
 
     /// Last accepted session action (for harness/inspection).
     last_action: Option<(PeerId, SessionAction)>,
@@ -352,6 +355,7 @@ impl Peer {
             log_limiter: RateLimiter::new(LOG_FORWARD_BURST),
             dropped_logs: 0,
             roster_overflow_drops: 0,
+            relinks: 0,
             last_action: None,
         }
     }
@@ -421,6 +425,16 @@ impl Peer {
 
         match msg {
             ModMessage::Hello { mod_version, nonce } => {
+                // Fork: a known peer with a NEW nonce started a new side-channel session (it left and
+                // came back while we kept ours, e.g. a host that keeps its lobby). Its outbound
+                // sequences start at 1 again, so the marks of its old session would reject every frame
+                // of the new one. The same nonce re-asserted (`maintain`) resets nothing.
+                if self.peer_nonces.get(&from).is_some_and(|old| *old != nonce) {
+                    self.action_gate.forget(from);
+                    self.log_gate.forget(from);
+                    self.progress_gate.forget(from);
+                    self.relinks += 1;
+                }
                 self.peers.insert(from, Version::from_u32(mod_version));
                 self.peer_nonces.insert(from, nonce);
                 // The version-mismatch banner is deferred to `verify_auth` (raised once the peer
@@ -631,6 +645,11 @@ impl Peer {
     /// Fork: take the progress other games reported (each accepted once).
     pub fn take_progress(&mut self) -> Vec<ProgressEvent> {
         std::mem::take(&mut self.progress_in)
+    }
+
+    /// Fork: how often a known peer re-linked with a new nonce (its sequence gates were reset each time).
+    pub fn relinks(&self) -> u64 {
+        self.relinks
     }
 
     /// Produce an outbound session action stamped with the next sequence (so receivers dedup it).
@@ -1022,6 +1041,25 @@ mod tests {
         client.handle(HOST, ModMessage::Auth { to: CLIENT, proof });
         assert!(client.is_linked(HOST), "test setup: HOST should be linked");
         client
+    }
+
+    #[test]
+    fn a_relinked_peer_with_a_new_nonce_gets_fresh_sequence_gates() {
+        let v = Version::new(1, 0, 0);
+        let mut host = linked_host(v);
+        let progress = |seq: u32| ModMessage::Progress { seq, kind: 1, id: seq, who: "guest".to_string() };
+        host.handle(CLIENT, progress(50));
+        assert_eq!(host.take_progress().len(), 1, "seq 50 is new");
+        // The same nonce re-asserted (the periodic Hello) resets nothing: an old seq stays rejected.
+        host.handle(CLIENT, ModMessage::Hello { mod_version: v.to_u32(), nonce: CLIENT_NONCE });
+        assert_eq!(host.relinks(), 0);
+        host.handle(CLIENT, progress(1));
+        assert!(host.take_progress().is_empty(), "seq 1 is behind the mark of the same session");
+        // A new nonce is a new session of that peer: its seq 1 is accepted again.
+        host.handle(CLIENT, ModMessage::Hello { mod_version: v.to_u32(), nonce: [0x33; AUTH_NONCE_LEN] });
+        assert_eq!(host.relinks(), 1);
+        host.handle(CLIENT, progress(1));
+        assert_eq!(host.take_progress().len(), 1, "the new session starts at seq 1");
     }
 
     /// Link an arbitrary client (`cid`/`nonce`) into an existing host [`Peer`] by feeding its

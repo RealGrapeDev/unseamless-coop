@@ -84,31 +84,9 @@ fn fading_ids() -> Vec<u64> {
     .unwrap_or_default()
 }
 
-/// Every frame on the game thread (reads; writes only at the moments above).
-pub fn tick() {
-    let _ = std::panic::catch_unwind(frame);
-}
-
-fn frame() {
-    let Some((lobby, protocol)) = session() else { return };
-    let in_session = matches!(lobby, LobbyState::Host | LobbyState::Client);
-    let Ok(mut guard) = STATE.lock() else { return };
-    let state = guard.get_or_insert_with(State::default);
-    if !in_session {
-        state.in_world.clear();
-        state.shown.clear();
-        return;
-    }
-    if !crate::solo_rules::live_show_players() {
-        return;
-    }
-    // This game finished a load in the world: tell the others once.
-    let load = crate::world_load::seq();
-    if protocol == 6 && REPORTED_LOAD.swap(load, Ordering::Relaxed) != load {
-        crate::progress::report(KIND_LOADED, 0, crate::flag_sync::own_name());
-    }
-    // Other players' characters here: (address, Steam id, hidden).
-    let others: Vec<(usize, u64, bool)> = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+/// Other players' characters here: (address, Steam id, hidden). Empty with no `WorldChrMan` (a load).
+fn others() -> Vec<(usize, u64, bool)> {
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
         let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize);
         let set = &wcm.player_chr_set;
         let mut out = Vec::new();
@@ -133,7 +111,39 @@ fn frame() {
         }
         out
     })
-    .unwrap_or_default();
+    .unwrap_or_default()
+}
+
+/// How many other players' characters are in this game right now (for net_watch's settled rule).
+pub(crate) fn others_here() -> usize {
+    others().len()
+}
+
+/// Every frame on the game thread (reads; writes only at the moments above).
+pub fn tick() {
+    let _ = std::panic::catch_unwind(frame);
+}
+
+fn frame() {
+    let Some((lobby, protocol)) = session() else { return };
+    let in_session = matches!(lobby, LobbyState::Host | LobbyState::Client);
+    let Ok(mut guard) = STATE.lock() else { return };
+    let state = guard.get_or_insert_with(State::default);
+    if !in_session {
+        state.in_world.clear();
+        state.shown.clear();
+        return;
+    }
+    if !crate::solo_rules::live_show_players() {
+        return;
+    }
+    // This game finished a load in the world: tell the others once.
+    let load = crate::world_load::seq();
+    if protocol == 6 && REPORTED_LOAD.swap(load, Ordering::Relaxed) != load {
+        crate::progress::report(KIND_LOADED, 0, crate::flag_sync::own_name());
+    }
+    // Other players' characters here: (address, Steam id, hidden).
+    let others = others();
     // A shown character that is gone: its player is reloading; wait for its next "finished loading".
     let gone: Vec<u64> = state.shown.iter().filter(|(a, _)| !others.iter().any(|(o, _, _)| o == *a)).map(|(_, id)| *id).collect();
     for id in gone {

@@ -175,6 +175,23 @@ fn main_player() -> usize {
     crate::sdk::with_instance::<WorldChrMan, _>(|w| w.main_player.as_ref().map(|p| p.as_ptr() as usize).unwrap_or(0)).unwrap_or(0)
 }
 
+/// The ride state of `player` (`[[[player+0x190]+0xE8]+0x10]+0x50`; 0 = on foot or no reading).
+fn ride_state(player: usize) -> i32 {
+    let ride = peek::<usize>(peek::<usize>(peek::<usize>(player + 0x190) + 0xe8) + 0x10);
+    if ride >= 0x10000 { peek::<i32>(ride + 0x50) } else { 0 }
+}
+
+/// Whether no in-place leave is under way (no stage held).
+pub(crate) fn idle() -> bool {
+    STAGE.lock().is_ok_and(|g| g.is_none())
+}
+
+/// Whether this game's player is riding (the same reading [`blocked`] refuses on). Game thread.
+pub(crate) fn riding() -> bool {
+    let player = main_player();
+    player >= 0x10000 && ride_state(player) != 0
+}
+
 fn refuse(why: String) {
     if let Ok(mut last) = LAST_REFUSAL.lock()
         && *last != why
@@ -203,9 +220,9 @@ fn blocked(base: usize, step: usize) -> Option<String> {
     if crate::solo_rules::player_alive() != Some(true) {
         return Some("the player is dead or not active".into());
     }
-    let ride = peek::<usize>(peek::<usize>(peek::<usize>(player + 0x190) + 0xe8) + 0x10);
-    if ride >= 0x10000 && peek::<i32>(ride + 0x50) != 0 {
-        return Some(format!("riding (state {})", peek::<i32>(ride + 0x50)));
+    let ride = ride_state(player);
+    if ride != 0 {
+        return Some(format!("riding (state {ride})"));
     }
     if crate::sdk::with_instance::<GameDataMan, _>(|g| g.boss_fight_active).unwrap_or(false) || crate::boss_rules::held() {
         return Some("a boss fight".into());

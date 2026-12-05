@@ -227,35 +227,343 @@ pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(frame));
 }
 
-/// The game's network thread period (docs/PORT-2.7.2.0.md item 73). Static analysis of 2.7.2.0: the
+/// The game's network thread period (docs/PORT-2.7.2.0.md items 73 and 90). Static analysis of 2.7.2.0: the
 /// `NWMTSocketManager` thread (`DLNW3D::MTInternalThreadSteamSocketManager`, vtable `0x14327C238`) runs `while
 /// (on) tick()`, `0x14263F180`: the game thread's queued sends, then `0x14263C900`: `Sleep([mgr+0x6C] * 1000 us)`
 /// (`imul ecx,[rcx+6Ch],3E8h` at `0x14263C917`, re-read every tick), then every socket's receive drain
 /// (`0x142644B70`, ReadP2PPacket) and the reliable layer. `[mgr+0x6C]` = 33 (`0x140CAD682`, copied in by Init):
 /// both directions at ~30 Hz, so the per-frame player syncs travel and are read two at a time, and the two
 /// games' slightly different periods (33.54 / 33.80 ms measured) give a ~4.3 s beat of 67 ms holes (the
-/// partner's stutter on the 2026-12-02 two-PC run). Timeouts and keepalives use absolute deadlines. Each of
-/// the three network singletons (global, offset): `[sub+0x10]` == 1 (initialised) -> `[sub+0x18]`
-/// ManagerImplSteam -> `+0x708` SocketManagerHolder -> `+0x10` wrapper -> `+8` the thread's manager, its vtable
-/// checked before the period is set to [`NET_TICK_MS`] (never 0: the sleep is skipped then and the thread
-/// spins). Live switch `quick_net_tick`; off puts 33 back.
+/// partner's stutter on the 2026-12-02 two-PC run). Timeouts and keepalives use absolute deadlines.
+///
+/// The chain ([`net_manager`]), the session's own network singleton only: the container the drivers use,
+/// `[CSSessionManager + 0x48 + 0x18]` (ManagerImplSteam) -> `+0x708` SocketManagerHolder -> `+0x10` the wrapper
+/// (vtable checked) -> `+8` the thread's manager (vtable checked). The bring-up state `[sub+0x10]` is not part
+/// of it: only the game's own bring-up `0x140CAD600` sets it to 1, and this mod calls the establish handler
+/// itself, so a walk that asked for it never reached the manager (until 2026-12-04 the period never changed).
+///
+/// The settled rule ([`unsettled`], [`wanted_period`]): the period is [`NET_TICK_MS`] only while the session
+/// is settled (lobby Host or Client, protocol 6, two or more players, this game not loading, no instant join
+/// running, every other player's character in this game) and has been for [`NET_SETTLE`], counted again from
+/// every world reset this mod runs; it is 33 again on the frame that stops being true. A join and this
+/// game's own loads keep the game's 33 ms. A host has no join stage of its own, and a guest's blocks may be
+/// waited for as long as the settle time itself, so on a host a guest's join counts as running from the
+/// roster's growth to the world reset the host runs for it ([`joins_open`]; given up after
+/// [`NET_JOIN_WAIT`], for a guest that loads as usual). When the session ends while the period is 8, a
+/// manager inside the game image (it outlives the session) gets 33 back; one outside the image belongs to
+/// its session and is never touched after it ([`put_back`], [`put_back_case`]). Only the values 33 and 8 are
+/// ever replaced, and never by 0 (the sleep is skipped then and the thread spins). Live switch
+/// `quick_net_tick`; off puts 33 back.
+///
+/// Lines: the `now sleeps` lines (two per load of either player) and the session's own lines (reachable or
+/// not, the put-back, the 60 s note, a foreign period) each have a budget of [`NET_TICK_LOG_MAX`] lines per
+/// [`NET_LOG_WINDOW`] ([`Lines`]). The budgets fill again, so a long evening of loads never silences the
+/// lines of a later session, and a period the game keeps writing back cannot flood the log.
 const NET_TICK_MS: u32 = 8;
 const NET_TICK_VANILLA: u32 = 33;
 const NET_SLEEP_CODE: usize = 0x1_4263_c917 - 0x1_4000_0000;
 const NET_SLEEP_BYTES: [u8; 7] = [0x69, 0x49, 0x6C, 0xE8, 0x03, 0x00, 0x00];
 const NET_THREAD_VTABLE: usize = 0x1_4327_c238 - 0x1_4000_0000;
-const NET_SINGLETONS: [(usize, usize); 3] =
-    [(0x1_43d8_14a8 - 0x1_4000_0000, 0x60), (0x1_43d8_06f0 - 0x1_4000_0000, 0x18), (0x1_43d8_1560 - 0x1_4000_0000, 0x48)];
-static NET_TICK_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The wrapper's vtable (session_probe.rs holds the same address as `WRAPPER_VTABLE_OFFSET`).
+const NET_WRAPPER_VTABLE: usize = 0x1_4327_bf80 - 0x1_4000_0000;
+/// The CSSessionManager pointer. Its network sub-object ("sub") starts at +0x48.
+const NET_SESSION_MAN: usize = 0x1_43d8_1560 - 0x1_4000_0000;
+const NET_SESSION_SUB: usize = 0x48;
+const NET_SETTLE: Duration = Duration::from_secs(10);
+const NET_WAIT_NOTE: Duration = Duration::from_secs(60);
+/// The longest a host waits for the world reset of a guest's join before its settle clock may start anyway:
+/// the guest's block wait and a margin (a guest that loads as usual sends no reset).
+const NET_JOIN_WAIT: Duration = crate::instant_join::BLOCKS_MAX.saturating_add(Duration::from_secs(5));
+/// The lines of one kind (see [`Lines`]) logged per [`NET_LOG_WINDOW`].
+const NET_TICK_LOG_MAX: u32 = 40;
+const NET_LOG_WINDOW: Duration = Duration::from_secs(600);
 /// 0 unchecked, 1 the sleep reads as charted, 2 not.
 static NET_TICK_CODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static NET_TICK_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// A world reset ran on this game (instant_join::rest): the settle clock starts again.
+static NET_RESET_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn quick_net_tick() {
-    // About once a second (a re-init writes the period back).
-    if !NET_TICK_FRAMES.fetch_add(1, Ordering::Relaxed).is_multiple_of(60) {
+/// From instant_join::rest. Sets NET_RESET_SEEN, nothing else.
+pub(crate) fn world_reset_seen() {
+    NET_RESET_SEEN.store(true, Ordering::Relaxed);
+}
+
+/// A link of the chain from the session manager to its network thread's manager.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Link {
+    SessionManager,
+    Container,
+    Holder,
+    Wrapper,
+    WrapperVtable,
+    ThreadManager,
+    ThreadManagerVtable,
+}
+
+impl Link {
+    fn text(self) -> &'static str {
+        match self {
+            Link::SessionManager => "session manager",
+            Link::Container => "container",
+            Link::Holder => "holder",
+            Link::Wrapper => "wrapper",
+            Link::WrapperVtable => "wrapper vtable",
+            Link::ThreadManager => "thread manager",
+            Link::ThreadManagerVtable => "thread manager vtable",
+        }
+    }
+}
+
+/// Whether a value read from the chain can be an object's address (not small, 8-byte aligned).
+fn usable(p: usize) -> bool {
+    p >= 0x10000 && p.is_multiple_of(8)
+}
+
+/// The session's network thread manager, or the first link that is missing.
+fn net_manager(read: &dyn Fn(usize) -> usize, base: usize) -> Result<usize, Link> {
+    let man = read(base + NET_SESSION_MAN);
+    if !usable(man) {
+        return Err(Link::SessionManager);
+    }
+    // [CSSessionManager+0x60]: the container the drivers use.
+    let container = read(man + NET_SESSION_SUB + 0x18);
+    if !usable(container) {
+        return Err(Link::Container);
+    }
+    let holder = read(container + 0x708);
+    if !usable(holder) {
+        return Err(Link::Holder);
+    }
+    let wrapper = read(holder + 0x10);
+    if !usable(wrapper) {
+        return Err(Link::Wrapper);
+    }
+    if read(wrapper) != base + NET_WRAPPER_VTABLE {
+        return Err(Link::WrapperVtable);
+    }
+    let mgr = read(wrapper + 8);
+    if !usable(mgr) {
+        return Err(Link::ThreadManager);
+    }
+    if read(mgr) != base + NET_THREAD_VTABLE {
+        return Err(Link::ThreadManagerVtable);
+    }
+    Ok(mgr)
+}
+
+/// None when the session is settled, else why not (the first reason that holds).
+fn unsettled(in_session: bool, protocol: u32, players: usize, loading: bool, joining: bool, others_here: usize) -> Option<&'static str> {
+    if !in_session {
+        Some("this game is not in a session")
+    } else if protocol != 6 {
+        Some("a join or a reload is running")
+    } else if players < 2 {
+        Some("no other player is in the session")
+    } else if loading {
+        Some("this game is loading")
+    } else if joining {
+        Some("an instant join is running")
+    } else if others_here.saturating_add(1) < players {
+        Some("another player's character is not in this game")
+    } else {
+        None
+    }
+}
+
+/// The period wanted now: 8 ms only with the switch on and the session settled for [`NET_SETTLE`].
+fn wanted_period(switch_on: bool, settled_for: Option<Duration>) -> u32 {
+    if switch_on && settled_for >= Some(NET_SETTLE) { NET_TICK_MS } else { NET_TICK_VANILLA }
+}
+
+/// How many guests' joins a host still waits on. The roster's growth (`was` -> `players`) opens one per new
+/// member, a world reset on this game (a host runs one when a guest's in-place join is done) closes one, and
+/// no more are open than there are guests.
+fn joins_open(open: usize, was: usize, players: usize, reset: bool) -> usize {
+    open.saturating_add(players.saturating_sub(was)).saturating_sub(usize::from(reset)).min(players.saturating_sub(1))
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Step {
+    Same,
+    Foreign,
+    Write,
+}
+
+/// What to do with a period that reads `now` when `want` is wanted: only the game's 33 and this mod's 8 are replaced.
+fn period_step(now: u32, want: u32) -> Step {
+    if now == want {
+        Step::Same
+    } else if now != NET_TICK_VANILLA && now != NET_TICK_MS {
+        Step::Foreign
+    } else {
+        Step::Write
+    }
+}
+
+/// Whether the period field (+0x6C, 4 bytes) of a manager at `addr` lies inside the image.
+fn in_image(addr: usize, base: usize, size: usize) -> bool {
+    size != 0 && addr >= base && addr.saturating_add(0x70) <= base.saturating_add(size)
+}
+
+/// What [`put_back`] finds at the manager it remembered.
+#[derive(PartialEq, Eq, Debug)]
+enum PutBack {
+    /// In the image, the thread manager, still this mod's 8: 33 is written.
+    Write,
+    /// Not in the game image: it belongs to its session. Nothing of it is read.
+    Outside,
+    /// In the image, but the object there no longer carries the thread manager's vtable.
+    Replaced,
+    /// In the image, the thread manager, but its period reads this and no longer 8 (the game wrote it back).
+    Reads(u32),
+}
+
+/// The case [`put_back`] is in. The vtable is read only for an address inside the image, the period only
+/// behind the right vtable.
+fn put_back_case(inside: bool, vtable_ok: impl FnOnce() -> bool, period: impl FnOnce() -> u32) -> PutBack {
+    if !inside {
+        return PutBack::Outside;
+    }
+    if !vtable_ok() {
+        return PutBack::Replaced;
+    }
+    match period() {
+        NET_TICK_MS => PutBack::Write,
+        other => PutBack::Reads(other),
+    }
+}
+
+/// (lobby state, the raw lobby word [G+0xC], the protocol word [G+0x10], the roster count).
+fn session_view() -> Option<(LobbyState, u32, u32, usize)> {
+    crate::sdk::with_instance::<CSSessionManager, _>(|s| {
+        let view = crate::session::read(s);
+        let g = s as *const CSSessionManager as usize;
+        (view.lobby_state, peek::<u32>(g + 0xC), peek::<u32>(g + 0x10), view.players)
+    })
+}
+
+/// SizeOfImage from the mapped header of the game image, or 0.
+fn image_size(base: usize) -> usize {
+    let e = peek::<u32>(base + 0x3C) as usize;
+    if e == 0 || e > 0x1000 {
+        return 0;
+    }
+    peek::<u32>(base + e + 0x50) as usize
+}
+
+/// The chain's values, for the "not reachable" line.
+fn chain_text(base: usize) -> String {
+    let next = |from: usize, off: usize| if usable(from) { peek::<usize>(from + off) } else { 0 };
+    let man = peek::<usize>(base + NET_SESSION_MAN);
+    let sub = if usable(man) { man + NET_SESSION_SUB } else { 0 };
+    let container = next(sub, 0x18);
+    let holder = next(container, 0x708);
+    let wrapper = next(holder, 0x10);
+    let mgr = next(wrapper, 8);
+    format!(
+        "bring-up state [sub+0x10]={}, enable [sub+0x20]={}, container {container:#x}, holder {holder:#x}, wrapper {wrapper:#x}, thread manager {mgr:#x}",
+        peek::<u32>(sub + 0x10),
+        peek::<u8>(sub + 0x20)
+    )
+}
+
+/// A budget of log lines that fills again: [`NET_TICK_LOG_MAX`] lines per [`NET_LOG_WINDOW`], counted from the
+/// window's first line.
+#[derive(Default)]
+struct Lines {
+    since: Option<Instant>,
+    count: u32,
+}
+
+impl Lines {
+    /// The number of the line asked for at `at` within its window (1 is the first).
+    fn take(&mut self, at: Instant) -> u32 {
+        if self.since.is_none_or(|s| at.saturating_duration_since(s) >= NET_LOG_WINDOW) {
+            self.since = Some(at);
+            self.count = 0;
+        }
+        self.count = self.count.saturating_add(1);
+        self.count
+    }
+}
+
+/// One `net:` line of this function, under the budget of its kind. The window's last line says that it is.
+fn net_note(lines: &mut Lines, at: Instant, text: impl FnOnce() -> String) {
+    let n = lines.take(at);
+    if n < NET_TICK_LOG_MAX {
+        log::info!("net: {}", text());
+    } else if n == NET_TICK_LOG_MAX {
+        log::info!(
+            "net: {} (line {NET_TICK_LOG_MAX} of this kind in {} min: the next ones are not logged until {} min after the first)",
+            text(),
+            NET_LOG_WINDOW.as_secs() / 60,
+            NET_LOG_WINDOW.as_secs() / 60
+        );
+    }
+}
+
+/// 33 back into a manager that outlives its session. Only inside the image. `when` says why now: the session
+/// ended, or its chain broke while the lobby still stands.
+fn put_back(t: &mut NetTick, base: usize, at: Instant, when: &str) {
+    if !t.holding_fast {
         return;
     }
+    let mgr = t.fast_mgr;
+    // The image is never unmapped, so these reads are safe whatever became of the session; nothing outside it is read.
+    let case = put_back_case(
+        in_image(mgr, base, image_size(base)),
+        || peek::<usize>(mgr) == base + NET_THREAD_VTABLE,
+        || peek::<u32>(mgr + 0x6C),
+    );
+    if case == PutBack::Write {
+        // SAFETY: an aligned u32 field of a vtable-checked object in the game image's static memory.
+        unsafe { ((mgr + 0x6C) as *mut u32).write_volatile(NET_TICK_VANILLA) };
+    }
+    net_note(&mut t.session_lines, at, || match case {
+        PutBack::Write => {
+            format!("{when}; its network thread ({mgr:#x}, in the game image) sleeps {NET_TICK_VANILLA} ms per tick again (was {NET_TICK_MS} ms)")
+        }
+        PutBack::Outside => format!(
+            "{when} while its network thread slept {NET_TICK_MS} ms per tick; its thread manager ({mgr:#x}) is not in the game image and is left alone"
+        ),
+        PutBack::Replaced => format!(
+            "{when} while its network thread slept {NET_TICK_MS} ms per tick; the object at its thread manager's address ({mgr:#x}, in the game image) no longer carries the thread manager's vtable and is left alone"
+        ),
+        PutBack::Reads(period) => format!(
+            "{when}; its network thread ({mgr:#x}, in the game image) already sleeps {period} ms per tick, no longer this mod's {NET_TICK_MS}: nothing to put back"
+        ),
+    });
+    t.holding_fast = false;
+    t.fast_mgr = 0;
+}
+
+/// [`quick_net_tick`]'s state (game thread only).
+struct NetTick {
+    frames: u32,
+    /// The raw lobby word of the last frame (u32::MAX at start), for change detection.
+    last_lobby: u32,
+    settled_since: Option<Instant>,
+    two_players_since: Option<Instant>,
+    /// This function wrote 8 (or found 8) in the manager `fast_mgr` and has not taken it back.
+    holding_fast: bool,
+    fast_mgr: usize,
+    /// 8 ms was reached at least once in this session.
+    was_fast: bool,
+    chain_seen: Option<Result<(), Link>>,
+    /// The last foreign period logged (0: none).
+    foreign_seen: u32,
+    wait_noted: bool,
+    /// Host only: the roster count of the last Host frame, the guests' joins still open ([`joins_open`]) and
+    /// when the roster last grew.
+    last_players: usize,
+    joins_open: usize,
+    join_since: Option<Instant>,
+    /// The budget of the `now sleeps` lines, and the one of every other line of this function.
+    period_lines: Lines,
+    session_lines: Lines,
+}
+static NET_TICK: Mutex<Option<NetTick>> = Mutex::new(None);
+
+fn quick_net_tick() {
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 {
         return;
@@ -270,30 +578,144 @@ fn quick_net_tick() {
     if NET_TICK_CODE.load(Ordering::Relaxed) != 1 {
         return;
     }
-    let want = if crate::solo_rules::live_quick_net_tick() { NET_TICK_MS } else { NET_TICK_VANILLA };
-    for (i, (global, off)) in NET_SINGLETONS.iter().enumerate() {
-        let sub = peek::<usize>(base + global);
-        if sub < 0x10000 || peek::<u32>(sub + off + 0x10) != 1 {
-            continue;
+    let Ok(mut g) = NET_TICK.lock() else { return };
+    let t = g.get_or_insert_with(|| NetTick {
+        frames: 0,
+        last_lobby: u32::MAX,
+        settled_since: None,
+        two_players_since: None,
+        holding_fast: false,
+        fast_mgr: 0,
+        was_fast: false,
+        chain_seen: None,
+        foreign_seen: 0,
+        wait_noted: false,
+        last_players: 0,
+        joins_open: 0,
+        join_since: None,
+        period_lines: Lines::default(),
+        session_lines: Lines::default(),
+    });
+    t.frames = t.frames.wrapping_add(1);
+    let (lobby, lobby_word, protocol, players) = session_view().unwrap_or((LobbyState::None, 0, 0, 0));
+    // Settled or not, every frame (the period drops on the frame the session stops being settled).
+    let in_session = matches!(lobby, LobbyState::Host | LobbyState::Client);
+    let loading = crate::join_speed::loading();
+    let reset = NET_RESET_SEEN.swap(false, Ordering::Relaxed);
+    let at = Instant::now();
+    // A host has no join stage of its own: a guest's join is open from the roster's growth to the world reset
+    // this game runs for it. Without it the host's settle time could run out while the guest still waits for
+    // its blocks (as long as the settle time), and 8 ms would start just before that reset.
+    if lobby == LobbyState::Host {
+        if players > t.last_players {
+            t.join_since = Some(at);
         }
-        let imp = [0x18usize, 0x708, 0x10, 8].iter().fold(sub + off, |p, o| if p < 0x10000 { 0 } else { peek::<usize>(p + o) });
-        if imp < 0x10000 || peek::<usize>(imp) != base + NET_THREAD_VTABLE {
-            continue;
+        t.joins_open = joins_open(t.joins_open, t.last_players, players, reset);
+        t.last_players = players;
+        if t.joins_open > 0 && t.join_since.is_none_or(|s| at.saturating_duration_since(s) >= NET_JOIN_WAIT) {
+            t.joins_open = 0;
+            net_note(&mut t.session_lines, at, || {
+                format!(
+                    "no world reset for a guest's join in {} s (the guest loads as usual, or its word was lost): the settle time no longer waits for it",
+                    NET_JOIN_WAIT.as_secs()
+                )
+            });
         }
-        let now = peek::<u32>(imp + 0x6c);
-        // Only the game's own value or ours is changed (anything else: leave it, log it).
-        if now == want || !(now == NET_TICK_MS || now == NET_TICK_VANILLA) {
-            if now != want && NET_TICK_LOGS.fetch_add(1, Ordering::Relaxed) < 10 {
-                log::info!("net: network thread {i} sleeps {now} ms per tick (not changed)");
+    } else {
+        t.joins_open = 0;
+    }
+    let joining = crate::instant_join::busy() || t.joins_open > 0;
+    // The player-set walk runs only when every earlier term passes.
+    let why = unsettled(in_session, protocol, players, loading, joining, players)
+        .or_else(|| unsettled(in_session, protocol, players, loading, joining, crate::show_players::others_here()));
+    t.settled_since = match (why, t.settled_since) {
+        (Some(_), _) => None,
+        (None, Some(since)) if !reset => Some(since),
+        (None, _) => Some(at),
+    };
+    t.two_players_since = if in_session && players >= 2 { t.two_players_since.or(Some(at)) } else { None };
+    let switch_on = crate::solo_rules::live_quick_net_tick();
+    let want = wanted_period(switch_on, t.settled_since.map(|s| s.elapsed()));
+    // The walk: on a lobby change, when the period has to change, and about once a second (a re-init writes the
+    // period back).
+    let changed = lobby_word != t.last_lobby;
+    t.last_lobby = lobby_word;
+    let due = changed
+        || (t.holding_fast && want == NET_TICK_VANILLA)
+        || (!t.holding_fast && want == NET_TICK_MS)
+        || t.frames.is_multiple_of(60);
+    if !due {
+        return;
+    }
+    // No session, a failed attempt, or a leave is running: the chain is not read at all.
+    if !matches!(lobby, LobbyState::TryToCreateSession | LobbyState::Host | LobbyState::TryToJoinSession | LobbyState::Client) {
+        put_back(t, base, at, "the session ended");
+        if lobby == LobbyState::None {
+            t.chain_seen = None;
+            t.wait_noted = false;
+            t.was_fast = false;
+            t.foreign_seen = 0;
+        }
+        return;
+    }
+    let mgr = match net_manager(&peek::<usize>, base) {
+        Ok(mgr) => mgr,
+        Err(link) => {
+            // Outside Host / Client a failed walk is silent (the holder is not built yet).
+            if in_session && t.chain_seen != Some(Err(link)) {
+                net_note(&mut t.session_lines, at, || {
+                    format!("the session's network thread is not reachable: the chain stops at {} ({})", link.text(), chain_text(base))
+                });
+                t.chain_seen = Some(Err(link));
             }
-            continue;
+            // The lobby still stands here, so this is not the session's end.
+            put_back(t, base, at, "the session's chain is no longer reachable");
+            return;
         }
-        // SAFETY: an aligned u32 field of the live, vtable-checked socket-manager object; the thread reads it
-        // once per tick, so a plain store is seen on its next tick.
-        unsafe { ((imp + 0x6c) as *mut u32).write_volatile(want) };
-        if NET_TICK_LOGS.fetch_add(1, Ordering::Relaxed) < 10 {
-            log::info!("net: network thread {i} ({imp:#x}) now sleeps {want} ms per tick (was {now} ms)");
+    };
+    let now = peek::<u32>(mgr + 0x6C);
+    if in_session && t.chain_seen != Some(Ok(())) {
+        net_note(&mut t.session_lines, at, || {
+            format!(
+                "the session's network thread is reachable (thread manager {mgr:#x}, {now} ms per tick); {NET_TICK_MS} ms starts once the session has been settled for 10 s"
+            )
+        });
+        t.chain_seen = Some(Ok(()));
+    }
+    let why_33 = why.unwrap_or(if switch_on { "the session has been settled for less than 10 s" } else { "live switch quick_net_tick is off" });
+    match period_step(now, want) {
+        Step::Same => t.holding_fast = now == NET_TICK_MS,
+        Step::Foreign => {
+            // Anything but the game's own value or ours: left alone, logged once per value.
+            if t.foreign_seen != now {
+                net_note(&mut t.session_lines, at, || {
+                    format!("the session's network thread sleeps {now} ms per tick, neither the game's 33 nor this mod's 8 (not changed)")
+                });
+                t.foreign_seen = now;
+            }
+            t.holding_fast = false;
         }
+        Step::Write => {
+            // SAFETY: an aligned u32 field of the live socket-manager object, reached through two checked vtables
+            // on this frame; the thread reads it once per tick, so a plain store is seen on its next tick.
+            unsafe { ((mgr + 0x6C) as *mut u32).write_volatile(want) };
+            let reason = if want == NET_TICK_MS { "the session has been settled for 10 s" } else { why_33 };
+            net_note(&mut t.period_lines, at, || {
+                format!("the session's network thread ({mgr:#x}) now sleeps {want} ms per tick (was {now} ms): {reason}")
+            });
+            t.holding_fast = want == NET_TICK_MS;
+        }
+    }
+    t.fast_mgr = if t.holding_fast { mgr } else { 0 };
+    t.was_fast |= t.holding_fast;
+    if !t.wait_noted && !t.was_fast && switch_on && t.two_players_since.is_some_and(|s| s.elapsed() >= NET_WAIT_NOTE) {
+        let here = crate::show_players::others_here();
+        net_note(&mut t.session_lines, at, || {
+            format!(
+                "the network thread stays at 33 ms per tick: 8 ms did not start in 60 s with two players ({why_33}; protocol {protocol}, players {players}, other characters here {here})"
+            )
+        });
+        t.wait_noted = true;
     }
 }
 
@@ -390,5 +812,181 @@ fn frame() {
             p.outbound.max_gap.as_secs_f32() * 1000.0,
             p2p_state(id).unwrap_or_else(|| "p2p state unavailable".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in image base, and the five objects of a whole chain.
+    const IMAGE: usize = 0x7ff6_1000_0000;
+    const MAN: usize = 0x1000_0000;
+    const CONTAINER: usize = 0x2000_0000;
+    const HOLDER: usize = 0x3000_0000;
+    const WRAPPER: usize = 0x4000_0000;
+    const MGR: usize = 0x5000_0000;
+
+    /// Where each link's value is read from, in the chain's order, and the value of a whole chain.
+    fn links() -> [(Link, usize, usize); 7] {
+        [
+            (Link::SessionManager, IMAGE + NET_SESSION_MAN, MAN),
+            (Link::Container, MAN + NET_SESSION_SUB + 0x18, CONTAINER),
+            (Link::Holder, CONTAINER + 0x708, HOLDER),
+            (Link::Wrapper, HOLDER + 0x10, WRAPPER),
+            (Link::WrapperVtable, WRAPPER, IMAGE + NET_WRAPPER_VTABLE),
+            (Link::ThreadManager, WRAPPER + 8, MGR),
+            (Link::ThreadManagerVtable, MGR, IMAGE + NET_THREAD_VTABLE),
+        ]
+    }
+
+    fn chain() -> HashMap<usize, usize> {
+        links().iter().map(|(_, at, value)| (*at, *value)).collect()
+    }
+
+    /// The walk over a fake memory map (a missing key reads 0).
+    fn walk(memory: &HashMap<usize, usize>) -> Result<usize, Link> {
+        net_manager(&|a| memory.get(&a).copied().unwrap_or(0), IMAGE)
+    }
+
+    #[test]
+    fn the_chain_reaches_the_manager_without_the_bring_up_state() {
+        let memory = chain();
+        let read = |a: usize| {
+            assert_ne!(a, MAN + NET_SESSION_SUB + 0x10, "the bring-up state is not part of the chain");
+            memory.get(&a).copied().unwrap_or(0)
+        };
+        assert_eq!(net_manager(&read, IMAGE), Ok(MGR));
+    }
+
+    #[test]
+    fn each_missing_link_is_named() {
+        let texts =
+            ["session manager", "container", "holder", "wrapper", "wrapper vtable", "thread manager", "thread manager vtable"];
+        for ((link, at, _), text) in links().into_iter().zip(texts) {
+            let mut memory = chain();
+            memory.remove(&at);
+            assert_eq!(walk(&memory), Err(link));
+            assert_eq!(link.text(), text);
+        }
+        // Another object's vtable is not the one either.
+        let mut memory = chain();
+        memory.insert(WRAPPER, IMAGE + NET_THREAD_VTABLE);
+        assert_eq!(walk(&memory), Err(Link::WrapperVtable));
+        let mut memory = chain();
+        memory.insert(MGR, IMAGE + NET_WRAPPER_VTABLE);
+        assert_eq!(walk(&memory), Err(Link::ThreadManagerVtable));
+        assert_eq!(walk(&chain()), Ok(MGR));
+    }
+
+    #[test]
+    fn a_small_or_unaligned_pointer_stops_the_walk() {
+        let pointers = [Link::SessionManager, Link::Container, Link::Holder, Link::Wrapper, Link::ThreadManager];
+        for (link, at, _) in links().into_iter().filter(|(l, _, _)| pointers.contains(l)) {
+            for bad in [0xFFFFusize, 0x6000_0004] {
+                let mut memory = chain();
+                memory.insert(at, bad);
+                assert_eq!(walk(&memory), Err(link), "{bad:#x} at the {}", link.text());
+            }
+        }
+    }
+
+    #[test]
+    fn settled_needs_ingame_two_players_no_load_no_join_and_their_characters() {
+        assert_eq!(unsettled(true, 6, 2, false, false, 1), None);
+        assert_eq!(unsettled(false, 6, 2, false, false, 1), Some("this game is not in a session"));
+        assert_eq!(unsettled(true, 7, 2, false, false, 1), Some("a join or a reload is running"));
+        assert_eq!(unsettled(true, 6, 1, false, false, 1), Some("no other player is in the session"));
+        assert_eq!(unsettled(true, 6, 2, true, false, 1), Some("this game is loading"));
+        assert_eq!(unsettled(true, 6, 2, false, true, 1), Some("an instant join is running"));
+        assert_eq!(unsettled(true, 6, 2, false, false, 0), Some("another player's character is not in this game"));
+        assert_eq!(unsettled(true, 6, 3, false, false, 1), Some("another player's character is not in this game"));
+        // The first reason that holds is the one named.
+        assert_eq!(unsettled(false, 3, 0, true, true, 0), Some("this game is not in a session"));
+        assert_eq!(unsettled(true, 6, 2, true, true, 0), Some("this game is loading"));
+        // No overflow: more characters than players reads as settled.
+        assert_eq!(unsettled(true, 6, 2, false, false, usize::MAX), None);
+    }
+
+    #[test]
+    fn the_fast_period_needs_the_switch_and_ten_settled_seconds() {
+        assert_eq!(wanted_period(false, Some(Duration::from_secs(11))), NET_TICK_VANILLA);
+        assert_eq!(wanted_period(true, None), NET_TICK_VANILLA);
+        assert_eq!(wanted_period(true, Some(Duration::from_millis(9_900))), NET_TICK_VANILLA);
+        assert_eq!(wanted_period(true, Some(Duration::from_secs(10))), NET_TICK_MS);
+        assert_eq!((NET_TICK_VANILLA, NET_TICK_MS), (33, 8));
+    }
+
+    #[test]
+    fn only_33_and_8_are_ever_replaced() {
+        assert_eq!(period_step(33, 8), Step::Write);
+        assert_eq!(period_step(8, 33), Step::Write);
+        assert_eq!(period_step(8, 8), Step::Same);
+        assert_eq!(period_step(33, 33), Step::Same);
+        assert_eq!(period_step(16, 8), Step::Foreign);
+        assert_eq!(period_step(0, 33), Step::Foreign);
+    }
+
+    #[test]
+    fn only_a_manager_inside_the_image_is_put_back() {
+        let (base, size) = (IMAGE, 0x500_0000usize);
+        assert!(!in_image(base - 8, base, size));
+        assert!(in_image(base, base, size));
+        // The last address whose period field (+0x6C, 4 bytes) still fits, and one past it.
+        assert!(in_image(base + size - 0x70, base, size));
+        assert!(!in_image(base + size - 0x70 + 1, base, size));
+        assert!(!in_image(base + 0x1000, base, 0));
+        assert!(!in_image(usize::MAX - 4, base, size));
+    }
+
+    #[test]
+    fn the_put_back_names_which_case_held() {
+        let unread = || -> bool { panic!("the vtable of a manager outside the image is not read") };
+        let no_period = || -> u32 { panic!("the period is read only behind the thread manager's vtable") };
+        assert_eq!(put_back_case(false, unread, no_period), PutBack::Outside);
+        assert_eq!(put_back_case(true, || false, no_period), PutBack::Replaced);
+        assert_eq!(put_back_case(true, || true, || NET_TICK_MS), PutBack::Write);
+        // The game wrote its own period back before this mod came to it: nothing is written.
+        assert_eq!(put_back_case(true, || true, || NET_TICK_VANILLA), PutBack::Reads(33));
+        assert_eq!(put_back_case(true, || true, || 16), PutBack::Reads(16));
+    }
+
+    #[test]
+    fn a_host_waits_for_the_world_reset_of_each_guests_join() {
+        // The host's own entry is not a join.
+        assert_eq!(joins_open(0, 0, 1, false), 0);
+        // A guest joins: open until the world reset the host runs for it.
+        assert_eq!(joins_open(0, 1, 2, false), 1);
+        assert_eq!(joins_open(1, 2, 2, false), 1);
+        assert_eq!(joins_open(1, 2, 2, true), 0);
+        // A world reset with no join open, and one in the frame of another guest's arrival.
+        assert_eq!(joins_open(0, 2, 2, true), 0);
+        assert_eq!(joins_open(1, 2, 3, true), 1);
+        // Two guests at once; a guest that leaves during its join closes it.
+        assert_eq!(joins_open(0, 1, 3, false), 2);
+        assert_eq!(joins_open(2, 3, 2, false), 1);
+        assert_eq!(joins_open(1, 2, 1, false), 0);
+        assert_eq!(joins_open(usize::MAX, 1, usize::MAX, false), usize::MAX - 1);
+        // The wait covers the guest's whole block wait, so the reset cannot come after it by the guest's clock.
+        assert!(NET_JOIN_WAIT > crate::instant_join::BLOCKS_MAX);
+        // An open join reads as a join that is running.
+        assert_eq!(unsettled(true, 6, 2, false, joins_open(0, 1, 2, false) > 0, 1), Some("an instant join is running"));
+    }
+
+    #[test]
+    fn a_line_budget_fills_again_and_is_not_shared() {
+        let start = Instant::now();
+        let (mut loads, mut session) = (Lines::default(), Lines::default());
+        // Two lines per load: twenty loads use the window up, the twenty-first is not logged.
+        for n in 1..=NET_TICK_LOG_MAX {
+            assert_eq!(loads.take(start + Duration::from_secs(u64::from(n))), n);
+        }
+        assert!(loads.take(start + Duration::from_secs(100)) > NET_TICK_LOG_MAX);
+        // The session's own lines have their own budget: the loads did not use it.
+        assert_eq!(session.take(start + Duration::from_secs(100)), 1);
+        // A window starts at its first line (1 s) and the budget is whole again once it is over.
+        assert!(loads.take(start + NET_LOG_WINDOW) > NET_TICK_LOG_MAX);
+        assert_eq!(loads.take(start + Duration::from_secs(1) + NET_LOG_WINDOW), 1);
+        assert_eq!(loads.take(start + Duration::from_secs(2) + NET_LOG_WINDOW), 2);
     }
 }

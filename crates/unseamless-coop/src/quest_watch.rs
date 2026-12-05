@@ -1,4 +1,6 @@
-//! Fork (2026-12-02): log only — where quest flags live in each flag world mode. Owner's rule 3: "If the guest and the
+//! Fork (2026-12-02): where quest flags live in each flag world mode. It began as a log; its mode-switch hook now also
+//! drives solo_feel's personal groups, grace_map's rebuild counter and flag_sync's settle window, and its group lookup
+//! ([`node`]) is flag_sync's pickup plan. Owner's rule 3: "If the guest and the
 //! host are at the same step while the guest is in the host world, they should be able to continue the quests
 //! together." Static analysis of 2.7.2.0 (docs/PORT-2.7.2.0.md item 64): every quest NPC keeps its steps in a 20-flag
 //! block in 3100-4999 (disposition X0..X4, phase X5..); the flag store maps a group (id / [flagman+0x1C] = 1000) to a

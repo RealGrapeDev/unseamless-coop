@@ -14,6 +14,8 @@
 //! has the clock/OS); it's fully host-tested.
 
 use std::collections::VecDeque;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use num_enum::{IntoPrimitive, TryFromPrimitive};
@@ -101,6 +103,9 @@ pub struct RunInfo {
     pub role: SessionRole,
     /// Shared across all machines in one session once joined; lets logs be correlated.
     pub session_id: Option<String>,
+    /// What this log's privacy sink does, for the header's `privacy` line (the cdylib sets it:
+    /// `keyed-1 kf=<fingerprint>, user folders masked`). Empty: the line is left out.
+    pub privacy: String,
     /// The effective config as TOML, **with secrets redacted** (see [`RunInfo::from_config`]).
     /// Private so the only way to populate it is the redacting constructor — a struct literal
     /// can't smuggle in an un-redacted config and leak the password into a shareable log.
@@ -129,6 +134,7 @@ impl RunInfo {
             started_at,
             role: SessionRole::Unknown,
             session_id: None,
+            privacy: String::new(),
             config_toml: config.to_redacted_toml_string(),
         }
     }
@@ -136,6 +142,8 @@ impl RunInfo {
     /// Render the header block that prefixes a log file. Delimited and greppable.
     pub fn header_block(&self) -> String {
         let session = self.session_id.as_deref().unwrap_or("(not joined)");
+        // The privacy line comes before the config block: the launcher reads the key fingerprint from it.
+        let privacy = if self.privacy.is_empty() { String::new() } else { format!("privacy     = {}\n", self.privacy) };
         format!(
             "==== unseamless-coop run ====\n\
              run_id      = {}\n\
@@ -146,6 +154,7 @@ impl RunInfo {
              started_at  = {}\n\
              role        = {}\n\
              session_id  = {}\n\
+             {}\
              ---- config ----\n\
              {}\n\
              ==== begin log ====\n",
@@ -157,6 +166,7 @@ impl RunInfo {
             self.started_at,
             self.role.as_str(),
             session,
+            privacy,
             self.config_toml.trim_end(),
         )
     }
@@ -181,6 +191,10 @@ pub struct LogBundle {
     // itself be O(n) per add (which `Vec::remove(0)` would be).
     entries: VecDeque<(String, LogRecord)>,
     revision: u64,
+    /// Per peer label: how many of its records the privacy scrub had to change on arrival. An entry
+    /// is made the first time a label is seen and never removed (also not when the record cap drops
+    /// that peer's old records), so the count is of everything that ever arrived.
+    rewrites: Vec<(String, u64)>,
 }
 
 /// One rendered forwarded-log file for a single peer.
@@ -201,12 +215,29 @@ impl LogBundle {
         Self::default()
     }
 
-    pub fn add(&mut self, peer: impl Into<String>, record: LogRecord) {
+    /// Keep one forwarded record. Its message is a raw log line of another PC, so it goes through the
+    /// privacy scrub here, once, on arrival (the sender scrubs too; this is the host's own guarantee and
+    /// does not follow the sender's live switch). The label is the caller's and is not touched.
+    pub fn add(&mut self, peer: impl Into<String>, mut record: LogRecord) {
+        let peer = peer.into();
+        let mut hits = crate::scrub::Hits::default();
+        record.message = crate::scrub::contained_text(crate::scrub::global(), &record.message, &mut hits);
+        let changed = u64::from(hits.total() > 0);
+        match self.rewrites.iter_mut().find(|(label, _)| *label == peer) {
+            Some((_, count)) => *count = count.saturating_add(changed),
+            None => self.rewrites.push((peer.clone(), changed)),
+        }
         if self.entries.len() >= MAX_BUNDLE_ENTRIES {
             self.entries.pop_front(); // O(1) drop-oldest; bounds memory against a hostile flood
         }
-        self.entries.push_back((peer.into(), record));
+        self.entries.push_back((peer, record));
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// How many forwarded records the privacy scrub had to change on arrival, over all peers. Above 0
+    /// means a sender's own scrub let something through (or is switched off) and this PC still cleaned it.
+    pub fn privacy_rewrites(&self) -> u64 {
+        self.rewrites.iter().fold(0u64, |sum, (_, count)| sum.saturating_add(*count))
     }
 
     /// Number of retained records (bounded by [`MAX_BUNDLE_ENTRIES`]).
@@ -255,8 +286,10 @@ impl LogBundle {
     }
 
     /// Render one sanitized per-peer file per sender, suitable for writing under
-    /// `unseamless-coop/logs/`. The peer labels are expected to already be [`peer_tag`]s, but the
-    /// contents are scrubbed again because forwarded messages are raw client log lines.
+    /// `unseamless-coop/logs/`. The peer labels are expected to already be [`peer_tag`]s; the messages
+    /// were scrubbed once when they arrived ([`LogBundle::add`]), so nothing is scrubbed again here (the
+    /// whole bundle used to be re-scrubbed on every change). The header says with which key the tags
+    /// were made and how many of this peer's records had to be rewritten on arrival.
     pub fn forwarded_artifacts(&self, run_id: &str) -> Vec<ForwardedLogArtifact> {
         let mut peers: Vec<&str> = Vec::new();
         for (peer, _) in &self.entries {
@@ -281,16 +314,19 @@ impl LogBundle {
                 body.push_str(&format!("[{:>5}] {:<5} {}\n", r.seq, level_tag(r.level), message));
             }
 
-            let contents = scrub_steam_ids(&format!(
+            let rewrites = self.rewrites.iter().find(|(label, _)| label == peer).map_or(0, |(_, count)| *count);
+            let contents = format!(
                 "==== unseamless-coop forwarded log ====\n\
                  run_id  = {run_id}\n\
                  peer    = {peer}\n\
                  records = {}\n\
+                 privacy = keyed-1 kf={}, rewrites on arrival = {rewrites}\n\
                  ==== begin forwarded log ====\n\
                  {}",
                 records.len(),
+                tag_key_fingerprint(),
                 body.trim_end()
-            ));
+            );
             artifacts.push(ForwardedLogArtifact {
                 peer: peer.to_string(),
                 file_name: forwarded_log_file_name(run_id, peer),
@@ -633,22 +669,130 @@ fn stamp(at: Option<Duration>, yes: &str, no: &str) -> String {
     }
 }
 
-/// A short, stable, non-reversible tag for a peer's Steam ID, for use in **shareable** logs.
+/// A short, stable tag for a peer's Steam ID, for use in **shareable** logs: `peer-k` and 8 hex digits.
 ///
 /// A raw 64-bit SteamID resolves directly to a person's Steam profile, so writing other players'
-/// IDs into a log that gets handed to a host or an assistant leaks their identity. This hashes
-/// the ID to a 32-bit tag (`peer-XXXXXXXX`) that's stable within and across a session's logs —
-/// enough to correlate "the same player" across machines — without disclosing who they are. The
-/// 32-bit space keeps collisions negligible for realistic party sizes (two distinct players
-/// sharing a tag is possible but vanishingly unlikely). FNV-1a; not a security primitive, just
-/// identity-obscuring for logs.
+/// IDs into a log that gets handed to a host or an assistant leaks their identity. The tag is keyed
+/// with the session's co-op password ([`set_tag_key`], [`crate::crypto::peer_tag_key`]): both PCs of
+/// a session print the same tag for the same player, so "the same player" can be followed across
+/// machines, and without the password a tag cannot be turned back into the id. An old-shape tag
+/// (`peer-` and 8 hex digits, the low half of an unkeyed hash, which could be reversed) maps to the
+/// same new tag as its raw id ([`tag_from_low32`]), so old and new logs line up. The 32-bit space
+/// keeps collisions negligible for realistic party sizes.
+///
+/// When no key was set (the launcher never sets one, a test never does), a random key of this
+/// process is used: tags are then still not reversible, but differ from every other process's.
 pub fn peer_tag(steam_id: u64) -> String {
+    let low = fnv_low32(steam_id);
+    let key = tag_key();
+    let slot = &TAG_CACHE[(low & 7) as usize];
+    let cached = slot.load(Ordering::Relaxed);
+    if cached != u64::MAX && (cached >> 32) as u32 == low {
+        return tag_text(cached as u32);
+    }
+    let value = tag_value(key, low);
+    slot.store((low as u64) << 32 | value as u64, Ordering::Relaxed);
+    tag_text(value)
+}
+
+/// The unkeyed 32-bit value the old tags printed: the low half of FNV-1a-64 over the id's
+/// little-endian bytes. Not a secret (an id's upper four bytes are a constant, so it can be run
+/// backwards to a handful of candidate ids in milliseconds), which is why it is only ever the
+/// *input* of the keyed tag now.
+pub fn fnv_low32(steam_id: u64) -> u32 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in steam_id.to_le_bytes() {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("peer-{:08x}", (hash & 0xffff_ffff) as u32)
+    (hash & 0xffff_ffff) as u32
+}
+
+/// The new tag of an old tag's value (or of [`fnv_low32`] of an id): the first four bytes of
+/// `SHA-256(key || low, big-endian)` as `peer-k` and 8 hex digits.
+pub fn tag_from_low32(key: &[u8; 32], low: u32) -> String {
+    tag_text(tag_value(key, low))
+}
+
+/// The tag of an id under a given key (the launcher and the scrub tool, which read the password
+/// themselves; tests). `tag_from_low32(key, fnv_low32(id))`.
+pub fn peer_tag_with(key: &[u8; 32], steam_id: u64) -> String {
+    tag_from_low32(key, fnv_low32(steam_id))
+}
+
+fn tag_value(key: &[u8; 32], low: u32) -> u32 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(key);
+    hasher.update(low.to_be_bytes());
+    let digest = hasher.finalize();
+    u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
+
+fn tag_text(value: u32) -> String {
+    format!("peer-k{value:08x}")
+}
+
+/// The key of [`peer_tag`] in this process. Set once ([`set_tag_key`]) or made at random on first use.
+static TAG_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+/// Whether [`TAG_KEY`] came from the co-op password (the key the other PC derives too).
+static TAG_KEY_SHARED: AtomicBool = AtomicBool::new(false);
+/// The last tags made, without a lock: slot = low & 7, entry = `low << 32 | tag value`; `u64::MAX` or
+/// another `low` is a miss.
+static TAG_CACHE: [AtomicU64; 8] = [const { AtomicU64::new(u64::MAX) }; 8];
+
+/// Set the key of [`peer_tag`] for this process (the cdylib, first thing at start-up). `shared` is
+/// true only for a key derived from the co-op password; a random key is set with `shared = false`.
+/// Returns true when the key is now `key`. When a key was already there (a tag was made before this
+/// call, or it was called before) nothing changes, and the answer says whether the stored key equals
+/// `key`.
+pub fn set_tag_key(key: [u8; 32], shared: bool) -> bool {
+    if TAG_KEY.set(key).is_ok() {
+        TAG_KEY_SHARED.store(shared, Ordering::Relaxed);
+        for slot in &TAG_CACHE {
+            slot.store(u64::MAX, Ordering::Relaxed);
+        }
+        return true;
+    }
+    TAG_KEY.get() == Some(&key)
+}
+
+/// The key of [`peer_tag`]: the one that was set, else a random key made now and kept for the process
+/// (so no tag of this process is ever the old reversible kind).
+pub(crate) fn tag_key() -> &'static [u8; 32] {
+    TAG_KEY.get_or_init(process_random_key)
+}
+
+/// A key nobody else has. Core has no entropy source of its own: `RandomState` is seeded by the OS
+/// per process, and the process id and the clock are mixed in.
+fn process_random_key() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = Sha256::new();
+    hasher.update(b"unseamless-coop/process-tag-key/v1\0");
+    for round in 0u8..2 {
+        let mut state = std::collections::hash_map::RandomState::new().build_hasher();
+        state.write(b"unseamless-coop/process-tag-key");
+        state.write_u8(round);
+        hasher.update(state.finish().to_le_bytes());
+    }
+    hasher.update(std::process::id().to_le_bytes());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// What every `kf=` of this process prints (run header, start line, diag section, forwarded-file
+/// header), so they cannot disagree: the 4-hex fingerprint of the key when it came from the co-op
+/// password, else `random`.
+pub fn tag_key_fingerprint() -> String {
+    match TAG_KEY.get() {
+        Some(key) if TAG_KEY_SHARED.load(Ordering::Relaxed) => crate::crypto::key_fingerprint(key),
+        _ => "random".to_string(),
+    }
 }
 
 // The lobby-discovery password token moved to [`crate::crypto`], where it sits beside the peer-auth
@@ -656,90 +800,18 @@ pub fn peer_tag(steam_id: u64) -> String {
 // cdylib's `coop/steam.rs` reaches it through this path (`diagnostics::lobby_discovery_token`).
 pub use crate::crypto::lobby_discovery_token;
 
-/// Rewrite every raw 64-bit SteamID in `text` to its stable [`peer_tag`], so a captured bundle is
-/// safe to share publicly — a raw SteamID64 resolves straight to a person's Steam profile.
+/// Run a text through the privacy scrub ([`crate::scrub`]) with the shape rules and this process's tag
+/// key, so a captured bundle is safe to share: a raw Steam ID in any printed form (17 decimal digits,
+/// 15 or 16 hex digits with or without `0x`, a byte dump in either byte order) becomes its
+/// [`peer_tag`], an old-shape tag becomes the new tag of the same player, a user folder under
+/// `Users` or a Linux home becomes `<user>`, and the value of a secret-named key is redacted. An id
+/// is recognised by its range (the upper half is `0x0110_0001`), not by a decimal prefix. A bare
+/// 32-bit account id has no shape and is not caught: a statement that could print one must not.
 ///
-/// Matches a **standalone run of exactly 17 ASCII digits starting `76561`** — the shape of an
-/// individual SteamID64 (`76561197960265728 + account_id`), which is how the ID appears in our log
-/// lines and diagnostic report (e.g. the `own_id` field). Bounded by non-digits on both sides so it
-/// never rewrites a 17-digit slice of a longer number, and other numerics (counts, timestamps,
-/// multipliers) are left untouched. Conservative by construction: a non-SteamID that happened to be
-/// 17 digits *and* started `76561` is astronomically unlikely, and the worst case is one stray number
-/// turned into a harmless tag.
-///
-/// This matches only the **full 17-digit decimal** form, which is how every Steam id currently reaches
-/// a log/report (see `coop/diag.rs`'s `own_id`). It does NOT catch a Steam3 textual id (`[U:1:<acct>]`)
-/// or a bare 32-bit `account_id` (trivially `+ 76561197960265728` back to the full id). When the
-/// rig-gated co-op layer starts logging *peer* ids, emit them in full-decimal form (or extend this) so
-/// they stay scrubbed in a "safe to share" bundle.
+/// Contained like every other sink (the overlay's export thread calls this): a line the rules panic
+/// on becomes a placeholder.
 pub fn scrub_steam_ids(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut digits = String::new();
-    let flush = |out: &mut String, digits: &mut String| {
-        if !digits.is_empty() {
-            match steam_id_tag(digits) {
-                Some(tag) => out.push_str(&tag),
-                None => out.push_str(digits),
-            }
-            digits.clear();
-        }
-    };
-    for ch in text.chars() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-        } else {
-            flush(&mut out, &mut digits);
-            out.push(ch);
-        }
-    }
-    flush(&mut out, &mut digits);
-    scrub_hex_steam_ids(&out)
-}
-
-/// If `run` (a maximal digit run) looks like an individual SteamID64, return its [`peer_tag`].
-fn steam_id_tag(run: &str) -> Option<String> {
-    if run.len() == 17 && run.starts_with("76561") {
-        return run.parse::<u64>().ok().map(peer_tag);
-    }
-    None
-}
-
-fn scrub_hex_steam_ids(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
-        if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-            let n = hex.chars().take_while(|c| c.is_ascii_hexdigit()).count();
-            let token_len = 2 + n;
-            if n > 0 {
-                let token = &rest[..token_len];
-                if let Some(tag) = steam_hex_tag(token) {
-                    out.push_str(&tag);
-                } else {
-                    out.push_str(token);
-                }
-                i += token_len;
-                continue;
-            }
-        }
-        let ch = rest.chars().next().expect("non-empty rest");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn steam_hex_tag(token: &str) -> Option<String> {
-    let hex = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X"))?;
-    if !(hex.len() == 15 || hex.len() == 16) {
-        return None;
-    }
-    let trimmed = hex.trim_start_matches('0');
-    if !trimmed.starts_with("1100001") {
-        return None;
-    }
-    u64::from_str_radix(hex, 16).ok().map(peer_tag)
+    crate::scrub::contained_text(crate::scrub::global(), text, &mut crate::scrub::Hits::default())
 }
 
 /// Assemble the **one-file shareable diagnostics bundle** the overlay's "Export diagnostics" button
@@ -840,6 +912,7 @@ mod tests {
             started_at: "2026-06-24T10:00:00Z".into(),
             role: SessionRole::Host,
             session_id: Some("abc123".into()),
+            privacy: String::new(),
             config_toml: "[scaling]\nenemy_health = 35\n".into(),
         };
         let header = info.header_block();
@@ -868,9 +941,36 @@ mod tests {
             started_at: "t".into(),
             role: SessionRole::Unknown,
             session_id: None,
+            privacy: String::new(),
             config_toml: String::new(),
         };
         assert!(info.header_block().contains("session_id  = (not joined)"));
+        assert!(!info.header_block().contains("privacy"), "no privacy line unless one was set");
+    }
+
+    #[test]
+    fn the_header_prints_the_privacy_line_when_set() {
+        let mut info = RunInfo::from_config(
+            &crate::config::Config::default(),
+            "rid".into(),
+            "0.1.0".into(),
+            "release (stripped)".into(),
+            "nogit".into(),
+            "p".into(),
+            "t".into(),
+        );
+        assert!(!info.header_block().contains("privacy"));
+        info.privacy = "keyed-1 kf=1a2b, user folders masked".into();
+        let header = info.header_block();
+        assert!(header.contains("\nprivacy     = keyed-1 kf=1a2b, user folders masked\n"), "{header}");
+        // After the session line and before the config block: the launcher reads it from the file's head.
+        let at = header.find("privacy     =").unwrap();
+        assert!(header.find("session_id  =").unwrap() < at && at < header.find("---- config ----").unwrap(), "{header}");
+    }
+
+    /// A made-up id: the constant upper half of an individual account's id and an account number.
+    fn made_up_id(account: u32) -> u64 {
+        (0x0110_0001u64 << 32) | account as u64
     }
 
     #[test]
@@ -878,9 +978,67 @@ mod tests {
         let id = 0x1100_0011_4514_1919u64;
         let tag = peer_tag(id);
         assert_eq!(tag, peer_tag(id), "must be deterministic for correlation");
-        assert!(tag.starts_with("peer-") && tag.len() == 13, "32-bit tag: peer-XXXXXXXX");
+        assert!(tag.starts_with("peer-k") && tag.len() == 14, "32-bit keyed tag: peer-kXXXXXXXX");
+        assert!(tag[6..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{tag}");
         assert!(!tag.contains(&format!("{id:x}")), "must not embed the raw id");
         assert_ne!(peer_tag(id), peer_tag(id + 1), "distinct ids should usually differ");
+        // The cache answers what the key answers, also after its slot was taken by another id.
+        let expected = peer_tag_with(tag_key(), id);
+        for other in 0..64u64 {
+            let _ = peer_tag(id ^ (other << 8));
+            assert_eq!(peer_tag(id), expected);
+        }
+        // No tag is the old unkeyed one.
+        assert_ne!(tag, format!("peer-k{:08x}", fnv_low32(id)));
+    }
+
+    #[test]
+    fn the_same_key_gives_the_same_tag_and_matches_the_old_tag_route() {
+        let key = crate::crypto::peer_tag_key("a made-up password");
+        let other = crate::crypto::peer_tag_key("another made-up password");
+        for account in [0u32, 1, 0x1234_5678, u32::MAX] {
+            let id = made_up_id(account);
+            // The raw id and its old tag's value give one new tag: old and new logs line up.
+            assert_eq!(tag_from_low32(&key, fnv_low32(id)), peer_tag_with(&key, id));
+            assert_eq!(peer_tag_with(&key, id), peer_tag_with(&key, id), "both PCs agree");
+            assert_ne!(peer_tag_with(&key, id), peer_tag_with(&other, id), "another password, another tag");
+        }
+        // The old arithmetic is unchanged (old tags in old logs still mean what they meant).
+        assert_eq!(fnv_low32(made_up_id(1)), 0x738e_dd12);
+        assert_eq!(fnv_low32(0), 0x281a_39c5);
+        assert_ne!(fnv_low32(made_up_id(1)), fnv_low32(made_up_id(2)));
+    }
+
+    #[test]
+    fn the_key_fingerprint_is_random_until_a_shared_key_is_set() {
+        // Tests never set the process key, so this process prints `random`, whether or not a tag was made.
+        assert_eq!(tag_key_fingerprint(), "random");
+        let _ = peer_tag(made_up_id(7));
+        assert_eq!(tag_key_fingerprint(), "random");
+    }
+
+    #[test]
+    fn the_bundle_scrubs_on_arrival_and_counts_it() {
+        let id = made_up_id(0x0042_4242);
+        let mut b = LogBundle::new();
+        assert_eq!(b.privacy_rewrites(), 0);
+        b.add("peer-a", LogRecord { seq: 1, level: LogLevel::Info, message: "nothing to hide".into() });
+        assert_eq!(b.privacy_rewrites(), 0);
+        b.add("peer-a", LogRecord { seq: 2, level: LogLevel::Info, message: format!("raw id {id}\nand {id:#x}") });
+        b.add("peer-b", LogRecord { seq: 1, level: LogLevel::Warn, message: "password = abc".into() });
+        assert_eq!(b.privacy_rewrites(), 2, "one per changed record, not per hit");
+        let rendered = b.render();
+        assert!(!rendered.contains(&id.to_string()) && !rendered.contains(&format!("{id:#x}")), "{rendered}");
+        assert!(rendered.contains(&format!("raw id {}\n        and {}", peer_tag(id), peer_tag(id))), "{rendered}");
+        assert!(rendered.contains("password = <redacted>"), "{rendered}");
+        let artifacts = b.forwarded_artifacts("1-2");
+        assert!(artifacts[0].contents.contains("privacy = keyed-1 kf=random, rewrites on arrival = 1\n"), "{}", artifacts[0].contents);
+        assert!(artifacts[1].contents.contains("rewrites on arrival = 1\n"), "{}", artifacts[1].contents);
+        // The count outlives the records it counted.
+        for seq in 0..MAX_BUNDLE_ENTRIES as u32 {
+            b.add("peer-c", LogRecord { seq, level: LogLevel::Info, message: String::new() });
+        }
+        assert_eq!(b.privacy_rewrites(), 2);
     }
 
     #[test]
@@ -963,7 +1121,7 @@ mod tests {
 
     #[test]
     fn forwarded_artifacts_are_per_peer_ordered_and_scrubbed() {
-        let id = 76561197960287930u64;
+        let id = made_up_id(0x0012_3456);
         let tag = peer_tag(id);
         let mut b = LogBundle::new();
         b.add(&tag, LogRecord { seq: 2, level: LogLevel::Warn, message: "second".into() });
@@ -983,13 +1141,19 @@ mod tests {
         );
         assert!(!artifacts[0].contents.contains(&id.to_string()), "raw SteamID leaked:\n{}", artifacts[0].contents);
         assert!(artifacts[0].contents.contains(&artifacts[0].peer));
+        assert!(
+            artifacts[0].contents.contains("\nprivacy = keyed-1 kf=random, rewrites on arrival = 1\n==== begin forwarded log ===="),
+            "the header says what was rewritten on arrival:\n{}",
+            artifacts[0].contents
+        );
+        assert!(artifacts[1].contents.contains("rewrites on arrival = 0\n"), "{}", artifacts[1].contents);
         assert_eq!(artifacts[1].peer, "peer-other");
         assert_eq!(artifacts[1].records, 1);
     }
 
     #[test]
     fn scrub_replaces_steam_ids_and_leaves_other_numbers() {
-        let id = 76561197960287930u64; // a real-shaped individual SteamID64 (17 digits, 76561...)
+        let id = made_up_id(0x0012_3456); // the shape of an individual SteamID64 (17 digits), with a made-up account number
         let raw = format!("own_id = {id}\nframe = 12345  players = 2  hp x1.35");
         let scrubbed = scrub_steam_ids(&raw);
         // The SteamID is gone, replaced by its stable tag; the tag round-trips with peer_tag.
@@ -1006,16 +1170,16 @@ mod tests {
         // 17 digits but not a SteamID prefix: left alone.
         let not_steam = "12345678901234567";
         assert_eq!(scrub_steam_ids(not_steam), not_steam);
-        // 76561-prefixed but the wrong length (18 digits): not a SteamID64, left alone.
-        let too_long = "765611979602879300";
-        assert_eq!(scrub_steam_ids(too_long), too_long);
+        // An id's digits and one more (18 digits): not a SteamID64, left alone.
+        let too_long = format!("{}0", made_up_id(0x0012_3456));
+        assert_eq!(scrub_steam_ids(&too_long), too_long);
         // A non-ASCII char adjacent to digits must not corrupt the output (char-based scan).
         assert_eq!(scrub_steam_ids("× 2 ×"), "× 2 ×");
     }
 
     #[test]
     fn scrub_replaces_steam_id_shaped_hex_registers() {
-        let id = 76561197960287930u64;
+        let id = made_up_id(0x0012_3456);
         let raw = format!("session-probe: join initiated | rdx={id:#018x} r8=0x00007ff6abcd1234");
         let scrubbed = scrub_steam_ids(&raw);
         assert!(!scrubbed.contains(&format!("{id:#018x}")), "raw hex SteamID leaked:\n{scrubbed}");
@@ -1025,7 +1189,7 @@ mod tests {
 
     #[test]
     fn export_bundle_has_all_sections_and_scrubs_ids() {
-        let id = 76561197960287930u64;
+        let id = made_up_id(0x0012_3456);
         let header = format!("==== unseamless-coop run ====\nown_id = {id}\n");
         let report = format!("==== unseamless-coop diagnostic: debug ====\nown_id = {id}\n");
         let tail = format!("00:00:01 connecting to peer {id}\n00:00:02 connect failed");
@@ -1043,7 +1207,7 @@ mod tests {
 
     #[test]
     fn export_bundle_can_include_forwarded_log_summary() {
-        let id = 76561197960287930u64;
+        let id = made_up_id(0x0012_3456);
         let summary = format!("unseamless_coop-forwarded-123-peer-a.log (peer {id}, 3 records)");
         let bundle = export_bundle_with_forwarded_summary("header\n", None, "tail", Some(&summary));
         assert!(bundle.contains("==== forwarded client logs ===="));

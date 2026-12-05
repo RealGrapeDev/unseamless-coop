@@ -444,10 +444,14 @@ pub fn install(base: usize) {
     }
     // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the
     // callback records the home slot on the thread that requests the save, before the save is built.
+    // One hook per site: solo_feel's save log (read-only) runs from this hook too.
     let hook = unsafe {
         ilhook::x64::hook_closure_jmp_back(
             site,
-            |_regs: *mut ilhook::x64::Registers| record_end_place("saving"),
+            |regs: *mut ilhook::x64::Registers| {
+                record_end_place("saving");
+                crate::solo_feel::save_entry(regs);
+            },
             ilhook::x64::CallbackOption::None,
             ilhook::x64::HookFlags::empty(),
         )
@@ -455,7 +459,7 @@ pub fn install(base: usize) {
     match hook {
         Ok(h) => {
             std::mem::forget(h);
-            log::info!("grace_watch: save entry hooked at {site:#x}");
+            log::info!("grace_watch: save entry hooked at {site:#x} (the end place, and solo_feel's save log)");
         }
         Err(e) => log::warn!("grace_watch: save entry hook failed: {e:?}"),
     }

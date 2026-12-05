@@ -13,9 +13,12 @@
 //! — its loot is a different flag and stays per player — doors, levers), boss kills, character deaths
 //! (NPCs), items an NPC's talk script gives (the other player gets the same item lot), and (run 33,
 //! 2026-12-02) every flag a talk script sets: an NPC conversation's quest steps (Melina's offer set
-//! 4698 / 9000 / 9020 / 4651-4653 on the host only). Logged only: EMEVD flags (many are set again on
-//! every arrival). Never synced: loot pickups,
-//! flags the game itself synced, clears. A guest writes the flags of the host's world that belong to its own world
+//! 4698 / 9000 / 9020 / 4651-4653 on the host only). Event-script flags are shared too: under 8 digits as story /
+//! quest flags, map-block flags once they stayed on for 20 s (the ones set again on every arrival are learned as
+//! temporary and left out). Clears travel as story offs, grace offs and inside NPC steps. Never synced: loot pickups
+//! (each player's own). The game's own flag packet (0x1A) is not host-only: any game's networked event-script set sends
+//! it, changed or not, so "the game synced it once" is not a property of an id (2026-12-04,
+//! docs/plans/2026-12-04/02-world-state-drift.md). A guest writes the flags of the host's world that belong to its own world
 //! (story steps, map-block states, see [`keep_for_own_world`]) into its own world at the moment they change, with the
 //! game's own home-world setter ([`home_write`]); a crash or quit in the session loses nothing.
 //!
@@ -25,8 +28,8 @@
 //! off on a settled guest and in its own save (kind 29); a grace lit in a session whose map's era does not match the
 //! guest's own world (Farum Azula: 110, Ashen Leyndell: 300, Enir-Ilim: 330, old Leyndell 71100-71110: 300 off) is kept
 //! out of its own save (lit again there if a later change brings the era); after a world change a guest goes home
-//! through a load, never in place. `pending-world-flags.txt` of older builds is written in the next home load (after
-//! `0x1405D0610` returns to `0x140AF4910`, before the map's event scripts start) and removed.
+//! through a load, never in place. `pending-world-flags.txt` of older builds is never written into a character any more
+//! (test 3, 2026-12-04: its unnamed lines landed on a brand-new character); it is renamed `.retired.txt` on sight.
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -39,6 +42,8 @@ use eldenring::cs::{
 };
 use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
 use unseamless_core::protocol::progress_kind;
+
+use crate::solo_rules::Live;
 
 mod handins;
 mod npc_steps;
@@ -68,7 +73,7 @@ const RET_EMEVD_AWARD: usize = 0x56_DFED;
 /// The direct item give `0x1405EBC80(category, id, quantity)` (no item lot): talk command 52 and the
 /// EMEVD direct gives (2003:43, 2003:24) call it. Melina's Torrent whistle came this way (run 33).
 const GIVE_ITEM_OFFSET: usize = 0x1_405e_bc80 - 0x1_4000_0000;
-const GIVE_ITEM_PROLOGUE: [u8; 18] =
+pub(crate) const GIVE_ITEM_PROLOGUE: [u8; 18] =
     [0x40, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7, 0x44, 0x24, 0x30, 0xFE, 0xFF, 0xFF, 0xFF];
 /// Its callers (return rva): talk command 52 (an NPC's conversation), EMEVD 2003:43 / 2003:24.
 const RET_TALK_GIVE_DIRECT: usize = 0xEA_9CF5;
@@ -123,6 +128,46 @@ const KIND_WORLD: u8 = 10;
 /// A grace the host's event script turned off (Ashen Capital: Leyndell's graces 71100-71110), docs/WORLD-CHANGES-PLAN.md
 /// fix 2: turned off on a guest that has settled in that world, in its own save too.
 const KIND_GRACE_OFF: u8 = 29;
+
+// World state drift (2026-12-04, docs/plans/2026-12-04/02-world-state-drift.md): four more kinds (44-47; 40 is
+// session_flow's).
+/// A flag another game shared differs here only because of the game's own sync: its sender is asked for its state
+/// (`id` = the flag, `who` = the asker's name).
+const KIND_FLAG_ASK: u8 = 44;
+/// The answer (`id` = the flag, `who` = "0|name" or "1|name").
+const KIND_FLAG_IS: u8 = 45;
+/// A guest that followed a world reset asks the host about its temp map flags (`id` = how many ids, `who` =
+/// "name|id,id,..", at most [`TEMP_CHUNK`] ids).
+const KIND_TEMP_ASK: u8 = 46;
+/// The host's answer (`id` = how many ids, `who` = "name|id+,id-,..": + = on at the host).
+const KIND_TEMP_IS: u8 = 47;
+
+/// A held flag's sender is asked this long after its message, then again after each unanswered wait.
+const HELD_ASK_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+const HELD_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const HELD_TRIES: u8 = 3;
+const HELD_MAX: usize = 64;
+/// A temp map flag the other game turned on this recently is kept at a followed world reset: the host's own scripts set
+/// their flags again 0.2-0.7 s after its reset, a guest follows 1.3-2.2 s after it (live, 2026-12-04).
+const RESET_LAG: std::time::Duration = std::time::Duration::from_secs(3);
+const RESET_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Asks in all (the first one included).
+const RESET_TRIES: u8 = 2;
+/// Ids per message: a `who` is cut at 256 bytes; 14 ids x 12 bytes + a name of at most 48 bytes + 1 = 217.
+const TEMP_CHUNK: usize = 14;
+/// Ids cleared / asked about per reset (4 messages).
+const TEMP_ASK_MAX: usize = 56;
+/// Seen temp ids per session.
+const TEMP_MAX: usize = 4096;
+const RESET_WATCH_FRAMES: u32 = 60;
+const RESET_WATCH_IDS: usize = 256;
+const RESET_WATCH_LINES: u32 = 40;
+const PROOF_MAX_LINES: usize = 5000;
+/// Return rvas of the event scripts' networked sets (single, batch): the game sends packet 0x1A after each, also when
+/// the flag did not change (static, 2.7.2.0: the single set's call at `0x14056D25D`, the batch form's at `0x14056D3F7`;
+/// both byte-checked as direct calls to the setter by [`check_return_sites`]). The second is also
+/// `npc_steps::RET_BATCH_NET`; the two constants stay separate.
+const RET_EMEVD_NET: [usize; 2] = [0x56_D262, 0x56_D3FC];
 
 /// When a flag from each other game was last applied here (travel: a host's trip that follows its own flag changes may
 /// be one this game's copy of the same script also makes).
@@ -202,10 +247,15 @@ const LOCAL_HOLD: std::time::Duration = std::time::Duration::from_secs(90);
 struct LocalChanges {
     /// Last state change made in this game (its scripts or the game's sync), by flag id.
     at: HashMap<u32, std::time::Instant>,
-    /// Flags the game's own network sync has written here this run: it shares them itself, so this module does not.
+    /// Flags the game's own network sync has written here this run. Only with live switch `net_flags_home` off does
+    /// this module still leave such a flag to the game for the rest of the run (the same id is set by networked and
+    /// plain script sites, so the game does not share every change of it).
     net_synced: HashSet<u32>,
     /// Flags whose last change here was the game's own network sync (not this game's scripts).
     last_by_net: HashSet<u32>,
+    /// Last state change made by this game's own code (every caller that is not the game's network receive: event and
+    /// talk scripts, ObjActs, the game's own code), by flag id.
+    by_script: HashMap<u32, std::time::Instant>,
 }
 
 static LOCAL_CHANGES: Mutex<Option<LocalChanges>> = Mutex::new(None);
@@ -219,8 +269,19 @@ fn note_local_change(id: u32, net_synced: bool) {
             l.last_by_net.insert(id);
         } else {
             l.last_by_net.remove(&id);
+            l.by_script.insert(id, std::time::Instant::now());
         }
     }
+}
+
+/// How long ago this game's own code (not the game's network receive) last changed a flag, when that is within
+/// [`LOCAL_HOLD`]: such a flag is this game's scripts' to drive, and another game's state is never applied over it.
+fn own_scripts_lately(id: u32) -> Option<std::time::Duration> {
+    LOCAL_CHANGES
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|l| l.by_script.get(&id).map(|t| t.elapsed())))
+        .filter(|d| *d < LOCAL_HOLD)
 }
 
 fn changed_here_lately(id: u32) -> bool {
@@ -479,6 +540,16 @@ fn with_tables<R>(f: impl FnOnce(&Tables) -> R) -> Option<R> {
             built.loot.len(),
             built.per_player.len()
         );
+        // Static data question of the pickup write (see `pickup_kept`): an item flag whose id passes the game's own
+        // flag-list filter would be carried to the other game by the home setter.
+        let mut carried: Vec<u32> = built.loot.iter().copied().filter(|id| volatile_synced(*id)).collect();
+        carried.sort_unstable();
+        log::info!(
+            "flag_sync: {} of {} item flags have ids the game's own flag list carries (e.g. {:?})",
+            carried.len(),
+            built.loot.len(),
+            &carried[..carried.len().min(6)]
+        );
         *guard = Some(built);
     }
     guard.as_ref().map(f)
@@ -512,6 +583,7 @@ pub fn install(base: usize) {
     }
     ARMED.store(ok, Ordering::Relaxed);
     if ok {
+        check_return_sites(base);
         install_home_write(base);
         npc_steps::install(base);
     }
@@ -680,6 +752,14 @@ fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
         let _ = catch_unwind(AssertUnwindSafe(|| npc_steps::see_call(r)));
     }
     let ret = call_original(r, ori);
+    // What this call was, read once (the lines below read the same registers after the original already).
+    let set_id = peek::<u32>(r.rdx as usize);
+    let set_on = r.r8 as u8 != 0;
+    let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
+    let applying = APPLYING.load(Ordering::Relaxed);
+    let home = HOME_WRITING.load(Ordering::Relaxed);
+    let _ = catch_unwind(|| temp_note(set_id, set_on, caller, applying, home));
+    let _ = catch_unwind(AssertUnwindSafe(|| resend_line(r, before, set_on, caller)));
     if let Some((id, Some(old))) = before {
         if r.r8 as u8 != 0 && !old {
             let _ = catch_unwind(AssertUnwindSafe(|| handins::flag_on(id, r.r9 as usize)));
@@ -694,9 +774,9 @@ fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
         }
     }
     // Every item-lot flag this character takes goes into its ledger (solo play too; items_both.rs), and on a guest in
-    // another's world into its own world's queue (the flag lives in that world's set there).
+    // another's world into its own save at once (home_write; the flag lives in that world's set there). An item flag
+    // the game's own sync wrote here is the other player's pickup: not noted (live switch `pickup_flags`).
     // (Not for our own write into the own world: home_write's setter runs this hook nested.)
-    let home = HOME_WRITING.load(Ordering::Relaxed);
     if ARMED.load(Ordering::Relaxed) && !home && r.r8 as u8 == 0 {
         let _ = catch_unwind(AssertUnwindSafe(|| crate::grace_map::mirror(peek::<u32>(r.rdx as usize), false)));
     }
@@ -714,15 +794,46 @@ fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
             {
                 p.push(id);
             }
-            if id != 0 && with_tables(|t| t.loot.contains(&id)) == Some(true) {
-                crate::items_both::note_taken(id);
-                if keep_for_own_world(id) && in_session() {
-                    home_write(id, true);
+            // Nothing while `pickup_kept` writes: it does its own bookkeeping, and an id the game's flag list carries
+            // must not be written home behind its back. Nothing while `temp_write` sets a temp flag back to the
+            // host's value either: that is the host's state, not a pickup of this character.
+            if id != 0 && !own_quiet_write() && with_tables(|t| t.loot.contains(&id)) == Some(true) {
+                if switch_on(Live::PickupFlags) && RET_SITES_OK.load(Ordering::Relaxed) {
+                    if RET_NET_RECEIVED.contains(&caller) {
+                        if capped(&SYNCED_ITEM_LOGS, 20) {
+                            log::info!("flag_sync: item flag {id} on from the game's own sync — not this character's pickup, not noted");
+                        }
+                    } else {
+                        crate::items_both::note_taken(id);
+                        // The flag of a lot the game itself awarded to this guest goes home whatever its id range (the
+                        // award's own setter call already put it on the game's flag list; this adds nothing to that).
+                        let awarded_here = caller == RET_ITEM_PICKUP && world_type() != 0;
+                        if awarded_here || (keep_for_own_world(id) && in_session()) {
+                            let kept = home_write(id, true);
+                            // An award whose flag did not reach the own save (the home write is switched off, or was
+                            // not taken): remembered for this run, as pickup_kept's callers do, so a copy of the same
+                            // lot that arrives later is not given on top of it.
+                            if awarded_here && !kept && home_value(id) != Some(true) {
+                                crate::items_both::remember_unconfirmed(id);
+                            }
+                        }
+                    }
+                } else {
+                    crate::items_both::note_taken(id);
+                    if keep_for_own_world(id) && in_session() {
+                        home_write(id, true);
+                    }
                 }
             }
         }));
     }
     ret as usize
+}
+
+/// One of this module's own quiet writes is running ([`pickup_kept`]'s, [`temp_write`]'s): the setter hook's
+/// item-flag tail stands back for it.
+fn own_quiet_write() -> bool {
+    PICKUP_WRITING.load(Ordering::Relaxed) || TEMP_WRITING.load(Ordering::Relaxed)
 }
 
 /// 2026-12-02 (rig run, build 13): the Stranded Graveyard pickup (Tarnished's Furled Finger + Finger Severer, flags
@@ -833,11 +944,39 @@ fn after_set(r: &Registers, id: u32, old: bool) {
             }
             KIND_STORY
         }
-        Class::Emevd if !transient && settled_in_world() && crate::solo_rules::live_world_flags() => {
+        // (The story arm above took the story case, so `story_ok` is false here.)
+        Class::Emevd
+            if matches!(
+                emevd_share(
+                    id,
+                    false,
+                    transient,
+                    settled_in_world(),
+                    crate::solo_rules::live_world_flags(),
+                    switch_on(Live::MapFlagsOnly)
+                ),
+                Share::World
+            ) =>
+        {
             // A map block's event flag: shared only once it has stayed on (see world_flags_tick); a step it makes waits
             // with it.
             npc_steps::step_on(id, true, false);
             let _ = with_learned(|l| l.settling.insert(id, std::time::Instant::now()));
+            return;
+        }
+        // A flag under 8 digits the story arm refused (per-player shop flags, personal groups, or any such flag while
+        // `story_flags` is off) is not a map flag: it stays this player's own (live switch `map_flags_only`; 2026-12-04:
+        // the host's key-item flags 710000 / 710920 / 710820 landed in the guest's own save as "map block flags").
+        Class::Emevd
+            if id < 10_000_000
+                && !transient
+                && settled_in_world()
+                && crate::solo_rules::live_world_flags()
+                && switch_on(Live::MapFlagsOnly) =>
+        {
+            if capped(&OWN_FLAG_LOGS, 20) {
+                log::info!("flag_sync: flag {id} on stays this player's own (not a map flag, not a shared story flag)");
+            }
             return;
         }
         _ => return,
@@ -875,7 +1014,8 @@ static CHOICES_KEPT: AtomicU32 = AtomicU32::new(0);
 /// own save, which a write then reaches directly. (Item 54 queued 60,000-89,999 too, on a wrong reading; harmless.)
 ///
 /// The same reading (graces-map research) puts the story groups 0-5 and 9 (ids 0-5,999 and 9,000-9,999) in the
-/// per-world set too: story steps made in a session never reached the guest's own save. They are queued now, except
+/// per-world set too: story steps made in a session never reached the guest's own save. They are written home at once
+/// now ([`home_write`]; there is no queue any more), except
 /// the NPC quest blocks 3,100-4,999 (owner's rule 3: shared only at the same step, docs/PORT-2.7.2.0.md item 64) and
 /// the ending / next-journey requests (ending.rs).
 fn keep_for_own_world(id: u32) -> bool {
@@ -1068,6 +1208,19 @@ fn set_flag(id: u32) -> bool {
 
 /// Write a flag on or off in this game (the game's own setter, tagged as ours).
 fn set_flag_to(id: u32, on: bool) -> bool {
+    set_flag_raw(id, on, 1)
+}
+
+/// The same write with the setter's 5th argument 0, the shape the game's own flag-packet receiver uses
+/// (`0x1405D3720`): the bit is written, nothing is appended to the flag manager's list of changes to send (`+0xC0`),
+/// nothing is sent. Static, 2.7.2.0: the setter never calls the packet sender itself and appends to that list only
+/// with a non-zero 5th argument. `APPLYING` is set as for every write of ours, so the hook reports nothing back and
+/// counts no local change.
+fn set_flag_quiet(id: u32, on: bool) -> bool {
+    set_flag_raw(id, on, 0)
+}
+
+fn set_flag_raw(id: u32, on: bool, log: u8) -> bool {
     let base = BASE.load(Ordering::Relaxed);
     let man = peek::<usize>(base + FLAG_MAN_OFFSET);
     let set = base + SET_FLAG_OFFSET;
@@ -1088,7 +1241,7 @@ fn set_flag_to(id: u32, on: bool) -> bool {
     // with the same argument shapes its callers use (rcx flagman, rdx &id, r8b state, r9 &tag, log, 0).
     unsafe {
         std::mem::transmute::<usize, extern "win64" fn(usize, *const u32, u8, *const Tag, u8, u8)>(set)(
-            man, &id_slot, u8::from(on), &tag, 1, 0,
+            man, &id_slot, u8::from(on), &tag, log, 0,
         );
     }
     APPLYING.store(false, Ordering::Relaxed);
@@ -1148,7 +1301,8 @@ fn notice(text: String) {
     crate::coop_messages::show(&text);
 }
 
-/// Per frame on the game thread: apply what the other games reported, and the own-world queue.
+/// Per frame on the game thread: apply what the other games reported, the held flags' asks, a followed reset's ask and
+/// watch, and the first-frame-at-home checks.
 pub fn tick() {
     if !ARMED.load(Ordering::Relaxed) {
         return;
@@ -1158,9 +1312,12 @@ pub fn tick() {
         handins::tick();
         let events = crate::progress::take_received();
         let lobby = lobby();
+        session_edge(lobby);
         for e in events {
             apply(&e, lobby);
         }
+        held_tick(lobby);
+        reset_tick(lobby);
         own_world_tick(lobby);
         era_tick();
         track_load();
@@ -1168,36 +1325,45 @@ pub fn tick() {
     }));
 }
 
-/// Map block event flags that stayed on for [`WORLD_SETTLE`] (and never turned on twice) are shared.
+/// Map block event flags that stayed on for [`WORLD_SETTLE`] (and never turned on twice) are shared, and written into
+/// a guest's own world. Outside a session the entries wait: `session_over` names and drops them (nothing younger than
+/// the settle time is ever carried).
 fn world_flags_tick() {
+    if !in_session() {
+        return;
+    }
     let due: Vec<u32> = with_learned(|l| {
-        let due: Vec<u32> = l.settling.iter().filter(|(_, t)| t.elapsed() >= WORLD_SETTLE).map(|(id, _)| *id).collect();
+        let due: Vec<u32> = l.settling.iter().filter(|(_, t)| !still_settling(t.elapsed())).map(|(id, _)| *id).collect();
         for id in &due {
             l.settling.remove(id);
         }
         due.into_iter().filter(|id| !l.transient.contains(id)).collect()
     })
     .unwrap_or_default();
-    if due.is_empty() || !in_session() || !crate::solo_rules::live_world_flags() {
+    if due.is_empty() || !crate::solo_rules::live_world_flags() {
         return;
     }
+    let net_home = switch_on(Live::NetFlagsHome);
     for id in due {
         let step = npc_steps::settled(id);
-        if game_syncs(id) {
+        // Before 2026-12-04 a flag the game's own sync had written once was skipped here for the whole run; the same id
+        // is set by networked and plain script sites, so that dropped real changes (only with the switch off now).
+        if !net_home && game_syncs(id) {
             continue;
         }
+        let (send, home) = settled_actions(flag_value(id) == Some(true), true, world_type() != 0);
         if let Some(step) = step {
-            if flag_value(id) == Some(true) {
+            if send {
                 npc_steps::send_settled(step);
             }
             continue;
         }
-        if flag_value(id) == Some(true) {
+        if send {
             crate::progress::report(KIND_WORLD, id, own_name());
-            // A guest's own change to the host's world: keep it for its own world too.
-            if world_type() != 0 {
-                home_write(id, true);
-            }
+        }
+        // A guest's own change to the host's world: keep it for its own world too.
+        if home {
+            home_write(id, true);
         }
     }
 }
@@ -1209,6 +1375,16 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
     if host_refuses_story(e.kind, e.id, lobby) {
         log::info!("flag_sync: story flag {} from {} not applied — the main story goes host -> guest only", e.id, e.who);
         return;
+    }
+    // A flag that is each player's own, sent as a story or map flag (an older build's map-flag arm had no id test).
+    if matches!(e.kind, KIND_STORY | KIND_STORY_OFF | KIND_WORLD) && switch_on(Live::MapFlagsOnly) {
+        let per_player = with_tables(|t| t.per_player.contains(&e.id)).unwrap_or(false);
+        if let Some(why) = refuses_misfiled(e.kind, e.id, crate::solo_feel::personal_flag(e.id), per_player) {
+            if capped(&MISFILED_LOGS, 40) {
+                log::info!("flag_sync: {} flag {} from {} refused — {why}", kind_name(e.kind), e.id, e.who);
+            }
+            return;
+        }
     }
     match e.kind {
         progress_kind::GRACE => {
@@ -1226,6 +1402,11 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
             if !already {
                 notice(format!("{} discovered {place}", e.who));
             }
+        }
+        // A flag this game changed in the last 90 s: no longer dropped (live switch `held_flags`); the two 90 s arms
+        // further down (this kind's and the story off's) are reached only with the switch off.
+        KIND_OBJECT | KIND_STORY | KIND_WORLD | KIND_STORY_OFF if switch_on(Live::HeldFlags) && changed_here_lately(e.id) => {
+            held_arrival(e)
         }
         KIND_OBJECT | KIND_STORY | KIND_WORLD if changed_here_lately(e.id) => {
             let n = HELD_BACK.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1322,7 +1503,7 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         crate::travel::KIND_TRAVEL => {}
         crate::travel::KIND_TRAVEL_START => crate::travel::offer_start(e.from, &e.who),
         crate::follow_host::KIND_MOVED => crate::follow_host::on_moved(e.from, &e.who),
-        crate::solo_rules::KIND_OWNERS_PLEASE => crate::solo_rules::owners_requested(e.from),
+        crate::solo_rules::KIND_OWNERS_PLEASE => crate::solo_rules::owners_requested(e.from, e.id),
         crate::show_players::KIND_LOADED => {
             crate::show_players::on_loaded(e.from);
             crate::spirit_share::member_loaded();
@@ -1335,6 +1516,12 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         crate::spectate_hud::KIND_WATCHING => crate::spectate_hud::on_watching(),
         crate::spectate_items::KIND_ITEMS => crate::spectate_items::on_items(e.from, &e.who),
         crate::respawn_target::KIND_SPOT => crate::respawn_target::on_spot(e.from, &e.who),
+        // Answering reads flags only and does not look at this game's switches; taking an answer needs the entry that
+        // only a switched-on game creates.
+        KIND_FLAG_ASK => held_asked(e, lobby),
+        KIND_FLAG_IS => held_answered(e),
+        KIND_TEMP_ASK => temp_asked(e, lobby),
+        KIND_TEMP_IS => temp_answered(e, lobby),
         other => log::warn!("flag_sync: unknown progress kind {other} from {}", e.who),
     }
 }
@@ -1345,6 +1532,7 @@ fn kind_name(kind: u8) -> &'static str {
         KIND_BOSS => "boss",
         KIND_DEATH => "death",
         KIND_STORY => "story/quest",
+        KIND_STORY_OFF => "story/quest off",
         KIND_WORLD => "map block",
         KIND_GRACE_OFF => "grace off",
         _ => "?",
@@ -1384,6 +1572,13 @@ static ERA_RECHECK: AtomicBool = AtomicBool::new(false);
 /// ending request (ending.rs).
 fn home_writable(id: u32) -> bool {
     id != 0 && !(60_000..90_000).contains(&id) && !crate::ending::is_request(id)
+}
+
+/// Whether a flag can never reach this character's own save from another's world because [`home_write`] is switched off
+/// (live switch `world_changes`). The own save then says nothing about what was taken as a guest (items_both.rs keeps
+/// its ledger as the test for such a flag). Not the grace groups 60-89: those are the own save already.
+pub(crate) fn home_writes_off(id: u32) -> bool {
+    home_writable(id) && !crate::solo_rules::live_world_changes()
 }
 
 fn home_functions() -> Option<(usize, usize, usize)> {
@@ -1454,6 +1649,14 @@ fn home_write(id: u32, on: bool) -> bool {
     HOME_WRITING.store(false, Ordering::Relaxed);
     APPLYING.store(applying, Ordering::Relaxed);
     let ok = home_value(id) == Some(on);
+    // The persistence proof: every own-save write that read back, temp map flags left out (a load clears those).
+    if ok && !reset_cleared(id) {
+        proof_note(id, on);
+    }
+    // The temp ones turned on are remembered instead, and read back once this game is home (log only).
+    if ok && on && reset_cleared(id) {
+        home_temp_note(id);
+    }
     if ok && WORLD_CHANGE_FLAGS.contains(&id) {
         WORLD_CHANGED.store(true, Ordering::Relaxed);
         ERA_RECHECK.store(true, Ordering::Relaxed);
@@ -1509,42 +1712,9 @@ fn era_tick() {
     }
 }
 
-/// The own-world queue file older builds (before 2026-12-03's immediate writes) kept; written into the own world in
-/// the next home load and removed, never written any more.
+/// The own-world queue file older builds (before 2026-12-03's immediate writes) kept; set aside, never written.
 fn pending_file() -> Option<std::path::PathBuf> {
     Some(crate::logger::active_log_dir()?.parent()?.join("pending-world-flags.txt"))
-}
-
-/// One character's lines of the old own-world queue: the ids in first-seen order, each id's last state, and every other
-/// line (other characters') kept as it is. A line with no name (an older build) belongs to whoever comes home first.
-#[derive(Default, Debug)]
-struct Queue {
-    order: Vec<u32>,
-    last: HashMap<u32, bool>,
-    others: Vec<String>,
-}
-
-fn parse_queue(text: &str, name: &str) -> Queue {
-    let mut q = Queue::default();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let (who, entry) = match line.rsplit_once('|') {
-            Some((who, entry)) => (Some(who), entry),
-            None => (None, line),
-        };
-        if who.is_some_and(|w| w != name) {
-            q.others.push(line.to_string());
-            continue;
-        }
-        let (on, digits) = match entry.strip_prefix('-') {
-            Some(rest) => (false, rest),
-            None => (true, entry),
-        };
-        let Ok(id) = digits.parse::<u32>() else { continue };
-        if q.last.insert(id, on).is_none() {
-            q.order.push(id);
-        }
-    }
-    q
 }
 
 /// The world-state flag a grace's map needs, and the state it needs, from the event scripts that change the world
@@ -1581,74 +1751,37 @@ pub(crate) fn world_change_waits() -> bool {
     crate::solo_rules::live_world_changes() && WORLD_CHANGED.load(Ordering::Relaxed)
 }
 
-/// Write this character's flags of an old queue file into its own world (`when` names the moment for the log). Returns the number
-/// written. With `keep_failed`, a flag the store would not take stays queued (the after-load write tries again).
-fn write_home_queue(when: &str, keep_failed: bool) -> usize {
+/// The own-world queue file of builds before 2026-12-03 (`pending-world-flags.txt`): never written into a character.
+/// Test 3 (2026-12-04): its lines carried no character name ("whoever comes home first"), so a brand-new character took
+/// 26 world flags of an old test character at its first load (a Chapel door open only for it, story flags 100/101).
+/// Every build since writes own-world flags at once ([`home_write`]), so nothing is lost: the file is renamed
+/// `pending-world-flags.retired.txt` (kept, not deleted) the first time it is seen. Nothing is written into a save.
+fn retire_old_queue(when: &str) {
     let Some(path) = pending_file() else {
-        return 0;
+        return;
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return 0;
-    };
-    let q = parse_queue(&text, &own_name());
-    if q.order.is_empty() {
-        return 0;
+    if !path.exists() {
+        return;
     }
-    let eras = crate::solo_rules::live_world_changes();
-    // Everything but the graces first, so a grace's era reads the world state this queue brings.
-    let (graces, rest): (Vec<u32>, Vec<u32>) = q.order.iter().copied().partition(|id| is_grace(*id));
-    let (mut written, mut failed, mut held) = (Vec::new(), Vec::new(), Vec::new());
-    for id in rest.into_iter().chain(graces) {
-        let mut on = q.last.get(&id).copied().unwrap_or(true);
-        if on && eras && is_grace(id) && !era_ok(id, |f| flag_value(f) == Some(true)) {
-            held.push(id);
-            on = false;
-        }
-        if flag_value(id) == Some(on) {
-            continue;
-        }
-        set_flag_to(id, on);
-        if flag_value(id) == Some(on) {
-            written.push(if on { id.to_string() } else { format!("-{id}") });
-        } else {
-            failed.push((id, on));
+    let retired = path.with_file_name("pending-world-flags.retired.txt");
+    let lines = std::fs::read_to_string(&path).map(|t| t.lines().filter(|l| !l.trim().is_empty()).count()).unwrap_or(0);
+    match std::fs::rename(&path, &retired) {
+        Ok(()) => log::info!(
+            "flag_sync: home ({when}) — the old own-world queue of an earlier build ({lines} lines) was set aside as {} and not written into this character",
+            retired.display()
+        ),
+        Err(e) => {
+            log::warn!("flag_sync: home ({when}) — could not set the old own-world queue aside ({e}); it is not written either")
         }
     }
-    let name = own_name();
-    let mut keep: Vec<String> = q.others;
-    if keep_failed {
-        keep.extend(failed.iter().map(|(id, on)| if *on { format!("{name}|{id}") } else { format!("{name}|-{id}") }));
-    }
-    if keep.is_empty() {
-        let _ = std::fs::remove_file(&path);
-    } else {
-        let _ = std::fs::write(&path, keep.join("\n") + "\n");
-    }
-    log::info!(
-        "flag_sync: home ({when}) — wrote {} of {} world flags kept from the host's world, {} not taken{}",
-        written.len(),
-        q.order.len(),
-        failed.len(),
-        if keep_failed && !failed.is_empty() { " (tried again after the load)" } else { "" }
-    );
-    for chunk in written.chunks(40) {
-        log::info!("flag_sync: home ({when}) — written: {}", chunk.join(" "));
-    }
-    if !held.is_empty() {
-        log::info!("flag_sync: home ({when}) — era graces held back (this world is not in their era): {held:?}");
-    }
-    if !failed.is_empty() {
-        log::info!("flag_sync: home ({when}) — not taken: {:?}", failed.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-    }
-    written.len()
 }
 
 /// The home load's group-index rebuild `0x1405D0610(flagman)` (prologue 18 bytes, no relative instruction). Its
 /// callers are the MoveMapStep constructor `0x140AF40A0` only: the own-world path (return `0x140AF4910`, right after
 /// `0x1405D20C0(fm, 0)` pointed every group back at this character's save and `0x1405D0920` freed the host-world
-/// copy) and the join path (`0x140AF49E4`). The map's event scripts start later in the load, so flags written here
-/// are what they see first (docs/WORLD-CHANGES-PLAN.md fix 4); the join path calls the game's setter at the same
-/// point for flag 2052 (`0x140AF4AB8`).
+/// copy) and the join path (`0x140AF49E4`). The map's event scripts start later in the load, so what is read here is
+/// the save as the load made it, before any script of the map ran (docs/WORLD-CHANGES-PLAN.md fix 4; nothing is
+/// written here any more); the join path calls the game's setter at the same point for flag 2052 (`0x140AF4AB8`).
 const GROUP_REBUILD_OFFSET: usize = 0x1_405d_0610 - 0x1_4000_0000;
 const GROUP_REBUILD_PROLOGUE: [u8; 18] =
     [0x48, 0x8B, 0xC4, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x50];
@@ -1659,30 +1792,32 @@ fn gate_group_rebuild(regs: *mut Registers, ori: usize) -> usize {
     let r = unsafe { &*regs };
     let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
     let ret = call_original(r, ori);
-    if caller == RET_GROUP_REBUILD_OWN && crate::solo_rules::live_world_changes() && world_type() == 0 {
+    // Nothing is written here any more: an older build's queue file is set aside, and the co-op writes of an earlier
+    // run are checked against the save as the load made it, before any script of the map ran (the proof).
+    if caller == RET_GROUP_REBUILD_OWN && world_type() == 0 {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            if write_home_queue("in the load, before the map's scripts", true) > 0 {
-                HOME_WRITTEN_IN_LOAD.store(true, Ordering::Relaxed);
+            if crate::solo_rules::live_world_changes() {
+                retire_old_queue("in the load, before the map's scripts");
             }
+            proof_check("in the load");
         }));
     }
     ret as usize
 }
 
-/// The early write wrote something (the notice comes once the player is back).
-static HOME_WRITTEN_IN_LOAD: AtomicBool = AtomicBool::new(false);
-
 fn install_home_write(base: usize) {
     let site = base + GROUP_REBUILD_OFFSET;
     if !code_reads(site, &GROUP_REBUILD_PROLOGUE) {
-        log::warn!("flag_sync: the flag group rebuild at {site:#x} moved; the home queue is written after the load only");
+        log::warn!("flag_sync: the flag group rebuild at {site:#x} moved; both happen after the load only");
         return;
     }
     // SAFETY: a byte-verified function entry (rcx = flagman, no stack arguments); the body forwards to the original.
     match unsafe { hook_closure_retn(site, gate_group_rebuild, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
-            log::info!("flag_sync: flag group rebuild hooked at {site:#x} (the home queue is written in the load)");
+            log::info!(
+                "flag_sync: flag group rebuild hooked at {site:#x} (the old queue is set aside and the co-op writes are checked in the load)"
+            );
         }
         Err(e) => log::error!("flag_sync: hooking the flag group rebuild failed: {e:?}"),
     }
@@ -1691,9 +1826,14 @@ fn install_home_write(base: usize) {
 /// The load (`world_load::seq`) at which this game last caught its own world up.
 static HOME_LOAD: AtomicU32 = AtomicU32::new(0);
 
-/// Back in its own world (no session, world type 0, in game): write what the load could not (the fallback), and
-/// show the notice.
+/// Back in its own world (no session, world type 0, in game), once per load: what the load's hook could not do (the
+/// fallback for a hook that fired before the character name was readable), and the proof file's "went home" marker.
 fn own_world_tick(lobby: Option<LobbyState>) {
+    // In another's world: how many loads have started so far (the temp flags' read back tells a load from a return in
+    // place by it).
+    if world_type() != 0 {
+        AWAY_LOADS.store(crate::join_speed::loads(), Ordering::Relaxed);
+    }
     let home = lobby == Some(LobbyState::None)
         && world_type() == 0
         && crate::sdk::with_active_main_player(|_| ()).is_some();
@@ -1702,11 +1842,1311 @@ fn own_world_tick(lobby: Option<LobbyState>) {
     if !home || HOME_LOAD.swap(load, Ordering::Relaxed) == load {
         return;
     }
-    let early = HOME_WRITTEN_IN_LOAD.swap(false, Ordering::Relaxed);
-    let late = write_home_queue("after the load", false);
-    if early || late > 0 {
-        notice("Your world caught up with the changes from the co-op session".to_string());
+    retire_old_queue("after the load");
+    proof_check("after the load, its scripts may have run");
+    // The temp map flags the last session wrote home: read once after the first load at home (log only).
+    home_temp_read(HomeRead::FirstFrame { loaded: crate::join_speed::loads() != AWAY_LOADS.load(Ordering::Relaxed) });
+    // This run's co-op writes so far were made before coming home: a later process must not judge "a save made in
+    // another's world" by them.
+    let name = own_name();
+    let dirty = PROOF_DIRTY.lock().ok().is_some_and(|mut d| d.as_mut().is_some_and(|s| s.remove(&name)));
+    if dirty {
+        proof_append(&name, 0, "h");
     }
+}
+
+// ---- World state drift (2026-12-04, docs/plans/2026-12-04/02-world-state-drift.md) ----------------------------------
+//
+// Locks: no lock is held across a game call. `set_flag_to` / `set_flag_quiet` / `home_write` re-enter the setter hook
+// on the same thread, and that hook locks `TEMP` (not re-entrant): everything below locks, copies out what it needs,
+// unlocks, calls the game, and locks again to store the result. A lock that cannot be taken means "skip this step".
+// All of this state is written on the game thread, except `TEMP` (any thread, under its lock) and the atomics.
+
+fn switch_on(which: Live) -> bool {
+    crate::solo_rules::live(which)
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+fn on_off_or(state: Option<bool>) -> &'static str {
+    state.map_or("?", on_off)
+}
+
+/// One more line of a "first N" log cap.
+fn capped(logs: &AtomicU32, max: u32) -> bool {
+    logs.fetch_add(1, Ordering::Relaxed) < max
+}
+
+static HELD_AGREE_LOGS: AtomicU32 = AtomicU32::new(0);
+static HELD_OWN_LOGS: AtomicU32 = AtomicU32::new(0);
+static HELD_ASK_LOGS: AtomicU32 = AtomicU32::new(0);
+static HELD_UNREAD_LOGS: AtomicU32 = AtomicU32::new(0);
+static HELD_OUTCOME_LOGS: AtomicU32 = AtomicU32::new(0);
+static MISFILED_LOGS: AtomicU32 = AtomicU32::new(0);
+static OWN_FLAG_LOGS: AtomicU32 = AtomicU32::new(0);
+static SYNCED_ITEM_LOGS: AtomicU32 = AtomicU32::new(0);
+static RESEND_LOGS: AtomicU32 = AtomicU32::new(0);
+static PICKUP_LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// A flag another game shared that differs here only because of the game's own sync: its sender is asked.
+struct HeldFlag {
+    id: u32,
+    /// The state the sender shared.
+    want: bool,
+    from: u64,
+    who: String,
+    due: std::time::Instant,
+    tries: u8,
+}
+/// One entry per id (a new arrival for an id takes the entry over, whoever sent it).
+static HELD: Mutex<Vec<HeldFlag>> = Mutex::new(Vec::new());
+/// 0 agreed, 1 left own, 2 asked, 3 applied, 4 moved on, 5 no answer, 6 settled without an answer (agreed by itself,
+/// this game's scripts set it since, or unreadable), 7 dropped at the end. Every asked entry ends in exactly one of 3-7.
+static HELD_COUNTS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+/// A temp map flag seen in this session (see [`temp_note`]).
+struct TempFlag {
+    on_at: std::time::Instant,
+    /// The last "on" that came from the other game.
+    other_on_at: Option<std::time::Instant>,
+    /// The last setter call for it by this game's own code, and that call's return rva.
+    touched_at: Option<std::time::Instant>,
+    touched_rva: usize,
+}
+/// Filled only in a session, at most [`TEMP_MAX`] ids; emptied by [`session_over`].
+static TEMP: Mutex<Option<HashMap<u32, TempFlag>>> = Mutex::new(None);
+static TEMP_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Flags with what each read (`None`: unreadable), in a fixed order.
+type FlagSample = Vec<(u32, Option<bool>)>;
+
+/// The 60 frames after a world reset: every change of a seen temp flag is logged with whether a setter call explains it.
+struct ResetWatch {
+    at: std::time::Instant,
+    frames: u32,
+    lines: u32,
+    changes: u32,
+    last: FlagSample,
+    sampled: std::time::Instant,
+}
+static RESET_WATCH: Mutex<Option<ResetWatch>> = Mutex::new(None);
+/// The sample [`before_world_reset`] took.
+static RESET_BEFORE: Mutex<Option<FlagSample>> = Mutex::new(None);
+
+/// A followed reset's question to the host (a newer followed reset replaces it).
+struct ResetAsk {
+    /// After the quiet clears.
+    at: std::time::Instant,
+    asked_at: std::time::Instant,
+    tries: u8,
+    pending: Vec<u32>,
+}
+static RESET_ASK: Mutex<Option<ResetAsk>> = Mutex::new(None);
+
+/// [`pickup_kept`]'s own quiet write is running (the setter hook's item-flag tail and temp record stand back).
+static PICKUP_WRITING: AtomicBool = AtomicBool::new(false);
+/// [`temp_write`]'s quiet write is running: a temp flag takes the host's value after a followed reset. The setter
+/// hook's item-flag tail stands back (should an item-lot flag ever have a temp id, the host's value is not this
+/// character's pickup: not noted in its ledger, not written home). The temp record still counts it as an "on" from
+/// the other game.
+static TEMP_WRITING: AtomicBool = AtomicBool::new(false);
+static WAS_IN_SESSION: AtomicBool = AtomicBool::new(false);
+static OUT_TICKS: AtomicU32 = AtomicU32::new(0);
+/// The call-site guard's verdicts (false until `install` checked them).
+static RET_SITES_OK: AtomicBool = AtomicBool::new(false);
+static RESEND_SITES_OK: AtomicBool = AtomicBool::new(false);
+/// Character names whose proof was checked in this process.
+static PROOF_CHECKED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Names with a proof line appended since their last "went home" marker.
+static PROOF_DIRTY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// The setter's call sites the item-flag tail, the temp-flag record and the re-send line compare return addresses
+/// against: each must read as "the 5 bytes before it are a direct call to the setter" (the test `npc_steps::install`
+/// uses; no other game byte is stored). The four network-receive sites and the item award: the item-flag tail's two new
+/// branches; the two networked event-script sets: the re-send line. A mismatch logs one line and that part runs as
+/// before.
+fn check_return_sites(base: usize) {
+    let set = base + SET_FLAG_OFFSET;
+    let calls = |ret: usize| {
+        let site = base + ret - 5;
+        peek::<u8>(site) == 0xE8 && (base + ret).wrapping_add_signed(peek::<i32>(site + 1) as isize) == set
+    };
+    let items = RET_NET_RECEIVED.iter().all(|ret| calls(*ret)) && calls(RET_ITEM_PICKUP);
+    let resend = RET_EMEVD_NET.iter().all(|ret| calls(*ret));
+    RET_SITES_OK.store(items, Ordering::Relaxed);
+    RESEND_SITES_OK.store(resend, Ordering::Relaxed);
+    if !items {
+        log::warn!("flag_sync: the setter's network-receive / item-award call sites moved; item flags are noted as before");
+    }
+    if !resend {
+        log::warn!("flag_sync: the event scripts' networked flag set calls moved; re-sends are not logged");
+    }
+    if items && resend {
+        log::info!("flag_sync: the setter's 7 call sites read as expected (network receive x4, item award, networked event set x2)");
+    }
+}
+
+/// Every setter call for a temp map flag in a session is recorded, changed or not (the setter hook, any thread; only
+/// the `TEMP` lock, nothing called while it is held): when it was last set on, whether that came from the other game
+/// (the game's network receive, or this module applying a message or the host's answer), and when this game's own code
+/// last touched it. A followed world reset reads this record.
+fn temp_note(id: u32, on: bool, caller: usize, applying: bool, home: bool) {
+    if !reset_cleared(id) || home || !ARMED.load(Ordering::Relaxed) || !in_session() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let from_other = RET_NET_RECEIVED.contains(&caller) || (applying && !PICKUP_WRITING.load(Ordering::Relaxed));
+    let full = {
+        let Ok(mut guard) = TEMP.lock() else {
+            return;
+        };
+        let map = guard.get_or_insert_with(HashMap::new);
+        let full = on && !map.contains_key(&id) && map.len() >= TEMP_MAX;
+        if on && !full {
+            let t = map.entry(id).or_insert(TempFlag { on_at: now, other_on_at: None, touched_at: None, touched_rva: 0 });
+            t.on_at = now;
+            if from_other {
+                t.other_on_at = Some(now);
+            }
+        }
+        // This module's own quiet clears and set-backs are `applying`: they never count as "touched".
+        if !applying
+            && let Some(t) = map.get_mut(&id)
+        {
+            t.touched_at = Some(now);
+            t.touched_rva = caller;
+        }
+        full
+    };
+    if full && !TEMP_FULL_LOGGED.swap(true, Ordering::Relaxed) {
+        log::info!("flag_sync: more than {TEMP_MAX} temp map flags seen — new ones are not followed at a world reset");
+    }
+}
+
+/// A networked event-script set that changed nothing, in the 10 s after a load, a reset or a mode switch: the game
+/// sends its flag packet all the same, so a stale flag on this game is sent to the other again. Log only; the event id
+/// names the script (the tag of an event-script call holds the event instance at +8; its pointer is tested before it
+/// is read, a fault inside the setter hook would not be a panic).
+fn resend_line(r: &Registers, before: Option<(u32, Option<bool>)>, on: bool, caller: usize) {
+    let Some((id, Some(old))) = before else {
+        return;
+    };
+    if on != old
+        || !RESEND_SITES_OK.load(Ordering::Relaxed)
+        || !RET_EMEVD_NET.contains(&caller)
+        || !in_session()
+        || settled_in_world()
+        || !capped(&RESEND_LOGS, 40)
+    {
+        return;
+    }
+    let tag = r.r9 as usize;
+    let event = if peek::<u8>(tag) == 2 {
+        let ev = peek::<usize>(tag + 8);
+        if crate::door_watch::readable(ev, 0x38) { crate::door_watch::event_of(ev).map(|(event, _)| event) } else { None }
+    } else {
+        None
+    };
+    let event = event.map_or_else(|| "?".to_string(), |e| e.to_string());
+    log::info!("flag: {id} {} again [networked, no change] event {event} — the game re-sends it", on_off(on));
+}
+
+// ---- pure rules (unit-tested in `drift_tests`) ----
+
+/// What to do with a flag another game shared while this game changed it in the last [`LOCAL_HOLD`].
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    /// Both games read the same: nothing to write here; a guest's own world gets it.
+    Agrees,
+    /// This game's own scripts set it differently: never applied, now or later.
+    LeftOwn,
+    /// It differs only because of the game's own sync: ask the sender.
+    Ask,
+    Unread,
+}
+
+fn held_verdict(local: Option<bool>, incoming: bool, own_scripts_lately: bool) -> Held {
+    match local {
+        None => Held::Unread,
+        Some(v) if v == incoming => Held::Agrees,
+        Some(_) if own_scripts_lately => Held::LeftOwn,
+        Some(_) => Held::Ask,
+    }
+}
+
+/// What to do with the sender's answer about a held flag (`want` = the state it shared, `answer` = its state now).
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Agree,
+    LeftOwn,
+    MovedOn,
+    Apply,
+    Unread,
+}
+
+fn ask_verdict(want: bool, answer: bool, local: Option<bool>, own_scripts_lately: bool) -> Answer {
+    match local {
+        None => Answer::Unread,
+        Some(v) if v == want => Answer::Agree,
+        Some(_) if own_scripts_lately => Answer::LeftOwn,
+        Some(_) if answer != want => Answer::MovedOn,
+        Some(_) => Answer::Apply,
+    }
+}
+
+/// Both games asked each other about one flag: the host drops its own entry, so only the guest can apply and the host's
+/// state stands. Returns whether this game drops its entry.
+fn crossed_ask(this_is_host: bool, holds_same_id_from_asker: bool) -> bool {
+    this_is_host && holds_same_id_from_asker
+}
+
+fn encode_is(on: bool, name: &str) -> String {
+    format!("{}|{name}", u8::from(on))
+}
+
+fn decode_is(who: &str) -> Option<(bool, &str)> {
+    let (state, name) = who.split_once('|')?;
+    match state {
+        "0" => Some((false, name)),
+        "1" => Some((true, name)),
+        _ => None,
+    }
+}
+
+/// A settled map flag: `(send it, write it into a guest's own world)`. Whether the game's own sync ever carried the id
+/// is not an input.
+fn settled_actions(still_on: bool, in_session: bool, guest_world: bool) -> (bool, bool) {
+    (still_on && in_session, still_on && guest_world)
+}
+
+/// How an event script's "on" is shared.
+#[derive(Debug, PartialEq, Eq)]
+enum Share {
+    Story,
+    World,
+    No,
+}
+
+fn emevd_share(id: u32, story_ok: bool, transient: bool, settled: bool, world_on: bool, map_only: bool) -> Share {
+    if !transient && story_ok {
+        Share::Story
+    } else if !transient && settled && world_on && (id >= 10_000_000 || !map_only) {
+        Share::World
+    } else {
+        Share::No
+    }
+}
+
+/// Why a flag another game sent as a story or map flag is refused (each player's own, or not a map flag at all).
+fn refuses_misfiled(kind: u8, id: u32, personal: bool, per_player: bool) -> Option<&'static str> {
+    if kind == KIND_WORLD && id < 10_000_000 {
+        return Some("not a map flag");
+    }
+    if !matches!(kind, KIND_STORY | KIND_STORY_OFF | KIND_WORLD) {
+        return None;
+    }
+    if personal {
+        return Some("an item flag group that is each player's own");
+    }
+    per_player.then_some("a per-player shop flag")
+}
+
+/// A map flag this young may still be momentary (live: non-seed flags went off 6-19 s after turning on): not carried.
+fn still_settling(age: std::time::Duration) -> bool {
+    age < WORLD_SETTLE
+}
+
+/// A temp map flag the world's owner loses at a world reset (thousands digit 2 or 5 of a map id; four such flags proved
+/// live, digit 3 not seen cleared and left alone).
+fn reset_cleared(id: u32) -> bool {
+    id >= 10_000_000 && matches!((id / 1000) % 10, 2 | 5)
+}
+
+/// The filter of the game's own list of flag changes to send (`0x1405CC240`, static): thousands digit 2, 3 or 5, and
+/// the id 10,000-59,999 or at least 100,000. A write with the setter's 5th argument set (the home setter always) puts
+/// such an id on that list.
+fn volatile_synced(id: u32) -> bool {
+    ((10_000..60_000).contains(&id) || id >= 100_000) && matches!((id / 1000) % 10, 2 | 3 | 5)
+}
+
+/// Whether a temp flag stays on at a followed reset: the other game set it on within [`RESET_LAG`].
+fn reset_keeps(since_other_on: Option<std::time::Duration>) -> bool {
+    matches!(since_other_on, Some(d) if d < RESET_LAG)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Fix {
+    Nothing,
+    On,
+    Off,
+}
+
+/// The host's answer about a temp flag after a followed reset: the guest takes the host's value both ways, unless this
+/// game's own code touched the flag since the reset.
+fn after_answer(host_on: bool, here: Option<bool>, touched_since_reset: bool) -> Fix {
+    match here {
+        _ if touched_since_reset => Fix::Nothing,
+        Some(false) if host_on => Fix::On,
+        Some(true) if !host_on => Fix::Off,
+        _ => Fix::Nothing,
+    }
+}
+
+fn encode_ids(name: &str, ids: &[u32]) -> String {
+    let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+    format!("{name}|{}", ids.join(","))
+}
+
+/// "name|id,id" (the name may hold a `|`); at most [`TEMP_CHUNK`] ids; an empty list is valid.
+fn decode_ids(who: &str) -> Option<(&str, Vec<u32>)> {
+    let (name, list) = who.rsplit_once('|')?;
+    let ids = if list.is_empty() { Vec::new() } else { list.split(',').map(|v| v.parse().ok()).collect::<Option<Vec<u32>>>()? };
+    (ids.len() <= TEMP_CHUNK).then_some((name, ids))
+}
+
+fn encode_states(name: &str, states: &[(u32, bool)]) -> String {
+    let states: Vec<String> = states.iter().map(|(id, on)| format!("{id}{}", if *on { '+' } else { '-' })).collect();
+    format!("{name}|{}", states.join(","))
+}
+
+fn decode_states(who: &str) -> Option<(&str, Vec<(u32, bool)>)> {
+    let (name, list) = who.rsplit_once('|')?;
+    let one = |v: &str| {
+        let on = match v.chars().last()? {
+            '+' => true,
+            '-' => false,
+            _ => return None,
+        };
+        Some((v[..v.len() - 1].parse::<u32>().ok()?, on))
+    };
+    let states = if list.is_empty() { Vec::new() } else { list.split(',').map(one).collect::<Option<Vec<(u32, bool)>>>()? };
+    (states.len() <= TEMP_CHUNK).then_some((name, states))
+}
+
+/// Where a guest's pickup flag is written.
+#[derive(Debug, PartialEq, Eq)]
+enum Pickup {
+    Nothing,
+    /// The group is this character's own save in another's world: the quiet setter call is the whole write.
+    Own,
+    /// A per-world buffer (or an unreadable node): marked in this world's copy, and written home.
+    WorldAndHome,
+}
+
+/// `node_kind`: the type of the flag group's node in the flag manager's tree (1 = a block of the save's own array, 2 =
+/// a per-world buffer); `overlaid`: grace_map mirrors the group's writes into the own save block.
+fn pickup_plan(world_type: u8, id: u32, node_kind: Option<u32>, overlaid: bool) -> Pickup {
+    if world_type == 0 || id == 0 {
+        Pickup::Nothing
+    } else if node_kind == Some(1) || overlaid {
+        Pickup::Own
+    } else {
+        Pickup::WorldAndHome
+    }
+}
+
+/// Whether a pickup's flag stayed in this world's copy only because the game's own flag list carries its id
+/// (`carried`). Not when the own save reads on all the same: an item copy's award sets the flag from the game's own
+/// award site and the setter hook writes that one home, so the "not written home" line would be wrong for it.
+fn kept_from_home(carried: bool, own: Option<bool>) -> bool {
+    carried && own != Some(true)
+}
+
+/// Two samples of the same ids in the same order: how many read on before the reset call, and which of those read off
+/// right after it.
+fn reset_call_cleared(before: &[(u32, Option<bool>)], after: &[(u32, Option<bool>)]) -> (usize, Vec<u32>) {
+    let was_on = before.iter().filter(|(_, v)| *v == Some(true)).count();
+    let cleared =
+        before.iter().zip(after).filter(|((_, b), (_, a))| *b == Some(true) && *a == Some(false)).map(|((id, _), _)| *id).collect();
+    (was_on, cleared)
+}
+
+// ---- held flags ----
+
+fn held_count(which: usize) {
+    HELD_COUNTS[which].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The own-world step of every "agrees" outcome, by the normal apply arm's rule ([`keep_for_own_world`]: NPC quest
+/// blocks and ending requests are never written home here either). Empty on a host.
+fn held_home(id: u32, want: bool) -> &'static str {
+    if world_type() == 0 {
+        ""
+    } else if !keep_for_own_world(id) {
+        "not kept"
+    } else if home_value(id) == Some(want) {
+        "unchanged"
+    } else if home_write(id, want) {
+        "written"
+    } else {
+        "NOT taken"
+    }
+}
+
+fn own_world_note(home: &str) -> String {
+    if home.is_empty() { String::new() } else { format!(" — own world {home}") }
+}
+
+/// A shared flag that arrived while this game changed it in the last 90 s (live switch `held_flags`).
+fn held_arrival(e: &crate::progress::ProgressEvent) {
+    let want = e.kind != KIND_STORY_OFF;
+    let here = flag_value(e.id);
+    let own = own_scripts_lately(e.id);
+    let kind = kind_name(e.kind);
+    match held_verdict(here, want, own.is_some()) {
+        Held::Agrees => {
+            let home = held_home(e.id, want);
+            held_count(0);
+            if capped(&HELD_AGREE_LOGS, 200) {
+                log::info!("flag_sync: {kind} flag {} from {} already {} here{}", e.id, e.who, on_off(want), own_world_note(home));
+            }
+        }
+        Held::LeftOwn => {
+            held_count(1);
+            if capped(&HELD_OWN_LOGS, 100) {
+                log::info!(
+                    "flag_sync: {kind} flag {} from {} left {} here — this game's own scripts set it {} s ago",
+                    e.id,
+                    e.who,
+                    on_off_or(here),
+                    own.map_or(0, |d| d.as_secs())
+                );
+            }
+        }
+        Held::Ask => {
+            let entry = HeldFlag {
+                id: e.id,
+                want,
+                from: e.from,
+                who: e.who.clone(),
+                due: std::time::Instant::now() + HELD_ASK_AFTER,
+                tries: 0,
+            };
+            let Ok(mut held) = HELD.lock() else {
+                return;
+            };
+            match held.iter_mut().find(|f| f.id == e.id) {
+                // The entry is taken over: still one ask, counted once.
+                Some(f) => *f = entry,
+                None => {
+                    if held.len() >= HELD_MAX {
+                        held.remove(0);
+                        held_count(7);
+                    }
+                    held.push(entry);
+                    held_count(2);
+                }
+            }
+            drop(held);
+            if capped(&HELD_ASK_LOGS, 200) {
+                log::info!(
+                    "flag_sync: held {kind} flag {} from {} (here {}, last changed by the game's own sync) — asking {} in {} s",
+                    e.id,
+                    e.who,
+                    on_off_or(here),
+                    e.who,
+                    HELD_ASK_AFTER.as_secs()
+                );
+            }
+        }
+        Held::Unread => {
+            if capped(&HELD_UNREAD_LOGS, 20) {
+                log::info!("flag_sync: {kind} flag {} from {} not readable here — nothing done", e.id, e.who);
+            }
+        }
+    }
+}
+
+fn held_outcome(count: usize, line: impl FnOnce() -> String) {
+    held_count(count);
+    if capped(&HELD_OUTCOME_LOGS, 1000) {
+        log::info!("flag_sync: held flag {}", line());
+    }
+}
+
+fn held_agrees_now(id: u32, want: bool) {
+    let home = held_home(id, want);
+    held_outcome(6, || format!("{id}: already {} here now{}", on_off(want), own_world_note(home)));
+}
+
+fn held_left_own(id: u32, here: Option<bool>) {
+    held_outcome(6, || format!("{id}: this game's own scripts set it since — left {}", on_off_or(here)));
+}
+
+/// Per frame in a session: the held flags that are due are settled, or their sender is asked (3 s after the message,
+/// then every 5 s; three asks, so an unanswered entry lives 18 s).
+fn held_tick(lobby: Option<LobbyState>) {
+    if !matches!(lobby, Some(LobbyState::Host | LobbyState::Client)) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let due: Vec<HeldFlag> = {
+        let Ok(mut held) = HELD.lock() else {
+            return;
+        };
+        if held.iter().all(|f| f.due > now) {
+            return;
+        }
+        let (due, keep): (Vec<HeldFlag>, Vec<HeldFlag>) = std::mem::take(&mut *held).into_iter().partition(|f| f.due <= now);
+        *held = keep;
+        due
+    };
+    for mut f in due {
+        let here = flag_value(f.id);
+        if here == Some(f.want) {
+            held_agrees_now(f.id, f.want);
+        } else if own_scripts_lately(f.id).is_some() {
+            held_left_own(f.id, here);
+        } else if f.tries >= HELD_TRIES {
+            held_outcome(5, || format!("{}: no answer from {} after {HELD_TRIES} asks — left {} here", f.id, f.who, on_off_or(here)));
+        } else {
+            crate::progress::report(KIND_FLAG_ASK, f.id, own_name());
+            f.tries += 1;
+            f.due = now + HELD_ANSWER_WAIT;
+            // Back into the list, unless a newer arrival for the id took its place meanwhile.
+            match HELD.lock() {
+                Ok(mut held) if !held.iter().any(|x| x.id == f.id) => held.push(f),
+                _ => held_count(7),
+            }
+        }
+    }
+}
+
+/// Another game asks for this game's state of a flag. Reads only; the answer goes to every game, the asker keeps the
+/// one of the game it asked.
+fn held_asked(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
+    let dropped = HELD.lock().ok().is_some_and(|mut held| {
+        let holds = held.iter().any(|f| f.id == e.id && f.from == e.from);
+        let drop = crossed_ask(lobby == Some(LobbyState::Host), holds);
+        if drop {
+            held.retain(|f| !(f.id == e.id && f.from == e.from));
+        }
+        drop
+    });
+    if dropped {
+        held_outcome(6, || format!("{}: both games asked — the host's state stands", e.id));
+    }
+    if let Some(v) = flag_value(e.id) {
+        crate::progress::report(KIND_FLAG_IS, e.id, encode_is(v, &own_name()));
+    }
+}
+
+/// The answer to this game's ask: applied only when the sender still has the state it shared and this game's own
+/// scripts are still quiet about the flag.
+fn held_answered(e: &crate::progress::ProgressEvent) {
+    let entry = HELD.lock().ok().and_then(|mut held| {
+        let at = held.iter().position(|f| f.id == e.id && f.from == e.from && f.tries > 0)?;
+        Some(held.remove(at))
+    });
+    let Some(f) = entry else {
+        // An answer from a game that was not asked, or a late one.
+        return;
+    };
+    let Some((answer, _)) = decode_is(&e.who) else {
+        if let Ok(mut held) = HELD.lock() {
+            held.push(f);
+        }
+        return;
+    };
+    let here = flag_value(f.id);
+    match ask_verdict(f.want, answer, here, own_scripts_lately(f.id).is_some()) {
+        Answer::Apply => {
+            set_flag_to(f.id, f.want);
+            if let Ok(mut m) = LAST_APPLIED.lock() {
+                m.get_or_insert_with(HashMap::new).insert(f.from, std::time::Instant::now());
+            }
+            if keep_for_own_world(f.id) {
+                home_write(f.id, f.want);
+            }
+            held_outcome(3, || format!("{}: {} still has it {} — applied now", f.id, f.who, on_off(f.want)));
+        }
+        Answer::MovedOn => {
+            held_outcome(4, || format!("{}: {} no longer has it {} — nothing to do", f.id, f.who, on_off(f.want)));
+        }
+        Answer::Agree => held_agrees_now(f.id, f.want),
+        Answer::LeftOwn => held_left_own(f.id, here),
+        Answer::Unread => held_outcome(6, || format!("{}: not readable here — nothing done", f.id)),
+    }
+}
+
+// ---- the session's end ----
+
+/// The session edge: two frames out of a session end it (one unreadable frame does not).
+fn session_edge(lobby: Option<LobbyState>) {
+    if matches!(lobby, Some(LobbyState::Host | LobbyState::Client)) {
+        // A session that begins in this character's own world: the last one's temp flags written home are not waited
+        // for any longer (one log line).
+        if !WAS_IN_SESSION.swap(true, Ordering::Relaxed) && world_type() == 0 {
+            home_temp_read(HomeRead::NewSession);
+        }
+        OUT_TICKS.store(0, Ordering::Relaxed);
+    } else if WAS_IN_SESSION.load(Ordering::Relaxed) && OUT_TICKS.fetch_add(1, Ordering::Relaxed) + 1 >= 2 {
+        WAS_IN_SESSION.store(false, Ordering::Relaxed);
+        OUT_TICKS.store(0, Ordering::Relaxed);
+        session_over();
+    }
+}
+
+/// A session is over. Nothing is sent or written: a map flag younger than the settle time may be momentary (and an off
+/// of a map flag is never shared, so one written at the end could never be turned off again); the flags concerned are
+/// named. The held flags' counts are logged and the session's records dropped.
+fn session_over() {
+    let mut young: HashMap<u32, std::time::Duration> =
+        with_learned(|l| std::mem::take(&mut l.settling).into_iter().map(|(id, t)| (id, t.elapsed())).collect()).unwrap_or_default();
+    for (id, age) in npc_steps::drop_settling() {
+        let known = young.entry(id).or_insert(age);
+        *known = (*known).max(age);
+    }
+    if !young.is_empty() {
+        let mut ids: Vec<(u32, std::time::Duration)> = young.into_iter().collect();
+        ids.sort_unstable_by_key(|(id, _)| *id);
+        let named: Vec<String> =
+            ids.iter().take(32).map(|(id, age)| format!("{id} ({:.1} s, {} now)", age.as_secs_f32(), on_off_or(flag_value(*id)))).collect();
+        log::info!("flag_sync: session over — {} map flag(s) still settling are not carried: [{}]", ids.len(), named.join(", "));
+    }
+    let dropped = HELD.lock().map(|mut held| std::mem::take(&mut *held).len()).unwrap_or(0);
+    HELD_COUNTS[7].fetch_add(dropped as u32, Ordering::Relaxed);
+    let c: Vec<u32> = HELD_COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    log::info!(
+        "flag_sync: session over — held flags: {} agreed, {} left to this game's scripts, {} asked ({} applied, {} moved on, {} no answer, {} settled without an answer, {} dropped at the end)",
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        c[5],
+        c[6],
+        c[7]
+    );
+    if let Ok(mut ask) = RESET_ASK.lock() {
+        *ask = None;
+    }
+    if let Ok(mut before) = RESET_BEFORE.lock() {
+        *before = None;
+    }
+    if let Ok(mut temp) = TEMP.lock() {
+        *temp = None;
+    }
+    TEMP_FULL_LOGGED.store(false, Ordering::Relaxed);
+    // A running reset watch is left to finish (it only logs). `HOME_TEMP` is kept too: it is read back at home.
+}
+
+// ---- world resets ----
+
+/// The seen temp ids, newest "on" first (then by id), each with its last "on" from the other game.
+fn seen_temp() -> Vec<(u32, Option<std::time::Instant>)> {
+    let mut seen: Vec<(u32, std::time::Instant, Option<std::time::Instant>)> = TEMP
+        .lock()
+        .ok()
+        .and_then(|t| t.as_ref().map(|m| m.iter().map(|(id, f)| (*id, f.on_at, f.other_on_at)).collect()))
+        .unwrap_or_default();
+    seen.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    seen.into_iter().map(|(id, _, other)| (id, other)).collect()
+}
+
+/// When this game's own code last called the setter for a seen temp flag, and from where.
+fn temp_touched(id: u32) -> Option<(std::time::Instant, usize)> {
+    TEMP.lock().ok().and_then(|t| t.as_ref().and_then(|m| m.get(&id).and_then(|f| f.touched_at.map(|at| (at, f.touched_rva)))))
+}
+
+/// Just before the game's world reset (game thread, the same call): what the seen temp map flags read.
+pub(crate) fn before_world_reset() {
+    if !ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    let ids: Vec<u32> = seen_temp().into_iter().take(RESET_WATCH_IDS).map(|(id, _)| id).collect();
+    let sample: FlagSample = ids.into_iter().map(|id| (id, flag_value(id))).collect();
+    if let Ok(mut before) = RESET_BEFORE.lock() {
+        *before = Some(sample);
+    }
+}
+
+/// Right after the game's world reset (game thread, the same call, before the game restarts any script). On every game:
+/// whether the call itself cleared the seen temp map flags (log), and a 60-frame watch of them. On a guest that follows
+/// its host's reset (live switch `reset_temp_flags`): the owner's reset clears its temp map flags, a guest's followed
+/// reset left its copy on and its restarted scripts sent the stale ones back (2026-12-04: 10012805), so the stale
+/// copies are turned off without sending anything, and the host is asked for its values of every one that was on.
+pub(crate) fn after_world_reset(followed: bool) {
+    if !ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Out of a session in its own world, this call is the reset of a return in place (instant_leave; a rest's reset
+    // runs this only in a session): the temp map flags the session wrote home are read once (log only).
+    if !followed && world_type() == 0 && lobby() == Some(LobbyState::None) {
+        home_temp_read(HomeRead::InPlace);
+    }
+    let before = RESET_BEFORE
+        .lock()
+        .ok()
+        .and_then(|mut b| b.take())
+        .unwrap_or_else(|| seen_temp().into_iter().take(RESET_WATCH_IDS).map(|(id, _)| (id, None)).collect());
+    let mut after: FlagSample = before.iter().map(|(id, _)| (*id, flag_value(*id))).collect();
+    let (was_on, cleared) = reset_call_cleared(&before, &after);
+    if was_on > 0 {
+        log::info!(
+            "flag_sync: world reset — {} of {was_on} seen temp map flags that read on before it read off right after it {:?}",
+            cleared.len(),
+            &cleared[..cleared.len().min(16)]
+        );
+    }
+    if followed && lobby() == Some(LobbyState::Client) && world_type() != 0 && switch_on(Live::ResetTempFlags) {
+        follow_reset();
+        // The watch's baseline is taken after the clears, so they are not logged as changes "without the setter".
+        for (id, v) in after.iter_mut() {
+            *v = flag_value(*id);
+        }
+    }
+    if after.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if let Ok(mut watch) = RESET_WATCH.lock() {
+        *watch = Some(ResetWatch { at: now, frames: RESET_WATCH_FRAMES, lines: 0, changes: 0, last: after, sampled: now });
+    }
+}
+
+/// The guest's half of a followed reset: every seen temp flag that is on is read first; the newest [`TEMP_ASK_MAX`] are
+/// cleared quietly unless the other game set them on within [`RESET_LAG`] (the host's own scripts set theirs again
+/// before the guest follows), and the host is asked about all of them, cleared or kept. The rest are left as they are.
+fn follow_reset() {
+    let on_now: Vec<(u32, Option<std::time::Instant>)> =
+        seen_temp().into_iter().filter(|(id, _)| flag_value(*id) == Some(true)).collect();
+    let more = on_now.len().saturating_sub(TEMP_ASK_MAX);
+    if more > 0 {
+        log::info!(
+            "flag_sync: following a world reset — {more} more temp map flag(s) are on here and left as they are (over the limit of {TEMP_ASK_MAX})"
+        );
+    }
+    let (mut kept, mut cleared, mut asked) = (Vec::new(), Vec::new(), Vec::new());
+    for (id, other_on) in on_now.into_iter().take(TEMP_ASK_MAX) {
+        asked.push(id);
+        if reset_keeps(other_on.map(|t| t.elapsed())) { kept.push(id) } else { cleared.push(id) }
+    }
+    for id in &cleared {
+        set_flag_quiet(*id, false);
+    }
+    log::info!(
+        "flag_sync: following a world reset — cleared {cleared:?}, kept (set again by the host in the last {} s) {kept:?}; asking the host about {}",
+        RESET_LAG.as_secs(),
+        asked.len()
+    );
+    if asked.is_empty() {
+        return;
+    }
+    send_temp_ask(&asked);
+    let now = std::time::Instant::now();
+    if let Ok(mut ask) = RESET_ASK.lock() {
+        *ask = Some(ResetAsk { at: now, asked_at: now, tries: 1, pending: asked });
+    }
+}
+
+fn send_temp_ask(ids: &[u32]) {
+    let name = own_name();
+    for chunk in ids.chunks(TEMP_CHUNK) {
+        crate::progress::report(KIND_TEMP_ASK, chunk.len() as u32, encode_ids(&name, chunk));
+    }
+}
+
+/// A quiet write of a temp flag that the reset watch must not log as a change "without the setter".
+fn temp_write(id: u32, on: bool) {
+    TEMP_WRITING.store(true, Ordering::Relaxed);
+    set_flag_quiet(id, on);
+    TEMP_WRITING.store(false, Ordering::Relaxed);
+    if let Ok(mut watch) = RESET_WATCH.lock()
+        && let Some(w) = watch.as_mut()
+        && let Some(entry) = w.last.iter_mut().find(|(i, _)| *i == id)
+    {
+        entry.1 = Some(on);
+    }
+}
+
+/// A guest that followed this host's reset asks what the host reads now (its own scripts ran 0.2-0.7 s after its reset,
+/// the ask arrives 1.3-2.2 s after it). Reads only.
+fn temp_asked(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
+    if lobby != Some(LobbyState::Host) {
+        return;
+    }
+    let Some((who, ids)) = decode_ids(&e.who) else {
+        return;
+    };
+    let states: Vec<(u32, bool)> =
+        ids.into_iter().filter(|id| reset_cleared(*id)).map(|id| (id, flag_value(id) == Some(true))).collect();
+    crate::progress::report(KIND_TEMP_IS, states.len() as u32, encode_states(&own_name(), &states));
+    let on = states.iter().filter(|(_, on)| *on).count();
+    log::info!("flag_sync: {who} asked about {} temp map flag(s) after a world reset — {on} on here", states.len());
+}
+
+/// The host's answer: the guest takes the host's value both ways (set back, or cleared late), unless this game's own
+/// code touched the flag since the reset. Only a host answers, so with two guests each takes the host's answer to
+/// either ask, which is the host's state all the same.
+fn temp_answered(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
+    if lobby != Some(LobbyState::Client) {
+        return;
+    }
+    let Some((who, states)) = decode_states(&e.who) else {
+        return;
+    };
+    let (at, mine): (std::time::Instant, Vec<(u32, bool)>) = {
+        let Ok(mut guard) = RESET_ASK.lock() else {
+            return;
+        };
+        let Some(ask) = guard.as_mut() else {
+            return;
+        };
+        let mine: Vec<(u32, bool)> = states.iter().copied().filter(|(id, _)| ask.pending.contains(id)).collect();
+        ask.pending.retain(|id| !mine.iter().any(|(m, _)| m == id));
+        let at = ask.at;
+        if ask.pending.is_empty() {
+            *guard = None;
+        }
+        (at, mine)
+    };
+    if mine.is_empty() {
+        return;
+    }
+    let (mut on, mut set, mut cl, mut left) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (id, host_on) in mine {
+        if host_on {
+            on.push(id);
+        }
+        let touched = temp_touched(id).is_some_and(|(t, _)| t > at);
+        let here = flag_value(id);
+        match after_answer(host_on, here, touched) {
+            Fix::On => {
+                temp_write(id, true);
+                set.push(id);
+            }
+            Fix::Off => {
+                temp_write(id, false);
+                cl.push(id);
+            }
+            Fix::Nothing if touched && here.is_some_and(|v| v != host_on) => left.push(id),
+            Fix::Nothing => {}
+        }
+    }
+    if set.is_empty() && cl.is_empty() && left.is_empty() {
+        log::info!("flag_sync: after the world reset {who} has {on:?} on — nothing to change");
+    } else {
+        log::info!(
+            "flag_sync: after the world reset {who} has {on:?} on — set back {set:?}, cleared {cl:?}, left as this game set them since {left:?}"
+        );
+    }
+}
+
+/// Per frame: the reset watch (in or out of a session), and the time-out of a followed reset's ask.
+fn reset_tick(lobby: Option<LobbyState>) {
+    if let Some(mut w) = RESET_WATCH.lock().ok().and_then(|mut w| w.take()) {
+        let now = std::time::Instant::now();
+        for entry in w.last.iter_mut() {
+            let (id, last) = *entry;
+            let v = flag_value(id);
+            if v == last {
+                continue;
+            }
+            entry.1 = v;
+            w.changes += 1;
+            if w.lines < RESET_WATCH_LINES {
+                w.lines += 1;
+                let ms = w.at.elapsed().as_millis();
+                match temp_touched(id).filter(|(t, _)| *t > w.sampled) {
+                    Some((_, rva)) => log::info!("flag_sync: temp flag {id} {} +{ms} ms after the reset by rva {rva:#x}", on_off_or(v)),
+                    None => log::info!("flag_sync: temp flag {id} {} without the setter +{ms} ms after the reset", on_off_or(v)),
+                }
+            }
+        }
+        w.sampled = now;
+        w.frames = w.frames.saturating_sub(1);
+        if w.frames == 0 {
+            log::info!("flag_sync: reset watch over — {} temp flag change(s) in {RESET_WATCH_FRAMES} frames", w.changes);
+        } else if let Ok(mut slot) = RESET_WATCH.lock()
+            && slot.is_none()
+        {
+            // Stored back, unless a newer reset started its own watch meanwhile.
+            *slot = Some(w);
+        }
+    }
+    let (pending, again) = {
+        let Ok(mut guard) = RESET_ASK.lock() else {
+            return;
+        };
+        if lobby != Some(LobbyState::Client) {
+            *guard = None;
+            return;
+        }
+        let Some(ask) = guard.as_mut() else {
+            return;
+        };
+        if ask.pending.is_empty() {
+            *guard = None;
+            return;
+        }
+        if ask.asked_at.elapsed() < RESET_ANSWER_WAIT {
+            return;
+        }
+        let pending = ask.pending.clone();
+        let again = ask.tries < RESET_TRIES;
+        if again {
+            ask.tries += 1;
+            ask.asked_at = std::time::Instant::now();
+        } else {
+            *guard = None;
+        }
+        (pending, again)
+    };
+    if again {
+        send_temp_ask(&pending);
+        log::info!("flag_sync: no answer about {pending:?} after a world reset — asked again");
+    } else {
+        // The flags stay at their provisional state: cleared, or kept.
+        log::info!("flag_sync: no answer about {pending:?} after a world reset — left as they are");
+    }
+}
+
+// ---- temp flags written home, read back at home (log only) ----
+
+/// At most this many temp ids written home are kept for the read back.
+const HOME_TEMP_MAX: usize = 64;
+
+/// The temp map flags ([`reset_cleared`]) that [`home_write`] turned on in this character's own save. Kept past the
+/// session's end (unlike `TEMP`) for one question: do they read off again once this game is back in its own world,
+/// after a return in place and after a load? Log only: nothing here writes a flag, and the only game call is the flag
+/// read the own world's checks use ([`home_value`]), on the game thread, in game.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HomeTemp {
+    /// In the order written, no id twice, at most [`HOME_TEMP_MAX`].
+    ids: Vec<u32>,
+    /// Writes of further ids while the list was full (an id over the limit that is written again counts again).
+    more: u32,
+    /// Read once after a return in place; the list then waits for the first load at home.
+    read_in_place: bool,
+}
+static HOME_TEMP: Mutex<Option<HomeTemp>> = Mutex::new(None);
+/// join_speed's count of loads started, on the last frame (or own-save write) in another's world.
+static AWAY_LOADS: AtomicU32 = AtomicU32::new(0);
+
+/// An occasion to read the temp flags written home, or to give them up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeRead {
+    /// The world reset of a return in place has run, in this character's own world ([`after_world_reset`]).
+    InPlace,
+    /// The once-per-load first frame in game in its own world ([`own_world_tick`]). `loaded`: a load started since
+    /// this game was last in another's world (false: the return in place's own "world change without a load").
+    FirstFrame { loaded: bool },
+    /// A session begins in this character's own world.
+    NewSession,
+}
+
+/// One more temp id written home: kept unless it is known or the list is full (then counted).
+fn home_temp_add(list: &mut HomeTemp, id: u32) {
+    if list.ids.contains(&id) {
+        return;
+    }
+    if list.ids.len() < HOME_TEMP_MAX {
+        list.ids.push(id);
+    } else {
+        list.more = list.more.saturating_add(1);
+    }
+}
+
+/// What an occasion does with the list: the line to log (if any) and the list that stays (`None`: dropped). `read`
+/// gives the own world's value of an id; it is called only for a line that prints values. A return in place is read
+/// once and the list kept; the first load at home is read and the list dropped (the last occasion there is: no rest at
+/// home is seen by this module); a new session ends the wait with the ids.
+fn home_temp_step(mut list: HomeTemp, occasion: HomeRead, read: impl Fn(u32) -> Option<bool>) -> (Option<String>, Option<HomeTemp>) {
+    const HEAD: &str = "flag_sync: temp flags written home last session";
+    if list.ids.is_empty() {
+        return (None, None);
+    }
+    let more = if list.more > 0 { format!(" (+{} more not kept)", list.more) } else { String::new() };
+    let after = match occasion {
+        HomeRead::NewSession => {
+            let what = if list.read_in_place { "not read at home after a load" } else { "never read at home" };
+            return (Some(format!("{HEAD}, {what} (a new session began): {:?}{more}", list.ids)), None);
+        }
+        HomeRead::InPlace if list.read_in_place => return (None, Some(list)),
+        HomeRead::InPlace => "an in-place return",
+        HomeRead::FirstFrame { loaded: false } => return (None, Some(list)),
+        HomeRead::FirstFrame { loaded: true } => "a load",
+    };
+    let (mut on, mut off, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+    for id in &list.ids {
+        match read(*id) {
+            Some(true) => on.push(*id),
+            Some(false) => off.push(*id),
+            None => unread.push(*id),
+        }
+    }
+    let unread = if unread.is_empty() { String::new() } else { format!(" unread {unread:?}") };
+    let line = format!("{HEAD}, read at home after {after}: on {on:?} off {off:?}{unread}{more}");
+    if occasion == HomeRead::InPlace {
+        list.read_in_place = true;
+        (Some(line), Some(list))
+    } else {
+        (Some(line), None)
+    }
+}
+
+/// [`home_write`] turned a temp map flag on in the own save (any thread; only the lock, nothing called while it is
+/// held). A list that was read at home already is of an earlier stay whose next session's start was not seen from
+/// home: it ends with its line and a new list starts.
+fn home_temp_note(id: u32) {
+    AWAY_LOADS.store(crate::join_speed::loads(), Ordering::Relaxed);
+    let earlier = {
+        let Ok(mut guard) = HOME_TEMP.lock() else {
+            return;
+        };
+        let earlier = if guard.as_ref().is_some_and(|l| l.read_in_place) { guard.take() } else { None };
+        home_temp_add(guard.get_or_insert_with(HomeTemp::default), id);
+        earlier
+    };
+    if let Some(list) = earlier
+        && let (Some(line), _) = home_temp_step(list, HomeRead::NewSession, |_| None)
+    {
+        log::info!("{line}");
+    }
+}
+
+/// One occasion, on the game thread, in this character's own world (the callers see to both; the two that read flags
+/// run in game, never in a load): the list is copied out, the flags are read with no lock held, the line is logged and
+/// what stays is stored. Nothing is added meanwhile ([`home_write`] does nothing in the own world).
+fn home_temp_read(occasion: HomeRead) {
+    let Some(list) = HOME_TEMP.lock().ok().and_then(|g| g.clone()) else {
+        return;
+    };
+    let (line, next) = home_temp_step(list, occasion, home_value);
+    if let Some(line) = line {
+        log::info!("{line}");
+    }
+    if let Ok(mut guard) = HOME_TEMP.lock() {
+        *guard = next;
+    }
+}
+
+// ---- pickups ----
+
+/// A guest's map pickup or item copy sets its item flag at once (live switch `pickup_flags`; with it off, the old
+/// [`keep_for_home`]). Static, 2.7.2.0: the game's pickup sets no flag for a guest in another's world (`0x140562080`
+/// skips it), so the flag was never in the guest's own save and the name-keyed ledger alone remembered the pickup. The
+/// write is the quiet setter call: where the flag's group is this character's own save in another's world (the grace
+/// groups 60-89, groups 6-8, the personal groups; node type 1 or a grace_map overlay) that is the whole write; a group
+/// in a per-world buffer is marked there and written home with the game's home setter — unless the id is one the game's
+/// own flag list carries (the home setter always puts it on that list, which would mark the host's copy taken): then
+/// this world's copy only. Returns whether the own save reads the flag on; if not, the caller refuses the item again
+/// for this run only (memory, never written anywhere). Game thread only (the pickup hook after the original,
+/// items_both's copy tick).
+pub(crate) fn pickup_kept(id: u32) -> bool {
+    if !switch_on(Live::PickupFlags) {
+        keep_for_home(id);
+        return true;
+    }
+    let world = world_type();
+    if world == 0 || id == 0 {
+        // The game set it itself.
+        return true;
+    }
+    let fm = peek::<usize>(BASE.load(Ordering::Relaxed) + FLAG_MAN_OFFSET);
+    let kind = if fm >= 0x10000 && peek::<u32>(fm + 0x1C) == 1000 {
+        crate::quest_watch::node(fm, id / 1000).map(|n| peek::<u32>(n + 0x28))
+    } else {
+        None
+    };
+    let plan = pickup_plan(world, id, kind, crate::grace_map::is_overlaid(id / 1000));
+    let wrote = flag_value(id) != Some(true);
+    if wrote {
+        PICKUP_WRITING.store(true, Ordering::Relaxed);
+        set_flag_quiet(id, true);
+        PICKUP_WRITING.store(false, Ordering::Relaxed);
+    }
+    let carried = volatile_synced(id);
+    if plan == Pickup::WorldAndHome && !carried {
+        home_write(id, true);
+    }
+    let own = home_value(id);
+    // (home_write notes its own writes in the proof file.)
+    if plan == Pickup::Own && wrote && own == Some(true) {
+        proof_note(id, true);
+    }
+    if capped(&PICKUP_LOGS, 500) {
+        let group = id / 1000;
+        let k = kind.map_or_else(|| "?".to_string(), |k| k.to_string());
+        // With own-world writes switched off (`world_changes`) items_both's ledger keeps refusing it, not this run alone.
+        let again = if home_writes_off(id) {
+            "refused again as a guest by this name's ledger (own-world writes are switched off)"
+        } else {
+            "refused again in this run only"
+        };
+        let unsure = if own == Some(true) { String::new() } else { format!(" — NOT confirmed; {again}") };
+        match plan {
+            Pickup::Own => log::info!(
+                "flag_sync: pickup flag {id} set in this character's own save (group {group} kind {k}; own save reads {}){unsure}",
+                on_off_or(own)
+            ),
+            _ if kept_from_home(carried, own) => log::info!(
+                "flag_sync: pickup flag {id} set in this world's copy only — its id is one the game's own flag list carries to the other game, so it is not written home; {again}"
+            ),
+            _ => log::info!(
+                "flag_sync: pickup flag {id} set in this world's copy and written home (group {group} kind {k}; own save reads {}){unsure}",
+                on_off_or(own)
+            ),
+        }
+    }
+    own == Some(true)
+}
+
+// ---- the persistence proof ----
+
+/// `home-written.txt` beside the logs: every own-save write made from co-op, `{run}|{id}|{0|1}|{name}`, and a marker
+/// `{run}|0|h|{name}` when that character came home in the run. Flag ids and character names only; never read to write
+/// a flag; not a log (not uploaded). The first own-world load of a later process compares it with the save: did a save
+/// made in another's world keep those writes?
+fn proof_file() -> Option<std::path::PathBuf> {
+    Some(crate::logger::active_log_dir()?.parent()?.join("home-written.txt"))
+}
+
+fn proof_run() -> String {
+    crate::logger::active_run_id().unwrap_or_else(|| "unknown-run".to_string()).replace('|', "_")
+}
+
+/// A character name as the proof file holds it (one line).
+fn proof_name(name: &str) -> String {
+    name.replace(['\r', '\n'], " ")
+}
+
+/// One line appended (create + append, errors ignored; the worst case of a race with the rewrite is one lost line).
+fn proof_append(name: &str, id: u32, state: &str) {
+    use std::io::Write;
+    if let Some(path) = proof_file()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(f, "{}|{id}|{state}|{}", proof_run(), proof_name(name));
+    }
+}
+
+fn proof_note(id: u32, on: bool) {
+    let name = own_name();
+    if name == "Your partner" {
+        return;
+    }
+    proof_append(&name, id, if on { "1" } else { "0" });
+    if let Ok(mut dirty) = PROOF_DIRTY.lock() {
+        dirty.get_or_insert_with(HashSet::new).insert(name);
+    }
+}
+
+enum ProofLine {
+    Flag(u32, bool),
+    WentHome,
+}
+
+/// `run|id|state|name`: the name is the rest of the line and may hold a `|`; state `h` only with id 0.
+fn proof_parse(line: &str) -> Option<(&str, ProofLine, &str)> {
+    let mut parts = line.splitn(4, '|');
+    let run = parts.next().filter(|r| !r.is_empty())?;
+    let id: u32 = parts.next()?.parse().ok()?;
+    let state = parts.next()?;
+    let name = parts.next()?;
+    let what = match (state, id) {
+        ("h", 0) => ProofLine::WentHome,
+        ("0", id) if id != 0 => ProofLine::Flag(id, false),
+        ("1", id) if id != 0 => ProofLine::Flag(id, true),
+        _ => return None,
+    };
+    Some((run, what, name))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProofRun {
+    run: String,
+    /// The run's last word was going home (its flags are empty then): it proves nothing about a save made in another's
+    /// world.
+    went_home: bool,
+    flags: Vec<(u32, bool)>,
+}
+
+/// What earlier runs of `name` expect of its save, by run in file order: the last state per flag; a marker drops the
+/// flags written before it.
+fn proof_expect(text: &str, this_run: &str, name: &str) -> Vec<ProofRun> {
+    let mut runs: Vec<ProofRun> = Vec::new();
+    for line in text.lines() {
+        let Some((run, what, who)) = proof_parse(line) else {
+            continue;
+        };
+        if who != name || run == this_run {
+            continue;
+        }
+        let at = runs.iter().position(|r| r.run == run).unwrap_or_else(|| {
+            runs.push(ProofRun { run: run.to_string(), went_home: false, flags: Vec::new() });
+            runs.len() - 1
+        });
+        let r = &mut runs[at];
+        match what {
+            ProofLine::WentHome => {
+                r.flags.clear();
+                r.went_home = true;
+            }
+            ProofLine::Flag(id, on) => {
+                r.went_home = false;
+                match r.flags.iter_mut().find(|(f, _)| *f == id) {
+                    Some(f) => f.1 = on,
+                    None => r.flags.push((id, on)),
+                }
+            }
+        }
+    }
+    runs
+}
+
+/// The file once `name`'s earlier runs were checked: without their lines; this run's and other names' stay, in order;
+/// lines that do not parse are dropped; at most the last [`PROOF_MAX_LINES`] lines.
+fn proof_keep(text: &str, this_run: &str, name: &str) -> String {
+    let kept: Vec<&str> =
+        text.lines().filter(|line| proof_parse(line).is_some_and(|(run, _, who)| who != name || run == this_run)).collect();
+    kept[kept.len().saturating_sub(PROOF_MAX_LINES)..].iter().map(|line| format!("{line}\n")).collect()
+}
+
+/// At the first own-world load of a process, per character: do the flags earlier runs wrote from co-op still read as
+/// written? Log only; nothing is written into the save.
+fn proof_check(when: &str) {
+    let name = own_name();
+    if name == "Your partner" {
+        // Not readable yet: the first frame at home checks.
+        return;
+    }
+    let name = proof_name(&name);
+    let first = PROOF_CHECKED.lock().ok().is_some_and(|mut c| c.get_or_insert_with(HashSet::new).insert(name.clone()));
+    if !first {
+        return;
+    }
+    let Some(path) = proof_file() else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let this_run = proof_run();
+    let runs = proof_expect(&text, &this_run, &name);
+    if runs.is_empty() {
+        return;
+    }
+    for run in &runs {
+        if run.went_home {
+            log::info!(
+                "flag_sync: first load of a new run ({when}) — run {} went home before it ended; its co-op writes say nothing about a save made in another's world",
+                run.run
+            );
+            continue;
+        }
+        let missing: Vec<u32> = run.flags.iter().filter(|(id, on)| flag_value(*id) != Some(*on)).map(|(id, _)| *id).collect();
+        let (m, k) = (run.flags.len(), run.flags.len() - missing.len());
+        let note = if missing.is_empty() { String::new() } else { format!(" (missing {:?})", &missing[..missing.len().min(32)]) };
+        log::info!(
+            "flag_sync: first load of a new run ({when}) — {k} of {m} flags written from co-op in run {} still read as written{note}",
+            run.run
+        );
+    }
+    let _ = std::fs::write(&path, proof_keep(&text, &this_run, &name));
 }
 
 #[cfg(test)]
@@ -1726,28 +3166,6 @@ mod world_change_tests {
         assert_eq!(era_needs(11, 0, 71_111), None);
         assert_eq!(era_needs(60, 42, 76_101), None);
         assert_eq!(era_needs(11, 10, 71_190), None);
-    }
-
-    #[test]
-    fn the_queue_belongs_to_its_character_and_the_last_state_wins() {
-        let text = "Tarnished|300
-Other|110
-Tarnished|-71100
-Tarnished|9001
-Tarnished|-9001
-1054539205
-Tarnished|71100
-";
-        let q = parse_queue(text, "Tarnished");
-        // Its own lines and the old unnamed line, in first-seen order; another character's line is kept apart.
-        assert_eq!(q.order, vec![300, 71_100, 9001, 1_054_539_205]);
-        assert_eq!(q.last.get(&71_100), Some(&true));
-        assert_eq!(q.last.get(&9001), Some(&false));
-        assert_eq!(q.others, vec!["Other|110".to_string()]);
-        // The other character gets only its own (and the unnamed) lines.
-        let other = parse_queue(text, "Other");
-        assert_eq!(other.order, vec![110, 1_054_539_205]);
-        assert_eq!(other.others.len(), 5);
     }
 
     #[test]
@@ -1781,5 +3199,331 @@ Tarnished|71100
         }
         assert!(!WORLD_CHANGE_FLAGS.contains(&1_042_363_740));
         assert!(!WORLD_CHANGE_FLAGS.contains(&71_100));
+    }
+}
+
+#[cfg(test)]
+mod drift_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_held_flag_that_agrees_goes_home_and_only_a_sync_difference_is_asked() {
+        assert_eq!(held_verdict(Some(true), true, false), Held::Agrees);
+        assert_eq!(held_verdict(Some(true), true, true), Held::Agrees);
+        assert_eq!(held_verdict(Some(false), false, true), Held::Agrees);
+        assert_eq!(held_verdict(Some(false), true, false), Held::Ask);
+        assert_eq!(held_verdict(Some(true), false, false), Held::Ask);
+        assert_eq!(held_verdict(None, true, false), Held::Unread);
+        assert_eq!(held_verdict(None, false, true), Held::Unread);
+    }
+
+    #[test]
+    fn a_flag_this_games_scripts_set_differently_is_never_applied_late() {
+        assert_eq!(held_verdict(Some(false), true, true), Held::LeftOwn);
+        assert_eq!(held_verdict(Some(true), false, true), Held::LeftOwn);
+        // The door case of PORT item 70: the sender still has it on, this game's door script moved on.
+        assert_eq!(ask_verdict(true, true, Some(false), true), Answer::LeftOwn);
+    }
+
+    #[test]
+    fn an_answer_is_applied_only_when_the_sender_still_has_it() {
+        assert_eq!(ask_verdict(true, true, Some(false), false), Answer::Apply);
+        assert_eq!(ask_verdict(false, false, Some(true), false), Answer::Apply);
+        assert_eq!(ask_verdict(true, false, Some(false), false), Answer::MovedOn);
+        assert_eq!(ask_verdict(true, true, Some(true), false), Answer::Agree);
+        assert_eq!(ask_verdict(true, false, Some(true), true), Answer::Agree);
+        assert_eq!(ask_verdict(true, true, None, false), Answer::Unread);
+    }
+
+    #[test]
+    fn crossed_asks_end_with_the_hosts_state() {
+        assert!(crossed_ask(true, true));
+        assert!(!crossed_ask(true, false));
+        assert!(!crossed_ask(false, true));
+        assert!(!crossed_ask(false, false));
+    }
+
+    #[test]
+    fn the_flag_answer_reads_back() {
+        assert_eq!(decode_is(&encode_is(true, "Tarnished")), Some((true, "Tarnished")));
+        assert_eq!(decode_is(&encode_is(false, "Tarnished")), Some((false, "Tarnished")));
+        // A name may hold the separator.
+        assert_eq!(decode_is(&encode_is(true, "a|b")), Some((true, "a|b")));
+        assert_eq!(decode_is("2|Tarnished"), None);
+        assert_eq!(decode_is("Tarnished"), None);
+        assert_eq!(decode_is(""), None);
+    }
+
+    #[test]
+    fn a_settled_map_flag_is_sent_and_kept_whatever_the_games_sync_did() {
+        assert_eq!(settled_actions(true, true, true), (true, true));
+        assert_eq!(settled_actions(true, true, false), (true, false));
+        assert_eq!(settled_actions(false, true, true), (false, false));
+        assert_eq!(settled_actions(false, true, false), (false, false));
+    }
+
+    #[test]
+    fn an_event_flag_under_eight_digits_is_never_a_map_flag() {
+        // The host's key-item flag and a quest flag the story rule refused: no map flag with the switch, one without.
+        for id in [710_000, 1_706] {
+            assert_eq!(emevd_share(id, false, false, true, true, true), Share::No, "{id}");
+            assert_eq!(emevd_share(id, false, false, true, true, false), Share::World, "{id}");
+        }
+        assert_eq!(emevd_share(10_012_805, false, false, true, true, true), Share::World);
+        assert_eq!(emevd_share(1_706, true, false, true, true, true), Share::Story);
+        // Temporary state, the load window and the world_flags switch still hold everything back.
+        assert_eq!(emevd_share(10_012_805, false, true, true, true, true), Share::No);
+        assert_eq!(emevd_share(10_012_805, false, false, false, true, true), Share::No);
+        assert_eq!(emevd_share(10_012_805, false, false, true, false, true), Share::No);
+
+        assert_eq!(refuses_misfiled(KIND_WORLD, 710_000, false, false), Some("not a map flag"));
+        assert!(refuses_misfiled(KIND_STORY, 710_000, true, false).is_some());
+        assert!(refuses_misfiled(KIND_STORY_OFF, 100_050, false, true).is_some());
+        assert_eq!(refuses_misfiled(KIND_WORLD, 1_042_362_217, false, false), None);
+        assert_eq!(refuses_misfiled(KIND_BOSS, 710_000, true, true), None);
+    }
+
+    #[test]
+    fn a_flag_younger_than_the_settle_time_is_not_carried() {
+        assert!(still_settling(Duration::from_secs(3)));
+        assert!(still_settling(Duration::from_millis(19_900)));
+        assert!(!still_settling(Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn only_temp_map_flags_follow_a_reset() {
+        for id in [10_012_805, 18_005_012, 1_042_362_217, 1_042_375_005] {
+            assert!(reset_cleared(id), "{id}");
+        }
+        for id in [10_010_801, 1_042_373_700, 1_042_367_060, 60_220, 2_500] {
+            assert!(!reset_cleared(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_games_list_filter_reads_as_the_games() {
+        for id in [10_012_805, 1_042_362_217, 1_042_373_700, 12_000, 402_000] {
+            assert!(volatile_synced(id), "{id}");
+        }
+        for id in [1_042_367_060, 10_007_452, 60_220, 99_000, 520_040, 9_000] {
+            assert!(!volatile_synced(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_temp_flag_the_host_set_again_is_kept_and_every_one_takes_the_hosts_answer() {
+        assert!(reset_keeps(Some(Duration::from_secs(1))));
+        assert!(!reset_keeps(Some(Duration::from_secs(4))));
+        assert!(!reset_keeps(None));
+
+        assert_eq!(after_answer(true, Some(false), false), Fix::On);
+        assert_eq!(after_answer(false, Some(true), false), Fix::Off);
+        assert_eq!(after_answer(true, Some(true), false), Fix::Nothing);
+        assert_eq!(after_answer(false, Some(false), false), Fix::Nothing);
+        // This game's own code touched it since the reset: left alone, both ways.
+        assert_eq!(after_answer(true, Some(false), true), Fix::Nothing);
+        assert_eq!(after_answer(false, Some(true), true), Fix::Nothing);
+        assert_eq!(after_answer(true, None, false), Fix::Nothing);
+        assert_eq!(after_answer(false, None, false), Fix::Nothing);
+    }
+
+    #[test]
+    fn the_temp_flag_lists_read_back_and_fit_one_message() {
+        let name = "N".repeat(48);
+        let ids: Vec<u32> = (0..TEMP_CHUNK as u32).map(|i| 1_042_362_200 + i).collect();
+        let states: Vec<(u32, bool)> = ids.iter().map(|id| (*id, id % 2 == 0)).collect();
+        let (asked, answered) = (encode_ids(&name, &ids), encode_states(&name, &states));
+        assert!(asked.len() <= unseamless_core::protocol::MAX_PROGRESS_NAME, "{}", asked.len());
+        assert!(answered.len() <= unseamless_core::protocol::MAX_PROGRESS_NAME, "{}", answered.len());
+        assert_eq!(decode_ids(&asked), Some((name.as_str(), ids.clone())));
+        assert_eq!(decode_states(&answered), Some((name.as_str(), states.clone())));
+        // An empty list is a valid message; a name may hold the separator.
+        assert_eq!(decode_ids(&encode_ids("a|b", &[])), Some(("a|b", Vec::new())));
+        assert_eq!(decode_states(&encode_states("a|b", &[])), Some(("a|b", Vec::new())));
+        // A 15th id is refused, and so is anything that is not a list.
+        let mut long = ids.clone();
+        long.push(1_042_362_299);
+        assert_eq!(decode_ids(&encode_ids(&name, &long)), None);
+        let long: Vec<(u32, bool)> = long.iter().map(|id| (*id, true)).collect();
+        assert_eq!(decode_states(&encode_states(&name, &long)), None);
+        assert_eq!(decode_ids("name|12,x"), None);
+        assert_eq!(decode_states("name|12"), None);
+        assert_eq!(decode_states("name|+"), None);
+        assert_eq!(decode_ids("no separator"), None);
+    }
+
+    #[test]
+    fn a_guests_pickup_flag_goes_to_its_own_save() {
+        // A grace group is the guest's own save in another's world; an overlaid one is mirrored there.
+        assert_eq!(pickup_plan(1, 60_220, Some(1), false), Pickup::Own);
+        assert_eq!(pickup_plan(1, 71_100, Some(2), true), Pickup::Own);
+        // A map block's flag lives in the other world's buffer; an unreadable node takes the same path.
+        assert_eq!(pickup_plan(1, 1_042_367_060, Some(2), false), Pickup::WorldAndHome);
+        assert_eq!(pickup_plan(1, 1_042_367_060, None, false), Pickup::WorldAndHome);
+        // In its own world the game set the flag itself.
+        assert_eq!(pickup_plan(0, 60_220, Some(1), false), Pickup::Nothing);
+        assert_eq!(pickup_plan(1, 0, Some(1), false), Pickup::Nothing);
+    }
+
+    #[test]
+    fn a_carried_pickup_flag_is_called_copy_only_just_when_the_own_save_does_not_have_it() {
+        // A map pickup of an id the game's flag list carries: this world's copy only, the own save reads off.
+        assert!(kept_from_home(true, Some(false)));
+        assert!(kept_from_home(true, None));
+        // An item copy's award of such an id: the setter hook wrote it home, the line must not say it was not.
+        assert!(!kept_from_home(true, Some(true)));
+        // An id the list does not carry never gets the "copy only" line.
+        assert!(!kept_from_home(false, Some(false)));
+        assert!(!kept_from_home(false, Some(true)));
+    }
+
+    #[test]
+    fn a_reset_sample_counts_only_flags_that_were_on_before() {
+        let before = [(1, Some(true)), (2, Some(false)), (3, Some(true)), (4, None), (5, Some(true)), (6, Some(true))];
+        let after = [(1, Some(false)), (2, Some(false)), (3, Some(true)), (4, Some(false)), (5, None), (6, Some(false))];
+        assert_eq!(reset_call_cleared(&before, &after), (4, vec![1, 6]));
+        assert_eq!(reset_call_cleared(&[], &[]), (0, Vec::new()));
+    }
+
+    #[test]
+    fn temp_flags_written_home_are_kept_once_each_up_to_the_limit() {
+        let mut list = HomeTemp::default();
+        for id in [10_012_502, 10_012_805, 10_012_502] {
+            home_temp_add(&mut list, id);
+        }
+        assert_eq!(list, HomeTemp { ids: vec![10_012_502, 10_012_805], more: 0, read_in_place: false });
+        for i in 0..70 {
+            home_temp_add(&mut list, 20_002_000 + i);
+        }
+        assert_eq!(list.ids.len(), HOME_TEMP_MAX);
+        assert_eq!(list.ids[..3], [10_012_502, 10_012_805, 20_002_000]);
+        assert_eq!(list.more, 8);
+        // A kept id written again is not counted as one more.
+        home_temp_add(&mut list, 10_012_805);
+        assert_eq!((list.ids.len(), list.more), (HOME_TEMP_MAX, 8));
+    }
+
+    #[test]
+    fn temp_flags_written_home_are_read_after_each_kind_of_return_and_dropped_after_the_load() {
+        let fresh = || HomeTemp { ids: vec![10_012_502, 10_012_805, 10_015_000], more: 0, read_in_place: false };
+        let read = |id: u32| match id {
+            10_012_502 => Some(true),
+            10_015_000 => None,
+            _ => Some(false),
+        };
+        let no_read = |_: u32| -> Option<bool> { panic!("no flag is read for this") };
+        // A return in place: read once, kept for the first load.
+        let (line, kept) = home_temp_step(fresh(), HomeRead::InPlace, read);
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                "flag_sync: temp flags written home last session, read at home after an in-place return: on [10012502] off [10012805] unread [10015000]"
+            )
+        );
+        let kept = kept.expect("kept for the first load at home");
+        assert!(kept.read_in_place);
+        assert_eq!(kept.ids, fresh().ids);
+        // The first frame at home that follows without a load, and a later reset at home: no line, nothing read, kept.
+        assert_eq!(home_temp_step(kept.clone(), HomeRead::FirstFrame { loaded: false }, no_read), (None, Some(kept.clone())));
+        assert_eq!(home_temp_step(kept.clone(), HomeRead::InPlace, no_read), (None, Some(kept.clone())));
+        // Then the first load at home: read again, dropped.
+        let all_off = |_: u32| Some(false);
+        assert_eq!(
+            home_temp_step(kept.clone(), HomeRead::FirstFrame { loaded: true }, all_off),
+            (
+                Some(
+                    "flag_sync: temp flags written home last session, read at home after a load: on [] off [10012502, 10012805, 10015000]"
+                        .to_string()
+                ),
+                None
+            )
+        );
+        // A return through a load: the one read, dropped. The first frame at home before any load keeps the list unread.
+        assert_eq!(home_temp_step(fresh(), HomeRead::FirstFrame { loaded: false }, no_read), (None, Some(fresh())));
+        let (line, kept_after_load) = home_temp_step(fresh(), HomeRead::FirstFrame { loaded: true }, read);
+        assert_eq!(
+            line.as_deref(),
+            Some("flag_sync: temp flags written home last session, read at home after a load: on [10012502] off [10012805] unread [10015000]")
+        );
+        assert_eq!(kept_after_load, None);
+        // A new session before any read, and before the load's read: the ids, no flag read, dropped.
+        assert_eq!(
+            home_temp_step(fresh(), HomeRead::NewSession, no_read),
+            (
+                Some(
+                    "flag_sync: temp flags written home last session, never read at home (a new session began): [10012502, 10012805, 10015000]"
+                        .to_string()
+                ),
+                None
+            )
+        );
+        assert_eq!(
+            home_temp_step(kept, HomeRead::NewSession, no_read),
+            (
+                Some(
+                    "flag_sync: temp flags written home last session, not read at home after a load (a new session began): [10012502, 10012805, 10015000]"
+                        .to_string()
+                ),
+                None
+            )
+        );
+        // The overflow is named at the end of every line; an empty list logs nothing and goes.
+        let full = HomeTemp { ids: vec![10_012_502], more: 3, read_in_place: false };
+        assert_eq!(
+            home_temp_step(full.clone(), HomeRead::FirstFrame { loaded: true }, read).0.as_deref(),
+            Some("flag_sync: temp flags written home last session, read at home after a load: on [10012502] off [] (+3 more not kept)")
+        );
+        assert_eq!(
+            home_temp_step(full, HomeRead::NewSession, no_read).0.as_deref(),
+            Some("flag_sync: temp flags written home last session, never read at home (a new session began): [10012502] (+3 more not kept)")
+        );
+        assert_eq!(home_temp_step(HomeTemp::default(), HomeRead::InPlace, no_read), (None, None));
+    }
+
+    #[test]
+    fn the_proof_keeps_the_last_state_per_flag_and_marks_a_run_that_went_home() {
+        let text = "\
+run-a|110|1|Tarnished
+run-a|9116|1|Tarnished
+run-a|110|0|Tarnished
+run-a|300|1|Other
+not a proof line
+run-a|x|1|Tarnished
+run-a|5|h|Tarnished
+run-b|4698|1|Tarnished
+run-b|0|h|Tarnished
+run-c|9000|1|Tarnished
+run-c|0|h|Tarnished
+run-c|9020|1|Tarnished
+run-now|3626|1|Tarnished
+run-a|77|1|a|b
+";
+        let runs = proof_expect(text, "run-now", "Tarnished");
+        assert_eq!(
+            runs,
+            vec![
+                // On then off of one id gives off.
+                ProofRun { run: "run-a".to_string(), went_home: false, flags: vec![(110, false), (9116, true)] },
+                // The run's last word was going home: it proves nothing, and has no flags.
+                ProofRun { run: "run-b".to_string(), went_home: true, flags: Vec::new() },
+                // Flags written after a marker are checked alone.
+                ProofRun { run: "run-c".to_string(), went_home: false, flags: vec![(9020, true)] },
+            ]
+        );
+        // A name may hold the separator.
+        assert_eq!(
+            proof_expect(text, "run-now", "a|b"),
+            vec![ProofRun { run: "run-a".to_string(), went_home: false, flags: vec![(77, true)] }]
+        );
+        // The rewrite: this character's earlier runs go; another character's and this run's lines stay, in order;
+        // lines that do not parse are dropped.
+        assert_eq!(proof_keep(text, "run-now", "Tarnished"), "run-a|300|1|Other\nrun-now|3626|1|Tarnished\nrun-a|77|1|a|b\n");
+        // At most the newest PROOF_MAX_LINES lines.
+        let long: String = (0..PROOF_MAX_LINES + 10).map(|i| format!("run-now|{}|1|Tarnished\n", i + 1)).collect();
+        let kept = proof_keep(&long, "run-now", "Tarnished");
+        assert_eq!(kept.lines().count(), PROOF_MAX_LINES);
+        assert_eq!(kept.lines().next(), Some("run-now|11|1|Tarnished"));
+        assert_eq!(kept.lines().last(), Some(format!("run-now|{}|1|Tarnished", PROOF_MAX_LINES + 10).as_str()));
     }
 }

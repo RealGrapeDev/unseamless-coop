@@ -30,6 +30,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use unseamless_core::build_check::{self, Partner};
 use unseamless_core::diagnostics::{LobbyRole, peer_tag};
 use unseamless_core::protocol::PROTOCOL_VERSION;
 use windows::Win32::Foundation::HMODULE;
@@ -107,7 +108,8 @@ pub fn start() {
             match query_self() {
                 Ok((id, version)) => {
                     SELF_STEAM_ID.store(id, Ordering::Relaxed);
-                    log::info!("steam: own SteamID {id} (via SteamAPI_SteamUser_v{version:03})");
+                    // The tag, never the id: this log leaves the PC (privacy.rs).
+                    log::info!("steam: own SteamID {} (via SteamAPI_SteamUser_v{version:03})", peer_tag(id));
                     return;
                 }
                 // Expected early (Steam not initialized yet) — keep it at debug so it doesn't spam the
@@ -167,7 +169,12 @@ fn query_self() -> Result<(u64, u32), String> {
     }
     let id = unsafe { get_steam_id(user) };
     if !is_plausible_steam_id(id) {
-        return Err(format!("implausible SteamID {id:#018x} (not a logged-in individual account?)"));
+        // Not the value: what is wrong with it is in its upper half; the lower half would be an account number.
+        return Err(format!(
+            "implausible SteamID (upper half {:#010x}, lower half {}) (not a logged-in individual account?)",
+            id >> 32,
+            if id & 0xffff_ffff == 0 { "zero" } else { "nonzero" }
+        ));
     }
     Ok((id, version))
 }
@@ -726,8 +733,89 @@ const LOBBY_KEY_GAME: &str = "usc_game";
 /// game-thread session probe once the host's game session is up; read by the co-op driver thread.
 pub static GAME_LOBBY_TO_PUBLISH: AtomicU64 = AtomicU64::new(0);
 /// Joiner: the host game's session lobby id read off our lobby (0 = not seen yet). Written by the
-/// co-op driver thread; read by the game-thread join driver.
+/// co-op driver thread; read by the game-thread join driver. With the live switch `session_repeat` on,
+/// [`FROM_HOST`] takes its place (and that of the two other `_FROM_HOST` statics): read it through
+/// [`game_lobby_from_host`].
 pub static GAME_LOBBY_FROM_HOST: AtomicU64 = AtomicU64::new(0);
+
+/// Live switch `session_repeat` (read on the co-op driver thread and the game thread: an atomic).
+fn session_repeat() -> bool {
+    crate::solo_rules::live(crate::solo_rules::Live::SessionRepeat)
+}
+
+/// Joiner, under `session_repeat`: what the host published on our lobby, with the side-channel generation
+/// that read it: `(generation, usc_game id, usc_dest, usc_reset)`. Written by the co-op driver thread on
+/// every exchange; a reader only believes it while that generation is still the current one, so a value
+/// of a lobby this game already left (or of the session before a new F9) is never used for a join.
+/// 2026-12-04 guest log: a dead session's values were read 66 s after it ended.
+static FROM_HOST: std::sync::Mutex<(u64, u64, Option<String>, u32)> = std::sync::Mutex::new((0, 0, None, u32::MAX));
+
+/// What [`FROM_HOST`] holds for a reader of side-channel generation `now`: its values in its own
+/// generation, "nothing read" otherwise.
+fn from_host_in(stored: &(u64, u64, Option<String>, u32), now: u64) -> (u64, Option<String>, u32) {
+    if stored.0 == now && now != 0 { (stored.1, stored.2.clone(), stored.3) } else { (0, None, u32::MAX) }
+}
+
+fn from_host_now() -> (u64, Option<String>, u32) {
+    let stored = FROM_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    from_host_in(&stored, crate::coop::generation())
+}
+
+/// Joiner: the host game's session lobby id (0 = none: not read yet, withdrawn, or another lobby's).
+pub fn game_lobby_from_host() -> u64 {
+    if session_repeat() { from_host_now().0 } else { GAME_LOBBY_FROM_HOST.load(Ordering::Relaxed) }
+}
+
+/// Joiner: the host player's place as published (`usc_dest`), if any.
+pub fn host_dest_from_host() -> Option<String> {
+    if session_repeat() { from_host_now().1 } else { HOST_DEST_FROM_HOST.lock().ok().and_then(|d| d.clone()) }
+}
+
+/// Joiner: the host's world reset count (`u32::MAX` = none read).
+pub fn world_resets_from_host() -> u32 {
+    if session_repeat() { from_host_now().2 } else { WORLD_RESETS_FROM_HOST.load(Ordering::Relaxed) }
+}
+
+/// Host, game thread: this game's session ended. What it published for joiners is withdrawn (the co-op
+/// driver thread then writes `usc_game=0` and an empty `usc_dest` on the lobby it keeps), and "pass time"
+/// requests not yet applied are dropped. The per-guest last-seen texts stay: a request already applied
+/// must not run again for the next session.
+pub fn host_session_ended() {
+    GAME_LOBBY_TO_PUBLISH.store(0, Ordering::Relaxed);
+    if let Ok(mut d) = HOST_DEST_TO_PUBLISH.lock() {
+        *d = None;
+    }
+    if let Ok(mut q) = PASS_TIME_FROM_GUESTS.lock() {
+        q.clear();
+    }
+}
+
+/// Host: what to write as `usc_game` now, if anything: nothing while unchanged, "0" to withdraw, else the
+/// id in hex.
+fn game_lobby_publish(to_publish: u64, last: u64) -> Option<String> {
+    if to_publish == last {
+        None
+    } else if to_publish == 0 {
+        Some("0".to_string())
+    } else {
+        Some(format!("{to_publish:x}"))
+    }
+}
+
+/// A host's existence check that found a lobby with its password: wait for it to leave the list, or fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostExists {
+    Wait,
+    Fail,
+}
+
+/// How long a host's existence check waits for a listed lobby to go away. Valve's list keeps a lobby
+/// for a few seconds after its owner left it: 2026-12-02 host log, twice "already open" in the frame after a leave.
+const HOST_EXISTS_WAIT: Duration = Duration::from_secs(8);
+
+fn host_exists_verdict(first_seen: Instant, now: Instant) -> HostExists {
+    if now.saturating_duration_since(first_seen) >= HOST_EXISTS_WAIT { HostExists::Fail } else { HostExists::Wait }
+}
 /// Fork (2026-12-01): hook the game's `SteamAPI_Shutdown` call so the side channel stops (its driver
 /// threads exit) **before** Steam shuts down. A game closed with the side channel open (window X, Return
 /// to Desktop) otherwise crashed in `steam_api64.dll` during shutdown: a driver thread called into the
@@ -809,6 +897,12 @@ fn parse_pass_time(text: &str) -> Option<(u32, u32, u32)> {
 }
 /// How often the session loop exchanges [`LOBBY_KEY_GAME`].
 const GAME_LOBBY_EXCHANGE: Duration = Duration::from_secs(1);
+/// Build identity (docs/plans/2026-12-04/05-build-identity-licence-publish.md): the host's token as lobby data, a
+/// guest's as its member data. Never cleared while the lobby lives.
+const LOBBY_KEY_BUILD: &str = "usc_build";
+const MEMBER_KEY_BUILD: &str = "usc_build";
+/// How often the build tokens are published (until confirmed) and read ([`LobbyDiscovery::exchange_build`]).
+const BUILD_EXCHANGE: Duration = Duration::from_secs(1);
 
 /// Lobby call-result callback ids (`k_iSteamMatchmakingCallbacks` = 500, plus the per-struct offset
 /// from `isteammatchmaking.h`). Steam routes a result to the registered object whose `m_iCallback`
@@ -1044,6 +1138,32 @@ pub struct LobbyDiscovery {
     /// The last `usc_reset` published (host) and `usc_rest` published (joiner).
     resets_last: u32,
     rests_last: u32,
+    /// The side-channel generation of the co-op driver that owns this discovery (tags [`FROM_HOST`]).
+    generation: u64,
+    /// Host, `HostChecking`: when a lobby with our password was first seen listed (see [`host_exists_verdict`]),
+    /// and whether the "still listed" line was logged for this discovery.
+    host_match_since: Option<Instant>,
+    host_match_logged: bool,
+    /// Joiner: whether the first `usc_dest` read was logged.
+    dest_logged: bool,
+    /// The build exchange ([`LobbyDiscovery::exchange_build`]): when it last ran.
+    build_at: Option<Instant>,
+    /// Host: when `usc_build` was last written.
+    build_pub_at: Option<Instant>,
+    /// Host: `SetLobbyData` answered true. Guest: our token read back from our member data.
+    build_sent: bool,
+    /// Writes of our token made so far.
+    build_writes: u32,
+    /// Guest: exchange ticks that ended without a read-back.
+    build_ticks: u32,
+    /// [`build_check::observe`]'s counter: readings with the control key present and no token.
+    build_absent: u32,
+    /// Readings with a partner but neither its token nor its control key.
+    build_blank: u32,
+    /// Changes of the partner's reading this session has followed ([`build_check::count_change`]).
+    build_changes: u32,
+    /// The last reading of the partner's build.
+    partner_build: Partner,
 }
 
 /// Leaving the Steam lobby is tied to the value's lifetime: the co-op driver owns the `LobbyDiscovery`
@@ -1061,7 +1181,7 @@ impl LobbyDiscovery {
     /// entry state for `intent` (host ⇒ `HostChecking`, joiner ⇒ `JoinSeeking`). `None` (logged) if the
     /// Steam binding isn't available — the caller degrades. `self_id` is our own resolved SteamID (rung
     /// 1), which the caller has already waited for.
-    pub fn start(self_id: u64, password: &str, intent: LobbyIntent) -> Option<LobbyDiscovery> {
+    pub fn start(self_id: u64, password: &str, intent: LobbyIntent, generation: u64) -> Option<LobbyDiscovery> {
         // SAFETY: borrow the already-loaded module handle (same as rung 1/2); not-found means Steam
         // hasn't loaded yet.
         let module = match unsafe { GetModuleHandleA(s!("steam_api64.dll")) } {
@@ -1090,7 +1210,28 @@ impl LobbyDiscovery {
             dest_last: String::new(),
             resets_last: u32::MAX,
             rests_last: u32::MAX,
+            generation,
+            host_match_since: None,
+            host_match_logged: false,
+            dest_logged: false,
+            build_at: None,
+            build_pub_at: None,
+            build_sent: false,
+            build_writes: 0,
+            build_ticks: 0,
+            build_absent: 0,
+            build_blank: 0,
+            build_changes: 0,
+            partner_build: Partner::Unknown,
         })
+    }
+
+    /// Host: whether `peer` is still a member of our lobby (any other role: true, there is nothing to ask).
+    pub fn peer_present(&self, peer: u64) -> bool {
+        let Role::Hosting { lobby } = self.role else { return true };
+        // SAFETY: resolved flat methods on our own lobby; `iface` read-only.
+        let count = unsafe { (self.mm.get_num_members)(self.mm.iface, lobby) };
+        (0..count.max(0)).any(|i| unsafe { (self.mm.get_member_by_index)(self.mm.iface, lobby, i) } == peer)
     }
 
     /// Exchange the host game's session lobby id over our lobby's data, at most once per
@@ -1103,10 +1244,24 @@ impl LobbyDiscovery {
             return;
         }
         self.game_lobby_at = Some(Instant::now());
+        let repeat = session_repeat();
         match self.role {
             Role::Hosting { lobby } => {
                 let id = GAME_LOBBY_TO_PUBLISH.load(Ordering::Relaxed);
-                if id != 0 && id != self.game_lobby_last {
+                if repeat {
+                    // The id is withdrawn ("0") when the game session ended, so a guest never joins a dead lobby.
+                    if let Some(text) = game_lobby_publish(id, self.game_lobby_last) {
+                        let ok = set_lobby_data(&self.mm, lobby, LOBBY_KEY_GAME, &text);
+                        if id == 0 {
+                            log::info!("coop: withdrew the game's session lobby (usc_game=0) (ok={ok})");
+                        } else {
+                            log::info!("coop: published the game's session lobby on our lobby ({LOBBY_KEY_GAME}, ok={ok})");
+                        }
+                        if ok {
+                            self.game_lobby_last = id;
+                        }
+                    }
+                } else if id != 0 && id != self.game_lobby_last {
                     let ok = set_lobby_data(&self.mm, lobby, LOBBY_KEY_GAME, &format!("{id:x}"));
                     log::info!("coop: published the game's session lobby on our lobby ({LOBBY_KEY_GAME}, ok={ok})");
                     if ok {
@@ -1139,6 +1294,10 @@ impl LobbyDiscovery {
                     }
                     if seen {
                         GUEST_RESTS_FROM_GUESTS.store(total, Ordering::Relaxed);
+                    } else if repeat {
+                        // No guest's count on the lobby: "none read", so the next guest's first count is a
+                        // baseline again (solo_rules `rests_step`).
+                        GUEST_RESTS_FROM_GUESTS.store(u32::MAX, Ordering::Relaxed);
                     }
                 }
                 // Each guest's "pass time" request (member data): a changed text is a new request.
@@ -1174,6 +1333,14 @@ impl LobbyDiscovery {
                     }
                 }
                 let dest = HOST_DEST_TO_PUBLISH.lock().ok().and_then(|d| d.clone());
+                if repeat
+                    && dest.is_none()
+                    && !self.dest_last.is_empty()
+                    && set_lobby_data(&self.mm, lobby, LOBBY_KEY_DEST, "")
+                {
+                    // The game session ended: the place goes with it.
+                    self.dest_last.clear();
+                }
                 if let Some(dest) = dest
                     && dest != self.dest_last
                 {
@@ -1185,6 +1352,55 @@ impl LobbyDiscovery {
                         self.dest_last = dest;
                     }
                 }
+            }
+            Role::Joined { lobby } if repeat => {
+                let rests = GUEST_RESTS_TO_PUBLISH.load(Ordering::Relaxed);
+                if rests != self.rests_last
+                    && let (Ok(k), Ok(v)) = (CString::new(MEMBER_KEY_REST), CString::new(rests.to_string()))
+                {
+                    // SAFETY: resolved flat method on our own lobby; strings outlive the call.
+                    unsafe { (self.mm.set_member_data)(self.mm.iface, lobby, k.as_ptr(), v.as_ptr()) };
+                    self.rests_last = rests;
+                }
+                let want = PASS_TIME_TO_PUBLISH.lock().ok().and_then(|t| t.clone());
+                if let Some(want) = want
+                    && PASS_TIME_PUBLISHED.lock().is_ok_and(|last| *last != want)
+                    && let (Ok(k), Ok(v)) = (CString::new(MEMBER_KEY_TIME), CString::new(want.clone()))
+                {
+                    // SAFETY: resolved flat method on our own lobby; strings outlive the call.
+                    unsafe { (self.mm.set_member_data)(self.mm.iface, lobby, k.as_ptr(), v.as_ptr()) };
+                    log::info!("coop: published a 'pass time' request for the host ({MEMBER_KEY_TIME}={want})");
+                    if let Ok(mut last) = PASS_TIME_PUBLISHED.lock() {
+                        *last = want;
+                    }
+                }
+                // What the host published, read whole on every exchange and stored with this driver's generation
+                // ([`FROM_HOST`]): an unset or withdrawn value reads as "none", not as the last one seen.
+                let read = |name: &str| -> String {
+                    let Ok(key) = CString::new(name) else { return String::new() };
+                    // SAFETY: resolved flat method; `key` outlives the call. Steam returns a pointer to its own
+                    // NUL-terminated copy ("" when unset), valid until the next call: copied out at once.
+                    let p = unsafe { (self.mm.get_lobby_data)(self.mm.iface, lobby, key.as_ptr()) };
+                    if p.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().trim().to_string() }
+                };
+                let resets = read(LOBBY_KEY_RESET).parse::<u32>().unwrap_or(u32::MAX);
+                let dest = Some(read(LOBBY_KEY_DEST)).filter(|t| !t.is_empty());
+                let id = u64::from_str_radix(&read(LOBBY_KEY_GAME), 16).unwrap_or(0);
+                if let Some(text) = &dest
+                    && !self.dest_logged
+                {
+                    self.dest_logged = true;
+                    log::info!("coop: read the host player's place off our lobby ({LOBBY_KEY_DEST}={text})");
+                }
+                if id != self.game_lobby_last {
+                    if id != 0 {
+                        log::info!("coop: read the host game's session lobby off our lobby ({LOBBY_KEY_GAME})");
+                    } else {
+                        log::info!("coop: the host has no game session right now (usc_game=0)");
+                    }
+                    self.game_lobby_last = id;
+                }
+                *FROM_HOST.lock().unwrap_or_else(|e| e.into_inner()) = (self.generation, id, dest, resets);
             }
             Role::Joined { lobby } => {
                 let rests = GUEST_RESTS_TO_PUBLISH.load(Ordering::Relaxed);
@@ -1265,6 +1481,16 @@ impl LobbyDiscovery {
     /// never leave is a leak worth closing.) We close it by briefly resolving the in-flight handle and
     /// leaving its result (see [`leave_in_flight_create`](Self::leave_in_flight_create)).
     fn leave(&self) {
+        // 2026-12-04: a host blanks what a joiner searches and reads before it leaves its lobby. Valve's list
+        // keeps a left lobby for some seconds; with the password key empty the joiner's filter (and this
+        // host's own next existence check) no longer matches it, and nobody reads a dead session's id.
+        if let Role::Hosting { lobby } = self.role
+            && session_repeat()
+        {
+            set_lobby_data(&self.mm, lobby, LOBBY_KEY_PASSWORD, "");
+            set_lobby_data(&self.mm, lobby, LOBBY_KEY_GAME, "0");
+            set_lobby_data(&self.mm, lobby, LOBBY_KEY_DEST, "");
+        }
         match self.role {
             // `Joining`: LeaveLobby on a lobby whose `JoinLobby` hasn't fully completed is a documented
             // no-op, so leaving here is safe — we may not yet be a member, and Steam handles that.
@@ -1315,6 +1541,153 @@ impl LobbyDiscovery {
         );
     }
 
+    /// Host: write our build token as lobby data until Steam answers true, at most once per
+    /// [`BUILD_EXCHANGE`]. Called at lobby creation (next to `usc_ver`, so every joiner gets it with the
+    /// first lobby data), while waiting for a guest ([`poll`](Self::poll)) and during a session
+    /// ([`build_host`](Self::build_host)). A failing write is logged on its 1st and 10th try, not every second.
+    fn host_publish_build(&mut self, lobby: u64) {
+        if self.build_sent || self.build_pub_at.is_some_and(|t| t.elapsed() < BUILD_EXCHANGE) {
+            return;
+        }
+        self.build_pub_at = Some(Instant::now());
+        let token = crate::build_info::token();
+        let ok = set_lobby_data(&self.mm, lobby, LOBBY_KEY_BUILD, &token);
+        self.build_writes += 1;
+        self.build_sent = ok;
+        if ok || self.build_writes == 1 || self.build_writes == 10 {
+            log::info!("coop: published our build on our lobby ({LOBBY_KEY_BUILD}={token}, ok={ok})");
+        }
+    }
+
+    /// Start a session from a clean reading of the partner's build: a host keeps its lobby (and this value)
+    /// across guests, and a reading of the last guest must not be judged against the next one. What we
+    /// published stays (the lobby still holds our token).
+    pub fn forget_partner_build(&mut self) {
+        self.partner_build = Partner::Unknown;
+        self.build_absent = 0;
+        self.build_blank = 0;
+        self.build_changes = 0;
+    }
+
+    /// Exchange the build tokens over our lobby, at most once per [`BUILD_EXCHANGE`]: publish ours until it is
+    /// confirmed, read the partner's, log a change. Its own function and timer, apart from
+    /// [`exchange_game_lobby`](Self::exchange_game_lobby), so nothing there can skip it. Called from the
+    /// session loop, linked or not: two builds that cannot talk over the side channel still read each other
+    /// here.
+    pub fn exchange_build(&mut self) {
+        if self.build_at.is_some_and(|t| t.elapsed() < BUILD_EXCHANGE) {
+            return;
+        }
+        self.build_at = Some(Instant::now());
+        match self.role {
+            Role::Hosting { lobby } => self.build_host(lobby),
+            Role::Joined { lobby } => self.build_guest(lobby),
+            _ => {}
+        }
+    }
+
+    /// Host: (re)publish our token, then read the partner's off its member data. The control key is the rest
+    /// count every guest publishes over the same path (`usc_rest`).
+    fn build_host(&mut self, lobby: u64) {
+        self.host_publish_build(lobby);
+        // SAFETY: resolved flat methods on our own lobby; `iface` read-only.
+        let count = unsafe { (self.mm.get_num_members)(self.mm.iface, lobby) };
+        let member = (0..count.max(0))
+            .map(|i| unsafe { (self.mm.get_member_by_index)(self.mm.iface, lobby, i) })
+            .find(|m| *m != 0 && *m != self.self_id);
+        match member {
+            None => self.judge_partner(false, "", false, MEMBER_KEY_REST),
+            Some(member) => {
+                let token = member_text(&self.mm, lobby, member, MEMBER_KEY_BUILD);
+                let control = !member_text(&self.mm, lobby, member, MEMBER_KEY_REST).is_empty();
+                self.judge_partner(true, &token, control, MEMBER_KEY_REST);
+            }
+        }
+    }
+
+    /// Guest: write our token as member data until it reads back (`SetLobbyMemberData` answers nothing): on
+    /// each of the first 10 ticks, then every 30 s. Then read the host's off the lobby data; the control key
+    /// is `usc_ver`, which every host writes when it creates its lobby.
+    fn build_guest(&mut self, lobby: u64) {
+        if !self.build_sent {
+            let token = crate::build_info::token();
+            let mut confirmed = member_text(&self.mm, lobby, self.self_id, MEMBER_KEY_BUILD) == token;
+            if !confirmed
+                && (self.build_ticks < 10 || self.build_ticks.is_multiple_of(30))
+                && let (Ok(k), Ok(v)) = (CString::new(MEMBER_KEY_BUILD), CString::new(token.clone()))
+            {
+                // SAFETY: resolved flat method on our own lobby; strings outlive the call.
+                unsafe { (self.mm.set_member_data)(self.mm.iface, lobby, k.as_ptr(), v.as_ptr()) };
+                self.build_writes += 1;
+                confirmed = member_text(&self.mm, lobby, self.self_id, MEMBER_KEY_BUILD) == token;
+            }
+            if confirmed {
+                self.build_sent = true;
+                log::info!(
+                    "coop: published our build as member data ({MEMBER_KEY_BUILD}={token}, read back after {} write(s))",
+                    self.build_writes
+                );
+            } else {
+                self.build_ticks += 1;
+                if self.build_ticks == 10 {
+                    log::warn!("coop: our build does not read back from the lobby after 10 writes ({MEMBER_KEY_BUILD})");
+                }
+            }
+        }
+        let token = lobby_text(&self.mm, lobby, LOBBY_KEY_BUILD);
+        let control = !lobby_text(&self.mm, lobby, LOBBY_KEY_VERSION).is_empty();
+        self.judge_partner(true, &token, control, LOBBY_KEY_VERSION);
+    }
+
+    /// One reading of the partner's build: log a change, nothing else (the session loop compares
+    /// [`partner_build`](Self::partner_build) and judges). "An older build" is decided only with the control
+    /// key present ([`build_check::observe`]); a partner with neither token nor control key stays unknown.
+    /// The value is the other PC's to set, once a second: a reading that keeps changing is followed
+    /// [`build_check::CHANGES_MAX`] times in a session and then left as it is, so neither the log nor the
+    /// notices that follow from a change can be driven from there.
+    fn judge_partner(&mut self, present: bool, token: &str, control: bool, control_key: &'static str) {
+        if present && token.is_empty() && !control {
+            self.build_blank += 1;
+            if self.build_blank == 10 {
+                log::info!(
+                    "coop: the partner's build is still unknown after 10 readings (no {LOBBY_KEY_BUILD} and no {control_key} from it)"
+                );
+            }
+        } else {
+            self.build_blank = 0;
+        }
+        let now = build_check::observe(&mut self.build_absent, present, token, control);
+        if now == self.partner_build {
+            return;
+        }
+        let change = build_check::count_change(&mut self.build_changes);
+        if change == build_check::Change::Dropped {
+            return;
+        }
+        match &now {
+            Partner::Token(token) => log::info!("coop: read the partner's build ({LOBBY_KEY_BUILD}={token})"),
+            Partner::Older => log::info!(
+                "coop: the partner publishes no build ({LOBBY_KEY_BUILD} empty for {} readings, {control_key} present): an older build",
+                build_check::OLDER_AFTER
+            ),
+            Partner::Unknown => {
+                log::info!("coop: the partner's build is unknown (no partner in the lobby, or its lobby data has not arrived)")
+            }
+        }
+        self.partner_build = now;
+        if change == build_check::Change::Last {
+            log::warn!(
+                "coop: the partner's build reading changed {} times in this session; it is not followed any further ({LOBBY_KEY_BUILD})",
+                build_check::CHANGES_MAX
+            );
+        }
+    }
+
+    /// The last reading of the partner's build ([`exchange_build`](Self::exchange_build)).
+    pub fn partner_build(&self) -> &Partner {
+        &self.partner_build
+    }
+
     /// Poll the flow one tick, returning the current [`LobbyResult`]. Called each tick by the co-op
     /// driver until it yields a terminal result (`Resolved`/`Failed`).
     pub fn poll(&mut self) -> LobbyResult {
@@ -1331,10 +1704,15 @@ impl LobbyDiscovery {
                 LobbyResult::Pending
             }
             Role::Creating { call } => self.poll_create(call),
-            Role::Hosting { lobby } => match self.poll_host_members(lobby) {
-                Some((peer, is_host)) => LobbyResult::Resolved { peer, is_host },
-                None => LobbyResult::Hosting,
-            },
+            Role::Hosting { lobby } => {
+                // Our build token, until Steam took it (a write only while the first one has not succeeded, at most
+                // one a second): on the lobby before a guest can read `usc_ver` without it.
+                self.host_publish_build(lobby);
+                match self.poll_host_members(lobby) {
+                    Some((peer, is_host)) => LobbyResult::Resolved { peer, is_host },
+                    None => LobbyResult::Hosting,
+                }
+            }
             Role::JoinSeeking => {
                 self.maybe_request_list();
                 LobbyResult::Pending
@@ -1391,7 +1769,19 @@ impl LobbyDiscovery {
             Role::HostChecking => {
                 if lobbies.is_empty() {
                     // No one is hosting on this password — create our own and become the host.
+                    self.host_match_since = None;
                     self.start_create();
+                    None
+                } else if session_repeat()
+                    && host_exists_verdict(*self.host_match_since.get_or_insert_with(Instant::now), Instant::now())
+                        == HostExists::Wait
+                {
+                    // Most likely our own lobby of a moment ago, still on Valve's list: list again on the 2 s
+                    // pace (the role stays `HostChecking`) before telling the user to Join instead.
+                    if !self.host_match_logged {
+                        self.host_match_logged = true;
+                        log::info!("coop: a lobby with this password is still listed; checking again");
+                    }
                     None
                 } else {
                     // A friend already opened a world on this password; tell the user to Join instead.
@@ -1430,6 +1820,7 @@ impl LobbyDiscovery {
                 {
                     set_lobby_data(&self.mm, res.lobby, LOBBY_KEY_PASSWORD, &self.key);
                     set_lobby_data(&self.mm, res.lobby, LOBBY_KEY_VERSION, &PROTOCOL_VERSION.to_string());
+                    self.host_publish_build(res.lobby);
                     crate::coop::note_lobby_created();
                     self.role = Role::Hosting { lobby: res.lobby };
                     LobbyResult::Hosting
@@ -1674,7 +2065,8 @@ fn issue_probe_create_lobby() {
             };
             log::info!(
                 "lobby-probe: VERDICT — CreateLobby SUCCEEDED on attempt {attempt}/{ATTEMPTS} (ok={ok} EResult={} lobby={}). The earlier IO failures were the register+poll conflict (RunCallbacks consumed the handle first), NOT a real failure. A POLL-BASED rung 4 (IsAPICallCompleted/GetAPICallResult, no RegisterCallResult) is the path.",
-                buf.result, buf.lobby
+                buf.result,
+                if buf.lobby != 0 { "set" } else { "0" }
             );
             return;
         }
@@ -1782,6 +2174,23 @@ fn set_lobby_data(mm: &Matchmaking, lobby: u64, key: &str, value: &str) -> bool 
     unsafe { (mm.set_lobby_data)(mm.iface, lobby, k.as_ptr(), v.as_ptr()) }
 }
 
+/// A lobby data value as text, trimmed ("" when unset). Steam returns a pointer to its own NUL-terminated
+/// copy, valid until the next call: copied out at once.
+fn lobby_text(mm: &Matchmaking, lobby: u64, key: &str) -> String {
+    let Ok(k) = CString::new(key) else { return String::new() };
+    // SAFETY: resolved flat method; `k` outlives the call; the result is copied before any other Steam call.
+    let p = unsafe { (mm.get_lobby_data)(mm.iface, lobby, k.as_ptr()) };
+    if p.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().trim().to_string() }
+}
+
+/// A lobby member's data value as text, trimmed ("" when unset); as [`lobby_text`].
+fn member_text(mm: &Matchmaking, lobby: u64, user: u64, key: &str) -> String {
+    let Ok(k) = CString::new(key) else { return String::new() };
+    // SAFETY: resolved flat method; `k` outlives the call; the result is copied before any other Steam call.
+    let p = unsafe { (mm.get_member_data)(mm.iface, lobby, user, k.as_ptr()) };
+    if p.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().trim().to_string() }
+}
+
 /// The lobby-discovery password token — the `usc_pw` value a host publishes and a joiner filters on.
 /// This is the cross-implementation **contract** with the `harness` prototype, so it lives in
 /// host-tested core ([`unseamless_core::diagnostics::lobby_discovery_token`], pinned by a known-answer
@@ -1813,4 +2222,41 @@ fn resolve_required(module: HMODULE, what: &str, name: PCSTR) -> Option<usize> {
         log::warn!("steam: required export {what} not found (Steam SDK rename? re-derive with objdump)");
     }
     addr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_lobby_publish_withdraws_with_zero() {
+        // Nothing to say while nothing changed (also at the start: 0 and 0).
+        assert_eq!(game_lobby_publish(0, 0), None);
+        assert_eq!(game_lobby_publish(0x0186_0000_0000_1234, 0x0186_0000_0000_1234), None);
+        // A new id is published in hex; the same id again is not.
+        assert_eq!(game_lobby_publish(0x0186_0000_0000_1234, 0).as_deref(), Some("186000000001234"));
+        // The session ended: "0" withdraws it; then the next session's id goes out.
+        assert_eq!(game_lobby_publish(0, 0x0186_0000_0000_1234).as_deref(), Some("0"));
+        assert_eq!(game_lobby_publish(0x0186_0000_0000_5678, 0).as_deref(), Some("186000000005678"));
+    }
+
+    #[test]
+    fn from_host_is_read_only_in_its_generation() {
+        let stored = (7u64, 0x0186_0000_0000_1234u64, Some("3c000000:1.0:2.0:3.0:0.00".to_string()), 4u32);
+        assert_eq!(from_host_in(&stored, 7), (stored.1, stored.2.clone(), 4));
+        // A newer side-channel session (a leave, or a new F9) reads nothing of the old lobby.
+        assert_eq!(from_host_in(&stored, 8), (0, None, u32::MAX));
+        // The start value is nobody's generation.
+        assert_eq!(from_host_in(&(0, 0, None, u32::MAX), 0), (0, None, u32::MAX));
+        assert_eq!(from_host_in(&(0, 5, None, 1), 0), (0, None, u32::MAX));
+    }
+
+    #[test]
+    fn a_listed_lobby_fails_the_host_only_after_8_s() {
+        let first = Instant::now();
+        assert_eq!(host_exists_verdict(first, first), HostExists::Wait);
+        assert_eq!(host_exists_verdict(first, first + Duration::from_millis(7900)), HostExists::Wait);
+        assert_eq!(host_exists_verdict(first, first + Duration::from_secs(8)), HostExists::Fail);
+        assert_eq!(host_exists_verdict(first, first + Duration::from_secs(60)), HostExists::Fail);
+    }
 }

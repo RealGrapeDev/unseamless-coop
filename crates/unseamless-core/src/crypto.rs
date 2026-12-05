@@ -1,11 +1,16 @@
 //! Password-keyed hash primitives, kept side by side so their **domain-separation invariant** is
 //! impossible to miss.
 //!
-//! The mod derives two distinct values from the same shared co-op password:
+//! The mod derives three distinct values from the same shared co-op password:
 //! - [`lobby_discovery_token`] — published **world-readable** as the `usc_pw` Steam-lobby datum so
 //!   two players with the same password find each other.
 //! - [`auth_proof`] — a per-session handshake proof that authenticates a peer's password knowledge
 //!   over the private side-channel.
+//! - [`peer_tag_key`] — the key of the player tags in logs (`peer-k...`, see
+//!   [`crate::diagnostics::peer_tag`]): both PCs of a session derive the same key, so one player is one
+//!   tag in every log, and nobody without the password can turn a tag back into a Steam ID. Its domain
+//!   ([`PEER_TAG_DOMAIN`]) differs from the other two, and so does the domain of the short key
+//!   fingerprint the logs print ([`PEER_TAG_FINGERPRINT_DOMAIN`]).
 //!
 //! Because the discovery token is public, the two **must** be cryptographically separated: even for
 //! the same password the values must differ, so grabbing the public token tells an attacker nothing
@@ -30,6 +35,37 @@ const LOBBY_DISCOVERY_DOMAIN: &[u8] = b"unseamless-coop/lobby-discovery/v1\0";
 /// values must differ, so grabbing the public token tells an attacker nothing about a valid proof.
 /// Ends with a literal NUL before the nonces, matching the discovery token's framing convention.
 const PEER_AUTH_DOMAIN: &[u8] = b"unseamless-coop/peer-auth/v1\0";
+
+/// Domain separator for the key of the log tags ([`peer_tag_key`]). Distinct from the two above: the
+/// discovery token is public, and a key that equalled it would let anyone make tags.
+const PEER_TAG_DOMAIN: &[u8] = b"unseamless-coop/peer-tag/v1\0";
+
+/// Domain separator for the 4-character fingerprint of a tag key ([`key_fingerprint`]), which logs
+/// print so that "the two PCs hold different passwords" is visible at once.
+const PEER_TAG_FINGERPRINT_DOMAIN: &[u8] = b"unseamless-coop/peer-tag-fingerprint/v1\0";
+
+/// The key of the log tags: `SHA-256(PEER_TAG_DOMAIN || password_bytes)`. The password is hashed
+/// verbatim (no trim, no case fold), like the discovery token, so two PCs with the same configured
+/// password get the same key and therefore the same tag for the same player.
+pub fn peer_tag_key(password: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(PEER_TAG_DOMAIN);
+    hasher.update(password.as_bytes());
+    hasher.finalize().into()
+}
+
+/// A 4-character fingerprint of a tag key: lowercase hex of the first 2 bytes of
+/// `SHA-256(PEER_TAG_FINGERPRINT_DOMAIN || key)`. Printed in log headers as `kf=`; it only says
+/// "same key or not" and gives nothing of the key away that matters (16 bits of a hash of it).
+pub fn key_fingerprint(key: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(PEER_TAG_FINGERPRINT_DOMAIN);
+    hasher.update(key);
+    let digest = hasher.finalize();
+    format!("{:02x}{:02x}", digest[0], digest[1])
+}
 
 /// The rung-4 lobby-discovery **password token** — the value a host publishes as the `usc_pw` lobby
 /// datum and a joiner filters the lobby list by. This is the cross-implementation **contract**: the DLL
@@ -194,5 +230,36 @@ mod tests {
         let proof = auth_proof(1, 2, &[0u8; AUTH_NONCE_LEN], &[0u8; AUTH_NONCE_LEN], pw);
         let proof_hex: String = proof[..16].iter().map(|b| format!("{b:02x}")).collect();
         assert_ne!(proof_hex, token, "auth proof must not render to the public discovery token");
+    }
+
+    #[test]
+    fn the_three_password_domains_are_separated() {
+        // The tag key is the third value made from the password. Its domain, and the domain of its
+        // fingerprint, differ from the public token's and the proof's, and from each other.
+        let domains = [LOBBY_DISCOVERY_DOMAIN, PEER_AUTH_DOMAIN, PEER_TAG_DOMAIN, PEER_TAG_FINGERPRINT_DOMAIN];
+        for (i, a) in domains.iter().enumerate() {
+            for b in &domains[i + 1..] {
+                assert_ne!(a, b, "two password domains are the same");
+            }
+        }
+        let pw = "shared-secret";
+        let key = peer_tag_key(pw);
+        let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!key_hex.starts_with(&lobby_discovery_token(pw)), "the tag key must not start like the public token");
+        assert_eq!(peer_tag_key(pw), peer_tag_key(pw), "both PCs derive the same key");
+        assert_ne!(peer_tag_key(pw), peer_tag_key("Shared-secret"), "the password is keyed verbatim");
+    }
+
+    #[test]
+    fn the_key_fingerprint_is_four_hex_and_follows_the_key() {
+        let a = peer_tag_key("first password");
+        let b = peer_tag_key("second password");
+        let fa = key_fingerprint(&a);
+        assert_eq!(fa.len(), 4);
+        assert!(fa.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "{fa}");
+        assert_eq!(fa, key_fingerprint(&a));
+        assert_ne!(fa, key_fingerprint(&b), "two keys, two fingerprints (for these two)");
+        let key_hex: String = a.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!key_hex.starts_with(&fa), "the fingerprint is not the start of the key");
     }
 }

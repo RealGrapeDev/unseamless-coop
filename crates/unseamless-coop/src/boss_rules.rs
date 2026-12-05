@@ -277,7 +277,7 @@ pub(crate) fn other_player_dead() -> bool {
 fn partner_rests() -> (u32, u32) {
     (
         crate::steam::GUEST_RESTS_FROM_GUESTS.load(Ordering::Relaxed),
-        crate::steam::WORLD_RESETS_FROM_HOST.load(Ordering::Relaxed),
+        crate::steam::world_resets_from_host(),
     )
 }
 

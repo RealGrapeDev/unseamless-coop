@@ -29,8 +29,9 @@ const DRAW_PLAN_OFFSET: usize = 0x1_40af_d940 - 0x1_4000_0000;
 const DRAW_PLAN_PROLOGUE: [u8; 16] = [0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D];
 const SET_TIME_OFFSET: usize = 0x1_4064_4750 - 0x1_4000_0000;
 const SET_TIME_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57];
-const SAVE_WRITE_OFFSET: usize = 0x1_4067_cc40 - 0x1_4000_0000;
-const SAVE_WRITE_PROLOGUE: [u8; 16] = [0x48, 0x8B, 0xC4, 0x44, 0x88, 0x40, 0x18, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
+/// The padding between the two area getters: the file holds the address 0x14009BC97 here.
+const AREA_GETTER_PAD_OFFSET: usize = 0x1_406f_38a8 - 0x1_4000_0000;
+const AREA_GETTER_PAD_TARGET: usize = 0x1_4009_bc97 - 0x1_4000_0000;
 const SAVE_REQUEST_OFFSET: usize = 0x1_4067_b720 - 0x1_4000_0000;
 const SAVE_REQUEST_PROLOGUE: [u8; 14] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x60, 0x0F, 0xB6, 0xD9, 0xE8, 0x72, 0x31, 0x19, 0x00];
 const SPIRIT_DELETE_OFFSET: usize = 0x1_404b_7080 - 0x1_4000_0000;
@@ -152,7 +153,12 @@ fn install_patches() {
     live_patch(Live::SoloItemsSpells, "spells: no multiplayer refusal", pelite::pattern!("80 AB FE FF 8B 70 1C BF 01 00 00 00 48 8B"), 4, 0x8B, &[0x31, 0xF6, 0x90]);
     live_patch(Live::SoloItemsSpells, "items: no multiplayer refusal", pelite::pattern!("10 C2 FE FF 8B 40 1C 89 44 24 60 89 5C 24"), 4, 0x8B, &[0x31, 0xC0, 0x90]);
     live_patch(Live::SoloItemsSpells, "areas: no multiplayer item restriction", pelite::pattern!("02 C5 5F 00 80 79 2E 00 0F 95 C0 C3 97 BC"), 4, 0x80, &[0x31, 0xC0, 0xC3]);
-    live_patch(Live::SoloItemsSpells, "areas: no multiplayer spell restriction", pelite::pattern!("01 00 00 00 80 79 2F 00 0F 95 C0 C3 C1 C5"), 4, 0x80, &[0x31, 0xC0, 0xC3]);
+    // (No patch of the area row's +0x2F getter 0x1406F38B0, removed 2026-12-04. Its landmark began inside an address
+    // the loader relocates, so it never matched in a running game and the patch never applied. Static reading: the
+    // getter has one caller, the predicate 0x1409FAB60, which is already true for two or more players through
+    // [PMI+0x20] (the roster count), so in a session with a guest the patch could change nothing; alone it would only
+    // change whether goods 150 may be used and a PlayerGameData+0xDF state-cancel / refund path, both base-game
+    // behaviour. docs/PORT-2.7.2.0.md item 90.)
     // The guest's own body: no phantom level correction, behaviour scripts read "not a guest".
     live_patch(Live::GuestSoloState, "no phantom level correction on a guest", pelite::pattern!("A8 58 8D 03 83 79 0C 06 75 04 B0 01 EB 02"), 7, 0x06, &[0xFF]);
     live_patch(Live::GuestSoloState, "behaviour scripts: not a guest", pelite::pattern!("00 48 8B C8 E8 E5 78 5E 00 0F B6 F8 E9 4A"), 4, 0xE8, &[0x30, 0xC0, 0x0F, 0x1F, 0x00]);
@@ -162,6 +168,14 @@ fn install_patches() {
     // ends the rune for every player, as it does in solo (`0x14068F070`, from the death handler `0x1403FCF6E`).
     live_patch(Live::GuestGreatRunes, "Great Runes work on a guest", pelite::pattern!("48 8D 55 48 49 8B CC E8 59 7A F4 FF 48 8B C8 E8 B1 12 02 00"), 15, 0xE8, AL_ONE);
     live_patch(Live::GuestGreatRunes, "a guest's death ends its Great Rune as in solo", pelite::pattern!("E8 9B FD D5 FF 48 8B C8 E8 F3 95 E3 FF 84 C0"), 8, 0xE8, AL_ONE);
+    // Read only: whether the loader relocated the address in the padding between the two area getters (why the removed
+    // +0x2F landmark never matched; scripts/port/check-source.cjs now refuses a landmark or guard on such bytes).
+    let base = BASE.load(Ordering::Relaxed);
+    let pad = peek::<usize>(base + AREA_GETTER_PAD_OFFSET);
+    log::info!(
+        "solo_feel: the address in the padding at 0x1406f38a8 reads {pad:#x} with the image at {base:#x} (the file holds 0x14009bc97; relocated: {})",
+        if pad == base + AREA_GETTER_PAD_TARGET { "yes" } else { "no" }
+    );
     install_spirit_ashes();
 }
 
@@ -230,7 +244,7 @@ fn install_hooks() {
     let base = BASE.load(Ordering::Relaxed);
     hook_entry("the load's draw plan (home restore)", DRAW_PLAN_OFFSET, &DRAW_PLAN_PROLOGUE, home_restore);
     hook_entry("the set-time request", SET_TIME_OFFSET, &SET_TIME_PROLOGUE, pass_time_request);
-    hook_entry("the save write", SAVE_WRITE_OFFSET, &SAVE_WRITE_PROLOGUE, save_written);
+    // (The save entry 0x14067CC40 is hooked once, by grace_watch; its hook calls `save_entry` below.)
     hook_entry("the spirit delete read", SPIRIT_DELETE_OFFSET, &SPIRIT_DELETE_PROLOGUE, |r| spirit_log("delete read", r));
     install_menu_slot_log(base);
     SAVE_REQUEST_OK.store(crate::patch::code_matches(base + SAVE_REQUEST_OFFSET, &SAVE_REQUEST_PROLOGUE), Ordering::Relaxed);
@@ -318,6 +332,17 @@ pub(crate) fn spirit_log(what: &str, r: &Registers) {
     );
 }
 
+/// From grace_watch's hook on the save entry (one hook per site): the save log.
+pub(crate) fn save_entry(regs: *mut Registers) {
+    // grace_watch installs before this module: without the image base `game_man()` would read a bare offset.
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // SAFETY: ilhook's entry registers of the hooked call, read only.
+    let r = unsafe { &*regs };
+    let _ = catch_unwind(AssertUnwindSafe(|| save_written(r)));
+}
+
 fn save_written(r: &Registers) {
     if SAVE_LOGS.fetch_add(1, Ordering::Relaxed) >= SAVE_LOG_MAX {
         return;
@@ -332,12 +357,98 @@ fn save_written(r: &Registers) {
     );
 }
 
-/// Whether a door / fog script's "is this my world" gets the solo answer on this game (solo_rules.rs log_my_world).
+/// Instructions that make an event script something the player does with their own hands: an action button in an area
+/// (3[24]: doors, levers, fog walls, pickups), an ObjAct use (5[2]: doors, lifts, chests) and the ObjAct's own state
+/// (2005[5] / [6] / [14]: the script that offers or withdraws "Open").
+const INTERACTION_INSTRUCTIONS: [(u32, u32); 5] = [(3, 24), (5, 2), (2005, 5), (2005, 6), (2005, 14)];
+/// Instructions that hand a boss to the game that runs the script (2009[6] boss room entry, 2004[28] network update
+/// authority): a script with one of these keeps the base game's answers, so the host's game stays the boss's authority
+/// (the boss fog gate 9005800 is one).
+const OWNER_ONLY_INSTRUCTIONS: [(u32, u32); 2] = [(2009, 6), (2004, 28)];
+
+/// Whether a script with these instructions is the player's own interaction (see [`interactive_event`]).
+fn is_interaction(ids: &[(u32, u32)]) -> bool {
+    ids.iter().any(|i| INTERACTION_INSTRUCTIONS.contains(i)) && !ids.iter().any(|i| OWNER_ONLY_INSTRUCTIONS.contains(i))
+}
+
+/// Event id -> whether its script is the player's own interaction (read once per id).
+static INTERACTIVE: Mutex<Option<std::collections::HashMap<u32, bool>>> = Mutex::new(None);
+
+/// Test 3 (2026-12-04, live switch `guest_interactions`; owner: "I do not want to run into this issue in future areas of
+/// the game"): the base game lets only the world's owner (the host) work doors, levers, lifts and the like: their scripts
+/// end or take a "watch only" path when "is this my world" or "may this game update this map" answers no, which it
+/// always does on a guest (the Stranded Graveyard door 90005500, logs 00:12:50). A per-door list (OWN_WORLD_EVENTS ...)
+/// would miss every later area, so the rule is by what the script does: one that waits for this player's action button
+/// or ObjAct use, or sets an ObjAct's state, gets the single-player answers on a guest, in every area.
+fn interactive_event(id: u32, event: usize) -> bool {
+    if let Ok(cache) = INTERACTIVE.lock()
+        && let Some(known) = cache.as_ref().and_then(|m| m.get(&id))
+    {
+        return *known;
+    }
+    let Some(ids) = crate::door_watch::instruction_ids(event) else {
+        return false;
+    };
+    let yes = is_interaction(&ids);
+    if let Ok(mut cache) = INTERACTIVE.lock() {
+        cache.get_or_insert_with(Default::default).insert(id, yes);
+    }
+    yes
+}
+
+/// Instructions that only read the world: condition groups, time / flag / area / world / character / asset tests
+/// (banks 0, 1, 3, 4, 5) and the flow (waits, skips, gotos, ends, labels: banks 1000, 1001, 1003, 1004, 1005, 1014).
+const READ_ONLY_BANKS: [u32; 11] = [0, 1, 3, 4, 5, 1000, 1001, 1003, 1004, 1005, 1014];
+/// Instructions that only change what this game draws or plays: an asset shown or hidden (2005[3]), an asset's own
+/// animation (2003[18]), effects (2006[*]), a sound (2010[2]), this event's network sync (2000[2]).
+fn draws_only(i: (u32, u32)) -> bool {
+    matches!(i, (2005, 3) | (2003, 18) | (2006, _) | (2010, 2) | (2000, 2))
+}
+
+/// Whether a script only reads the world and changes what is drawn, and does draw something (an asset or an effect).
+fn is_drawing(ids: &[(u32, u32)]) -> bool {
+    !ids.is_empty()
+        && ids.iter().all(|i| READ_ONLY_BANKS.contains(&i.0) || draws_only(*i))
+        && ids.iter().any(|i| matches!(i, (2005, 3) | (2006, _)))
+}
+
+/// Event id -> whether its script only draws (read once per id).
+static DRAWING: Mutex<Option<std::collections::HashMap<u32, bool>>> = Mutex::new(None);
+
+/// Test 3 (2026-12-04, live switch `guest_world_drawing`; owner: "the first door you open had a white fog wall. The
+/// fog wall wasn't there when they were spectating me, but as soon as they spawned in, it appeared"): the base game
+/// keeps a summon inside the host's area with white walls that map scripts draw only in another's world (the Chapel's
+/// 90005621: the wall's effect stays until "my own world and the door is open"). A script that only shows or hides
+/// assets and effects changes nothing in either world, so on a guest it gets the single-player answer and draws what
+/// the host's game draws, in every area.
+fn drawing_event(id: u32, event: usize) -> bool {
+    if let Ok(cache) = DRAWING.lock()
+        && let Some(known) = cache.as_ref().and_then(|m| m.get(&id))
+    {
+        return *known;
+    }
+    let Some(ids) = crate::door_watch::instruction_ids(event) else {
+        return false;
+    };
+    let yes = is_drawing(&ids);
+    if let Ok(mut cache) = DRAWING.lock() {
+        cache.get_or_insert_with(Default::default).insert(id, yes);
+    }
+    yes
+}
+
+/// Whether a door / fog / interaction script's "is this my world" and "may this game update this map" get the solo
+/// answer on this game (solo_rules.rs log_my_world, log_my_world_now, log_map_owner).
 pub fn own_world_event(id: u32, event: usize) -> bool {
+    if !is_guest() {
+        return false;
+    }
     let listed = (OWN_WORLD_EVENTS.contains(&id) && live(Live::DoorFogOwnWorld))
         || (MORE_OWN_WORLD_EVENTS.contains(&id) && live(Live::MoreDoorsOwnWorld))
-        || (GUEST_ITEM_EVENTS.contains(&id) && live(Live::GuestItemEvents));
-    if !listed || !is_guest() {
+        || (GUEST_ITEM_EVENTS.contains(&id) && live(Live::GuestItemEvents))
+        || (live(Live::GuestInteractions) && interactive_event(id, event))
+        || (live(Live::GuestWorldDrawing) && drawing_event(id, event));
+    if !listed {
         return false;
     }
     let first = FORCED_EVENTS.lock().is_ok_and(|mut seen| {
@@ -352,6 +463,73 @@ pub fn own_world_event(id: u32, event: usize) -> bool {
         crate::door_watch::dump_event(id, event);
     }
     true
+}
+
+/// The boss fog gate's owner script (common_func 9005800; args X0 defeat flag, X4 fog asset, X8 the region inside,
+/// X12 the "fog traversed" flag every boss start waits for, X16 the boss, X20 the action button; Souls Modding wiki,
+/// "Intro to Elden Ring EMEVD").
+const BOSS_FOG_EVENT: u32 = 9005800;
+/// Its instructions this rule relies on (index, (bank, id)), from the 2.7.2.0 script (test 3 dumps): the prompt and
+/// walk-through part (8, 15, 16, 22, 35) and the boss-authority part (43 goto-if-other-world, 44 boss room entry,
+/// 45 network authority, 48 networked "traversed" flag, 49 end-if-other-world). Any other shape: no change.
+const BOSS_FOG_SHAPE: [(usize, (u32, u32)); 10] = [
+    (8, (3, 26)),
+    (15, (1003, 13)),
+    (16, (3, 26)),
+    (22, (1003, 13)),
+    (35, (3, 26)),
+    (43, (1003, 13)),
+    (44, (2009, 6)),
+    (45, (2004, 28)),
+    (48, (2003, 69)),
+    (49, (1003, 14)),
+];
+/// The "go to the summon path" world-type gotos before the walk (15: to L3, 22: to L2 before the walk) that answer
+/// "own world" on a guest; the one at 43 (to L2, skipping the boss room entry and the network authority) and the ends
+/// at 49 / 52 keep the true answer.
+const BOSS_FOG_OWN_GOTOS: [usize; 2] = [15, 22];
+/// Whether the running 9005800 has the shape above (checked once).
+static BOSS_FOG_CHECKED: Mutex<Option<bool>> = Mutex::new(None);
+
+fn boss_fog_shape_ok(event: usize) -> bool {
+    if let Ok(known) = BOSS_FOG_CHECKED.lock()
+        && let Some(ok) = *known
+    {
+        return ok;
+    }
+    let Some(ids) = crate::door_watch::instruction_ids(event) else {
+        return false;
+    };
+    let ok = BOSS_FOG_SHAPE.iter().all(|(i, want)| ids.get(*i) == Some(want));
+    if let Ok(mut known) = BOSS_FOG_CHECKED.lock() {
+        *known = Some(ok);
+    }
+    if ok {
+        note(|| "boss fog 9005800: the script has the expected shape — a guest may go through first".to_string());
+    } else {
+        log::warn!("solo_feel: boss fog 9005800 does not have the expected instructions — guest-first stays off");
+    }
+    ok
+}
+
+/// Owner (2026-12-04, live switch `guest_boss_fog_first`): "Guests should also be able to go through boss fog walls
+/// first if they want to. The host should be able to follow the guest into the boss fight". On a guest, 9005800 gets
+/// "own world" for its prompt and its walk (the 3[26] conditions and the gotos at 15 / 22), so the guest sees
+/// "Traverse" and walks through as the host would. After the walk the script asks again at 43 with the true answer
+/// ("other world"), so it skips the boss room entry and the network authority (the host's game stays the boss's
+/// authority) and, like a vanilla summon after the host, applies the multiplayer buffs and sets the networked
+/// "traversed" flag X12, which starts the boss and reaches the host at once by the game's own flag packet (0x1A, sent
+/// by any game's networked event-script set; flag_sync's map-flag message follows 20 s later). The
+/// host's own 9005800 is still waiting at its prompt: the host follows the normal way and its entry takes the
+/// authority then. `immediate` = a 1003 test (answered by instruction index); false = a 3[26] condition (all of them).
+pub fn boss_fog_own_world(id: u32, event: usize, immediate: bool) -> bool {
+    if id != BOSS_FOG_EVENT || !is_guest() || !live(Live::GuestBossFogFirst) || !boss_fog_shape_ok(event) {
+        return false;
+    }
+    if !immediate {
+        return true;
+    }
+    crate::door_watch::current_index(event).is_some_and(|i| BOSS_FOG_OWN_GOTOS.contains(&i))
 }
 
 /// Whether a flag lives in a personal group (never shared between games while personal_flags is on).
@@ -590,4 +768,57 @@ fn quiet_session_messages() {
     }
     QUIET_NOW.store(want, Ordering::Relaxed);
     log::info!("solo_feel: session messages {}", if want { "quiet (the mod keeps the session)" } else { "as the game does" });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_script_the_player_works_by_hand_is_the_guests_own() {
+        // The Stranded Graveyard door (90005500 waits for the ObjAct use), its drawing script (90005501 sets the ObjAct
+        // state), the Chapel door (90005620: an action button): the guest's own.
+        assert!(is_interaction(&[(1003, 205), (5, 2), (2003, 69)]));
+        assert!(is_interaction(&[(1003, 12), (2003, 66), (5, 10), (2005, 6), (1000, 4)]));
+        assert!(is_interaction(&[(2000, 2), (3, 26), (3, 24), (0, 0), (2007, 10)]));
+        // The boss fog gate (9005800: an action button, then boss room entry and network authority): the host's.
+        assert!(!is_interaction(&[(3, 26), (3, 24), (2009, 6), (2004, 28), (2003, 69)]));
+        // A script with no interaction at all (an enemy's or the map's setup): left alone.
+        assert!(!is_interaction(&[(1003, 14), (2003, 66), (2004, 1)]));
+        assert!(!is_interaction(&[]));
+    }
+
+    #[test]
+    fn a_script_that_only_draws_a_wall_is_the_guests_own() {
+        // The Chapel's white wall 90005621 (test 3 dump): hide the asset or show the wall's effect until "own world and
+        // the door flag", then remove it.
+        let wall = [
+            (1003, 101), (2005, 3), (1000, 4), (1014, 0), (2006, 4), (3, 26),
+            (3, 0), (0, 0), (2006, 5), (2010, 2), (1001, 0), (2005, 3),
+        ];
+        assert!(is_drawing(&wall));
+        // A door script that also sets a flag (90005501), the boss fog (9005800), nothing drawn: not.
+        assert!(!is_drawing(&[(1003, 12), (2003, 66), (5, 10), (2003, 18), (2005, 6), (1000, 4)]));
+        assert!(!is_drawing(&[(3, 26), (3, 24), (2004, 14), (2009, 6), (2004, 28), (2003, 69)]));
+        assert!(!is_drawing(&[(1003, 14), (3, 0), (1001, 0)]));
+        assert!(!is_drawing(&[]));
+    }
+
+    #[test]
+    fn the_boss_fog_script_has_the_shape_guest_first_relies_on() {
+        // 9005800 as the game ran it in test 3 (door_watch dump, 2026-12-04): 63 instructions.
+        let ids: [(u32, u32); 63] = [
+        (1003,101), (1001,1), (1000,108), (1003,101), (1000,10), (3,2), (3,0), (0,0), (3,26), (0,0), (3,0), (0,0),
+        (1003,2), (1000,103), (1014,0), (1003,13), (3,26), (3,0), (3,24), (3,0), (0,0), (0,0), (1003,13), (1003,2),
+        (2010,11), (1004,0), (2004,14), (1000,3), (2004,14), (1014,3), (1003,101), (1,0), (3,2), (0,0), (0,0),
+        (3,26), (3,0), (0,0), (3,0), (0,0), (1003,2), (1000,8), (1014,1), (1003,13), (2009,6), (2004,28), (1014,2),
+        (2009,4), (2003,69), (1003,14), (1000,4), (1014,10), (1003,14), (3,26), (3,0), (3,6), (3,6), (0,0), (3,24),
+        (0,0), (2004,14), (2009,8), (1000,4),
+        ];
+        assert!(BOSS_FOG_SHAPE.iter().all(|(i, want)| ids.get(*i) == Some(want)));
+        // The gotos answered "own world" come before the walk; the one before the boss room entry keeps the truth.
+        assert!(BOSS_FOG_OWN_GOTOS.iter().all(|i| ids[*i] == (1003, 13) && *i < 24));
+        assert_eq!(ids[24], (2010, 11)); // the fog sound, right before the walk
+        assert!(!BOSS_FOG_OWN_GOTOS.contains(&43));
+    }
 }

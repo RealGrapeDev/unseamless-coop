@@ -1084,14 +1084,18 @@ cmd_cycle() {
 }
 
 # ---- friend-bundle packaging ---------------------------------------------------------------------
-# Re-derive the same build id build.rs bakes into the DLL (short HEAD sha + `-dirty` when the tree
-# has uncommitted changes), so the zip name and MANIFEST match the binary that's in it.
-compute_build_id() {
-  local sha dirty
-  sha="$(cd "$ROOT" && git rev-parse --short=7 HEAD 2>/dev/null || echo nogit)"
-  dirty="$(cd "$ROOT" && git status --porcelain 2>/dev/null)"
-  [[ -n "$dirty" ]] && sha="${sha}-dirty"
-  printf '%s' "$sha"
+# The build id of a built DLL, read out of the stamp build.rs bakes into it
+# (`USC-STAMP release=<N|dev> id=<sha7>[-dirty]-<src8>;`, crates/unseamless-coop/src/build_info.rs), so the
+# zip name and MANIFEST name the binary that's in the zip. It is not re-derived from git here: the id ends
+# in a hash of the build inputs, and its `-dirty` covers those inputs only, not the whole tree.
+dll_build_id() {
+  local stamp id
+  stamp="$(grep -a -o 'USC-STAMP release=[^;]*;' "$1" | head -1)"
+  [[ "$stamp" == *' id='* ]] || return 1
+  id="${stamp##* id=}"; id="${id%;}"
+  # The id goes into a file name and an unquoted heredoc: nothing but the characters build.rs writes.
+  [[ "$id" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  printf '%s' "$id"
 }
 
 # Workspace version (the first `version = "..."` in the root Cargo.toml — the [workspace.package] one).
@@ -1137,17 +1141,18 @@ cmd_package() {
   command -v zip >/dev/null 2>&1 || die "zip not installed (pacman -S zip)."
   local password version; password="$(resolve_password "$pw_arg")"; version="$(workspace_version)"
 
-  # Refresh the baked build_id's dirty flag — build.rs only re-runs on a commit move otherwise — then
-  # build WITHOUT the bridge feature (that loopback debug listener is dev-host-only, not for friends).
-  touch "$ROOT/crates/unseamless-coop/build.rs"
+  # Build WITHOUT the bridge feature (that loopback debug listener is dev-host-only, not for friends).
+  # build.rs re-runs by itself whenever a build input or the commit changes, so the baked build id
+  # (and its dirty flag) is current without touching anything first.
   say "Building friend bundle ($profile, no bridge) for $TRIPLE"
   ( cd "$ROOT" && cargo build --profile "$profile" )
 
   local build_id out dll launcher
-  build_id="$(compute_build_id)"
   out="$(artifact_dir "$profile")"
   dll="$out/unseamless_coop.dll"; launcher="$out/start_protected_game.exe"
   [[ -f "$dll" && -f "$launcher" ]] || die "build artifacts missing under $out"
+  # The id the DLL itself prints (log header, `build:` line), not one worked out again from git.
+  build_id="$(dll_build_id "$dll")" || die "no build stamp (USC-STAMP ... id=...;) found in $dll"
 
   local stage="$DIST_DIR/staging"
   rm -rf "$stage"; mkdir -p "$stage"
@@ -1208,7 +1213,7 @@ EOF
   ( cd "$stage" && zip -qr -P "$FRIEND_ZIP_PASSWORD" "$zipf" . )
   ok "packaged $zipf (password-protected: '$FRIEND_ZIP_PASSWORD')"
   say "build_id $build_id · v$version · save ext .$FRIEND_SAVE_EXT · coop password ${#password} chars · zip password '$FRIEND_ZIP_PASSWORD'"
-  [[ "$build_id" == *-dirty ]] && warn "this is a -dirty build (uncommitted changes) — fine for testing; commit first if you want a clean id to share."
+  [[ "$build_id" == *-dirty-* ]] && warn "this is a -dirty build (uncommitted changes) — fine for testing; commit first if you want a clean id to share."
 
   # --apply: install the SAME built bits locally (host side) with the shared config, so the host runs
   # exactly what friends do. Reuses the guarded apply (auto-snapshots, never restores).

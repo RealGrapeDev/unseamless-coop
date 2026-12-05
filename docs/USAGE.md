@@ -67,10 +67,29 @@ to apply changes.
     `stay_connected` disconnect-suppression gate (machine-local until rig-validated; each
     machine suppresses its own game-driven leaves, so the party should set it the same).
   - `[loader]` (your own `mods/`), `[debug]` (your logging), `[save]` (save-file extension),
-    `[language]` (locale).
+    `[language]` (locale), `[input]` (pad button pictures, see below).
 
 So in practice: everyone agrees on the password, the host dials in the difficulty/rules, and
 everything else is personal preference.
+
+### PlayStation button pictures
+
+Playing with a DualShock 4 or DualSense? The game's own options row **Device for On-Screen Prompts**
+gets two more entries, **DualShock 4** and **DualSense**, next to *Game Pad* and *Keyboard and Mouse*.
+Pick one and the button prompts show the PlayStation pictures the game already carries (nothing is
+added to the game folder). The choice is per PC:
+
+- It is remembered in `unseamless-coop/pad-glyphs.txt` (written when you pick an entry).
+- `[input] pad_glyphs = "xbox" | "dualshock4" | "dualsense"` in `unseamless_coop.toml` is the start
+  value before the first pick, and the only way to choose when the two entries cannot be added to the
+  row (the log then says `the options row stays the game's`). A value the mod does not know means the
+  standard pictures, with one line on screen.
+- Back / Select is shown as the **touchpad**. Steam Input decides which physical button the game
+  receives as Back: bind *touchpad press* to Back/Select in your Steam Input layout so the picture
+  matches.
+- A picture the game's layout does not have stays the standard (Xbox) one for that button; the log's
+  `pad_glyphs: layout check` line names it.
+- The Key Bindings and Controller Settings screens still show the standard controller drawing.
 
 The config isn't part of the install bundle, so re-copying the mod after a game update never
 overwrites your settings.

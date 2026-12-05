@@ -86,6 +86,12 @@ fn request_on() -> Option<u32> {
     REQUESTS.iter().copied().find(|&f| crate::flag_sync::read_flag(f) == Some(true))
 }
 
+/// Whether an ending / next-journey request is on right now (the host's create driver waits while one is).
+/// False without the co-op modules: the flag reader's image base is 0 then.
+pub(crate) fn requested() -> bool {
+    crate::solo_rules::modules_installed() && request_on().is_some()
+}
+
 fn call_original(r: &Registers, ori: usize) -> u64 {
     // SAFETY: `ori` is ilhook's trampoline for `void(MoveMapStep*)`; extra arguments are inert.
     let ori_fn: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
@@ -96,6 +102,14 @@ fn gate_check(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let hold = catch_unwind(AssertUnwindSafe(|| {
+        // 2026-12-04: an ending on the host closes its world, session or not (the create driver must not make a
+        // new session in the middle of the credits). An atomic and one log line; the hook then goes on as before.
+        if crate::solo_rules::live(crate::solo_rules::Live::SessionRepeat)
+            && crate::session_flow::role() == crate::session_flow::Role::Host
+            && request_on().is_some()
+        {
+            crate::session_flow::close_world("ending");
+        }
         if session_word() == 0 {
             return false;
         }
@@ -184,7 +198,7 @@ pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if LEAVE_WANTED.swap(false, Ordering::Relaxed) && session_word() != 0 {
             log::info!("ending: leaving the co-op session so this game's ending / next journey can run");
-            crate::features::session_actions::leave_session_now();
+            crate::features::session_actions::leave_session_now("ending");
         }
         if session_word() == 0 && HOLD.lock().map(|mut h| h.take()).ok().flatten().is_some() {
             log::info!("ending: out of the session — the game's own ending check takes the request now");

@@ -37,8 +37,9 @@ use eldenring::cs::{CSSessionManager, LobbyState, WorldChrMan};
 /// `Progress` kind: "an instant join is done here; rest (world reset) now".
 pub const KIND_REST: u8 = 19;
 
-/// The longest the blocks are waited for before the rest goes ahead anyway.
-const BLOCKS_MAX: Duration = Duration::from_secs(10);
+/// The longest the blocks are waited for before the rest goes ahead anyway (net_watch's wait for a guest's
+/// world reset on a host is longer than this).
+pub(crate) const BLOCKS_MAX: Duration = Duration::from_secs(10);
 
 const RVA: u64 = 0x1_4000_0000;
 const SM_GLOBAL: u64 = 0x1_43d8_1560;
@@ -93,6 +94,13 @@ static JOINED_AT_LOADS: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 /// join_speed's load count when this game last joined in place, if it did.
 pub(crate) fn joined_at_loads() -> Option<u32> {
     Some(JOINED_AT_LOADS.load(Ordering::Relaxed)).filter(|n| *n != u32::MAX)
+}
+
+/// Whether an in-place join is between its switch and its world reset (for net_watch).
+pub(crate) fn busy() -> bool {
+    // A lock that cannot be taken counts as busy (STAGE is only locked on the game thread, in `at_ingame_update`
+    // and `frame`; net_watch's tick runs outside both, so that does not happen in practice).
+    STAGE.try_lock().map(|g| g.is_some()).unwrap_or(true)
 }
 
 enum Stage {
@@ -357,6 +365,9 @@ fn frame() {
             // A load would have raised this game's 4069 (OnEnableDraw) on its arrival, which is what the other
             // games' show_players waits for; none ran, so say it now.
             crate::progress::report(crate::show_players::KIND_LOADED, 0, crate::flag_sync::own_name());
+            // No load ran, so the load-time ask for the host's block-owner table did not either: ask now if the
+            // join-time table is missing or has gaps.
+            crate::solo_rules::owners_after_instant_join();
             rest(base, "this game's instant join");
         }
     }
@@ -367,7 +378,11 @@ pub(crate) fn rest(base: usize, why: &str) {
     if base == 0 || !READY.load(Ordering::Relaxed) {
         return;
     }
+    // net_watch's settle clock starts again at every world reset (the fast network period waits 10 s after it).
+    crate::net_watch::world_reset_seen();
     let budget = global(base, WCM_BUDGET_GLOBAL);
+    // flag_sync samples its seen temp map flags around the reset (does the call itself clear them?).
+    crate::flag_sync::before_world_reset();
     // SAFETY: the byte-checked world reset (no arguments), on the game thread; first the faster character
     // budget byte the game's own fade warp and pass-time callers set before it.
     unsafe {
@@ -377,6 +392,7 @@ pub(crate) fn rest(base: usize, why: &str) {
         std::mem::transmute::<usize, extern "win64" fn()>(f(base, "world reset"))();
     }
     crate::flag_sync::world_reset_now();
+    crate::flag_sync::after_world_reset(false);
     log::info!("instant_join: world reset ({why})");
 }
 

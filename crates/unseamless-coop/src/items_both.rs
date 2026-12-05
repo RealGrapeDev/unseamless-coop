@@ -8,7 +8,7 @@
 //!   (`0x140562080` skips it for lobby 6 and world type != 0), so it is caught here, for host and guest alike;
 //! - an event script's reward is the lot award `0x140564170` from EMEVD 2003:4 (return `0x14056DFED`);
 //! - a copy is the same lot awarded on the other game (flag_sync `award_lot`, the guest rolling as a single player),
-//!   which sets the lot's flags itself; on a guest those flags also go to its own world's queue.
+//!   which sets the lot's flags itself; on a guest those flags also go into its own save at once (there is no queue).
 //!
 //! 2026-12-03 (test 1, owner): "The guest picking up an item picked it up for the host. It should be: the guest picks it
 //! up, and the host can also pick it up." Live switch `own_pickups` (on): map treasures are no longer copied; each player
@@ -17,6 +17,15 @@
 //!
 //! Ledger: `unseamless-coop/ledger/<character>.txt`, one flag per line: every item-lot flag this character's game sets
 //! (flag_sync's setter hook), the copies it got, and at each own-world load every treasure flag already on there.
+//!
+//! 2026-12-04 (docs/plans/2026-12-04/02-world-state-drift.md, live switch `pickup_flags`): the ledger is keyed by the
+//! character's name only, so a new character with an old name inherited an earlier one's ledger and was refused items
+//! it never took. "Already have it" follows the character's own save now; the ledger is only the fallback for an own
+//! save that cannot be read. A guest's pickup sets its item flag in its own save at the moment of the pickup
+//! (`flag_sync::pickup_kept`); a flag whose own-save write was not confirmed is refused again for this run only (in
+//! memory, never written anywhere). Nothing is ever written into a save from the ledger. With the older live switch
+//! `world_changes` off the own save can never get a per-world flag from another's world, so for those flags a guest's
+//! ledger entry still decides (`not_in_own_save_yet`).
 
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -56,6 +65,10 @@ static PENDING: Mutex<Vec<(u8, u32, String)>> = Mutex::new(Vec::new());
 static LAST_COPY: Mutex<Option<Instant>> = Mutex::new(None);
 static SEEDED_LOAD: AtomicU32 = AtomicU32::new(u32::MAX);
 static SKIP_NOTICES: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+/// Flags a guest picked up in this run whose own-save write was not confirmed: (character name, flags). Replaced when
+/// the name changes; memory only, never used at home.
+static UNCONFIRMED: Mutex<Option<(String, HashSet<u32>)>> = Mutex::new(None);
+static LEDGER_ONLY_LOGS: AtomicU32 = AtomicU32::new(0);
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if addr < 0x10000 {
@@ -114,10 +127,70 @@ pub fn note_taken(flag: u32) {
     }
 }
 
-/// Whether this character already has the item behind `flag`: its ledger, or (in its own world) the flag itself.
-fn already_taken(flag: u32) -> bool {
+fn pickup_flags_on() -> bool {
+    crate::solo_rules::live(crate::solo_rules::Live::PickupFlags)
+}
+
+fn in_ledger(flag: u32) -> bool {
     with_ledger(|l| l.flags.contains(&flag)).unwrap_or(false)
-        || (crate::flag_sync::this_world_type() == 0 && crate::flag_sync::read_flag(flag) == Some(true))
+}
+
+/// Whether this character picked `flag` up in this run without its own-save write being confirmed.
+fn unconfirmed(flag: u32) -> bool {
+    let name = crate::flag_sync::own_name();
+    UNCONFIRMED.lock().ok().is_some_and(|u| u.as_ref().is_some_and(|(who, flags)| *who == name && flags.contains(&flag)))
+}
+
+/// A flag this guest took in this run whose own-save write was not confirmed (a pickup or copy, or flag_sync's setter
+/// hook for a lot the game itself awarded here). Memory only.
+pub(crate) fn remember_unconfirmed(flag: u32) {
+    let name = crate::flag_sync::own_name();
+    if let Ok(mut guard) = UNCONFIRMED.lock() {
+        if guard.as_ref().is_none_or(|(who, _)| *who != name) {
+            *guard = Some((name, HashSet::new()));
+        }
+        if let Some((_, flags)) = guard.as_mut() {
+            flags.insert(flag);
+        }
+    }
+}
+
+/// Whether a character already has the item behind a flag. In its own world (`world_type` 0) the flag itself says so;
+/// as a guest its own save does (`home`), or this run's unconfirmed pickups when the save reads off. The name-keyed
+/// ledger decides only when the save cannot be read.
+fn taken_verdict(world_type: u8, here: Option<bool>, home: Option<bool>, unconfirmed: bool, ledger: bool) -> bool {
+    if world_type == 0 {
+        here == Some(true) || (here.is_none() && ledger)
+    } else {
+        match home {
+            Some(true) => true,
+            Some(false) => unconfirmed,
+            None => ledger,
+        }
+    }
+}
+
+/// What stands for "taken, the own-save write not confirmed" in [`taken_verdict`]: this run's memory, or the ledger for
+/// a flag whose own-save write is switched off (live switch `world_changes` off: the own save can never get such a flag
+/// from another's world, so it cannot be the test, and the ledger keeps deciding as it did before `pickup_flags`).
+fn not_in_own_save_yet(unconfirmed: bool, ledger: bool, home_writes_off: bool) -> bool {
+    unconfirmed || (ledger && home_writes_off)
+}
+
+/// Whether this character already has the item behind `flag`: its own save (live switch `pickup_flags`; the ledger
+/// when the save cannot be read or cannot be written), or with the switch off the ledger, or (in its own world) the
+/// flag itself.
+fn already_taken(flag: u32) -> bool {
+    if !pickup_flags_on() {
+        return in_ledger(flag) || (crate::flag_sync::this_world_type() == 0 && crate::flag_sync::read_flag(flag) == Some(true));
+    }
+    // Each read on its own: no ledger lock is held across the two game reads.
+    let world = crate::flag_sync::this_world_type();
+    let here = crate::flag_sync::read_flag(flag);
+    let home = crate::flag_sync::home_value(flag);
+    let ledger = in_ledger(flag);
+    let pending = not_in_own_save_yet(unconfirmed(flag), ledger, crate::flag_sync::home_writes_off(flag));
+    taken_verdict(world, here, home, pending, ledger)
 }
 
 /// A guest's own award of a lot it already has (a copy came first): skipped, so it is not given twice.
@@ -128,7 +201,9 @@ pub fn award_is_double(lot: u32) -> bool {
     let Some(flag) = crate::flag_sync::lot_flag(lot) else {
         return false;
     };
-    let double = with_ledger(|l| l.flags.contains(&flag)).unwrap_or(false);
+    // A guest in another's world: with `pickup_flags` its own save decides (rule 1, "nobody ends up with two or none":
+    // a reward whose flag the own save already has is not given a second time by the host world's script).
+    let double = if pickup_flags_on() { already_taken(flag) } else { in_ledger(flag) };
     if double && logging() {
         log::info!("items_both: lot {lot} (flag {flag}) awarded again on this guest — it already has it; skipped");
     }
@@ -175,7 +250,9 @@ fn give_copy(kind: u8, id: u32, who: &str) {
     }
     crate::flag_sync::give_lot(lot);
     note_taken(flag);
-    crate::flag_sync::keep_for_home(flag);
+    if !crate::flag_sync::pickup_kept(flag) {
+        remember_unconfirmed(flag);
+    }
     log::info!("items_both: {who} {what} — gave this player lot {lot} (flag {flag})");
     if !crate::solo_rules::live_quiet_items() {
         crate::flag_sync::show_notice(format!("{who} {what} — you got yours"));
@@ -250,11 +327,25 @@ fn gate_pickup(regs: *mut Registers, ori: usize) -> usize {
         }
         return 0;
     }
+    // A ledger entry the own save does not confirm (an earlier character of the same name): taken normally, once.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !pickup_flags_on() {
+            return;
+        }
+        for f in &unique {
+            if in_ledger(*f) && !already_taken(*f) && LEDGER_ONLY_LOGS.fetch_add(1, Ordering::Relaxed) < 50 {
+                log::info!("items_both: flag {f} is in this name's ledger but this character's own save reads off — taken normally");
+            }
+        }
+    }));
     let ret = call_original(r, ori);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         for f in &unique {
             note_taken(*f);
-            crate::flag_sync::keep_for_home(*f);
+            // A guest's pickup sets no flag in the game: it goes into this character's own save now.
+            if !crate::flag_sync::pickup_kept(*f) {
+                remember_unconfirmed(*f);
+            }
             if session && !crate::solo_rules::live_own_pickups() {
                 crate::progress::report(KIND_TREASURE, *f, crate::flag_sync::own_name());
             }
@@ -321,7 +412,8 @@ fn seed() {
     let total = with_ledger(|l| l.flags.len()).unwrap_or(0);
     log::info!("items_both: own world loaded — {added} treasure flag(s) added to this character's ledger ({total} in all)");
     // 2026-12-02: a pickup this character took (in its ledger) lay on its ground again. Which ledger flags this world
-    // has off right at the load (the save never had them, or they went off before) - log only.
+    // has off right at the load (the save never had them, or they are an earlier character's of the same name) - log
+    // only: nothing is written; the own save decides, so such an item is picked up normally if found again.
     let mut off: Vec<u32> = with_ledger(|l| {
         l.flags
             .iter()
@@ -333,8 +425,9 @@ fn seed() {
     if !off.is_empty() {
         off.sort_unstable();
         log::info!(
-            "items_both: own world loaded — {} treasure flag(s) this character took are off in this world (their pickups show again): {off:?}",
-            off.len()
+            "items_both: own world loaded — {} flag(s) of this name's ledger read off in this character's own save (picked up normally if found again): {:?}",
+            off.len(),
+            &off[..off.len().min(32)]
         );
     }
 }
@@ -354,5 +447,44 @@ pub fn install(base: usize) {
             log::info!("items_both: the map pickup hooked at {site:#x}");
         }
         Err(e) => log::error!("items_both: hooking the map pickup failed: {e:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taken_follows_the_own_save_and_the_ledger_only_when_unreadable() {
+        // At home the flag itself says so; a ledger entry alone (an earlier character of the same name) does not.
+        assert!(taken_verdict(0, Some(true), Some(true), false, false));
+        assert!(!taken_verdict(0, Some(false), Some(false), false, true));
+        assert!(taken_verdict(0, None, None, false, true));
+        assert!(!taken_verdict(0, None, None, false, false));
+        // As a guest the own save decides, whatever the host's world reads.
+        assert!(taken_verdict(1, Some(false), Some(true), false, false));
+        assert!(!taken_verdict(1, Some(true), Some(false), false, true));
+        // A pickup of this run whose own-save write was not confirmed is still refused in this run.
+        assert!(taken_verdict(1, Some(true), Some(false), true, false));
+        // An unreadable own save falls back to the ledger.
+        assert!(taken_verdict(1, Some(true), None, false, true));
+        assert!(!taken_verdict(1, Some(true), None, true, false));
+    }
+
+    #[test]
+    fn the_ledger_still_decides_for_a_guest_whose_home_writes_are_switched_off() {
+        // `world_changes` off: the own save never gets a per-world flag, so a ledger entry (the guest's own award or
+        // pickup) must still stop a second copy, as it did before the own save became the test.
+        assert!(not_in_own_save_yet(false, true, true));
+        assert!(taken_verdict(1, Some(true), Some(false), not_in_own_save_yet(false, true, true), true));
+        // With home writes on (the default) a ledger entry alone decides nothing: an earlier character's of the same name.
+        assert!(!not_in_own_save_yet(false, false, true));
+        assert!(!not_in_own_save_yet(false, true, false));
+        assert!(!taken_verdict(1, Some(true), Some(false), not_in_own_save_yet(false, true, false), true));
+        // This run's memory counts either way (also an award the setter hook could not write home).
+        assert!(not_in_own_save_yet(true, false, false));
+        assert!(taken_verdict(1, Some(true), Some(false), not_in_own_save_yet(true, false, false), false));
+        // At home the flag itself decides, whatever the switch says.
+        assert!(!taken_verdict(0, Some(false), Some(false), not_in_own_save_yet(false, true, true), true));
     }
 }

@@ -13,8 +13,10 @@
 //! nothing has to be sent by hand after the first install:
 //! - **files**: any file in the launcher's folder ([`allowed_name`]: never the config, logs or update
 //!   state in `unseamless-coop/`), each checked against its size and SHA-256;
-//! - **settings** merged into the friend's `unseamless-coop/unseamless_coop.toml` (never a save
-//!   extension that would touch the normal or the Seamless Co-op save);
+//! - **settings** set in the friend's `unseamless-coop/unseamless_coop.toml` (never a save
+//!   extension that would touch the normal or the Seamless Co-op save): each key of a
+//!   `[settings.set.<section>]` table replaces that key of the section. A key that holds a table
+//!   (`debug.probes`) replaces the whole table, so a friend's probes are exactly what the release lists;
 //! - **sealed settings** (a new co-op password, a new log channel): the release is public, so these
 //!   are AES-256-GCM-encrypted with a key derived from the group's current co-op password;
 //! - **a new key set** (key rotation) and **a new location** (the fork moved).
@@ -63,7 +65,7 @@ const MAX_FILE: usize = 128 * 1024 * 1024;
 pub struct Manifest {
     /// Strictly increasing per release; the launcher installs only a higher one.
     pub serial: u64,
-    /// Human label ("build 3 (abc1234)"), shown in the log.
+    /// Human label ("build 3 (b743c18-1a2b3c4d)"), shown in the log.
     pub label: String,
     /// The game version the build is for, as `2.7.2.0`.
     pub game_version: String,
@@ -90,7 +92,8 @@ pub struct FileEntry {
 /// Settings a release applies to the friend's config.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
-    /// Plain settings, `[settings.set.<section>]` tables merged key by key into the config.
+    /// Plain settings: each key of a `[settings.set.<section>]` table replaces that key of the config's
+    /// section ([`merge_settings`]). A key that holds a table replaces the whole table.
     #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
     pub set: toml::Table,
     /// Encrypted settings ([`Secret`]) for the group.
@@ -253,20 +256,30 @@ pub fn unseal(sealed: &Sealed, password: &str) -> Result<Secret, String> {
     let data = unhex(&sealed.data).ok_or("bad data")?;
     let key = crypto::password_key(password, &salt).ok_or("deriving the key failed")?;
     let plain = crypto::open_sealed(&key, &nonce, &data).ok_or("the sealed settings do not open with this co-op password")?;
-    toml::from_str(&String::from_utf8_lossy(&plain)).map_err(|e| e.to_string())
+    // Not the error's own text: it prints the source line, and the opened settings hold a password and
+    // the log channel link (this message ends up in the launcher log, which is sent).
+    let text = String::from_utf8_lossy(&plain);
+    toml::from_str(&text).map_err(|e| unseamless_core::scrub::toml_error(&e, &text))
 }
 
-/// Apply release settings to the config in `dir/unseamless-coop/`. Returns what changed (no values
-/// of sealed settings, which are private).
-pub fn apply_settings(dir: &Path, settings: &Settings) -> Result<Vec<String>, String> {
-    let folder = dir.join("unseamless-coop");
-    let config_path = folder.join("unseamless_coop.toml");
-    let mut config: toml::Table = match std::fs::read_to_string(&config_path) {
-        Ok(text) => toml::from_str(&text).map_err(|e| format!("the config does not parse: {e}"))?,
-        Err(_) => toml::Table::new(),
-    };
+/// The co-op password in `dir/unseamless-coop/unseamless_coop.toml`, when the file parses and the
+/// password is one the mod accepts (at least `MIN_PASSWORD_LEN` characters). Read when the logs are
+/// sent (after the update, after the game exited), to key the player tags the way the mod does. Never
+/// logged.
+pub fn config_password(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("unseamless-coop").join("unseamless_coop.toml")).ok()?;
+    let config: toml::Table = toml::from_str(&text).ok()?;
+    let password = config.get("session")?.get("password")?.as_str()?;
+    (password.chars().count() >= unseamless_core::config::MIN_PASSWORD_LEN).then(|| password.to_string())
+}
+
+/// Put a release's plain settings into a config: each key of a `[<section>]` table in `set` replaces
+/// that key of the config's section (other keys of the section stay). One level only: a key that holds a
+/// table (`debug.probes`) replaces the whole table, it is not merged into the one that was there, so a
+/// friend's probes are exactly what the release lists. Returns one note per key set.
+pub fn merge_settings(config: &mut toml::Table, set: &toml::Table) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
-    for (section, value) in &settings.set {
+    for (section, value) in set {
         match value {
             toml::Value::Table(keys) => {
                 let entry = config.entry(section.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -275,15 +288,39 @@ pub fn apply_settings(dir: &Path, settings: &Settings) -> Result<Vec<String>, St
                 };
                 for (k, v) in keys {
                     target.insert(k.clone(), v.clone());
-                    notes.push(format!("set {section}.{k} = {v}"));
+                    // The notes go into the launcher log, which is sent: no value of a secret-named key.
+                    if unseamless_core::scrub::secret_key_name(k) {
+                        notes.push(format!("set {section}.{k} = <redacted>"));
+                    } else {
+                        notes.push(format!("set {section}.{k} = {v}"));
+                    }
                 }
             }
             other => {
                 config.insert(section.clone(), other.clone());
-                notes.push(format!("set {section} = {other}"));
+                if unseamless_core::scrub::secret_key_name(section) {
+                    notes.push(format!("set {section} = <redacted>"));
+                } else {
+                    notes.push(format!("set {section} = {other}"));
+                }
             }
         }
     }
+    Ok(notes)
+}
+
+/// Apply release settings to the config in `dir/unseamless-coop/`: the plain ones as [`merge_settings`]
+/// does (a key replaces that key; a key that holds a table replaces the whole table), then the sealed
+/// ones. Returns what changed (no values of sealed settings, which are private).
+pub fn apply_settings(dir: &Path, settings: &Settings) -> Result<Vec<String>, String> {
+    let folder = dir.join("unseamless-coop");
+    let config_path = folder.join("unseamless_coop.toml");
+    let mut config: toml::Table = match std::fs::read_to_string(&config_path) {
+        Ok(text) => toml::from_str(&text)
+            .map_err(|e| format!("the config does not parse: {}", unseamless_core::scrub::toml_error(&e, &text)))?,
+        Err(_) => toml::Table::new(),
+    };
+    let mut notes = merge_settings(&mut config, &settings.set)?;
     let ext = config.get("save").and_then(|s| s.get("file_extension")).and_then(|v| v.as_str()).unwrap_or("uco").to_ascii_lowercase();
     if ext.is_empty() || ext == "sl2" || ext == "co2" {
         return Err(format!("the release would set the save extension to {ext:?} (the normal or the Seamless Co-op save); refused"));
@@ -576,5 +613,41 @@ mod tests {
         bad.set.insert("save".into(), toml::Value::Table(save));
         assert!(apply_settings(&dir, &bad).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_nested_settings_table_replaces_the_whole_table() {
+        // A host's config: its own session-creating probes are on.
+        let mut config: toml::Table = toml::from_str(
+            "[debug]
+enabled = true
+
+[debug.probes]
+drive_create = true
+drive_fire_solo = true
+snapshot_secs = 5
+",
+        )
+        .unwrap();
+        let set: toml::Table =
+            toml::from_str("[debug]
+auto_session = \"join\"
+
+[debug.probes]
+drive_join = true
+snapshot_secs = 30
+").unwrap();
+        let notes = merge_settings(&mut config, &set).unwrap();
+
+        let probes = config["debug"]["probes"].as_table().unwrap();
+        let mut keys: Vec<&str> = probes.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["drive_join", "snapshot_secs"], "the old probes are gone, not merged");
+        assert_eq!(probes["drive_join"].as_bool(), Some(true));
+        assert_eq!(probes["snapshot_secs"].as_integer(), Some(30));
+        assert_eq!(config["debug"]["enabled"].as_bool(), Some(true), "other keys of the section stay");
+        assert_eq!(config["debug"]["auto_session"].as_str(), Some("join"));
+        assert_eq!(notes.iter().filter(|n| n.starts_with("set debug.probes = ")).count(), 1, "{notes:?}");
+        assert_eq!(notes.len(), 2, "{notes:?}");
     }
 }

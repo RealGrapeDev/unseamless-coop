@@ -269,6 +269,12 @@ fn overlaid(group: u32) -> Option<u32> {
     OVERLAY.lock().ok().and_then(|o| o.as_ref().and_then(|m| m.get(&group).map(|e| e.0)))
 }
 
+/// Whether a group is overlaid here: a write to it in another's world is mirrored into this character's own save
+/// block (flag_sync's pickup plan).
+pub(crate) fn is_overlaid(group: u32) -> bool {
+    overlaid(group).is_some()
+}
+
 /// The value of a grace group's flag in this character's own save (flag_sync's own-world read): the own block's bit of
 /// an overlaid group, else the flag itself (a grace group points at the own save in another's world).
 pub fn own_value(id: u32) -> Option<bool> {

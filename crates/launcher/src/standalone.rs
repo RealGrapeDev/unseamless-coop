@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use unseamless_core::LAUNCH_MARKER;
+use unseamless_core::scrub::{self, Hits, Scrubber, Tags};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
@@ -203,7 +204,7 @@ fn main() {
     if send_test_log {
         let name = logsend::webhook(&dir).map(|(_, n)| n).unwrap_or_default();
         let test = logsend::Session { game_pid: 0, exit_code: 0, ran_for: std::time::Duration::ZERO, label: format!("{name} (test message, no game started)") };
-        match logsend::send(&dir, &test) {
+        match logsend::send(&dir, &test, &|line| log.line(line)) {
             Ok(what) => log.line(&format!("log send test: {what}")),
             Err(why) => log.line(&format!("log send test FAILED: {why}")),
         }
@@ -275,7 +276,7 @@ fn main() {
     // Send this session's logs to the group's log channel, when one is set up (logsend.rs).
     if let Some((_, name)) = logsend::webhook(&dir) {
         let session = logsend::Session { game_pid: process.dwProcessId, exit_code, ran_for: started.elapsed(), label: name };
-        match logsend::send(&dir, &session) {
+        match logsend::send(&dir, &session, &|line| log.line(line)) {
             Ok(what) => log.line(&format!("logs: {what} to the log channel")),
             Err(why) => log.line(&format!("logs: not sent ({why})")),
         }
@@ -590,20 +591,32 @@ fn close(handle: HANDLE) {
 
 /// Append-only step log in `unseamless-coop/launcher.log` (best effort: a launcher that cannot
 /// write its log still launches).
-struct Log(Option<PathBuf>);
+///
+/// Every line passes the privacy scrub before it is written (the file is sent to the group's log
+/// channel): this PC's profile folders, any user folder shape, a secret-named value. The launcher has
+/// no key for player tags here (the log opens before the update that can change the co-op password),
+/// so it never prints one: an id becomes `<steam-id>`. A line the scrub cannot handle costs that line.
+struct Log {
+    path: Option<PathBuf>,
+    scrub: Scrubber,
+}
 
 impl Log {
     fn open(dir: &Path) -> Self {
         let folder = dir.join("unseamless-coop");
-        Self(std::fs::create_dir_all(&folder).ok().map(|()| folder.join("launcher.log")))
+        Self {
+            path: std::fs::create_dir_all(&folder).ok().map(|()| folder.join("launcher.log")),
+            scrub: Scrubber::from_env(Tags::Mask),
+        }
     }
 
     fn line(&self, text: &str) {
-        let Some(path) = &self.0 else { return };
+        let Some(path) = &self.path else { return };
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let text = scrub::contained_text(&self.scrub, text, &mut Hits::default());
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "[{secs}] {text}");
         }

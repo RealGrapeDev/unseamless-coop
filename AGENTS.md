@@ -25,6 +25,25 @@ This file provides guidance to Codex when working in this repository.
 >   nothing. `run\unseamless_launcher.exe` starts the game with the mod loaded from that folder;
 >   run it only with the owner's go-ahead in the current session. Never copy the mod into the game
 >   folder: a `dinput8.dll` left there closes the game on every other kind of start.
+>   `stage-run.ps1 -From <folder> -Manifest <update.toml> -Label <text>` stages a signed release
+>   instead of the local build and checks every file's SHA-256 against the release description.
+> - **Publishing (the owner's step, never an agent's):** `scripts/win/publish.ps1` builds with the
+>   next build number stamped into the mod, signs, puts `run\` on exactly the published build
+>   (hash-checked) and pushes; if anything fails before the push is confirmed it puts `run\` back.
+>   Every release carries `THIRD-PARTY-NOTICES.txt` (built at pack time, never committed).
+>   It builds from a mirror of the cargo registry and git checkouts outside the user profile
+>   (`target\publish-cargo-home`, or `-CargoHome <folder>`, path at most 110 characters) into
+>   `target\publish`, so the published files hold no user-profile path; `unseamless_release pack`
+>   refuses a file that still holds one (a plain local release build does). After a publish the
+>   plain `target\` folder is NOT the published build: restage a release with `stage-run.ps1 -From
+>   dist\release-<N> -Manifest dist\release-<N>\update.toml -Label "build <N>"`. Build 18
+>   (2026-12-05) was the first publish through this script: gate 0 profile strings, `run\` staged and
+>   hash-checked, GitHub served it, friend check passed.
+> - **Which build is this?** The log header's `build_id` is `<sha7>[-dirty]-<src8>` (`src8` is a hash
+>   of the build inputs, so two builds from different sources never share an id), and the line
+>   `build: USC-STAMP release=<N|dev> id=<id>; dll_sha256=<16 hex> size=<bytes>` names the release and
+>   the loaded DLL file. Two players on different builds are told on the game's message line
+>   (`build_info.rs`, live switch `build_warning`).
 > - **Saves:** the mod's save extension must never be `sl2` or `co2` on this PC (`co2` is the
 >   owner's real Seamless Co-op save). The built-in default is `uco`; keep it that way.
 > - **Commit only when the owner asks.**

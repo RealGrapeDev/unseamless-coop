@@ -46,7 +46,8 @@ fn code_reads(site: usize, expected: &[u8]) -> bool {
     (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
 }
 
-fn any_session() -> bool {
+/// Whether this game is in any session lobby state (hosting or joined).
+pub(crate) fn in_any_session() -> bool {
     crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state != LobbyState::None)
         .unwrap_or(false)
 }
@@ -108,10 +109,14 @@ fn drop_it(r: &Registers, ms: usize, which: &str) -> bool {
         if OWN.load(Ordering::Relaxed) {
             return false;
         }
-        let session = any_session();
+        let session = in_any_session();
         let base = BASE.load(Ordering::Relaxed);
         let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(base) } else { 0 };
-        let hide = session && crate::solo_rules::live_hide_coop_messages();
+        // 2026-12-04: also for 10 s after a session ended (the game's own "returning to your world" lines come
+        // right after the lobby state went back to None; session_flow says what happened in its own words).
+        let just_ended = crate::solo_rules::live(crate::solo_rules::Live::SessionFlow)
+            && crate::session_flow::ended_within(std::time::Duration::from_secs(10));
+        let hide = (session || just_ended) && crate::solo_rules::live_hide_coop_messages();
         if LOGS.fetch_add(1, Ordering::Relaxed) < 500 {
             log::info!(
                 "coop message ({which}, caller rva {caller:#x}, in session {session}){}: {}",
@@ -149,26 +154,60 @@ fn gate_queue_fixed(regs: *mut Registers, ori: usize) -> usize {
     call_original(r, ori) as usize
 }
 
+/// Whether [`show`] can reach the game's message queue at all: the image base is known (first, so no code is
+/// read at `0 + offset`) and both game functions still start with the bytes they were charted with. A caller
+/// that would retry a refused message asks this first: `false` is final for the process, a refusal is not.
+pub fn can_show() -> bool {
+    cannot_show(BASE.load(Ordering::Relaxed)).is_none()
+}
+
+/// Why a message cannot be queued, if it cannot ([`show`] and [`can_show`] share this one test).
+fn cannot_show(base: usize) -> Option<&'static str> {
+    if base == 0 {
+        Some("the co-op modules are not installed")
+    } else if !code_reads(base + SHOW_OFFSET, &SHOW_PROLOGUE) {
+        Some("the message call does not read as expected")
+    } else if !code_reads(base + MENU_STRING_OFFSET, &MENU_STRING_PROLOGUE) {
+        Some("the message text builder does not read as expected")
+    } else {
+        None
+    }
+}
+
 /// Queue our own message (game thread). The queue keeps the text pointer, so the text and the
 /// MenuString are leaked on purpose (one small allocation per message).
-pub fn show(text: &str) {
+///
+/// Returns whether the game's queue took it: `0x1408122D0` returns the queue's answer in `al`, and 0 when the
+/// menu manager does not exist (static analysis of 2.7.2.0, docs/PORT-2.7.2.0.md). It needs the image base (set
+/// by [`install`], which only runs with the co-op modules: without it this would read code at `0 + offset`)
+/// and the two functions' own bytes; it does not need this module's hooks on the queue ([`ARMED`]), which only
+/// hide the game's messages.
+pub fn show(text: &str) -> bool {
+    show_logged_as(text, text)
+}
+
+/// [`show`] for a text the log must not repeat as it is: `text` goes on screen, `log_text` into this
+/// function's two log lines. The join announcement carries the guest's Steam persona name, which no log
+/// sink could recognise; its log line names the guest by tag (docs/plans/2026-12-04/03-log-privacy.md).
+pub fn show_logged_as(text: &str, log_text: &str) -> bool {
     let base = BASE.load(Ordering::Relaxed);
     let (show_fn, make_fn) = (base + SHOW_OFFSET, base + MENU_STRING_OFFSET);
-    if !ARMED.load(Ordering::Relaxed) || !code_reads(show_fn, &SHOW_PROLOGUE) || !code_reads(make_fn, &MENU_STRING_PROLOGUE) {
-        log::info!("coop_messages: (not shown on screen) {text}");
-        return;
+    if let Some(why) = cannot_show(base) {
+        log::warn!("coop_messages: not shown ({why}): {log_text}");
+        return false;
     }
     let wide: &'static [u16] = Box::leak(text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>().into_boxed_slice());
     let ms: &'static mut [u8; 0x40] = Box::leak(Box::new([0u8; 0x40]));
     OWN.store(true, Ordering::Relaxed);
     // SAFETY: byte-checked game functions on the game thread: build a MenuString over our text, then
     // queue it the way the game's own callers do (priority, force, &MenuString, kind 0).
-    unsafe {
+    let queued = unsafe {
         std::mem::transmute::<usize, extern "win64" fn(*mut u8, *const u16)>(make_fn)(ms.as_mut_ptr(), wide.as_ptr());
-        std::mem::transmute::<usize, extern "win64" fn(u16, u8, *mut u8, u8)>(show_fn)(OWN_PRIORITY, 1, ms.as_mut_ptr(), 0);
-    }
+        std::mem::transmute::<usize, extern "win64" fn(u16, u8, *mut u8, u8) -> u8>(show_fn)(OWN_PRIORITY, 1, ms.as_mut_ptr(), 0)
+    } != 0;
     OWN.store(false, Ordering::Relaxed);
-    log::info!("coop_messages: shown: {text}");
+    log::info!("coop_messages: shown (queued={queued}): {log_text}");
+    queued
 }
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
@@ -206,7 +245,10 @@ pub fn tick() {
             }
             announced.push(id);
             let who = if name.trim().is_empty() { "A player".to_string() } else { name };
-            show(&format!("{who} has joined your Unseamless session"));
+            show_logged_as(
+                &format!("{who} has joined your Unseamless session"),
+                &format!("{} has joined your Unseamless session", unseamless_core::diagnostics::peer_tag(id)),
+            );
         }
     }));
 }

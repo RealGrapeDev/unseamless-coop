@@ -33,7 +33,16 @@ const MAX_ATTEMPTS: u32 = 120;
 pub fn feature(config: &Config) -> Vec<Box<dyn Feature>> {
     match config.debug.auto_session {
         AutoSession::Off => Vec::new(),
-        intent => vec![Box::new(AutoSessionFeature { intent, attempts: 0, last: None, armed: false, key_down: false, told: false })],
+        intent => vec![Box::new(AutoSessionFeature {
+            intent,
+            attempts: 0,
+            last: None,
+            armed: false,
+            key_down: false,
+            told: false,
+            prompted_at: None,
+            closed_logged: false,
+        })],
     }
 }
 
@@ -49,6 +58,10 @@ pub struct AutoSessionFeature {
     key_down: bool,
     /// Whether "press the key to join" was shown since the last attempt.
     told: bool,
+    /// Join, with session_flow active: the `world_load::seq()` value the join prompt was last said for.
+    prompted_at: Option<u32>,
+    /// Host, with session_flow not active: the "closed world" line was logged for the current closing.
+    closed_logged: bool,
 }
 
 impl AutoSessionFeature {
@@ -86,6 +99,25 @@ impl Feature for AutoSessionFeature {
     }
 
     fn on_frame(&mut self, _tick: Tick) {
+        // 2026-12-04 (session_flow.rs): with the flow active the connect key does what the own item does while
+        // out of a session, on both roles: the host opens a closed world, the guest joins.
+        let flow = crate::session_flow::active();
+        let key = crate::state::with(|c| unseamless_core::config::function_key_code(&c.gameplay.connect_key));
+        if flow && let Some(vk) = key {
+            // SAFETY: a plain Win32 key-state query.
+            let down = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+            let pressed = down && !self.key_down && crate::features::session_actions::this_game_in_front();
+            self.key_down = down;
+            if pressed {
+                log::info!("auto-session: the connect key was pressed");
+                crate::session_flow::key_connect();
+            }
+        }
+        // A host with its partner linked starts counting from zero again (it keeps its lobby across guests, so
+        // the attempts of before are no measure of a partner who never shows up).
+        if flow && self.intent == AutoSession::Host && crate::coop::session_flags().in_session && crate::coop::is_linked() {
+            self.attempts = 0;
+        }
         if self.attempts >= MAX_ATTEMPTS {
             return;
         }
@@ -101,7 +133,34 @@ impl Feature for AutoSessionFeature {
         if crate::coop::session_flags().in_session {
             return;
         }
-        if self.intent == AutoSession::Join {
+        if self.intent == AutoSession::Host {
+            // A closed world holds the host start below. With the flow not active nothing on screen says so and
+            // the connect key does not open it: one log line per closing names what does.
+            let closed = crate::session_items::world_closed();
+            if closed && !flow && !self.closed_logged {
+                log::info!(
+                    "auto-session: the world is closed and session_flow is not active — not opening it;                      the Co-op: Open World item (or a game restart) opens it again"
+                );
+            }
+            self.closed_logged = closed && !flow;
+        }
+        if self.intent == AutoSession::Join && flow && key.is_some() {
+            // The press edge above is the only way a join starts. Say so once per load while at home.
+            let seq = crate::world_load::seq();
+            if self.prompted_at != Some(seq) && crate::session_flow::guest_is_home() {
+                self.prompted_at = Some(seq);
+                let name = crate::state::with(|c| c.gameplay.connect_key.trim().to_ascii_uppercase());
+                log::info!("auto-session: ready to join — waiting for {name}");
+                crate::session_flow::say(format!("Press {name} to join your partner's world."));
+            }
+            return;
+        }
+        if self.intent == AutoSession::Join && flow {
+            // No connect key: join by itself, from home only, and not more often than the retry gap.
+            if !crate::session_flow::guest_is_home() || self.last.is_some_and(|t| t.elapsed() < RETRY_GAP) {
+                return;
+            }
+        } else if self.intent == AutoSession::Join {
             // Joining waits for the connect key (no retry gap after a press: the press is the retry).
             if !self.join_wanted() {
                 return;

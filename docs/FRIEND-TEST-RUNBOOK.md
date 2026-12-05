@@ -54,6 +54,15 @@ The prep batch we deferred for this test has landed — don't rebuild it, just t
   needs the link up). Password redacted, every SteamID64 scrubbed to a `peer_tag` — safe to post
   publicly. [README-FRIENDS.txt](../scripts/dist/README-FRIENDS.txt) already leads the friend to this
   button.
+- **Log privacy (fork, 2026-12-04; built, not run in game).** Raw logs are scrubbed where they are
+  written, not only in the Export bundle: the run log's file sink (live switch `log_privacy`) and the
+  lines forwarded to the host carry player ids only as tags and no user folder name, the host scrubs
+  forwarded lines again on arrival, and the launcher scrubs once more what it sends to the log
+  channel. Tags are keyed with the co-op password (`peer-k` + 8 hex, the same tag on both PCs; the
+  header's `kf=` says which key). A log written with the switch off, or by a build before this
+  change, is **not** clean on disk: run it through
+  `unseamless_release scrub <folder> --out <new folder>` before sharing it. See
+  [plans/2026-12-04/03-log-privacy.md](plans/2026-12-04/03-log-privacy.md).
 
 So the friend's whole reporting duty is: press the Export button, send back one file.
 
@@ -154,7 +163,7 @@ reading the `coop_connect` section of a diag dump, or the live log):**
 
 A clean link shows `coop_connect` walking `linking → linked`, an overlay **"Co-op partner connected"**
 toast, the client **adopting the host's config**, and (with `forward_to_host`) the host's `LogBundle`
-picking up the client's lines in a `unseamless_coop-forwarded-<run_id>-peer-XXXXXXXX.log` file under the
+picking up the client's lines in a `unseamless_coop-forwarded-<run_id>-peer-kXXXXXXXX.log` file under the
 host's `unseamless-coop/logs/` folder.
 
 **Watch the one open Steam question:** messaging two arbitrary SteamIDs over `ISteamNetworkingMessages`
@@ -210,6 +219,12 @@ friend hits Export):**
 > **Privacy:** `session-probe:` register/SteamID dumps can carry a raw peer SteamID64 (resolves to a Steam
 > profile). Keep those `debug!` lines out of any shared log — the `coop_connect` report + Export bundle are
 > scrubbed; the raw `session-probe:` lines are not. ([SESSION-RE-RUNBOOK.md](SESSION-RE-RUNBOOK.md) warns of this.)
+>
+> **Fork, 2026-12-04 (built, not run in game):** those dumps now print a peer id as its keyed tag
+> (`peer-k` + 8 hex) or masked (`..` in byte dumps), and the run log's file sink scrubs whatever a
+> statement still lets through (ids in any printed form, user folders), as does the launcher before it
+> sends a log. The warning above still holds for a log written with the live switch `log_privacy` off
+> or by an older build: such a file is not clean on disk.
 
 This stays behavioral RE — read *what the game does*, implement our own driver from that, never paste
 decompiler output into source/commits ([AGENTS.md](../AGENTS.md) > Clean-room hygiene).

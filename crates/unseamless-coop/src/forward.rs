@@ -65,6 +65,11 @@ pub fn set_enabled(on: bool) {
 /// any `f` call — otherwise a producer thread logging into [`push`] would block on a send. The send
 /// loop runs under a [`ReentryGuard`] on [`IN_FORWARD`] so any record `f`'s path logs (on this
 /// thread) is dropped, not re-enqueued.
+///
+/// Each record passes the privacy scrub on its way out (`privacy::forward_text`, live switch
+/// `log_privacy`): the queue holds lines as the statements wrote them, and this is where they leave the
+/// PC. (The wire truncation, 2048 bytes at encode time, happens later: it can shorten a tag or a
+/// placeholder at the very end of a message, it cannot bring anything back.)
 pub fn drain(mut f: impl FnMut(LogLevel, String)) {
     let Some(m) = QUEUE.get() else { return };
     let batch: Vec<(LogLevel, String)> = {
@@ -78,6 +83,7 @@ pub fn drain(mut f: impl FnMut(LogLevel, String)) {
     IN_FORWARD.with(|flag| {
         let _guard = ReentryGuard::enter(flag);
         for (level, message) in batch {
+            let message = crate::privacy::forward_text(message);
             f(level, message);
         }
     });

@@ -237,6 +237,26 @@ pub(crate) fn armed() -> bool {
     ARMED.load(Ordering::Relaxed)
 }
 
+/// Whether `leave_session`'s entry read as charted at boot, before any hook was placed on it (false until
+/// [`check_leave_entry`] ran). The mod's own leave (`features/session_actions.rs`) calls the entry only when
+/// this holds: with `gameplay.stay_connected` off [`install`] never compares the bytes, and on an RE run
+/// `session_probe`'s leave tracer hooks the entry first, so neither can answer for it.
+static LEAVE_ENTRY_OK: AtomicBool = AtomicBool::new(false);
+
+/// Compare [`LEAVE_SESSION_PROLOGUE`] at `image + LEAVE_SESSION_OFFSET` and keep the answer. Called once, from
+/// `session_probe::install_hooks`'s boot check: before every hook on that entry, whatever
+/// `gameplay.stay_connected` says. A mismatch logs [`charted_bytes_ok`]'s warning.
+pub(crate) fn check_leave_entry(image: usize) -> bool {
+    let ok = charted_bytes_ok("leave_session (boot check for the mod's own leave)", image + LEAVE_SESSION_OFFSET, &LEAVE_SESSION_PROLOGUE);
+    LEAVE_ENTRY_OK.store(ok, Ordering::Relaxed);
+    ok
+}
+
+/// See [`LEAVE_ENTRY_OK`].
+pub(crate) fn leave_entry_ok() -> bool {
+    LEAVE_ENTRY_OK.load(Ordering::Relaxed)
+}
+
 pub fn allow_next_leave() {
     PASS_ONE.store(true, Ordering::Relaxed);
 }

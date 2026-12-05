@@ -16,6 +16,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::LogLevel;
+use crate::pad_glyphs::PadStyle;
 
 /// Upper bound for a per-player scaling percentage. Shared by [`Config::validate`] and the menu
 /// (`crate::settings`) so the file and the UI agree on the range.
@@ -54,6 +55,71 @@ pub struct Config {
     pub death_debuffs: crate::death_debuffs::DeathDebuffTuning,
     pub world_time: WorldTime,
     pub nameplates: Nameplates,
+    pub input: Input,
+}
+
+/// Input presentation that belongs to this PC (docs/plans/2026-12-04/06-playstation-button-icons.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Input {
+    /// Button pictures for a pad: "xbox", "dualshock4" or "dualsense". Used when the game's own
+    /// options row cannot offer the PlayStation entries, and before the first pick there.
+    /// Machine-local: never part of SharedSettings, never pushed by a release.
+    #[serde(deserialize_with = "any_as_text")]
+    pub pad_glyphs: String,
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Self { pad_glyphs: "xbox".into() }
+    }
+}
+
+/// Reads ANY TOML value as text and never fails for one, so a mistyped `pad_glyphs` (a number, a bool, a
+/// list, a table) cannot fail the whole file: a failed file reads as the default config, whose empty co-op
+/// password closes the game. [`Config::validate`] then warns about text that names no pad style.
+fn any_as_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    struct AnyText;
+    impl<'de> serde::de::Visitor<'de> for AnyText {
+        type Value = String;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any value")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<String, E> {
+            Ok(String::new())
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<String, E> {
+            Ok(String::new())
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<String, D2::Error> {
+            d.deserialize_any(AnyText)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<String, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok("(list)".to_string())
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<String, A::Error> {
+            while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+            Ok("(table)".to_string())
+        }
+    }
+    d.deserialize_any(AnyText)
 }
 
 /// Overhead co-op **nameplates**: a per-player colored **disc** drawn over each player's head by the
@@ -323,11 +389,11 @@ pub struct DebugProbes {
     pub force_host_transition: bool,
 
     /// **EXPERIMENTAL rung-3 teardown gate.** Our driven host session forms (`protocol=Ingame`, host player
-    /// added, warp starts) then the game tears it down ~2s later. When on, raw-patch `leave_session`
-    /// (`0x140cb1560`, the sole out-of-line `lobby_state=OnLeaveSession` writer) to `ret` — the doc's
-    /// "early-return before the lobby_state=7 write" gate — to test whether the driven host then sticks in
-    /// `Host`/`Ingame`. When off, a read-only hook logs when/who calls it instead. Off by default. See
-    /// docs/SESSION-LIFECYCLE-FINDINGS.md + docs/SESSION-DRIVE.md > "HOST-SETUP DRIVE".
+    /// added, warp starts) then the game tears it down ~2s later through host-setup's own final validity
+    /// gate. When on, that gate (`0x140de5b80`) is patched to "return true", after a check that its entry
+    /// still reads as charted (a mismatch writes nothing and logs one error line). It does not touch
+    /// `leave_session` (`0x140cb1560`). Off by default. See docs/SESSION-LIFECYCLE-FINDINGS.md +
+    /// docs/SESSION-DRIVE.md > "HOST-SETUP DRIVE".
     pub suppress_leave: bool,
 
     /// **EXPERIMENTAL host-accept instrumentation** (read-only). Installs `jmp-back` tracers on the
@@ -495,10 +561,10 @@ pub struct DebugProbes {
     /// lobby-id join failed there (join3). join4 tried the host's id and our own: our own is right
     /// (the join reached `Client/JoinCheck` with the roster host = remote, us = local).
     pub join_write_identity: bool,
-    /// Fork (2026-12-01): on the joiner, a join-step failure (the session's `Fail(code)`,
-    /// `0x1423ff8b0`, whose next step is `Session::Leave()`) or the network manager's
-    /// `LeaveSession(id)` (`0x1423fa4a0`) is sent nowhere instead, so the session keeps going (up to
-    /// 600 failures per session; later ones are let through). Every one is logged either way (join7).
+    /// Fork (2026-12-01; retired 2026-12-04): it held a failed join by swallowing the session's
+    /// `Fail(code)` (`0x1423ff8b0`) and by swapping the id of the network manager's `LeaveSession(id)`
+    /// (`0x1423fa4a0`). No log ever showed either run. The key still parses (shipped configs carry it);
+    /// when it is true the mod logs once that it is ignored. Both calls are logged either way.
     pub join_swallow_fail: bool,
     /// Fork (2026-12-01): with `join_set_established_bit`, also set `container+0x7c0` bit 0x8 (signed
     /// in to Steam), which the real established handler sets after `ISteamUser::BLoggedOn()`. Without
@@ -933,6 +999,17 @@ impl Config {
             self.world_time.minute = 59;
         }
 
+        // The field is left as written: the mod needs to know it was wrong, to tell the player. Every reader
+        // goes through `PadStyle::parse(..).unwrap_or_default()`.
+        if PadStyle::parse(&self.input.pad_glyphs).is_none() {
+            // The first 32 characters only: a pasted paragraph must not fill the log.
+            let shown: String = self.input.pad_glyphs.chars().take(32).collect();
+            warnings.push(ConfigWarning {
+                field: "input.pad_glyphs".into(),
+                message: format!("{shown:?} is not xbox, dualshock4 or dualsense; using xbox"),
+            });
+        }
+
         warnings
     }
 }
@@ -1279,5 +1356,71 @@ mod tests {
         assert_eq!(cfg.debug.auto_session, super::AutoSession::Off);
         let (cfg, _) = Config::from_toml_str("[debug]\nauto_session = \"bogus\"\n").unwrap();
         assert_eq!(cfg.debug.auto_session, super::AutoSession::Off);
+    }
+
+    /// A wrong `pad_glyphs` must never cost the rest of the file (a failed file reads as the default
+    /// config, whose empty co-op password closes the game).
+    #[test]
+    fn a_bad_pad_glyphs_value_keeps_the_rest_of_the_config() {
+        for (value, read_as) in [
+            ("\"ps5x\"", "ps5x"),
+            ("5", "5"),
+            ("true", "true"),
+            ("2.5", "2.5"),
+            ("[\"a\"]", "(list)"),
+            ("{ a = 1 }", "(table)"),
+        ] {
+            let text = format!("[session]\npassword = \"hunter2-hunter2\"\n\n[input]\npad_glyphs = {value}\n\n[save]\nfile_extension = \"abc\"\n");
+            let (cfg, warnings) = Config::from_toml_str(&text).unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert_eq!(cfg.session.password, "hunter2-hunter2", "{value}");
+            assert!(cfg.password_is_valid(), "{value}");
+            assert_eq!(cfg.save.file_extension, "abc", "{value}: the section after it is read too");
+            assert_eq!(cfg.input.pad_glyphs, read_as, "{value}");
+            let ours: Vec<&ConfigWarning> = warnings.iter().filter(|w| w.field == "input.pad_glyphs").collect();
+            assert_eq!(ours.len(), 1, "{value}: {warnings:?}");
+            assert_eq!(warnings.len(), 1, "{value}: {warnings:?}");
+            assert!(ours[0].message.ends_with("is not xbox, dualshock4 or dualsense; using xbox"), "{}", ours[0].message);
+            assert_eq!(PadStyle::parse(&cfg.input.pad_glyphs).unwrap_or_default(), PadStyle::Xbox, "{value}");
+        }
+        // A pasted paragraph is shown cut to 32 characters.
+        let long = "x".repeat(200);
+        let (_, warnings) = Config::from_toml_str(&format!("[input]\npad_glyphs = \"{long}\"\n")).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].message, format!("{:?} is not xbox, dualshock4 or dualsense; using xbox", "x".repeat(32)));
+    }
+
+    #[test]
+    fn pad_glyphs_defaults_to_xbox_and_round_trips() {
+        let default = Config::default();
+        assert_eq!(default.input.pad_glyphs, "xbox");
+        let text = default.to_toml_string();
+        assert!(text.contains("[input]\npad_glyphs = \"xbox\"\n"), "{text}");
+        let (reparsed, warnings) = Config::from_toml_str(&text).unwrap();
+        assert_eq!(reparsed.input, default.input);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // A config that predates the section, and one with the section but not the key.
+        for old in ["[scaling]\nboss_health = 150\n", "[input]\n"] {
+            let (cfg, warnings) = Config::from_toml_str(old).unwrap();
+            assert_eq!(cfg.input.pad_glyphs, "xbox", "{old:?}");
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+
+        // A style a person wrote is kept as written, read leniently, and survives a round trip.
+        let (cfg, warnings) = Config::from_toml_str("[input]\npad_glyphs = \"PS5\"\n").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.input.pad_glyphs, "PS5");
+        assert_eq!(PadStyle::parse(&cfg.input.pad_glyphs), Some(PadStyle::DualSense));
+        let (again, _) = Config::from_toml_str(&cfg.to_toml_string()).unwrap();
+        assert_eq!(again, cfg);
+    }
+
+    #[test]
+    fn pad_glyphs_is_not_a_shared_setting() {
+        let a = Config::default();
+        let mut b = Config::default();
+        b.input.pad_glyphs = "dualsense".into();
+        assert_ne!(a, b);
+        assert_eq!(crate::protocol::SharedSettings::from(&a), crate::protocol::SharedSettings::from(&b));
     }
 }

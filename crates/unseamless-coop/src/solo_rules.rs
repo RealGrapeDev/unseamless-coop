@@ -747,6 +747,16 @@ fn log_client_count(regs: *mut Registers, ori: usize) -> usize {
     ret as usize
 }
 
+/// Test 3 (white walls): every script that asks "is this my world" has its instructions logged once per id, on both
+/// games (door_watch's dump, capped), so the next run shows what each one draws or changes.
+fn dump_world_script(event: usize) {
+    if in_session()
+        && let Some((id, _)) = event_of(event)
+    {
+        crate::door_watch::dump_event(id, event);
+    }
+}
+
 fn log_my_world(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
@@ -757,7 +767,8 @@ fn log_my_world(regs: *mut Registers, ori: usize) -> usize {
             let operand = peek::<u8>(this + 0x28);
             // A script on the own-world list (door / fog) gets the single-player answer on a guest.
             if let Some((id, _)) = event_of(r.r8 as usize)
-                && crate::solo_feel::own_world_event(id, r.r8 as usize)
+                && (crate::solo_feel::own_world_event(id, r.r8 as usize)
+                    || crate::solo_feel::boss_fog_own_world(id, r.r8 as usize, false))
             {
                 let flags = (this + 0x18) as *mut u8;
                 // SAFETY: the live condition object the game just evaluated (its flags byte).
@@ -765,6 +776,7 @@ fn log_my_world(regs: *mut Registers, ori: usize) -> usize {
             }
             let verdict = u64::from(peek::<u8>(this + 0x18) & 1);
             log_condition("is my world", r.r8 as usize, u64::from(operand), verdict, || format!("operand {operand}"));
+            dump_world_script(r.r8 as usize);
         }
     }));
     ret as usize
@@ -778,11 +790,13 @@ fn log_my_world_now(regs: *mut Registers, ori: usize) -> usize {
         let operand = r.rdx as u8;
         // A script on the own-world list (door / fog) gets the single-player answer on a guest: world type 0.
         if let Some((id, _)) = event_of(r.rcx as usize)
-            && crate::solo_feel::own_world_event(id, r.rcx as usize)
+            && (crate::solo_feel::own_world_event(id, r.rcx as usize)
+                || crate::solo_feel::boss_fog_own_world(id, r.rcx as usize, true))
         {
             ret = (ret & !0xff) | u64::from(operand == 0);
         }
-        log_condition("is my world (now)", r.rcx as usize, u64::from(operand), ret & 0xff, || format!("operand {operand}"));
+        log_condition("is my world (now)", r.rcx as usize, u64::from(operand), ret & 0xff, || format!("operand {operand}"));
+        dump_world_script(r.rcx as usize);
     }));
     ret as usize
 }
@@ -796,6 +810,15 @@ fn log_map_owner(regs: *mut Registers, ori: usize) -> usize {
         if this >= 0x10000 {
             let expected = peek::<u8>(this + 0x28);
             let block = peek::<u32>(r.r8 as usize + 0x7c);
+            // A script the guest works by hand (solo_feel::own_world_event) gets the single-player answer: with no
+            // session the test reads "may update" (`cmp byte [this+28h],1` at 0x14057F712).
+            if let Some((id, _)) = event_of(r.r8 as usize)
+                && crate::solo_feel::own_world_event(id, r.r8 as usize)
+            {
+                let flags = (this + 0x18) as *mut u8;
+                // SAFETY: the live condition object the game just evaluated (its flags byte, verdict in bit 0).
+                unsafe { flags.write_volatile((flags.read_volatile() & 0xFE) | u8::from(expected == 1)) };
+            }
             let verdict = u64::from(peek::<u8>(this + 0x18) & 1);
             log_condition("is my map owner", r.r8 as usize, u64::from(expected) | u64::from(block) << 8, verdict, || {
                 format!("expected {expected} block {block:#x} SM+8={:#x}", session_word())
@@ -917,10 +940,14 @@ static GRACE_LIFTS: AtomicU32 = AtomicU32::new(0);
 fn gate_grace_check(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    let repair = catch_unwind(|| grace_repair_before(r.rcx as usize)).unwrap_or(None);
     if live(Live::GraceMap) {
         crate::grace_map::on_grace_check(r.rcx as usize);
     }
     let ret = call_original(r, ori);
+    if let Some((entity, flag, before)) = repair {
+        let _ = catch_unwind(|| grace_repair_after(entity, flag, before));
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let this = r.rcx as usize;
         let base = IMAGE_BASE.load(Ordering::Relaxed);
@@ -955,6 +982,114 @@ fn gate_grace_check(regs: *mut Registers, ori: usize) -> usize {
         }
     }));
     ret as usize
+}
+
+/// The touch request: the grace the player asked to light (`0x1401C9460` returns it; `check_condition` lights its own
+/// entity when they match, grace_map.rs).
+const GRACE_TOUCH_REQUEST_OFFSET: usize = 0x1_43d6_1eb0 - 0x1_4000_0000;
+/// A grace's level in this game's own grace list, `0x1401C9B50(&entity) -> u8` (`[0x143D61EE0]+0x88` lookup
+/// `0x1401CAAD0`, the item's +0x10; 0 = not lit or not listed). Prologue: push rbx; sub rsp,20h; mov rbx,rcx.
+const GRACE_LIST_LEVEL_OFFSET: usize = 0x1_401c_9b50 - 0x1_4000_0000;
+const GRACE_LIST_LEVEL_PROLOGUE: [u8; 9] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9];
+/// Bonfire entity -> its BonfireWarpParam `eventflagId` (built once the params are loaded).
+static GRACE_FLAGS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = std::sync::Mutex::new(None);
+/// (world_load sequence, entities repaired in it): each grace is repaired at most once per load.
+static GRACE_REPAIRED: std::sync::Mutex<(u32, Vec<u32>)> = std::sync::Mutex::new((0, Vec::new()));
+static GRACE_REPAIR_LOGS: AtomicU32 = AtomicU32::new(0);
+
+fn grace_flag_of(entity: u32) -> Option<u32> {
+    let mut guard = GRACE_FLAGS.lock().ok()?;
+    if guard.is_none() {
+        use eldenring::cs::{BonfireWarpParam, SoloParamRepository};
+        let map = crate::sdk::with_instance::<SoloParamRepository, _>(|repo| {
+            repo.rows::<BonfireWarpParam>()
+                .filter(|(_, r)| r.bonfire_entity_id() != 0 && r.eventflag_id() != 0 && r.eventflag_id() != u32::MAX)
+                .map(|(_, r)| (r.bonfire_entity_id(), r.eventflag_id()))
+                .collect::<std::collections::HashMap<_, _>>()
+        })?;
+        if map.is_empty() {
+            return None;
+        }
+        *guard = Some(map);
+    }
+    guard.as_ref()?.get(&entity).copied()
+}
+
+/// This game's own grace-list level of a grace (0 = not lit there), or None when the lookup moved.
+fn grace_list_level(entity: u32) -> Option<u8> {
+    let site = IMAGE_BASE.load(Ordering::Relaxed) + GRACE_LIST_LEVEL_OFFSET;
+    if !code_reads(site, &GRACE_LIST_LEVEL_PROLOGUE) {
+        return None;
+    }
+    let id = entity;
+    // SAFETY: byte-checked entry; one argument (a pointer to the entity id, as the game's own callers pass
+    // `&condition+0x20`), returns the level byte in al; called on the game thread inside the grace check.
+    Some(unsafe { std::mem::transmute::<usize, extern "win64" fn(*const u32) -> u8>(site)(&id) })
+}
+
+/// Test 3 (2026-12-04, live switch `grace_list_repair`): the guest reached the Stranded Graveyard after the host had lit
+/// its grace. In the host's world its grace flags read the host's (grace_map's overlay; a grace one player discovers
+/// is also written into the other's save, flag_sync), so the grace read "lit" (no "touch" prompt) while the guest's
+/// own grace list, which the rest prompt asks (grace level 0x79F -> 0, logs 00:12:47 and 00:13:20), did not have it
+/// (no rest either). On 12-03 a guest who got there first lit the same grace itself. The same holds on the host for a
+/// grace the guest found first, in every area. So: before a grace's check runs, a grace whose flag reads lit but whose
+/// list level is 0 gets the touch request for its entity, so the check lights it the game's own way (list, flag,
+/// the own save through grace_map's mirror); the request is put back right after. Once per grace per load.
+/// Returns (entity, flag, the request before) when the request was set.
+fn grace_repair_before(this: usize) -> Option<(u32, u32, u32)> {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    if this < 0x10000 || base == 0 || !live(Live::GraceListRepair) || !in_session() {
+        return None;
+    }
+    let entity = peek::<u32>(this + 0x20);
+    if entity == 0 || entity == u32::MAX {
+        return None;
+    }
+    let before = peek::<u32>(base + GRACE_TOUCH_REQUEST_OFFSET);
+    if before != 0 && before != u32::MAX && before != entity {
+        return None; // the player is touching another grace right now
+    }
+    {
+        let load = crate::world_load::seq();
+        let done = GRACE_REPAIRED.lock().ok()?;
+        if done.0 == load && done.1.contains(&entity) {
+            return None;
+        }
+    }
+    let flag = grace_flag_of(entity)?;
+    if crate::flag_sync::read_flag(flag) != Some(true) || grace_list_level(entity)? != 0 {
+        return None;
+    }
+    // A guest: only a grace of its own world's era (docs/WORLD-CHANGES-PLAN.md fix 3), as grace_map does on a touch.
+    if crate::flag_sync::this_world_type() != 0
+        && live_world_changes()
+        && !crate::flag_sync::era_ok(flag, |f| crate::flag_sync::home_value(f) == Some(true))
+    {
+        return None;
+    }
+    if let Ok(mut done) = GRACE_REPAIRED.lock() {
+        let load = crate::world_load::seq();
+        if done.0 != load {
+            *done = (load, Vec::new());
+        }
+        done.1.push(entity);
+    }
+    // SAFETY: the game's touch-request word (a u32 global the talk script writes), on the game thread.
+    unsafe { ((base + GRACE_TOUCH_REQUEST_OFFSET) as *mut u32).write_volatile(entity) };
+    Some((entity, flag, before))
+}
+
+fn grace_repair_after(entity: u32, flag: u32, before: u32) {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    // SAFETY: as in grace_repair_before: the request goes back to what it was.
+    unsafe { ((base + GRACE_TOUCH_REQUEST_OFFSET) as *mut u32).write_volatile(before) };
+    let level = grace_list_level(entity).unwrap_or(0);
+    if GRACE_REPAIR_LOGS.fetch_add(1, Ordering::Relaxed) < 200 {
+        log::info!(
+            "solo_rules: grace {flag} (entity {entity}) read lit but was missing from this game's grace list — lit the game's own way (level now {level}, lobby {:?})",
+            crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state)
+        );
+    }
 }
 
 fn log_grace(kind: &'static str, r: &Registers, ret: u64) {
@@ -1297,15 +1432,55 @@ fn ask_owners() {
     }
 }
 
-/// From flag_sync's receiver (the host): a guest asked for the owner table.
-pub fn owners_requested(from: u64) {
+/// (blocks in the owner map, blocks whose owner is 0).
+fn owner_gaps(pairs: &[(u32, u64)]) -> (usize, usize) {
+    (pairs.len(), pairs.iter().filter(|(_, owner)| *owner == 0).count())
+}
+
+/// Whether a guest's instant join has to ask for the table.
+fn join_must_ask(known: usize, without_owner: usize) -> bool {
+    known == 0 || without_owner > 0
+}
+
+/// From instant_join, when this guest's in-place join is done (game thread, once per instant join). An instant
+/// join runs no load, so [`ask_owners`] (which asks when the load count changes) never asks for it. Build 16's
+/// guest read the host's table (packet 0x36) just before its instant join; if that table is ever missed, the
+/// guest would know no owner and the host's map characters would stay inactive until the host's next claim. So the
+/// guest asks here, but only when the table is missing or has blocks without an owner (id 1: the host logs the
+/// other reason). Live switch `ask_owners_at_join`. No game function is called here.
+pub(crate) fn owners_after_instant_join() {
+    if !live(Live::AskOwnersAtJoin) || !live(Live::ResendOwners) || !is_client() {
+        return;
+    }
+    let mom = crate::sdk::with_instance::<CSSessionManager, _>(|s| peek::<usize>(s as *const CSSessionManager as usize + 0x30))
+        .unwrap_or(0);
+    if mom < 0x10000 {
+        log::info!("solo_rules: the instant join is done — no block-owner manager; not asking");
+        return;
+    }
+    let (known, without_owner) = owner_gaps(&owner_pairs(mom + 0x8));
+    let own = peek::<u32>(mom + 0x28);
+    let ask = join_must_ask(known, without_owner);
+    log::info!(
+        "solo_rules: the instant join is done — block owners known {known} ({without_owner} with no owner), own blocks {own}: {}",
+        if ask { "asking the host for its block-owner table" } else { "the host's table is here, not asking" }
+    );
+    if ask {
+        crate::progress::report(KIND_OWNERS_PLEASE, 1, crate::flag_sync::own_name());
+    }
+}
+
+/// From flag_sync's receiver (the host): a guest asked for the owner table (`id` 1: at its instant join, when its
+/// own table was missing or had gaps; anything else, and every older build: after its load).
+pub fn owners_requested(from: u64, id: u32) {
     let base = IMAGE_BASE.load(Ordering::Relaxed);
     let host = crate::sdk::with_instance::<CSSessionManager, _>(|s| {
         (crate::session::read(s).lobby_state == LobbyState::Host).then(|| peek::<usize>(s as *const CSSessionManager as usize + 0x30))
     })
     .flatten();
     if let Some(mom) = host.filter(|m| *m >= 0x10000) {
-        send_owners(base, mom, from, "the guest finished loading");
+        let why = if id == 1 { "the guest's instant join found no usable owner table" } else { "the guest finished loading" };
+        send_owners(base, mom, from, why);
     }
 }
 
@@ -1448,13 +1623,18 @@ fn any_session() -> bool {
 /// Ticks (of [`tick`]'s ~2/s) the host has hosted alone after a guest was in its session.
 static ALONE_TICKS: AtomicU32 = AtomicU32::new(0);
 static HAD_GUEST: AtomicBool = AtomicBool::new(false);
-/// ~3 s alone (at ~2 ticks a second) ends the host's session.
+/// ~3 s alone (at ~2 ticks a second) ends the host's session, or (live switch `host_keeps_session`) is noted once.
 const ALONE_TICKS_TO_LEAVE: u32 = 6;
 
 /// 9. **The host after its last guest left.** The go-home skip (3) keeps the host in its world, but its
 ///    session stayed open with nobody in it ("stuck in multiplayer": no grace, no Quit). Once a guest has
 ///    been in the session and the host has been alone ~3 s, the host leaves the session the same way the
 ///    leave key does (the session ends; a new one is a new join).
+///
+///    2026-12-04 (docs/plans/2026-12-04/01-session-reopen-and-items.md): with the live switches
+///    `host_keeps_session` and `session_repeat` on and stay_connected armed, the host keeps its session
+///    instead (11 host logs of 12-01 show Host 2 -> 1 -> 2 players in one session): the same guest walks
+///    back in without a new create. Said once per guest: `HAD_GUEST` is set again only by the next one.
 fn host_alone_check(view: Option<(LobbyState, usize)>) {
     let Some((LobbyState::Host, players)) = view else {
         ALONE_TICKS.store(0, Ordering::Relaxed);
@@ -1472,9 +1652,13 @@ fn host_alone_check(view: Option<(LobbyState, usize)>) {
         return;
     }
     if ALONE_TICKS.fetch_add(1, Ordering::Relaxed) + 1 == ALONE_TICKS_TO_LEAVE {
-        log::info!("solo_rules: the host has been alone since its guest left — ending the session");
         HAD_GUEST.store(false, Ordering::Relaxed);
-        crate::features::session_actions::leave_session_now();
+        if live(Live::HostKeepsSession) && live(Live::SessionRepeat) && crate::stay_connected::armed() {
+            log::info!("solo_rules: the host is alone since its guest left — its world stays open (session kept)");
+        } else {
+            log::info!("solo_rules: the host has been alone since its guest left — ending the session");
+            crate::features::session_actions::leave_session_now("host alone");
+        }
     }
 }
 
@@ -1669,9 +1853,27 @@ pub(crate) enum Live {
     GuestSpells,
     NpcSteps,
     HandinsTogether,
+    GuestInteractions,
+    GraceListRepair,
+    GuestBossFogFirst,
+    GuestWorldDrawing,
+    AskOwnersAtJoin,
+    SessionRepeat,
+    HostKeepsSession,
+    SessionFlow,
+    HeldFlags,
+    NetFlagsHome,
+    PickupFlags,
+    MapFlagsOnly,
+    ResetTempFlags,
+    BuildWarning,
+    LogPrivacy,
+    PadGlyphs,
+    PadMenuEntries,
+    PadPictureProbe,
 }
 
-const LIVE_NAMES: [(&str, &str); 86] = [
+const LIVE_NAMES: [(&str, &str); 104] = [
     ("near_bits", "each game works out 'near a player' itself in a session (patch 0x140400DC9)"),
     ("host_sync", "a guest skips the host-sync wait for host-synced characters (patch 0x1403F37AD)"),
     ("claim_blocks", "the host claims its owner map's blocks as its own (0x140C96BB0)"),
@@ -1720,7 +1922,7 @@ const LIVE_NAMES: [(&str, &str); 86] = [
     ("items_both", "unique treasures and event rewards one player gets, the other gets too (per-character ledger, items_both.rs)"),
     ("grace_map", "a guest's map shows its own graces and the host's while in the host's world; writes go to its own save (grace_map.rs)"),
     ("session_items", "two items in every inventory: Co-op: Open / Close World (host) and Co-op: Join / Leave World (guest) (session_items.rs)"),
-    ("quick_net_tick", "the game's network thread wakes every 8 ms instead of 33 ms (partner moves smoother; net_watch.rs)"),
+    ("quick_net_tick", "the game's network thread wakes every 8 ms instead of 33 ms once a session has settled; a join and this game's loads keep 33 ms (net_watch.rs)"),
     ("solo_flasks", "a guest's flasks after a load are its single-player ones: no phantom cut, the normal refill (0x140AFDB94, 0x140AFDDAD)"),
     ("cutscenes_kept", "cutscenes keep reaching a guest after a boss kill or its death (no skip mark: 0x140598899, 0x14059DED9)"),
     ("no_distance_limit", "no 'too far from the host' warning or countdown for a guest (0x1405AF2CE)"),
@@ -1758,9 +1960,27 @@ const LIVE_NAMES: [(&str, &str); 86] = [
     ("guest_spells", "every spell a player may cast may be cast by a guest (MagicParam: the phantom flag follows the player flag, solo_feel.rs)"),
     ("npc_steps", "an NPC's quest step (a group turned off, one flag turned on) is shared whole: all or nothing, NPC quests only at the same step on both games, the guest's own world too (flag_sync.rs, docs/NPC-STEPS-AND-HANDINS-PLAN.md)"),
     ("handins_together", "a quest hand-in needs the item on every player at the same NPC step, and takes it from each of them (flag_sync.rs handins, docs/NPC-STEPS-AND-HANDINS-PLAN.md)"),
+    ("guest_interactions", "every door, lever, lift and other script the guest works by hand (action button / ObjAct) answers 'my own world' and 'may update this map' on the guest, in every area; boss fog gates stay the host's (solo_feel.rs, docs/TEST-3-FIX-PLAN.md)"),
+    ("grace_list_repair", "a grace that reads lit but is missing from this game's own grace list (lit by the other player first) is lit the game's own way when its check runs, so it can be rested at (solo_rules.rs, docs/TEST-3-FIX-PLAN.md)"),
+    ("guest_boss_fog_first", "a guest may go through a boss fog gate before the host: it gets the prompt and the walk of the owner's fog script 9005800, sets the traversed flag that starts the fight, and the host follows through its own prompt (the host stays the boss's authority; solo_feel.rs, docs/TEST-3-FIX-PLAN.md)"),
+    ("guest_world_drawing", "a map script that only shows or hides assets and effects (the white walls that keep a summon in the host's area) answers 'my own world' on the guest, so it draws what the host's game draws, in every area (solo_feel.rs, docs/TEST-3-FIX-PLAN.md)"),
+    ("ask_owners_at_join", "a guest whose instant join finds no block-owner table, or blocks with no owner, asks the host for it as it does after a load (solo_rules.rs)"),
+    ("session_repeat", "the host's game session is made again and a guest joins again in the same game process once the old session is fully gone; a leave during a join is held; the published session lobby is withdrawn when the session ends (session_probe.rs)"),
+    ("host_keeps_session", "the host's game session stays up when its last guest leaves (needs stay_connected), so the same guest comes back without a new session (solo_rules.rs)"),
+    ("session_flow", "the session items follow the configured role, F9 / F10 match them, and every state is said on the game's message line (session_flow.rs)"),
+    ("held_flags", "a flag another game shares while this game changed it in the last 90 s is no longer dropped: when both games read the same, a guest's own world gets it; when they differ only because of the game's own sync, the sender is asked for its state 3 s later; a flag this game's own scripts set differently is left alone (flag_sync.rs, docs/plans/2026-12-04/02-world-state-drift.md)"),
+    ("net_flags_home", "a map flag this game's own script sets is shared and written into a guest's own world after 20 s also when the game's own sync carried that flag earlier in the run (flag_sync.rs)"),
+    ("pickup_flags", "a guest's map pickup and item copy set their item flag in its own save at once; 'already have it' follows the character's own save, the name-keyed ledger only when the save cannot be read; item flags written by the game's own sync are not counted as taken (flag_sync.rs, items_both.rs)"),
+    ("map_flags_only", "an event-script flag under 8 digits that is not a shared story flag (key items, shop stock) is never sent as a map flag, and one that arrives is refused (flag_sync.rs)"),
+    ("reset_temp_flags", "a guest that follows the host's world reset turns its stale temporary map flags (thousands digit 2 or 5) off without sending anything, then takes the host's values for them (flag_sync.rs)"),
+    ("build_warning", "a player whose partner runs another mod build is told on the game's message line who must restart the launcher (build_info.rs); the log lines are written either way"),
+    ("log_privacy", "the run log and forwarded lines carry player ids only as keyed peer tags and no user folder name; switched off, lines are written as they are and the launcher still cleans what it sends (logger.rs writer thread, privacy.rs)"),
+    ("pad_glyphs", "button prompts show the PlayStation pictures the game already carries when the pad style is DualShock 4 or DualSense (the glyph name getter 0x140D13DF0, checked against the live layout each time; pad_glyphs.rs)"),
+    ("pad_menu_entries", "the game's own \"Device for On-Screen Prompts\" row also lists DualShock 4 and DualSense (the row's list answers through our table; find 0x140963E90, pick 0x140962A20); without it the row is the game's and [input] pad_glyphs decides (pad_glyphs.rs)"),
+    ("pad_picture_probe", "log only: which per-platform controller picture nodes the PC menus contain, seen when the Key Bindings and Controller Settings dialogs are built (0x140D87970; pad_glyphs.rs)"),
 ];
 
-static LIVE_ON: [AtomicBool; 86] = [
+static LIVE_ON: [AtomicBool; 104] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -1804,6 +2024,24 @@ static LIVE_ON: [AtomicBool; 86] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -1850,7 +2088,7 @@ static LIVE_ON: [AtomicBool; 86] = [
 ];
 /// The defaults' stamp in the live switch file; bump it whenever a switch's default changes, so every install's file
 /// is rewritten from the new defaults (nobody edits it by hand on a friend's PC).
-const LIVE_FILE_STAMP: &str = "[defaults 2026-12-03o]";
+const LIVE_FILE_STAMP: &str = "[defaults 2026-12-04i]";
 static LIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 /// The co-op modules (travel ... coop_messages) were installed: their per-frame ticks may run. Without it (a config
 /// with `gameplay.solo_rules` off) their image base is 0 and a tick would read `0 + offset` (run 48: the second PC
@@ -2083,6 +2321,31 @@ pub fn live_flag_sync() -> bool {
     live(Live::FlagSync)
 }
 
+/// Live switch `build_warning` (for build_info.rs): the on-screen build mismatch notice.
+pub fn live_build_warning() -> bool {
+    live(Live::BuildWarning)
+}
+
+/// Live switch `log_privacy` (for logger.rs, forward.rs, privacy.rs).
+pub fn live_log_privacy() -> bool {
+    live(Live::LogPrivacy)
+}
+
+/// Live switch `pad_glyphs` (for pad_glyphs.rs): PlayStation button pictures in the game's prompts.
+pub fn live_pad_glyphs() -> bool {
+    live(Live::PadGlyphs)
+}
+
+/// Live switch `pad_menu_entries` (for pad_glyphs.rs): the two extra entries in the game's prompt-device row.
+pub fn live_pad_menu_entries() -> bool {
+    live(Live::PadMenuEntries)
+}
+
+/// Live switch `pad_picture_probe` (for pad_glyphs.rs): the log-only controller picture probe.
+pub fn live_pad_picture_probe() -> bool {
+    live(Live::PadPictureProbe)
+}
+
 pub(crate) fn live(which: Live) -> bool {
     LIVE_ON[which as usize].load(Ordering::Relaxed)
 }
@@ -2206,8 +2469,10 @@ const WORLD_RESET_PROLOGUE: [u8; 11] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x0D
 static RESETS_FOLLOWED: AtomicU32 = AtomicU32::new(u32::MAX);
 static RESTS_ANSWERED: AtomicU32 = AtomicU32::new(u32::MAX);
 
-/// Run the game's world reset (game thread). Returns whether it ran.
-fn world_reset(base: usize, why: &str) -> bool {
+/// Run the game's world reset (game thread). Returns whether it ran. `followed`: this guest follows its host's reset
+/// (flag_sync then turns its stale temp map flags off and asks the host about them); flag_sync samples its seen temp
+/// map flags around the call either way (docs/plans/2026-12-04/02-world-state-drift.md).
+fn world_reset(base: usize, why: &str, followed: bool) -> bool {
     let site = base + WORLD_RESET_OFFSET;
     if base == 0 || !code_reads(site, &WORLD_RESET_PROLOGUE) {
         log::warn!("solo_rules: the world reset moved; not run ({why})");
@@ -2215,9 +2480,11 @@ fn world_reset(base: usize, why: &str) -> bool {
     }
     crate::flag_sync::world_reset_now();
     log::info!("solo_rules: world reset — {why}");
+    crate::flag_sync::before_world_reset();
     // SAFETY: byte-checked entry of a no-argument function the game calls from its rest and warp steps on
     // this (game) thread.
     unsafe { std::mem::transmute::<usize, extern "win64" fn()>(site)() };
+    crate::flag_sync::after_world_reset(followed);
     true
 }
 
@@ -2246,7 +2513,7 @@ fn gate_rest_wait(regs: *mut Registers, ori: usize) -> usize {
         }
         let base = IMAGE_BASE.load(Ordering::Relaxed);
         if is_host() {
-            if world_reset(base, "the host rested") {
+            if world_reset(base, "the host rested", false) {
                 crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
             }
         } else if is_client() {
@@ -2292,29 +2559,34 @@ fn host_death_resets(session: Option<LobbyState>) {
     }
 }
 
+/// One step of a rest / reset counter read off the lobby: `(the new baseline, whether it counts as a change)`.
+/// `u32::MAX` means "nothing read": it puts the baseline back, so the first value read after it is a baseline
+/// again and not a change (a host that keeps its session: the next guest's count starts below the last one's).
+fn rests_step(last: u32, now: u32) -> (u32, bool) {
+    if now == u32::MAX {
+        return (u32::MAX, false);
+    }
+    (now, last != u32::MAX && now != last)
+}
+
 /// Per tick: the host answers its guests' rests; a guest follows the host's resets.
 fn world_resets(base: usize, lobby: Option<LobbyState>) {
     match lobby {
         Some(LobbyState::Host) => {
             RESETS_FOLLOWED.store(u32::MAX, Ordering::Relaxed);
-            let rests = crate::steam::GUEST_RESTS_FROM_GUESTS.load(Ordering::Relaxed);
-            if rests == u32::MAX {
-                return;
-            }
-            let answered = RESTS_ANSWERED.swap(rests, Ordering::Relaxed);
-            if answered != u32::MAX && rests != answered && live(Live::RestResets) && world_reset(base, "a guest rested") {
+            let (next, changed) =
+                rests_step(RESTS_ANSWERED.load(Ordering::Relaxed), crate::steam::GUEST_RESTS_FROM_GUESTS.load(Ordering::Relaxed));
+            RESTS_ANSWERED.store(next, Ordering::Relaxed);
+            if changed && live(Live::RestResets) && world_reset(base, "a guest rested", false) {
                 crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
             }
         }
         Some(LobbyState::Client) => {
             RESTS_ANSWERED.store(u32::MAX, Ordering::Relaxed);
-            let resets = crate::steam::WORLD_RESETS_FROM_HOST.load(Ordering::Relaxed);
-            if resets == u32::MAX {
-                return;
-            }
-            let followed = RESETS_FOLLOWED.swap(resets, Ordering::Relaxed);
-            if followed != u32::MAX && resets != followed && live(Live::RestResets) {
-                world_reset(base, "following the host's world reset");
+            let (next, changed) = rests_step(RESETS_FOLLOWED.load(Ordering::Relaxed), crate::steam::world_resets_from_host());
+            RESETS_FOLLOWED.store(next, Ordering::Relaxed);
+            if changed && live(Live::RestResets) {
+                world_reset(base, "following the host's world reset", true);
             }
         }
         _ => {
@@ -2424,5 +2696,104 @@ mod live_default_tests {
             off,
             ["force_players_active", "quick_tex_wait", "quick_lod_wait", "reentry_reads_arrivals", "reentry_reads_all", "quick_old_map_release"]
         );
+    }
+
+    /// The three lists stay in step: the newest switch is found under its own name.
+    #[test]
+    fn the_new_switch_sits_at_its_own_name() {
+        assert_eq!(LIVE_NAMES[Live::AskOwnersAtJoin as usize].0, "ask_owners_at_join");
+        assert!(live(Live::AskOwnersAtJoin));
+    }
+
+    /// The session switches sit together in all three lists, under their own names, and start on. (They were the last
+    /// three until the world-state-drift switches were appended after them.)
+    #[test]
+    fn the_session_switches_sit_together_and_on() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::SessionFlow as usize, Live::SessionRepeat as usize + 2);
+        let three: Vec<&str> = LIVE_NAMES[Live::SessionRepeat as usize..=Live::SessionFlow as usize].iter().map(|(n, _)| *n).collect();
+        assert_eq!(three, ["session_repeat", "host_keeps_session", "session_flow"]);
+        assert_eq!(LIVE_NAMES[Live::SessionRepeat as usize].0, "session_repeat");
+        assert_eq!(LIVE_NAMES[Live::HostKeepsSession as usize].0, "host_keeps_session");
+        assert_eq!(LIVE_NAMES[Live::SessionFlow as usize].0, "session_flow");
+        assert!(live(Live::SessionRepeat) && live(Live::HostKeepsSession) && live(Live::SessionFlow));
+    }
+
+    /// The world-state-drift switches (docs/plans/2026-12-04/02-world-state-drift.md) are found under their own names
+    /// and start on.
+    #[test]
+    fn the_drift_switches_sit_at_their_own_names() {
+        let drift = [
+            (Live::HeldFlags, "held_flags"),
+            (Live::NetFlagsHome, "net_flags_home"),
+            (Live::PickupFlags, "pickup_flags"),
+            (Live::MapFlagsOnly, "map_flags_only"),
+            (Live::ResetTempFlags, "reset_temp_flags"),
+        ];
+        for (which, name) in drift {
+            assert_eq!(LIVE_NAMES[which as usize].0, name);
+            assert!(LIVE_ON[which as usize].load(Ordering::Relaxed), "{name}");
+        }
+    }
+
+    /// The build mismatch switch (docs/plans/2026-12-04/05-build-identity-licence-publish.md) is found under its own
+    /// name and starts on.
+    #[test]
+    fn the_build_warning_switch_sits_at_its_own_name() {
+        assert_eq!(LIVE_NAMES[Live::BuildWarning as usize].0, "build_warning");
+        assert!(LIVE_ON[Live::BuildWarning as usize].load(Ordering::Relaxed));
+    }
+
+    /// The log privacy switch (docs/plans/2026-12-04/03-log-privacy.md) is found under its own name and starts on.
+    #[test]
+    fn the_log_privacy_switch_sits_at_its_own_name() {
+        assert_eq!(LIVE_NAMES[Live::LogPrivacy as usize].0, "log_privacy");
+        assert!(LIVE_ON[Live::LogPrivacy as usize].load(Ordering::Relaxed));
+        assert!(live_log_privacy());
+    }
+
+    /// The pad picture switches (docs/plans/2026-12-04/06-playstation-button-icons.md) are found under their own
+    /// names and start on.
+    #[test]
+    fn the_pad_switches_sit_at_their_own_names() {
+        assert_eq!(LIVE_NAMES[Live::PadGlyphs as usize].0, "pad_glyphs");
+        assert_eq!(LIVE_NAMES[Live::PadMenuEntries as usize].0, "pad_menu_entries");
+        assert_eq!(LIVE_NAMES[Live::PadPictureProbe as usize].0, "pad_picture_probe");
+        assert_eq!(Live::PadPictureProbe as usize, Live::PadGlyphs as usize + 2);
+        assert!(live_pad_glyphs() && live_pad_menu_entries() && live_pad_picture_probe());
+    }
+
+    /// A host that keeps its session reads "no count" between two guests: the next guest's lower count is a new
+    /// baseline, not a rest.
+    #[test]
+    fn a_guest_back_with_a_lower_rest_count_resets_nothing() {
+        // First guest: baseline 2, then it rests once.
+        assert_eq!(rests_step(u32::MAX, 2), (2, false));
+        assert_eq!(rests_step(2, 3), (3, true));
+        assert_eq!(rests_step(3, 3), (3, false));
+        // It leaves (nothing read), the next one comes with 0: no reset on the way.
+        let (gone, changed) = rests_step(2, u32::MAX);
+        assert_eq!((gone, changed), (u32::MAX, false));
+        assert_eq!(rests_step(gone, 0), (0, false));
+        assert_eq!(rests_step(0, 1), (1, true));
+    }
+}
+
+#[cfg(test)]
+mod owner_join_tests {
+    use super::*;
+
+    #[test]
+    fn owner_gaps_counts_blocks_without_an_owner() {
+        assert_eq!(owner_gaps(&[]), (0, 0));
+        assert_eq!(owner_gaps(&[(0x3c2c_2400, 7), (0x3c2b_2400, 9)]), (2, 0));
+        assert_eq!(owner_gaps(&[(0x3c2c_2400, 7), (0x3c2b_2400, 0)]), (2, 1));
+    }
+
+    #[test]
+    fn a_join_asks_only_when_the_table_is_missing_or_has_gaps() {
+        assert!(join_must_ask(0, 0));
+        assert!(!join_must_ask(2, 0));
+        assert!(join_must_ask(2, 1));
     }
 }

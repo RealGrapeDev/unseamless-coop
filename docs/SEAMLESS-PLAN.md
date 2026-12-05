@@ -55,7 +55,9 @@ Instead:
 ## 4. Personal flags on the guest's own save ("the hybrid")
 
 The game already writes some of the guest's flags into its own save while it is in the host's world:
-graces, map pieces and 60xxx pickups. Everything else goes into a temporary copy of the host's world that is
+graces, map pieces and 60xxx pickups (2026-12-04, PORT item 92: the game's pickup sets no flag at all for a
+guest, so the mod sets a guest's pickup flag in its own save at the moment of the pickup, 60xxx included).
+Everything else goes into a temporary copy of the host's world that is
 thrown away. We add these groups to the own-save list, using the same game call it uses for its own:
 
 - 400xxx / 700xxx / 710xxx / 720xxx: NPC gifts, key items and event items.

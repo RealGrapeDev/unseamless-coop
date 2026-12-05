@@ -166,7 +166,8 @@ mod tests {
     fn each_toggle_flips_only_its_own_bit() {
         // Flipping one toggle must not perturb the other three (catches a copy-paste transition
         // writing the wrong field).
-        let cases: [(SessionAction, fn(&SessionToggles) -> bool); 4] = [
+        type Read = fn(&SessionToggles) -> bool;
+        let cases: [(SessionAction, Read); 4] = [
             (SessionAction::LockWorld, |t| t.world_locked),
             (SessionAction::TogglePvp, |t| t.pvp_on),
             (SessionAction::TogglePvpTeams, |t| t.pvp_teams_on),

@@ -85,20 +85,31 @@ pub fn build_report(title: &str) -> DiagnosticReport {
     let mut r = DiagnosticReport::new(title);
     r.section("build")
         .field("version", env!("CARGO_PKG_VERSION"))
-        .field("build_id", env!("UNSEAMLESS_BUILD_ID"));
+        .field("build_id", env!("UNSEAMLESS_BUILD_ID"))
+        .field("release", crate::build_info::ours().release)
+        .field("dll_sha256", crate::build_info::ours().dll);
 
     // Our own Steam identity (the connection plan's rung 1) — live in the panel, and captured in every
     // boot/panic/periodic log dump, so a friend's report shows whose machine it is and whether the ID
     // resolved (a blank here is the first thing to check if a future rung-2 connect fails). Non-blocking
     // atomic read, safe from this game-thread caller; "(resolving)" until the off-thread query lands.
+    // The tag, never the id: this section is logged at boot and every snapshot, and the log leaves the PC.
     r.section("steam")
         .field(
-            "own_id",
-            crate::steam::self_steam_id().map_or_else(|| "(resolving)".to_string(), |id| id.to_string()),
+            "own_tag",
+            crate::steam::self_steam_id()
+                .map_or_else(|| "(resolving)".to_string(), unseamless_core::diagnostics::peer_tag),
         )
         // Rung-2 side-channel link status, so a friend's shared log / the live panel shows whether the
         // private Steam P2P channel actually came up (the first thing to check when a connect fails).
         .field("coop", crate::coop::status_line());
+
+    // What the log's privacy sink did so far (privacy.rs): `id_catch_lines` above 0 names statements that
+    // still print a raw id, `scrub_avg_ns` and `slow_lines` are its cost on the writer thread.
+    let sec = r.section("log privacy");
+    for (k, v) in crate::privacy::fields() {
+        sec.field(k, v);
+    }
 
     // Per-stage connect report: only present once an attempt has begun (a configured peer or rung-4
     // discovery), so a solo log stays uncluttered. This is what makes a failed two-player attempt

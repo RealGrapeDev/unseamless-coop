@@ -222,6 +222,15 @@ apply them to the guest world when it happens like the host."
 - Test `only_the_other_worlds_flags_are_written_home_and_world_changes_are_known` replaced the queue test of the
   leave-in-place refusal.
 
+### Update 2026-12-04 (PORT item 92)
+
+- There is no queue and no queue file. `pending-world-flags.txt` of an older build is renamed
+  `pending-world-flags.retired.txt` the first time it is seen (`retire_old_queue`) and never written into a
+  character. The "Your world caught up with the changes" notice is gone: it could not show any more.
+- The hook in the home load (fix 4) writes nothing now. It sets the old file aside and checks the proof file
+  `home-written.txt`: do the flags an earlier run wrote from co-op still read as written in the save?
+- Nothing younger than 20 s is sent or written when a session ends (docs/plans/2026-12-04/02-world-state-drift.md).
+
 ### How a test would show it (revision)
 
 1. A guest in the host's world sees the host do a world change. The guest's log shows "world change flag 110 on in

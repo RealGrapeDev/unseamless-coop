@@ -15,6 +15,7 @@
 /// the launcher, never as a persistent user environment variable (that would disarm the guard).
 pub const LAUNCH_MARKER: &str = "UNSEAMLESS_LAUNCH";
 
+pub mod build_check;
 pub mod config;
 pub mod crypto;
 pub mod death_debuffs;
@@ -30,12 +31,14 @@ pub mod loader;
 pub mod menu;
 pub mod notifications;
 pub mod pad;
+pub mod pad_glyphs;
 pub mod palette;
 pub mod peer;
 pub mod protocol;
 pub mod roster;
 pub mod saves;
 pub mod scaling;
+pub mod scrub;
 pub mod session_state;
 pub mod settings;
 pub mod spectate;

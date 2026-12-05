@@ -289,6 +289,12 @@ the rig's own log, then record the verdict + any new finding in SESSION-DRIVE.md
 > scrubs decimal-form SteamIDs. (The peer-SteamID register dumps
 > [SESSION-RE-RUNBOOK.md](SESSION-RE-RUNBOOK.md) warns about cannot occur in this run: the
 > create/join entry-hook sites are uncharted (`None`), so no such line is emitted at any level.)
+>
+> **Fork, 2026-12-04 (built, not run in game):** the raw log is now scrubbed at its file sink (live
+> switch `log_privacy`) and again by the launcher before it sends anything: the `steam: own SteamID`
+> line prints a keyed tag (`peer-k` + 8 hex, the same on both PCs of a session), ids in any printed
+> form and user folder names are replaced. A log written with the switch off, or by a build before
+> this change, is not clean on disk.
 
 ## Cross-references
 

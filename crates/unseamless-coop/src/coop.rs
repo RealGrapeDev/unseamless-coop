@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use unseamless_core::build_check::{self, Build, Partner, Verdict};
 use unseamless_core::config::Config;
 use unseamless_core::diagnostics::{ConnectReport, ForwardedLogArtifact, LobbyProgress, LobbyRole, VersionCheck, peer_tag};
 use unseamless_core::menu::{
@@ -69,6 +70,9 @@ const BANNER_LIVENESS: &str = "coop-liveness";
 /// The session-lifecycle banner (opening / searching / world-open / linking), cleared once connected
 /// or the session ends.
 const BANNER_SESSION: &str = "coop-session";
+/// The build mismatch banner (overlay only; the player-facing notice goes through `build_info`). Its own id:
+/// set and cleared by the build verdict ([`note_build_verdict`]), and cleared when a session starts or is left.
+const BANNER_BUILD: &str = "coop-build";
 
 // ---- Session lifecycle (user-facing) --------------------------------------------------------------
 //
@@ -146,6 +150,34 @@ static LINKED_PEER: AtomicU64 = AtomicU64::new(0);
 /// Has the session that captured `generation` been ended or superseded? The driver checks this each tick.
 fn stale(generation: u64) -> bool {
     SESSION_GEN.load(Ordering::Relaxed) != generation
+}
+
+/// The current side-channel generation ([`SESSION_GEN`]). A value read off the lobby, a join request or a
+/// goodbye is tagged with the generation it belongs to, and is only believed while that is still this one.
+pub fn generation() -> u64 {
+    SESSION_GEN.load(Ordering::Relaxed)
+}
+
+/// Whether this game hosts a password lobby a guest can find right now (open and waiting, or linked).
+pub fn lobby_open() -> bool {
+    IS_HOST.load(Ordering::Relaxed)
+        && matches!(SessionState::from_u8(SESSION.load(Ordering::Relaxed)), SessionState::Hosting | SessionState::Connected)
+}
+
+/// Live switch `session_repeat` (docs/plans/2026-12-04/01-session-reopen-and-items.md).
+fn session_repeat() -> bool {
+    crate::solo_rules::live(crate::solo_rules::Live::SessionRepeat)
+}
+
+/// A goodbye for the partner, waiting for the driver thread of the generation it was said in:
+/// `(generation, code, who)`. The driver sends it as one [`crate::session_flow::KIND_SESSION`] message on its
+/// way out, when it is linked; it never goes through the progress queue, so it cannot reach a later partner.
+static BYE: Mutex<Option<(u64, u32, String)>> = Mutex::new(None);
+
+/// The goodbye of `generation`, if one waits (taken; another generation's is left alone).
+fn take_bye(generation: u64) -> Option<(u32, String)> {
+    let mut bye = BYE.lock().unwrap_or_else(|e| e.into_inner());
+    if bye.as_ref().is_some_and(|b| b.0 == generation) { bye.take().map(|b| (b.1, b.2)) } else { None }
 }
 
 /// The co-op session flags the menu gates on. A named struct (not a `(bool, bool)` tuple) so the two
@@ -304,6 +336,8 @@ struct ForwardedLogSnapshot {
     run_id: String,
     revision: u64,
     records: usize,
+    /// How many forwarded records the host's privacy scrub had to change on arrival (`LogBundle::privacy_rewrites`).
+    rewrites: u64,
     artifacts: Vec<ForwardedLogArtifact>,
 }
 
@@ -318,9 +352,16 @@ fn begin_attempt() {
     ATTEMPTED.store(true, Ordering::Relaxed);
     with_report(|r| *r = ConnectReport::new());
     *EPOCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-    *FORWARDED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    clear_current_run_forwarded_logs();
+    // With repeatable sessions (live switch `session_repeat`) a new attempt keeps the logs a guest forwarded
+    // in an earlier link of this run: each later link writes its own files (`run_session`, "-L<n>").
+    if !session_repeat() {
+        *FORWARDED_LOGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        clear_current_run_forwarded_logs();
+    }
 }
+
+/// How many side-channel links this process has started (`run_session` entries).
+static LINKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Elapsed since [`begin_attempt`], for stamping a stage. `0` if somehow called before an attempt began
 /// (shouldn't happen — every stage note follows `begin_attempt` — but keeps this total).
@@ -369,6 +410,7 @@ fn stage_forwarded_logs(peer: &Peer, run_id: &str, last_staged_revision: &mut u6
             run_id: run_id.to_string(),
             revision,
             records,
+            rewrites: peer.log_bundle().privacy_rewrites(),
             artifacts: peer.log_bundle().forwarded_artifacts(run_id),
         })
     };
@@ -417,7 +459,16 @@ fn clear_current_run_forwarded_logs() {
     }
 }
 
-fn persist_forwarded_logs(dir: Option<&Path>, last_written_revision: &mut u64, announced: &mut bool) {
+/// How often at most the host says how many forwarded records it had to rewrite on arrival.
+const REWRITE_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+fn persist_forwarded_logs(
+    dir: Option<&Path>,
+    last_written_revision: &mut u64,
+    announced: &mut bool,
+    last_logged_rewrites: &mut Option<u64>,
+    last_rewrite_log: &mut Instant,
+) {
     let Some(dir) = dir else { return };
     let Some(snapshot) = forwarded_log_snapshot() else { return };
     if snapshot.records == 0 || snapshot.revision == *last_written_revision {
@@ -429,6 +480,20 @@ fn persist_forwarded_logs(dir: Option<&Path>, last_written_revision: &mut u64, a
             if !*announced {
                 *announced = true;
                 log::info!("forwarded logs: writing client artifacts under {}", dir.display());
+            }
+            // The guest scrubs its lines before it sends them, so 0 is the expected count; anything else
+            // means its scrub missed a line (or is switched off) and this PC still cleaned it. Said when
+            // the count changes, at most once a minute.
+            if *last_logged_rewrites != Some(snapshot.rewrites)
+                && (last_logged_rewrites.is_none() || last_rewrite_log.elapsed() >= REWRITE_LOG_INTERVAL)
+            {
+                *last_logged_rewrites = Some(snapshot.rewrites);
+                *last_rewrite_log = Instant::now();
+                log::info!(
+                    "forwarded logs: {} record(s), privacy rewrites on arrival: {}",
+                    snapshot.records,
+                    snapshot.rewrites
+                );
             }
         }
         Err(e) => log::warn!("forwarded logs: couldn't write client artifacts under {}: {e}", dir.display()),
@@ -524,15 +589,19 @@ pub fn host(config: &Config) {
 /// **Join world** (client): search for an existing password-keyed lobby and enter it. Triggered by the
 /// menu action.
 pub fn join(config: &Config) {
-    start_session(config, LobbyIntent::Join);
+    let generation = start_session(config, LobbyIntent::Join);
+    // The game join that follows the link belongs to this request (game thread: every caller is a frame task).
+    if session_repeat() {
+        crate::session_probe::request_join(generation);
+    }
 }
 
 /// Begin a session in the chosen role: bump the generation (superseding any prior session and signalling
 /// any in-flight driver to tear down), publish the connecting state for the menu gating, and spawn one
 /// detached driver thread. The create + poll mechanism is rig-proven
 /// (`steam::run_lobby_callback_probe`); the joiner-finds-host leg across two machines is still validated
-/// by the two-player friend test (RIG-VERIFY in `steam.rs`).
-fn start_session(config: &Config, intent: LobbyIntent) {
+/// by the two-player friend test (RIG-VERIFY in `steam.rs`). Returns the new session's generation.
+fn start_session(config: &Config, intent: LobbyIntent) -> u64 {
     let generation = SESSION_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     let is_host = matches!(intent, LobbyIntent::Host);
     // Store IS_HOST *before* SESSION goes non-Off: a reader that checks `in_session` (SESSION) first and
@@ -541,6 +610,10 @@ fn start_session(config: &Config, intent: LobbyIntent) {
     // explicit Acquire/Release. Keep this order (and the SESSION-first order in `leave`/`fail_session`).
     IS_HOST.store(is_host, Ordering::Relaxed);
     SESSION.store(SessionState::Connecting.as_u8(), Ordering::Relaxed);
+    // A new session starts without the last one's version and build banners (they stay up after a failed
+    // session, so the reason is still readable until the retry).
+    clear_banner(BANNER_VERSION);
+    clear_banner(BANNER_BUILD);
     // Shared constants (not local literals) so the Actions-tab status row, which renders the same
     // copy from `SessionStatus::line`, can never drift from these banners.
     set_banner(
@@ -553,6 +626,20 @@ fn start_session(config: &Config, intent: LobbyIntent) {
     // forward. Captured here and applied in `run_session` once we know the role held.
     let forward_pref = config.debug.forward_to_host;
     spawn_driver("unseamless-coop-lobby", move || run_discovery(password, intent, forward_pref, generation));
+    generation
+}
+
+/// [`leave`], telling the partner why first: the driver thread of the session that ends sends one goodbye
+/// (`code` = `session_flow::BYE_*`, `who` = this player's name) before it leaves its lobby, if it is linked.
+pub fn leave_with(code: u32, who: String) {
+    *BYE.lock().unwrap_or_else(|e| e.into_inner()) = Some((SESSION_GEN.load(Ordering::Relaxed), code, who));
+    leave();
+}
+
+/// [`leave`] with no goodbye (the session ended on the other side, or a join gave up).
+pub fn leave_quiet() {
+    *BYE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    leave();
 }
 
 /// **Leave world**: end the active session. Bumps the generation (the in-flight driver sees it go
@@ -565,6 +652,7 @@ pub fn leave() {
     PHASE.store(Phase::Off.as_u8(), Ordering::Relaxed);
     clear_banner(BANNER_SESSION);
     clear_banner(BANNER_VERSION);
+    clear_banner(BANNER_BUILD);
     clear_banner(BANNER_LIVENESS);
     toast(Severity::Info, "Left the session.");
 }
@@ -585,6 +673,8 @@ fn fail_session(generation: u64, why: impl Into<String>) {
     }
     let why = why.into();
     record_failure(why.clone());
+    // The toast below is invisible with the overlay off: session_flow says it on the game's message line.
+    crate::session_flow::driver_failed(&why);
     PHASE.store(Phase::Failed.as_u8(), Ordering::Relaxed);
     SESSION.store(SessionState::Off.as_u8(), Ordering::Relaxed);
     IS_HOST.store(false, Ordering::Relaxed);
@@ -611,6 +701,9 @@ impl Drop for DriverAlive {
 /// `steam_api64.dll` during shutdown (a driver thread calling an unloaded Steam client); the guest, whose
 /// channel the leave key had closed, exited cleanly. Returns how many threads were still alive.
 pub fn shutdown_and_wait(max: Duration) -> u32 {
+    // The partner is told this game quits (the driver thread sends it on its way out, if it is linked).
+    *BYE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((SESSION_GEN.load(Ordering::Relaxed), crate::session_flow::BYE_QUIT, String::new()));
     SESSION_GEN.fetch_add(1, Ordering::Relaxed);
     SESSION.store(SessionState::Off.as_u8(), Ordering::Relaxed);
     let start = Instant::now();
@@ -639,6 +732,12 @@ fn spawn_driver(name: &str, body: impl FnOnce() + Send + 'static) {
 /// (the captured `generation` goes [`stale`]); every failure to start surfaces a plain-words toast via
 /// [`fail_session`] and resets the menu so the user can retry.
 fn run_discovery(password: String, intent: LobbyIntent, forward_pref: bool, generation: u64) {
+    run_discovery_inner(password, intent, forward_pref, generation);
+    // A goodbye of this generation that no linked session sent (the leave came before the link) is dropped.
+    let _ = take_bye(generation);
+}
+
+fn run_discovery_inner(password: String, intent: LobbyIntent, forward_pref: bool, generation: u64) {
     begin_attempt();
     PHASE.store(Phase::Linking.as_u8(), Ordering::Relaxed);
 
@@ -651,7 +750,7 @@ fn run_discovery(password: String, intent: LobbyIntent, forward_pref: bool, gene
     };
     with_report(|r| r.self_id_at = Some(elapsed()));
 
-    let Some(mut discovery) = LobbyDiscovery::start(self_id, &password, intent) else {
+    let Some(mut discovery) = LobbyDiscovery::start(self_id, &password, intent, generation) else {
         log::warn!("coop: Steam matchmaking unavailable; lobby discovery not started");
         fail_session(generation, "Steam matchmaking unavailable (Steam not up or an export is missing).");
         return;
@@ -669,6 +768,11 @@ fn run_discovery(password: String, intent: LobbyIntent, forward_pref: bool, gene
     // First moment we entered the open-and-waiting state, to time the one-time nudge below.
     let mut hosting_since: Option<Instant> = None;
     let mut nudged = false;
+    // Whether this host is waiting again in a lobby it kept (see below).
+    let mut kept_lobby = false;
+    // A host under `session_repeat` comes back here when its partner left the lobby: the lobby is kept and
+    // the next partner (or the same one) is resolved in it.
+    loop {
     let (peer_id, is_host) = loop {
         if stale(generation) {
             return; // user left (or superseded): dropping `discovery` leaves the lobby (its Drop)
@@ -700,6 +804,13 @@ fn run_discovery(password: String, intent: LobbyIntent, forward_pref: bool, gene
                         "Still no one. If your friend also opened a world, one of you should Leave and Join instead.",
                     );
                 }
+                // A host waiting again in a lobby it kept goes on with the lobby data exchange: a game session
+                // that ended (or was made again) while nobody was linked is withdrawn (or published) before the
+                // next guest reads it, and "no guest's rest count" is read. Before the first link of a lobby
+                // nothing is exchanged, as before.
+                if kept_lobby {
+                    discovery.exchange_game_lobby();
+                }
             }
             LobbyResult::Pending => {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -729,7 +840,92 @@ fn run_discovery(password: String, intent: LobbyIntent, forward_pref: bool, gene
     );
     // Hand the resolved peer + role to the rung-2 driver, keeping `discovery` alive so teardown can leave
     // the lobby — lobbies are discovery, not a new transport.
-    run_session(self_id, peer_id, is_host, forward, generation, discovery);
+    match run_session(self_id, peer_id, is_host, forward, generation, &mut discovery) {
+        // Dropping `discovery` leaves the lobby (its Drop).
+        SessionEnd::Ended => return,
+        SessionEnd::PeerLeft => {
+            if stale(generation) {
+                return;
+            }
+            // Not plain stores: `leave()` on the game thread may run between the check above and here, and a
+            // store would then publish "hosting" over its "off" with no driver and no lobby left behind it
+            // (the next Open World would see "in a session" and never host).
+            if !back_to_waiting(&SESSION, &PHASE) || stale(generation) {
+                return;
+            }
+            clear_banner(BANNER_VERSION);
+            // The overlay banner about that partner's build goes with it (a pending on-screen notice does not:
+            // a friend who left to restart the launcher was the reason for it).
+            clear_banner(BANNER_BUILD);
+            clear_banner(BANNER_LIVENESS);
+            set_banner(BANNER_SESSION, Severity::Info, WORLD_OPEN_WAITING_MESSAGE);
+            log::info!("coop: our partner left the lobby; back to waiting (lobby kept)");
+            deadline = None;
+            hosting_since = Some(Instant::now());
+            nudged = true;
+            kept_lobby = true;
+        }
+    }
+    }
+}
+
+/// A host whose partner left goes back to waiting in the lobby it kept: `Connected` (or still `Hosting`, when
+/// the partner was gone before the handshake) becomes `Hosting`, and a link phase of `Linked` / `Lost` becomes
+/// `Linking`. Compare-and-swap, so a value written since by `leave()` (`Off`) or by a newer session
+/// (`Connecting`) is never overwritten. Returns whether this driver still owns the published state.
+fn back_to_waiting(session: &AtomicU8, phase: &AtomicU8) -> bool {
+    let hosting = SessionState::Hosting.as_u8();
+    let ours = match session.compare_exchange(SessionState::Connected.as_u8(), hosting, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => true,
+        Err(now) => now == hosting,
+    };
+    if ours {
+        for from in [Phase::Linked, Phase::Lost] {
+            let _ = phase.compare_exchange(from.as_u8(), Phase::Linking.as_u8(), Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+    ours
+}
+
+/// A partner that is missing from a host's lobby must also have been silent on the side channel for this long
+/// before its link ends (each side sends a ping and its hello once a second, `MAINTAIN_INTERVAL`).
+const ABSENT_SILENCE: Duration = Duration::from_secs(3);
+
+/// What a host makes of a partner that is missing from its lobby's member list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Absence {
+    /// Fewer than three checks in a row: nothing yet.
+    Wait,
+    /// Gone from the lobby and from the game session, and silent on the side channel: the link ends.
+    Left,
+    /// Still in the game session: the link is kept.
+    InGame,
+    /// Not in the game session, but the side channel still hears it: the link is kept. Steam's member list alone
+    /// never ends a link that answers (review of 2026-12-05: a guest that had linked and was still on its way
+    /// into the game session would have lost the side channel for the whole session over one wrong reading).
+    Answers,
+}
+
+/// `absent_checks`: checks in a row (a second apart) without the partner in the lobby; `players`: the game
+/// session's roster size; `silent_for`: since the side channel last received a frame from the partner.
+fn absence(absent_checks: u32, players: u32, silent_for: Duration) -> Absence {
+    if absent_checks < 3 {
+        Absence::Wait
+    } else if players >= 2 {
+        Absence::InGame
+    } else if silent_for < ABSENT_SILENCE {
+        Absence::Answers
+    } else {
+        Absence::Left
+    }
+}
+
+/// How a linked side-channel session ended.
+enum SessionEnd {
+    /// For good: the caller returns and its lobby is left.
+    Ended,
+    /// A host's partner left the lobby (and the game session): the host goes back to waiting in the lobby it keeps.
+    PeerLeft,
 }
 
 /// RAII reset for client log-forwarding: created (set on) only for a forwarding client, it turns
@@ -743,27 +939,31 @@ impl Drop for ForwardGuard {
 }
 
 /// The rung-2 driver: stand up a `Session` over Steam P2P to the resolved partner, then pump/maintain
-/// it until the user Leaves (the captured `generation` goes [`stale`]). Holds `_discovery` purely for its
-/// scope: its [`Drop`] leaves the Steam lobby on every exit path. A failure to *start* the transport
+/// it until the user Leaves (the captured `generation` goes [`stale`]). The caller owns `discovery`: its
+/// [`Drop`] leaves the Steam lobby once the caller returns, on every path. A failure to *start* the transport
 /// degrades via [`fail_session`] (toast + reset), never aborts.
+///
+/// 2026-12-04: a host under `session_repeat` gets [`SessionEnd::PeerLeft`] back when its partner is gone
+/// from the lobby and from the game session and its side channel is silent ([`absence`]), and keeps the lobby
+/// for the next one.
 fn run_session(
     self_id: PeerId,
     peer_id: PeerId,
     is_host: bool,
     forward: bool,
     generation: u64,
-    // Retained for its `Drop`, which leaves the Steam lobby on any exit below, and (fork) for the
-    // game-lobby exchange on its lobby data (`exchange_game_lobby`, once a second).
-    mut discovery: LobbyDiscovery,
-) {
-    // Every early return / loop exit below drops `_discovery`, whose `Drop` leaves the Steam lobby — so
-    // teardown can't forget to leave it on any path (timeout, failure, Leave, or a panic unwinding the
+    // The caller's, for the game-lobby exchange on its lobby data (`exchange_game_lobby`, once a second) and
+    // the partner's presence in a host's lobby.
+    discovery: &mut LobbyDiscovery,
+) -> SessionEnd {
+    // Every `Ended` below makes the caller return and drop `discovery`, whose `Drop` leaves the Steam lobby —
+    // so teardown can't forget to leave it on any path (timeout, failure, Leave, or a panic unwinding the
     // driver thread). `fail_session` no-ops when the generation is stale, so these are safe to call
     // unconditionally.
     if self_id == peer_id {
         log::error!("coop: resolved partner is our own SteamID; nothing to connect to");
         fail_session(generation, "Resolved partner is our own SteamID, nothing to connect to.");
-        return;
+        return SessionEnd::Ended;
     }
     // Publish the peer for consumers that drive the game's own transport at it (the rung-3
     // transport-standup probe). Gated by `is_linked()` in [`linked_peer`], so this is safe to leave set.
@@ -774,7 +974,7 @@ fn run_session(
     let Some(net) = Networking::resolve() else {
         log::warn!("coop: ISteamNetworkingMessages unavailable; side-channel not started");
         fail_session(generation, "Steam networking unavailable, couldn't open the co-op channel.");
-        return;
+        return SessionEnd::Ended;
     };
     // We know the peer out of band, so accept its session up front rather than waiting on the
     // SessionRequest callback (which we deliberately don't pump — see COOP-CONNECTION.md). The first
@@ -821,23 +1021,49 @@ fn run_session(
     let mut mirrored = session.peer().config().clone();
     let mut last_maintain = Instant::now();
     let run_id = crate::logger::active_run_id().unwrap_or_else(|| "unknown-run".to_string());
+    // Each later link of this process writes its own forwarded-log files (`begin_attempt` keeps the earlier ones).
+    let link = LINKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let run_id = if session_repeat() && link >= 2 { format!("{run_id}-L{link}") } else { run_id };
     let log_dir = crate::logger::active_log_dir();
     let mut last_forwarded_stage_revision = 0;
     let mut last_forwarded_write_revision = 0;
     let mut last_forwarded_flush = Instant::now();
     let mut announced_forwarded_logs = false;
+    let mut last_logged_rewrites: Option<u64> = None;
+    let mut last_rewrite_log = Instant::now();
     // Bound the handshake: once the partner is resolved we expect its `Hello` promptly. If it never
     // arrives (one-way NAT, peer crashed, P2P never opened), don't sit "Linking…"/"waiting" forever —
     // give up with a plain-words toast so the user can retry instead of being stuck until they Leave.
     let connect_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut linked = false;
+    // The build check (docs/plans/2026-12-04/05-build-identity-licence-publish.md): every session starts from a
+    // clean reading of the partner's build (a host keeps `discovery` across guests), and judges each change of it.
+    discovery.forget_partner_build();
+    let our_build = crate::build_info::ours();
+    let mut partner_seen = Partner::Unknown;
+    let mut build_verdict = Verdict::Unknown;
     let mut lost = false;
+    let mut relinks = 0u64;
+    // Host, `session_repeat`: the partner's presence in our lobby, asked once a second.
+    let mut presence_at = Instant::now();
+    let mut absent_checks = 0u32;
+    let mut absent_logged: Option<Absence> = None;
+    // When the side channel last received a frame from the partner (the start counts: nothing heard yet).
+    let mut heard_at = Instant::now();
 
     loop {
-        // Teardown: the user Left (or a new session superseded us). Dropping `discovery` leaves the lobby
-        // and `_forward_guard` resets forwarding; nothing else to undo.
+        // Teardown: the user Left (or a new session superseded us). The caller then drops `discovery` (the
+        // lobby is left) and `_forward_guard` resets forwarding; nothing else to undo.
         if stale(generation) {
-            return;
+            // The goodbye of this session, if one was left for it: one message, sent before the lobby is left.
+            if let Some((code, who)) = take_bye(generation)
+                && linked
+            {
+                let out = session.peer_mut().progress(crate::session_flow::KIND_SESSION, code, who);
+                session.broadcast(out);
+                log::info!("coop: said goodbye (code {code})");
+            }
+            return SessionEnd::Ended;
         }
 
         // Client: ship locally-produced debug logs the host asked us to forward, before the pump so
@@ -854,11 +1080,57 @@ fn run_session(
             let out = session.peer_mut().progress(kind, id, who);
             session.broadcast(out);
         }
-        session.pump();
+        if session.pump() > 0 {
+            heard_at = Instant::now();
+        }
         // Fork: shared progress, side channel -> game thread.
         crate::progress::deliver(session.peer_mut().take_progress());
+        if session.peer().relinks() != relinks {
+            relinks = session.peer().relinks();
+            log::info!("coop: peer re-linked with a new nonce; sequence gates reset");
+        }
+        // A host keeps its lobby: when the partner is gone from it (three checks in a row, a second apart) and
+        // from the game session, and nothing came from it on the side channel for 3 s, this link ends and the
+        // caller waits for the next partner in the same lobby.
+        if is_host && session_repeat() && presence_at.elapsed() >= Duration::from_secs(1) {
+            presence_at = Instant::now();
+            if discovery.peer_present(peer_id) {
+                absent_checks = 0;
+                absent_logged = None;
+            } else {
+                absent_checks += 1;
+                let verdict = absence(absent_checks, crate::session_flow::PLAYERS.load(Ordering::Relaxed), heard_at.elapsed());
+                match verdict {
+                    Absence::Wait => {}
+                    Absence::Left => return SessionEnd::PeerLeft,
+                    // Logged once per absence and reason.
+                    Absence::InGame | Absence::Answers => {
+                        if absent_logged != Some(verdict) {
+                            absent_logged = Some(verdict);
+                            if verdict == Absence::InGame {
+                                log::info!("coop: the partner left our lobby but is still in the game session; link kept");
+                            } else {
+                                log::info!("coop: the partner is not in our lobby's member list but its link still answers; link kept");
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // The host game's session lobby id, host -> joiner, over our lobby's data (see the steam module).
         discovery.exchange_game_lobby();
+        // The build tokens, both ways, over the same lobby. Judged on every change of the reading, linked or not
+        // (two builds whose wire versions differ never link, and are told so here); `linked` is the value the
+        // last pass left and only labels the log line.
+        discovery.exchange_build();
+        if *discovery.partner_build() != partner_seen {
+            partner_seen = discovery.partner_build().clone();
+            let v = build_check::verdict(&our_build, &partner_seen);
+            if v != build_verdict {
+                build_verdict = v;
+                note_build_verdict(generation, &our_build, &partner_seen, &build_verdict, linked);
+            }
+        }
         if is_host {
             stage_forwarded_logs(session.peer(), &run_id, &mut last_forwarded_stage_revision);
         }
@@ -875,7 +1147,13 @@ fn run_session(
             last_maintain = Instant::now();
         }
         if is_host && last_forwarded_flush.elapsed() >= FORWARDED_LOG_FLUSH_INTERVAL {
-            persist_forwarded_logs(log_dir.as_deref(), &mut last_forwarded_write_revision, &mut announced_forwarded_logs);
+            persist_forwarded_logs(
+                log_dir.as_deref(),
+                &mut last_forwarded_write_revision,
+                &mut announced_forwarded_logs,
+                &mut last_logged_rewrites,
+                &mut last_rewrite_log,
+            );
             last_forwarded_flush = Instant::now();
         }
 
@@ -898,11 +1176,47 @@ fn run_session(
         // this deadline — governs; a transient drop is handled by the "lost contact" banner.)
         if !linked && Instant::now() >= connect_deadline {
             log::warn!("coop: partner {} never completed the handshake; giving up", peer_tag(peer_id));
+            if matches!(build_verdict, Verdict::Differ(_)) {
+                log::warn!(
+                    "coop: the handshake never completed and the builds differ - that is the likely cause (see BUILD MISMATCH above)"
+                );
+            }
             fail_session(generation, "Couldn't reach your friend, no response. Try again.");
-            return;
+            return SessionEnd::Ended;
         }
 
         std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// A changed build verdict: one log line, the notice for the game's message line (`build_info`, which a
+/// player sees with the overlay off) and the overlay banner. Nothing on a session's exit path cancels a
+/// notice: it lives in `build_info`, and a friend who left to restart the launcher was the reason for it.
+/// `Unknown` does nothing (the steam line already says why) and cancels nothing.
+fn note_build_verdict(generation: u64, ours: &Build, partner: &Partner, verdict: &Verdict, linked: bool) {
+    match verdict {
+        Verdict::Unknown => {}
+        Verdict::Same => {
+            log::info!("coop: builds match (dll {}, {}; linked={linked})", ours.dll, build_check::name(ours));
+            crate::build_info::report(generation, None);
+            if !stale(generation) {
+                clear_banner(BANNER_BUILD);
+            }
+        }
+        Verdict::Differ(text) => {
+            let theirs = match partner {
+                Partner::Token(token) => token.as_str(),
+                Partner::Older | Partner::Unknown => "none (older build)",
+            };
+            log::warn!(
+                "coop: BUILD MISMATCH - ours {}, partner's {theirs} (linked={linked}); notice: {text}",
+                build_check::token(ours)
+            );
+            crate::build_info::report(generation, Some(text));
+            if !stale(generation) {
+                set_banner(BANNER_BUILD, Severity::Warning, text.clone());
+            }
+        }
     }
 }
 
@@ -1066,5 +1380,50 @@ impl Transport for SteamP2PTransport {
 
     fn local_id(&self) -> PeerId {
         self.local_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_goes_back_to_waiting_only_over_its_own_state() {
+        let run = |session: SessionState, phase: Phase| {
+            let (s, p) = (AtomicU8::new(session.as_u8()), AtomicU8::new(phase.as_u8()));
+            let ours = back_to_waiting(&s, &p);
+            (ours, SessionState::from_u8(s.load(Ordering::Relaxed)), Phase::from_u8(p.load(Ordering::Relaxed)))
+        };
+        // The partner left a linked (or silent) session: hosting and waiting again.
+        assert_eq!(run(SessionState::Connected, Phase::Linked), (true, SessionState::Hosting, Phase::Linking));
+        assert_eq!(run(SessionState::Connected, Phase::Lost), (true, SessionState::Hosting, Phase::Linking));
+        // The partner was gone before the handshake landed: still hosting.
+        assert_eq!(run(SessionState::Hosting, Phase::Linking), (true, SessionState::Hosting, Phase::Linking));
+        // `leave()` ran in between (the leave key, Close World): its "off" stays, and so does its phase.
+        assert_eq!(run(SessionState::Off, Phase::Off), (false, SessionState::Off, Phase::Off));
+        // A newer session has started: nothing of it is touched.
+        assert_eq!(run(SessionState::Connecting, Phase::Linking), (false, SessionState::Connecting, Phase::Linking));
+        assert_eq!(run(SessionState::Connecting, Phase::Linked), (false, SessionState::Connecting, Phase::Linked));
+    }
+
+    #[test]
+    fn a_link_that_still_answers_is_never_ended_on_lobby_membership_alone() {
+        let (quiet, heard) = (Duration::from_secs(3), Duration::from_millis(900));
+        // One or two checks without the partner in the lobby: nothing yet, whatever else reads.
+        assert_eq!(absence(1, 1, quiet), Absence::Wait);
+        assert_eq!(absence(2, 0, Duration::from_secs(60)), Absence::Wait);
+        // The partner left: gone from the lobby and the game session, and its driver stopped sending.
+        assert_eq!(absence(3, 1, quiet), Absence::Left);
+        assert_eq!(absence(3, 0, Duration::from_secs(40)), Absence::Left);
+        // Never heard at all (the handshake did not land) counts from the session's start.
+        assert_eq!(absence(5, 1, Duration::from_secs(5)), Absence::Left);
+        // Still in the game session: kept, silent or not.
+        assert_eq!(absence(3, 2, quiet), Absence::InGame);
+        assert_eq!(absence(9, 2, heard), Absence::InGame);
+        // Not in the roster yet (the game join is in flight) and missing from Steam's member list, but its pings
+        // still arrive: the link is kept, and it ends on a later check once the pings have stopped for 3 s.
+        assert_eq!(absence(3, 1, heard), Absence::Answers);
+        assert_eq!(absence(30, 0, Duration::from_millis(2999)), Absence::Answers);
+        assert_eq!(absence(31, 0, quiet), Absence::Left);
     }
 }

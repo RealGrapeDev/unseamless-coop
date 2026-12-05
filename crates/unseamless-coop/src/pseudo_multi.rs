@@ -19,7 +19,7 @@ use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
 
 const GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
 const CEREMONY_START_OFFSET: usize = 0x1_409f_c780 - 0x1_4000_0000;
-const CEREMONY_START_PROLOGUE: [u8; 16] =
+pub(crate) const CEREMONY_START_PROLOGUE: [u8; 16] =
     [0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50];
 const FINISH_OFFSET: usize = 0x1_4059_9950 - 0x1_4000_0000;
 const FINISH_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20];
@@ -30,7 +30,7 @@ const NPC_HOST_OFFSET: usize = 0x1_409f_9990 - 0x1_4000_0000;
 const NPC_HOST_PROLOGUE: [u8; 18] =
     [0x40, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24, 0x30, 0xFE, 0xFF, 0xFF, 0xFF];
 const CLEANUP_OFFSET: usize = 0x1_409f_c150 - 0x1_4000_0000;
-const CLEANUP_PROLOGUE: [u8; 18] =
+pub(crate) const CLEANUP_PROLOGUE: [u8; 18] =
     [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20];
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -108,6 +108,8 @@ fn caller(r: &Registers) -> usize {
 }
 
 fn log_start(regs: *mut Registers, ori: usize) -> usize {
+    // This site is also session_probe's map-move arm: one hook, both traces (before the original, entry registers).
+    crate::session_probe::on_move_arm(regs);
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let before = catch_unwind(AssertUnwindSafe(|| {
@@ -181,6 +183,8 @@ fn log_npc_host(regs: *mut Registers, ori: usize) -> usize {
 }
 
 fn log_cleanup(regs: *mut Registers, ori: usize) -> usize {
+    // This site is also session_probe's map-move run: one hook, both traces (before the original, entry registers).
+    crate::session_probe::on_move_run(regs);
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let before = state();

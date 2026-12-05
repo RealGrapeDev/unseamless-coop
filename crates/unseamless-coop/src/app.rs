@@ -131,6 +131,8 @@ fn init_subsystems(
     #[cfg(debug_assertions)]
     crate::guide_log::init();
     crate::logger::init(config, base);
+    // Which build this is (release, sources, the loaded file's SHA-256): one `build:` line, right after the header.
+    crate::build_info::init(crate::SELF_MODULE.load(std::sync::atomic::Ordering::Relaxed));
     crate::notify::init();
     // Queue for menu-requested session actions (overlay → game thread). Before any feature ticks.
     crate::actionq::init();
@@ -247,6 +249,9 @@ fn pre_task_startup(config: &unseamless_core::config::Config, base: &std::path::
     crate::steam::install_shutdown_hook();
     // Fork: solo-like rules in a co-op session (graces, travel, no go-home while alive).
     crate::solo_rules::install(config);
+    // Fork: PlayStation button pictures and the two extra entries in the game's prompt-device row. Not inside
+    // solo_rules: it does not depend on `gameplay.solo_rules`.
+    crate::pad_glyphs::install(config);
 
     // Parent-loader: bring up other DLL mods from `mods/` before we block on the task system, so
     // they can hook game init as early as possible. We're our own `dinput8.dll`, so this is on us.

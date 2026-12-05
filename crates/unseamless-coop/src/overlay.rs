@@ -1582,14 +1582,14 @@ fn export_bundle_to_disk(config: &Config, module: usize) {
         "release (stripped)"
     };
     // Self-describing header from the live config — RunInfo::from_config is the *redacting* path (the
-    // session password never reaches the bundle); the final scrub in export_bundle then also strips the
-    // raw SteamID it carries. `started_at` is wall-clock epoch seconds (core has no clock); run_id
+    // session password never reaches the bundle); the final scrub in export_bundle then also strips a
+    // raw SteamID, and `privacy::text` below this PC's own folders. `started_at` is wall-clock epoch seconds (core has no clock); run_id
     // "export" marks this as an on-demand capture, not a fresh process launch.
     let started_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs().to_string())
         .unwrap_or_default();
-    let header = RunInfo::from_config(
+    let mut info = RunInfo::from_config(
         config,
         "export".to_string(),
         env!("CARGO_PKG_VERSION").to_string(),
@@ -1597,8 +1597,10 @@ fn export_bundle_to_disk(config: &Config, module: usize) {
         env!("UNSEAMLESS_BUILD_ID").to_string(),
         format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         started_at,
-    )
-    .header_block();
+    );
+    // The same privacy line as the run log's header: which key this bundle's tags were made with.
+    info.privacy = crate::privacy::header_value();
+    let header = info.header_block();
 
     // Latest live snapshot, if the debug panel was ever shown this session (the publisher only runs
     // while it's visible). `None` is fine — the boot snapshot is always in the log tail below.
@@ -1614,6 +1616,9 @@ fn export_bundle_to_disk(config: &Config, module: usize) {
 
     let forwarded = crate::coop::persist_forwarded_logs_for_export(module);
     let bundle = export_bundle_with_forwarded_summary(&header, live.as_deref(), &tail, forwarded.as_deref());
+    // Once more with this PC's own folders added to the shape rules: the log tail comes from the
+    // on-screen ring, which no sink has cleaned.
+    let bundle = crate::privacy::text(&bundle);
 
     // The install's unseamless-coop/ folder (config + logs live here too), mirroring app.rs's
     // self-dir-or-cwd fallback so the file always lands somewhere findable. Create the folder in case

@@ -441,6 +441,12 @@ pub(super) fn settled(id: u32) -> Option<Step> {
     with_buf(|b| b.settling.remove(&id).map(|(s, _)| s)).flatten()
 }
 
+/// The session is over: every map-block step still waiting to settle is dropped (flag_sync names them in its log;
+/// nothing younger than the settle time is carried). Each flag with its age.
+pub(super) fn drop_settling() -> Vec<(u32, std::time::Duration)> {
+    with_buf(|b| std::mem::take(&mut b.settling).into_iter().map(|(id, (_, t))| (id, t.elapsed())).collect()).unwrap_or_default()
+}
+
 /// Send a settled map-block step: offs turned on again since are left out; none left (and no range) = a lone flag.
 pub(super) fn send_settled(mut step: Step) {
     step.old.retain(|&i| flag_value(i) == Some(false));
@@ -522,6 +528,16 @@ pub(super) fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState
         log::warn!("flag_sync: an NPC step from another game did not read ({} / {})", e.id, e.who);
         return;
     };
+    // A step holding a flag that is each player's own (a personal item-flag group, a per-player shop flag): a new
+    // build never sends one (its story and map arms leave these flags out); this is for an older peer.
+    if switch_on(Live::MapFlagsOnly)
+        && step.ids().any(|id| crate::solo_feel::personal_flag(id) || with_tables(|t| t.per_player.contains(&id)).unwrap_or(false))
+    {
+        if STEP_LOGS.fetch_add(1, Ordering::Relaxed) < STEP_LOG_MAX {
+            log::info!("flag_sync: step {} from {who} refused — a flag of it is each player's own", step.describe());
+        }
+        return;
+    }
     if !live() {
         log::info!("flag_sync: NPC step {} from {who} not applied — live switch npc_steps is off", step.describe());
         return;

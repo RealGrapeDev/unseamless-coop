@@ -45,6 +45,7 @@ class PE {
     this._functions = null;
     this._starts = null;
     this._rtti = null;
+    this._relocs = null;
   }
 
   section(rva) {
@@ -113,6 +114,52 @@ class PE {
       else hi = mid;
     }
     return lo;
+  }
+
+  // The base relocation table (data directory 5): the sorted RVAs of every
+  // 8-byte slot the loader rewrites when the image is not loaded at its
+  // preferred base (type 10, DIR64). Blocks of: page RVA u32, block size u32
+  // (the size counts its own 8 header bytes), then u16 entries with the type in
+  // the top 4 bits and the page offset in the low 12.
+  relocs() {
+    if (this._relocs) return this._relocs;
+    const out = [];
+    const dir = this.dirs[5];
+    if (dir && dir.rva && dir.size) {
+      const end = Math.min(dir.rva + dir.size, this.image.length);
+      let at = dir.rva;
+      while (at + 8 <= end) {
+        const page = this.u32(at);
+        const size = this.u32(at + 4);
+        if (size < 8) break;
+        const count = (size - 8) >> 1;
+        for (let i = 0; i < count && at + 10 + i * 2 <= end; i++) {
+          const entry = this.image.readUInt16LE(at + 8 + i * 2);
+          if (entry >> 12 === 10) out.push(page + (entry & 0xfff));
+        }
+        at += size;
+      }
+    }
+    out.sort((a, b) => a - b);
+    this._relocs = out;
+    return out;
+  }
+  // The relocated slot whose changing bytes hold rva, or -1. The game image
+  // loads at a 64 KiB-aligned base below 2^47, so of a slot's 8 bytes only
+  // +2..+5 change (the low 16 bits and the two top bytes stay as in the file).
+  relocatedAt(rva) {
+    const slots = this.relocs();
+    let lo = 0;
+    let hi = slots.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (slots[mid] + 2 <= rva) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found >= 0 && rva <= slots[found] + 5 ? slots[found] : -1;
   }
 
   // MSVC x64 RTTI: every complete object locator and the vtables that point at

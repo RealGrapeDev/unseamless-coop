@@ -34,7 +34,7 @@ static IN_TEST: AtomicBool = AtomicBool::new(false);
 static REGION: AtomicU8 = AtomicU8::new(0);
 const LOG_MAX: u32 = 3000;
 static LOGS: AtomicU32 = AtomicU32::new(0);
-const DUMP_MAX: usize = 120;
+const DUMP_MAX: usize = 600;
 type Key = (u32, u16, i32, i32);
 /// (region, verdict, changes logged) per key.
 type Seen = HashMap<Key, (u8, u8, u16)>;
@@ -130,7 +130,7 @@ fn test_hook(regs: *mut Registers, ori: usize) -> usize {
     ret as usize
 }
 
-fn event_of(event: usize) -> Option<(u32, u16)> {
+pub(crate) fn event_of(event: usize) -> Option<(u32, u16)> {
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 || event < 0x10000 || peek::<usize>(event) != base + EVENT_VTABLE_OFFSET {
         return None;
@@ -192,6 +192,61 @@ fn note(cond: usize, event: usize, region: u8) {
 /// +0x10 instruction offset); instruction i at data + `[data+0x28]` + offset + i*0x20 (u32 bank, u32 id, u64
 /// argument length, i64 argument offset); raw arguments at data + `[data+0x78]` + offset. A common function's
 /// parameters (X0_4 ...) are substituted elsewhere, so its raw arguments show the parameter slots' zeros.
+/// Instructions read per event by [`instruction_ids`] (the longest common scripts are a few hundred).
+const IDS_MAX: usize = 2048;
+
+/// The (bank, index) of every instruction of a running event (`CSEmkEventIns`), in order: the same reads as
+/// [`dump_event`] without the arguments. None when any part is unreadable (the caller then decides nothing).
+pub(crate) fn instruction_ids(event: usize) -> Option<Vec<(u32, u32)>> {
+    if !readable(event + 0xa0, 0x10) {
+        return None;
+    }
+    let ctx = peek::<usize>(event + 0xa0);
+    let header = peek::<usize>(event + 0xa8);
+    if !readable(ctx + 8, 8) || !readable(header, 0x18) {
+        return None;
+    }
+    let data = peek::<usize>(ctx + 8);
+    if !readable(data, 0x80) {
+        return None;
+    }
+    let count = peek::<u64>(header + 8) as usize;
+    if count == 0 || count > IDS_MAX {
+        return None;
+    }
+    let first = data + peek::<u64>(data + 0x28) as usize + peek::<u64>(header + 0x10) as usize;
+    if !readable(first, count * 0x20) {
+        return None;
+    }
+    Some((0..count).map(|i| (peek::<u32>(first + i * 0x20), peek::<u32>(first + i * 0x20 + 4))).collect())
+}
+
+/// The index of the instruction a running event is executing: `[event+0xD0]` points at it (the 1003 bank handler
+/// `0x14056F3A7` / `0x14057021E`: r15 = r8 = the event, `[r8+0xD0]` the instruction, `[r8+0xD8]` its arguments).
+/// Reliable inside an instruction's own handler (the 1003 "now" tests); None when unreadable or out of range.
+pub(crate) fn current_index(event: usize) -> Option<usize> {
+    if !readable(event + 0xa0, 0x38) {
+        return None;
+    }
+    let ctx = peek::<usize>(event + 0xa0);
+    let header = peek::<usize>(event + 0xa8);
+    if !readable(ctx + 8, 8) || !readable(header, 0x18) {
+        return None;
+    }
+    let data = peek::<usize>(ctx + 8);
+    if !readable(data, 0x80) {
+        return None;
+    }
+    let count = peek::<u64>(header + 8) as usize;
+    let first = data + peek::<u64>(data + 0x28) as usize + peek::<u64>(header + 0x10) as usize;
+    let now = peek::<usize>(event + 0xd0);
+    if now < first || !(now - first).is_multiple_of(0x20) {
+        return None;
+    }
+    let index = (now - first) / 0x20;
+    (index < count).then_some(index)
+}
+
 pub(crate) fn dump_event(id: u32, event: usize) {
     {
         let Ok(mut done) = DUMPED.try_lock() else { return };

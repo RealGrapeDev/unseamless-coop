@@ -66,16 +66,19 @@ static HOST_ID: AtomicU32 = AtomicU32::new(0);
 static GUEST_ID: AtomicU32 = AtomicU32::new(0);
 /// A use waiting for the tick: 0 none, 1 host item, 2 guest item.
 static USED: AtomicU8 = AtomicU8::new(0);
-/// The host closed its world with the item: the automatic host start waits for the item again.
-static WORLD_CLOSED: AtomicBool = AtomicBool::new(false);
+/// Whether the direct item give read as charted at install, before flag_sync hooked it (the items are given
+/// only then).
+static GIVE_OK: AtomicBool = AtomicBool::new(false);
+static GIVE_REFUSED_LOGGED: AtomicBool = AtomicBool::new(false);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static STAMPS: AtomicU32 = AtomicU32::new(0);
 static GIVES: AtomicU32 = AtomicU32::new(0);
 static TEXT_LOGS: AtomicU32 = AtomicU32::new(0);
 
-/// Whether the host closed its world with the item (auto_session's host start waits while it is).
+/// Whether the host closed its world (auto_session's host start waits while it is). The fact lives in
+/// session_flow.rs since 2026-12-04.
 pub fn world_closed() -> bool {
-    WORLD_CLOSED.load(Ordering::Relaxed)
+    crate::session_flow::world_closed()
 }
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
@@ -100,6 +103,11 @@ struct Strings {
     guest_leave: Vec<u16>,
     guest_info: Vec<u16>,
     guest_caption: Vec<u16>,
+    /// The names of the states session_flow.rs adds.
+    host_opening: Vec<u16>,
+    host_not_yours: Vec<u16>,
+    guest_returning: Vec<u16>,
+    guest_not_yours: Vec<u16>,
 }
 
 fn strings() -> &'static Strings {
@@ -119,7 +127,26 @@ fn strings() -> &'static Strings {
             "Use it to join your co-op partner once they have opened their world.\n\nUse it again while you are with \
              them to go back to your own world.\n\nNot consumed. Added by Unseamless Co-op.",
         ),
+        host_opening: wide("Co-op: Opening World..."),
+        host_not_yours: wide("Co-op: Open World (the host's item)"),
+        guest_returning: wide("Co-op: Returning..."),
+        guest_not_yours: wide("Co-op: Join World (your partner's item)"),
     })
+}
+
+/// The name session_flow.rs gives an item (1 host item, 2 guest item) in its current state.
+fn flow_name(s: &'static Strings, which: u8) -> &'static Vec<u16> {
+    use crate::session_flow::ItemName;
+    match crate::session_flow::item_name(which) {
+        ItemName::HostOpen => &s.host_open,
+        ItemName::HostOpening => &s.host_opening,
+        ItemName::HostClose => &s.host_close,
+        ItemName::HostNotYours => &s.host_not_yours,
+        ItemName::GuestJoin => &s.guest_join,
+        ItemName::GuestReturning => &s.guest_returning,
+        ItemName::GuestLeave => &s.guest_leave,
+        ItemName::GuestNotYours => &s.guest_not_yours,
+    }
 }
 
 fn in_session() -> bool {
@@ -132,6 +159,7 @@ fn text_for(id: u32, which: Text) -> Option<*const u16> {
     let guest = GUEST_ID.load(Ordering::Relaxed);
     let v = if id != 0 && id == host {
         match which {
+            Text::Name if crate::session_flow::active() => flow_name(s, 1),
             Text::Name if in_session() => &s.host_close,
             Text::Name => &s.host_open,
             Text::Info => &s.host_info,
@@ -139,6 +167,7 @@ fn text_for(id: u32, which: Text) -> Option<*const u16> {
         }
     } else if id != 0 && id == guest {
         match which {
+            Text::Name if crate::session_flow::active() => flow_name(s, 2),
             Text::Name if in_session() => &s.guest_leave,
             Text::Name => &s.guest_join,
             Text::Info => &s.guest_info,
@@ -216,6 +245,10 @@ fn lobby_protocol() -> (u32, u32) {
 
 fn toast(text: &str) {
     crate::notify::with_mut(|n| n.toast(Severity::Info, text.to_string(), DEFAULT_TOAST_SECS));
+    // The toast is invisible with the overlay off: the game's message line says it too.
+    if crate::solo_rules::live(crate::solo_rules::Live::SessionFlow) {
+        crate::session_flow::say(text.to_string());
+    }
 }
 
 fn act(which: u8) {
@@ -224,20 +257,20 @@ fn act(which: u8) {
     match (which, flags.in_session) {
         (1, true) if flags.is_host => {
             log::info!("session_items: the host item closes this world");
-            WORLD_CLOSED.store(true, Ordering::Relaxed);
-            crate::features::session_actions::leave_session_now();
+            crate::session_flow::close_world("item");
+            crate::features::session_actions::leave_session_now("item");
             toast("Your world is closed");
         }
         (2, true) if !flags.is_host => {
             log::info!("session_items: the guest item leaves the host's world");
-            crate::features::session_actions::leave_session_now();
+            crate::features::session_actions::leave_session_now("item");
         }
         (1, true) => toast("You are in your partner's world: use \"Co-op: Leave World\" first"),
         (2, true) => toast("Your world is open: use \"Co-op: Close World\" first"),
         (_, false) if !ready => toast("Co-op is not ready yet (Steam)"),
         (1, false) => {
             log::info!("session_items: the host item opens this world");
-            WORLD_CLOSED.store(false, Ordering::Relaxed);
+            crate::session_flow::open_world("item");
             crate::coop::host(&crate::state::snapshot());
             toast("Opening your world...");
         }
@@ -306,6 +339,17 @@ fn stamp(repo: &mut SoloParamRepository, id: u32, icon_from: Option<u32>) -> boo
         row.goods_use_anim(),
         row.icon_id()
     );
+    // The row's own bytes that decide where and by whom it may be used (2026-12-04: no log has shown an item
+    // used yet; these settle whether the row itself allows it, without a new game call).
+    const USE_BYTES: [usize; 13] = [0x3C, 0x3E, 0x42, 0x43, 0x48, 0x49, 0x4A, 0x6C, 0x6F, 0x79, 0x80, 0x82, 0xA0];
+    let at = row as *const _ as *const u8;
+    let bytes: Vec<String> = USE_BYTES
+        .iter()
+        .filter(|&&o| o < size)
+        // SAFETY: a live #[repr(C)] param row of `size` bytes; each offset is inside it.
+        .map(|&o| format!("+{o:#x}={:02x}", unsafe { at.add(o).read() }))
+        .collect();
+    log::info!("session_items: goods row {id} bytes after the stamp: {}", bytes.join(" "));
     STAMPS.fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -376,6 +420,12 @@ fn has_item(inv: usize, id: u32) -> bool {
 }
 
 fn give(id: u32) {
+    if !GIVE_OK.load(Ordering::Relaxed) {
+        if !GIVE_REFUSED_LOGGED.swap(true, Ordering::Relaxed) {
+            log::warn!("session_items: goods {id} not given: the direct item give did not read as expected at install");
+        }
+        return;
+    }
     let f = BASE.load(Ordering::Relaxed) + GIVE_OFFSET;
     // SAFETY: the game's direct item give `0x1405EBC80(category << 28, id, quantity)` (byte-checked by flag_sync's
     // hook there, which passes calls from elsewhere through), on the game thread.
@@ -411,7 +461,11 @@ pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let used = USED.swap(0, Ordering::Relaxed);
         if used != 0 {
-            act(used);
+            if crate::session_flow::active() {
+                crate::session_flow::item_used(used, "item");
+            } else {
+                act(used);
+            }
         }
         if !TICKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(120) {
             return;
@@ -432,6 +486,14 @@ fn code_ok(site: usize, expected: &[u8], name: &str) -> bool {
 
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
+    // The direct item give, compared while its entry is still the game's own (flag_sync hooks it right after this
+    // install). A mismatch only withholds the give; the rest of the install goes on.
+    let give_site = base + GIVE_OFFSET;
+    let give_ok = crate::patch::code_matches(give_site, &crate::flag_sync::GIVE_ITEM_PROLOGUE);
+    GIVE_OK.store(give_ok, Ordering::Relaxed);
+    if !give_ok {
+        log::warn!("session_items: the direct item give at {give_site:#x} does not read as expected; the items are not given");
+    }
     let use_site = base + USE_OFFSET;
     if !code_ok(use_site, &USE_PROLOGUE, "the item-used call")
         || !code_ok(base + FIND_OFFSET, &FIND_PROLOGUE, "the inventory find")

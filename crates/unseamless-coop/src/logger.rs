@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use simplelog::{CombinedLogger, ConfigBuilder, SharedLogger, WriteLogger};
 use unseamless_core::config::Config;
 use unseamless_core::diagnostics::RunInfo;
+use unseamless_core::scrub::{self, Framed, LineFramer};
 
 /// Where logs go, relative to the install dir — next to the config, easy to zip and share.
 const LOG_DIR: &str = "unseamless-coop/logs";
@@ -32,26 +33,140 @@ const PROFILE: &str = if cfg!(debug_assertions) {
     "release (stripped)"
 };
 
+/// The one place a run-log line is scrubbed (docs/plans/2026-12-04/03-log-privacy.md): a writer that joins
+/// the fragments it is given into whole lines, passes each through the privacy scrub and hands the result
+/// to `inner` with one `write_all`. A scrub per `write` call could never see a whole token: simplelog
+/// writes one record as several calls (the time, the level, each formatted piece; `{:#x}` writes `0x`
+/// and its digits separately). All three run-log writers are built on it: the writer thread's, the
+/// direct fallback, and the debug-assertions one.
+///
+/// With the live switch `log_privacy` off everything is written as it is, as before this writer existed
+/// (and its lines are counted as raw): no framing, so no length limit either. With the switch on, a line
+/// over `scrub::MAX_LINE` is replaced by a placeholder, never cut. Write errors are dropped: logging must
+/// never fail loudly, and `WriteLogger` could do nothing with them.
+struct ScrubWrite<W: Write> {
+    inner: W,
+    framer: LineFramer,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> ScrubWrite<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, framer: LineFramer::new(), buf: Vec::with_capacity(256) }
+    }
+
+    /// Scrub (or, with the switch off, keep), count and write one framed line.
+    fn line(inner: &mut W, buf: &mut Vec<u8>, scrubbing: bool, framed: Framed) {
+        buf.clear();
+        match framed {
+            Framed::Line(text, terminator) => {
+                if scrubbing {
+                    crate::privacy::sink_line(text, buf);
+                } else {
+                    buf.extend_from_slice(text);
+                    crate::privacy::count_raw(1);
+                }
+                buf.extend_from_slice(terminator);
+            }
+            Framed::TooLong => {
+                crate::privacy::count_long();
+                buf.extend_from_slice(scrub::TOO_LONG_PLACEHOLDER.as_bytes());
+                buf.push(b'\n');
+            }
+        }
+        let _ = inner.write_all(buf);
+    }
+
+    /// `write` with the live switch's state handed in (`scrubbing`), so both ways can be tested.
+    fn write_as(&mut self, scrubbing: bool, fragment: &[u8]) {
+        // Taken apart first, so the closures can use `inner` and `buf` while `framer` is borrowed.
+        let Self { inner, framer, buf } = self;
+        if scrubbing {
+            framer.push(fragment, &mut |framed| Self::line(inner, buf, true, framed));
+            return;
+        }
+        // The switch is off: the bytes go out as they are, whatever the length of a line. Only what
+        // the framer still holds from the time the switch was on has to be settled first.
+        let mut rest = fragment;
+        if framer.skipping() {
+            // The tail of an over-long line that already got its placeholder: it goes by, to its newline.
+            let cut = rest.iter().position(|b| *b == b'\n').map_or(rest.len(), |at| at + 1);
+            framer.push(&rest[..cut], &mut |_| {});
+            rest = &rest[cut..];
+            if rest.is_empty() {
+                return;
+            }
+        }
+        // The start of a line that was not finished yet goes out unscrubbed, like its rest (its newline,
+        // which is still to come, counts it).
+        framer.finish(&mut |framed| {
+            if let Framed::Line(text, _) = framed {
+                let _ = inner.write_all(text);
+            }
+        });
+        let _ = inner.write_all(rest);
+        let lines = rest.iter().filter(|b| **b == b'\n').count();
+        if lines > 0 {
+            crate::privacy::count_raw(lines as u64);
+        }
+    }
+
+    /// `flush` with the live switch's state handed in.
+    fn flush_as(&mut self, scrubbing: bool) -> std::io::Result<()> {
+        let Self { inner, framer, buf } = self;
+        framer.finish(&mut |framed| Self::line(inner, buf, scrubbing, framed));
+        inner.flush()
+    }
+}
+
+impl<W: Write> Write for ScrubWrite<W> {
+    fn write(&mut self, fragment: &[u8]) -> std::io::Result<usize> {
+        self.write_as(crate::solo_rules::live_log_privacy(), fragment);
+        Ok(fragment.len())
+    }
+
+    /// Writes a pending unfinished line too. A partial line can only be pending inside a record, and
+    /// simplelog calls `flush` only between records (under the same lock), so this never cuts a line
+    /// in two; the writer thread's chunks end with a newline (see [`ThreadedLog`]).
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_as(crate::solo_rules::live_log_privacy())
+    }
+}
+
 /// Release: the run log is written by its own thread. The 2026-12-02 two-PC run measured ~80-100 us of
 /// game-thread time per line with the plain `File` (one write call per record), so a burst of 70 lines made
-/// a 21-22 ms frame. A record is now one channel send; the writer thread writes everything queued and
-/// flushes whenever the queue runs dry, so at most the records still in flight are lost if the game dies.
+/// a 21-22 ms frame. simplelog hands one record over as several `write` calls, all under `WriteLogger`'s
+/// lock and ending with a newline; they are joined here, so a record is one allocation and one channel
+/// send of whole lines (before 2026-12-04 it was one of each per fragment). The writer thread scrubs every
+/// line ([`ScrubWrite`]), writes everything queued and flushes whenever the queue runs dry, so at most the
+/// records still in flight are lost if the game dies. The game thread never scrubs.
 #[cfg(not(debug_assertions))]
 enum ThreadedLog {
-    Thread(std::sync::mpsc::Sender<Vec<u8>>),
-    /// The thread could not be started: write directly, as before.
-    Direct(File),
+    Thread {
+        tx: std::sync::mpsc::Sender<Vec<u8>>,
+        /// The fragments of the record being written, until its newline.
+        line: Vec<u8>,
+    },
+    /// The thread could not be started: scrub and write directly, on the logging thread.
+    Direct(ScrubWrite<File>),
 }
+
+/// A record that grows past this without a newline is sent on in pieces (the writer thread's framer has
+/// answered such a line with its placeholder long before, at `scrub::MAX_LINE`, and skips to its end
+/// across the pieces, so no piece of an over-long line is scrubbed or written on its own; with the live
+/// switch off the pieces are written one after the other as they are, which is the whole line).
+#[cfg(not(debug_assertions))]
+const THREAD_CHUNK_MAX: usize = 1024 * 1024;
 
 #[cfg(not(debug_assertions))]
 impl ThreadedLog {
     fn start(file: File) -> Self {
         let Ok(direct) = file.try_clone() else {
-            return ThreadedLog::Direct(file);
+            return ThreadedLog::Direct(ScrubWrite::new(file));
         };
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let spawned = std::thread::Builder::new().name("usc-log-writer".into()).spawn(move || {
-            let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
+            let mut out = ScrubWrite::new(std::io::BufWriter::with_capacity(64 * 1024, file));
             while let Ok(first) = rx.recv() {
                 let _ = out.write_all(&first);
                 while let Ok(more) = rx.try_recv() {
@@ -61,8 +176,8 @@ impl ThreadedLog {
             }
         });
         match spawned {
-            Ok(_) => ThreadedLog::Thread(tx),
-            Err(_) => ThreadedLog::Direct(direct),
+            Ok(_) => ThreadedLog::Thread { tx, line: Vec::with_capacity(256) },
+            Err(_) => ThreadedLog::Direct(ScrubWrite::new(direct)),
         }
     }
 }
@@ -71,17 +186,28 @@ impl ThreadedLog {
 impl Write for ThreadedLog {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            ThreadedLog::Thread(tx) => {
-                let _ = tx.send(buf.to_vec());
+            ThreadedLog::Thread { tx, line } => {
+                // No scrub here: this is the logging thread (often the game thread).
+                line.extend_from_slice(buf);
+                if line.ends_with(b"\n") || line.len() > THREAD_CHUNK_MAX {
+                    let _ = tx.send(std::mem::replace(line, Vec::with_capacity(256)));
+                }
                 Ok(buf.len())
             }
             ThreadedLog::Direct(f) => f.write(buf),
         }
     }
 
+    /// Hands on what is pending and nothing else. It must not wait for the writer thread: the crash
+    /// filter calls it (crashdump.rs), and what is still queued when the process dies is lost, as before.
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            ThreadedLog::Thread(_) => Ok(()),
+            ThreadedLog::Thread { tx, line } => {
+                if !line.is_empty() {
+                    let _ = tx.send(std::mem::take(line));
+                }
+                Ok(())
+            }
             ThreadedLog::Direct(f) => f.flush(),
         }
     }
@@ -117,6 +243,9 @@ impl Write for DurableLog {
 /// `debug.enabled`), opens a fresh run log with the [`RunInfo`] header, prunes old logs, and
 /// installs a panic hook that captures a backtrace.
 pub fn init(config: &Config, base: &Path) {
+    // First: the key of the player tags and this PC's scrubber, before anything can log or make a tag.
+    crate::privacy::init(config);
+
     let level = if config.debug.enabled {
         config.debug.level.to_level_filter()
     } else {
@@ -126,7 +255,7 @@ pub fn init(config: &Config, base: &Path) {
     let run_id = run_id();
     // from_config redacts secrets internally — the header lands in a shareable log, so the type
     // makes it impossible to smuggle in an un-redacted config (and the password).
-    let info = RunInfo::from_config(
+    let mut info = RunInfo::from_config(
         config,
         run_id.clone(),
         env!("CARGO_PKG_VERSION").to_string(),
@@ -136,6 +265,8 @@ pub fn init(config: &Config, base: &Path) {
         platform(),
         run_id.clone(),
     );
+    // Which key the tags of this log were made with (the launcher compares it before it sends the log).
+    info.privacy = crate::privacy::header_value();
 
     // Always set the panic hook, even if file logging fails to open.
     install_panic_hook();
@@ -155,14 +286,22 @@ pub fn init(config: &Config, base: &Path) {
             return;
         }
     };
-    let _ = file.write_all(info.header_block().as_bytes());
+    // The header is written directly, so it is scrubbed here (a value of a secret-named config key that
+    // the redaction does not know, a path in a setting).
+    let _ = file.write_all(crate::privacy::text(&info.header_block()).as_bytes());
 
-    // Debug builds fsync each record (see [`DurableLog`]) so a hard crash can't lose the log tail;
-    // release hands each record to a writer thread (see [`ThreadedLog`]).
+    // Debug builds fsync each line (see [`DurableLog`]) so a hard crash can't lose the log tail;
+    // release hands each record to a writer thread (see [`ThreadedLog`]). Either way a line passes the
+    // privacy scrub on its way to the file ([`ScrubWrite`]).
     #[cfg(debug_assertions)]
-    let file_writer = DurableLog(file);
+    let file_writer = ScrubWrite::new(DurableLog(file));
     #[cfg(not(debug_assertions))]
     let file_writer = ThreadedLog::start(file);
+    // Whether the file sink scrubs on the logging thread (said once in the log, see `privacy::log_start`).
+    #[cfg(debug_assertions)]
+    let inline = true;
+    #[cfg(not(debug_assertions))]
+    let inline = matches!(file_writer, ThreadedLog::Direct(_));
 
     let log_config = ConfigBuilder::new().set_time_format_rfc3339().build();
     // Tee into three sinks at the same level (so they all agree): the shareable run file, the
@@ -187,6 +326,7 @@ pub fn init(config: &Config, base: &Path) {
     let _ = ACTIVE_RUN_ID.set(run_id.clone());
     let _ = ACTIVE_LOG_DIR.set(dir.clone());
 
+    crate::privacy::log_start(inline);
     log::info!("logging at {level} -> {}", path.display());
     if !config.debug.enabled {
         log::info!("debug logging off; set [debug] enabled = true to capture verbose logs");
@@ -216,6 +356,12 @@ pub fn error_contained(args: std::fmt::Arguments) {
 
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
+        // A panic inside the privacy scrub is contained where it happens (that one line becomes a
+        // placeholder and is counted). Logging it from here would re-enter the very sink that is
+        // scrubbing, and in the inline writer the logger's own lock, which this thread holds.
+        if scrub::in_scrub() {
+            return;
+        }
         // The hook itself must never panic: a panic-while-panicking escalates to an immediate
         // abort, which the FFI firewall's catch_unwind (app.rs) cannot intercept. Capturing a
         // backtrace, formatting, and writing to the log file all allocate and could fail, so
@@ -274,5 +420,85 @@ fn prune_old_logs(dir: &PathBuf) {
         for old in &logs[..logs.len() - keep] {
             let _ = fs::remove_file(old);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placeholder_line() -> Vec<u8> {
+        format!("{}\n", scrub::TOO_LONG_PLACEHOLDER).into_bytes()
+    }
+
+    #[test]
+    fn with_the_switch_on_lines_are_framed_scrubbed_and_limited() {
+        // A made-up id: the constant upper half of an individual account's id and an account number.
+        let id = (0x0110_0001u64 << 32) | 0x0031_4159;
+        let mut w = ScrubWrite::new(Vec::new());
+        // One record reaches the writer in fragments; `{:#x}` arrives as "0x" and its digits.
+        for fragment in ["10:00 [INFO] key=0x", &format!("{id:x}"), " done\n"] {
+            w.write_as(true, fragment.as_bytes());
+        }
+        let tag = unseamless_core::diagnostics::peer_tag(id);
+        assert_eq!(String::from_utf8(w.inner.clone()).unwrap(), format!("10:00 [INFO] key={tag} done\n"));
+        // A line over the limit becomes the placeholder; the line after it is whole.
+        w.inner.clear();
+        let mut long = vec![b'x'; scrub::MAX_LINE + 1];
+        long.push(b'\n');
+        w.write_as(true, &long);
+        w.write_as(true, b"next\n");
+        assert_eq!(w.inner, [placeholder_line(), b"next\n".to_vec()].concat());
+        // An unfinished line waits for its end; a flush writes it.
+        w.inner.clear();
+        w.write_as(true, b"half");
+        assert!(w.inner.is_empty());
+        w.flush_as(true).unwrap();
+        assert_eq!(w.inner, b"half");
+    }
+
+    #[test]
+    fn with_the_switch_off_everything_is_written_as_it_is() {
+        let mut w = ScrubWrite::new(Vec::new());
+        // A line over the scrub's limit is written whole (before the scrub existed it was, too): in one
+        // piece, and in pieces with no newline for longer than the limit.
+        let mut long = vec![b'x'; scrub::MAX_LINE + 100];
+        long.push(b'\n');
+        w.write_as(false, &long);
+        assert_eq!(w.inner, long);
+        w.inner.clear();
+        for piece in long.chunks(1000) {
+            w.write_as(false, piece);
+        }
+        w.write_as(false, b"next\n");
+        assert_eq!(w.inner, [long.clone(), b"next\n".to_vec()].concat());
+        // Fragments are not held back, and an old-shape tag stays as it was written.
+        w.inner.clear();
+        w.write_as(false, b"from peer-0a1b2c3d");
+        assert_eq!(w.inner, b"from peer-0a1b2c3d");
+        w.write_as(false, b" end\r\n");
+        w.flush_as(false).unwrap();
+        assert_eq!(w.inner, b"from peer-0a1b2c3d end\r\n");
+    }
+
+    #[test]
+    fn switching_off_inside_a_line_loses_and_repeats_nothing() {
+        // The start of a line was taken with the switch on, its end comes with the switch off.
+        let mut w = ScrubWrite::new(Vec::new());
+        w.write_as(true, b"begun ");
+        w.write_as(false, b"and ended\nsecond\n");
+        assert_eq!(w.inner, b"begun and ended\nsecond\n");
+        // An over-long line got its placeholder with the switch on: its tail is not written after it.
+        let mut w = ScrubWrite::new(Vec::new());
+        w.write_as(true, &vec![b'x'; scrub::MAX_LINE + 1]);
+        w.write_as(false, b"still that line");
+        w.write_as(false, b", its end\nafter\n");
+        assert_eq!(w.inner, [placeholder_line(), b"after\n".to_vec()].concat());
+        // And back on: framing starts again with the next fragment.
+        w.inner.clear();
+        w.write_as(false, b"raw\n");
+        w.write_as(true, b"scrubbed ");
+        w.write_as(true, b"again\n");
+        assert_eq!(w.inner, b"raw\nscrubbed again\n");
     }
 }
