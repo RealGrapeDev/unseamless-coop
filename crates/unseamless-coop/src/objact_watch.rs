@@ -26,6 +26,19 @@
 //! load and pointer (door_watch::Known), not once a second: a per-frame `readable` would ask the OS about each object
 //! every second (6 to 17 ms a question in this game).
 //!
+//! Build 21 (docs/plans/2026-12-05b/02-guest-door-prompts.md): the finder line also names the candidate row's
+//! ActionButtonParam invalid flag and its value (the game's own flag when guest_objacts.rs opened the row), the row of
+//! the prompt the button manager shows, and the manager's "pressed this frame" answer (renamed from "press": it reads 0
+//! both for "no prompt" and for "prompt shown, not pressed"). Static, 2.7.2.0: the button manager `[0x143D75498]`'s
+//! update `0x140A65F70` clears `+0x20` and sets it to the registered node whose byte `+0x20` has bit 0x4 (the prompt
+//! shown); a node holds the row id at `+0x8` (registration `0x140A65870`); the press answer `0x140A65460` needs that bit.
+//! The shown row is read once per frame by [`tick`], and a change of it writes a finder line only for a sub-manager with
+//! a candidate. The manager is checked once per load and pointer; a shown node through [`NodeSeen`]: once per load and
+//! node, from the last second's OS answers where they cover it, and at most [`NODE_ASKS_PER_LOAD`] OS questions per
+//! load (nodes are short-lived per prompt source, so a one-pointer memory would ask the OS at each new prompt; static:
+//! the registration reuses a node from the manager's lists before it allocates one, and the update moves nodes between
+//! its lists without freeing them, so a load sees few distinct nodes).
+//!
 //! Live switch `objact_watch` (off: the hooks only call the original).
 
 use std::collections::HashSet;
@@ -50,6 +63,8 @@ const OBJACT_USE_REMOTE_OFFSET: usize = 0x1_405c_05d0 - 0x1_4000_0000;
 const OBJACT_USE_REMOTE_PROLOGUE: [u8; 16] = [0x4C, 0x89, 0x44, 0x24, 0x18, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48];
 /// `CSMenuMan` (its `+0x1C` word stops the finder while set).
 const OBJACT_MENU_MAN_OFFSET: usize = 0x1_43d7_2840 - 0x1_4000_0000;
+/// The action-button manager (`0x140A64680`'s `man`): `+0x20` the node of the prompt shown, or null.
+const OBJACT_BUTTON_MAN_OFFSET: usize = 0x1_43d7_5498 - 0x1_4000_0000;
 
 /// At most this many entries are walked in one sub-manager (the array holds far fewer in practice).
 const ENTRY_MAX: usize = 2048;
@@ -187,7 +202,58 @@ struct FinderTuple {
     f88: i32,
     f90: i32,
     enable: u8,
-    press: u8,
+    /// The button manager's "pressed this frame" answer (`man+0x84`).
+    pressed: u8,
+    /// The prompt shown, kept only for a sub-manager with a candidate (so a prompt elsewhere writes no line for the
+    /// others).
+    shown: Shown,
+}
+
+/// The prompt the button manager shows (`[0x143D75498]+0x20`), as [`tick`] read it last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    /// Not read (the manager or the node is not readable, or not read yet).
+    Unknown,
+    /// No prompt shown.
+    None,
+    /// The shown node's row id (`node+0x8`) and its flags byte (`node+0x20`).
+    Row(i32, u8),
+}
+
+/// The shown prompt as the finder line reads it (pure).
+fn shown_text(shown: Shown) -> String {
+    match shown {
+        Shown::Unknown => "?".to_string(),
+        Shown::None => "none".to_string(),
+        Shown::Row(id, flags) => format!("{id} (flags {flags:#x})"),
+    }
+}
+
+/// What the finder tuple keeps of the shown prompt (pure): the value only while this sub-manager has a candidate.
+fn shown_key(candidate: u8, shown: Shown) -> Shown {
+    if candidate != 0 { shown } else { Shown::Unknown }
+}
+
+/// The candidate row's invalid flag as the finder line reads it (pure): `now` is the row's current invalid flag (None:
+/// unreadable), `opened_from` the game's own flag when guest_objacts.rs opened the row, `value` the flag's state.
+fn invalid_flag_words(now: Option<u32>, opened_from: Option<u32>, value: impl Fn(u32) -> Option<bool>) -> String {
+    let state = |f: u32| match value(f) {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "?",
+    };
+    match (now, opened_from) {
+        (None, _) => "invalid flag ?".to_string(),
+        (Some(0), Some(old)) if old != 0 => format!("invalid flag {old} = {} (opened: the row reads 0)", state(old)),
+        (Some(0), _) => "invalid flag none".to_string(),
+        (Some(f), _) => format!("invalid flag {f} = {}", state(f)),
+    }
+}
+
+/// The candidate row's invalid flag, read for a finder line being written (one param lookup and one flag read).
+fn invalid_flag_text(abp: i32) -> String {
+    let Ok(id) = u32::try_from(abp) else { return "invalid flag -".to_string() };
+    invalid_flag_words(crate::guest_objacts::row_invalid_flag(id), crate::guest_objacts::opened_from(id), crate::flag_sync::read_flag)
 }
 
 /// Whether the tuple changed (pure); keeps the new one.
@@ -268,6 +334,84 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static KNOWN: Mutex<Known<4>> = Mutex::new(Known::new());
 static SETTLE: Mutex<Settle<Inputs>> = Mutex::new(Settle::new());
 static LATEST: Mutex<Option<Inputs>> = Mutex::new(None);
+/// The button manager (link 0), the shown nodes checked in this load, and the shown prompt [`tick`] read last.
+static BUTTON_KNOWN: Mutex<Known<1>> = Mutex::new(Known::new());
+static NODES: Mutex<NodeSeen> = Mutex::new(NodeSeen::new());
+/// "out of OS questions for shown nodes" lines per session (one per load at most).
+static NODE_BUDGET_LOGS: AtomicU32 = AtomicU32::new(0);
+const NODE_BUDGET_LOG_MAX: u32 = 20;
+/// Shown nodes remembered per load, and the OS questions about new nodes allowed per load (each can cost 6 to 17 ms on
+/// the game thread; beyond them a node outside the last second's answers reads `?`).
+const NODE_SLOTS: usize = 32;
+const NODE_ASKS_PER_LOAD: u32 = 4;
+
+/// The answer about one shown node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeAnswer {
+    /// Readable (checked in this load, covered by the last second's OS answers, or asked now).
+    Yes,
+    /// The OS said no.
+    No,
+    /// Not known, and no OS question left in this load; `true` the first time in this load.
+    OutOfAsks(bool),
+}
+
+/// The shown nodes accepted in this load and the OS questions used (pure apart from the two closures): a node is asked
+/// of the OS at most once per load, and at most [`NODE_ASKS_PER_LOAD`] nodes per load are.
+struct NodeSeen {
+    load: u32,
+    nodes: [usize; NODE_SLOTS],
+    len: usize,
+    asks: u32,
+    said: bool,
+}
+
+impl NodeSeen {
+    const fn new() -> Self {
+        Self { load: u32::MAX, nodes: [0; NODE_SLOTS], len: 0, asks: 0, said: false }
+    }
+
+    /// Whether `len` bytes at `node` can be read in load `load`: a node accepted in this load, else `cached` (never asks
+    /// the OS), else `ask` while this load has questions left.
+    fn check(
+        &mut self,
+        node: usize,
+        len: usize,
+        load: u32,
+        cached: impl FnOnce(usize, usize) -> bool,
+        ask: impl FnOnce(usize, usize) -> bool,
+    ) -> NodeAnswer {
+        if load != self.load {
+            *self = Self::new();
+            self.load = load;
+        }
+        if node < 0x10000 {
+            return NodeAnswer::No;
+        }
+        if self.nodes[..self.len].contains(&node) {
+            return NodeAnswer::Yes;
+        }
+        let ok = if cached(node, len) {
+            true
+        } else if self.asks < NODE_ASKS_PER_LOAD {
+            self.asks += 1;
+            ask(node, len)
+        } else {
+            let first = !self.said;
+            self.said = true;
+            return NodeAnswer::OutOfAsks(first);
+        };
+        if !ok {
+            return NodeAnswer::No;
+        }
+        if self.len < NODE_SLOTS {
+            self.nodes[self.len] = node;
+            self.len += 1;
+        }
+        NodeAnswer::Yes
+    }
+}
+static SHOWN: Mutex<Shown> = Mutex::new(Shown::Unknown);
 
 /// Whether a reach answer is a change (pure): a handle counts as "not in reach" until a test says it is, so only real
 /// edges are logged (not every entry's first "no" after each load). At most [`REACH_SLOTS`] handles are kept in reach
@@ -421,8 +565,11 @@ fn after_finder(man: usize) {
         f88: peek::<i32>(man + 0x88),
         f90: peek::<i32>(man + 0x90),
         enable: peek::<u8>(man + 0x10),
-        press: peek::<u8>(man + 0x84),
+        pressed: peek::<u8>(man + 0x84),
+        shown: Shown::Unknown,
     };
+    let shown_now = SHOWN.try_lock().map_or(Shown::Unknown, |s| *s);
+    let tuple = FinderTuple { shown: shown_key(tuple.candidate, shown_now), ..tuple };
     let now = Instant::now();
     let load = crate::world_load::seq();
     // Decide under the lock; read the entries and write the lines after it.
@@ -450,13 +597,15 @@ fn after_finder(man: usize) {
     if changed && take_line(&FINDER_LOGS, FINDER_LOG_MAX, "objact_watch: finder") {
         let inputs = LATEST.try_lock().ok().and_then(|l| *l).map_or_else(|| "inputs ?".to_string(), |i| inputs_text(&i));
         log::info!(
-            "objact_watch: L{load} finder {man:#x}: candidate {} abp {} ({}, {}) | enable {} press {} | {inputs} ({})",
+            "objact_watch: L{load} finder {man:#x}: candidate {} abp {} ({}, {}) {} | enable {} pressed this frame {} shown row {} | {inputs} ({})",
             tuple.candidate,
             tuple.abp,
             tuple.f88,
             tuple.f90,
+            invalid_flag_text(tuple.abp),
             tuple.enable,
-            tuple.press,
+            tuple.pressed,
+            shown_text(shown_now),
             crate::door_watch::who_line()
         );
     }
@@ -671,6 +820,7 @@ pub fn tick() {
     }
     let _ = catch_unwind(|| {
         inputs_frame();
+        shown_frame();
         load_end();
     });
 }
@@ -698,6 +848,49 @@ fn inputs_frame() {
         && take_line(&INPUT_LOGS, INPUT_LOG_MAX, "objact_watch: finder inputs")
     {
         log::info!("objact_watch: L{load} finder inputs (held {} s): {} ({})", INPUTS_SETTLE.as_secs(), inputs_text(&v), crate::door_watch::who_line());
+    }
+}
+
+/// The prompt the button manager shows, once per frame: the manager (a static of the exe, always mapped) is checked once
+/// per load and pointer, its node through [`NodeSeen`] (no prompt: a null node, nothing asked).
+fn shown_frame() {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let load = crate::world_load::seq();
+    let man = peek::<usize>(base + OBJACT_BUTTON_MAN_OFFSET);
+    let man_ok = {
+        let Ok(mut known) = BUTTON_KNOWN.try_lock() else { return };
+        known.check(0, man, 0x28, load, crate::door_watch::readable)
+    };
+    let shown = if !man_ok {
+        Shown::Unknown
+    } else {
+        let node = peek::<usize>(man + 0x20);
+        if node == 0 {
+            Shown::None
+        } else {
+            let answer = {
+                let Ok(mut nodes) = NODES.try_lock() else { return };
+                nodes.check(node, 0x24, load, crate::door_watch::readable_cached, crate::door_watch::readable)
+            };
+            match answer {
+                NodeAnswer::Yes => Shown::Row(peek::<i32>(node + 0x8), peek::<u8>(node + 0x20)),
+                NodeAnswer::No => Shown::Unknown,
+                NodeAnswer::OutOfAsks(first) => {
+                    if first && take_line(&NODE_BUDGET_LOGS, NODE_BUDGET_LOG_MAX, "objact_watch: shown-prompt node checks") {
+                        log::info!(
+                            "objact_watch: L{load} shown-prompt nodes: {NODE_ASKS_PER_LOAD} OS checks used in this load; a new node outside the last second's answers reads ? until the next load"
+                        );
+                    }
+                    Shown::Unknown
+                }
+            }
+        }
+    };
+    if let Ok(mut s) = SHOWN.try_lock() {
+        *s = shown;
     }
 }
 
@@ -777,13 +970,77 @@ mod tests {
 
     #[test]
     fn an_unchanged_finder_tuple_writes_nothing() {
-        let tuple = FinderTuple { candidate: 1, abp: 9000, f88: 3, f90: 7, enable: 1, press: 0 };
+        let tuple = FinderTuple { candidate: 1, abp: 9000, f88: 3, f90: 7, enable: 1, pressed: 0, shown: Shown::None };
         let mut last = None;
         assert!(tuple_changed(&mut last, tuple));
         assert!(!tuple_changed(&mut last, tuple));
         assert!(tuple_changed(&mut last, FinderTuple { candidate: 0, ..tuple }));
-        assert!(tuple_changed(&mut last, FinderTuple { candidate: 0, press: 1, ..tuple }));
-        assert!(!tuple_changed(&mut last, FinderTuple { candidate: 0, press: 1, ..tuple }));
+        assert!(tuple_changed(&mut last, FinderTuple { candidate: 0, pressed: 1, ..tuple }));
+        assert!(!tuple_changed(&mut last, FinderTuple { candidate: 0, pressed: 1, ..tuple }));
+    }
+
+    /// A shown node is asked of the OS at most once per load, never when the last second's answers cover it, and at most
+    /// NODE_ASKS_PER_LOAD nodes per load are asked (review of 02: a one-pointer memory asked at each new prompt).
+    #[test]
+    fn a_shown_node_asks_the_os_at_most_once_per_load() {
+        use std::cell::Cell;
+        let asked = Cell::new(0u32);
+        let ask = |_: usize, _: usize| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let mut seen = NodeSeen::new();
+        // Two prompts taking turns: each node asked once, then known.
+        for _ in 0..5 {
+            assert_eq!(seen.check(0x7000_1000, 0x24, 1, |_, _| false, ask), NodeAnswer::Yes);
+            assert_eq!(seen.check(0x7000_2000, 0x24, 1, |_, _| false, ask), NodeAnswer::Yes);
+        }
+        assert_eq!(asked.get(), 2);
+        // A node the last second's answers cover asks nobody.
+        assert_eq!(seen.check(0x7000_3000, 0x24, 1, |_, _| true, ask), NodeAnswer::Yes);
+        assert_eq!(asked.get(), 2);
+        // The OS says no: refused (and the question counted).
+        assert_eq!(seen.check(0x7000_4000, 0x24, 1, |_, _| false, |_, _| false), NodeAnswer::No);
+        // Questions run out after NODE_ASKS_PER_LOAD: the next new node is not asked; the first says so once.
+        assert_eq!(seen.check(0x7000_5000, 0x24, 1, |_, _| false, ask), NodeAnswer::Yes);
+        assert_eq!(asked.get(), NODE_ASKS_PER_LOAD - 1);
+        assert_eq!(seen.check(0x7000_6000, 0x24, 1, |_, _| false, ask), NodeAnswer::OutOfAsks(true));
+        assert_eq!(seen.check(0x7000_7000, 0x24, 1, |_, _| false, ask), NodeAnswer::OutOfAsks(false));
+        assert_eq!(asked.get(), NODE_ASKS_PER_LOAD - 1);
+        // Nodes accepted earlier still read; a null-ish pointer never does.
+        assert_eq!(seen.check(0x7000_1000, 0x24, 1, |_, _| false, ask), NodeAnswer::Yes);
+        assert_eq!(seen.check(0x8, 0x24, 1, |_, _| true, ask), NodeAnswer::No);
+        // A new load starts over.
+        assert_eq!(seen.check(0x7000_6000, 0x24, 2, |_, _| false, ask), NodeAnswer::Yes);
+        assert_eq!(asked.get(), NODE_ASKS_PER_LOAD);
+    }
+
+    /// A prompt shown or hidden is a change only for the sub-manager with a candidate (docs/plans/2026-12-05b/02).
+    #[test]
+    fn the_shown_prompt_counts_only_with_a_candidate() {
+        assert_eq!(shown_key(1, Shown::Row(7200, 0x6)), Shown::Row(7200, 0x6));
+        assert_eq!(shown_key(1, Shown::None), Shown::None);
+        assert_eq!(shown_key(0, Shown::Row(7200, 0x6)), Shown::Unknown);
+        assert_eq!(shown_key(0, Shown::None), Shown::Unknown);
+        let tuple = FinderTuple { candidate: 1, abp: 7200, f88: -1, f90: 0, enable: 1, pressed: 0, shown: Shown::None };
+        let mut last = None;
+        assert!(tuple_changed(&mut last, tuple));
+        assert!(tuple_changed(&mut last, FinderTuple { shown: shown_key(1, Shown::Row(7200, 0x6)), ..tuple }));
+        assert_eq!(shown_text(Shown::Row(7200, 0x6)), "7200 (flags 0x6)");
+        assert_eq!(shown_text(Shown::None), "none");
+        assert_eq!(shown_text(Shown::Unknown), "?");
+    }
+
+    /// The finder line names the game's own flag of a row guest_objacts.rs opened, and the flag of any other row.
+    #[test]
+    fn the_invalid_flag_reads_the_games_own_flag() {
+        let on = |f: u32| (f == 201).then_some(true).or(Some(false));
+        assert_eq!(invalid_flag_words(Some(0), Some(201), on), "invalid flag 201 = on (opened: the row reads 0)");
+        assert_eq!(invalid_flag_words(Some(201), None, on), "invalid flag 201 = on");
+        assert_eq!(invalid_flag_words(Some(6001), None, on), "invalid flag 6001 = off");
+        assert_eq!(invalid_flag_words(Some(0), None, on), "invalid flag none");
+        assert_eq!(invalid_flag_words(None, Some(201), on), "invalid flag ?");
+        assert_eq!(invalid_flag_words(Some(201), None, |_| None), "invalid flag 201 = ?");
     }
 
     /// The finder's inputs flip with every action in a fight: nothing is written until a value holds for

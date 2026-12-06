@@ -358,6 +358,12 @@ pub fn on_moved(from: u64, text: &str) {
         return;
     }
     // A held death follows it like a trip that has already arrived.
+    // 2026-12-05b (`scripted_loss_ends_fight`, docs/plans/2026-12-05b/03-scripted-loss-return.md): after the Grafted
+    // Scion's scripted loss the host's fight mark is already off when this move is sent (its cutscene end + SETTLE), so
+    // the move takes this branch: a trip that has already arrived (boss_rules releases it once this game's cutscene
+    // has been off 1 s), and a living guest left in the Chapel is warped after its own cutscene (FOLLOW_QUIET; "if it
+    // happens to the host, it happens to the guest"). A trip started after the dead guest already respawned by the map
+    // path is harmless: a new hold calls `trip_done()`, and a player that is not held never reads `trip_state`.
     if crate::solo_rules::live_respawn_near_living() {
         trip_started(from, spot.block);
     }

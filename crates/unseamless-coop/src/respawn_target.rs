@@ -20,6 +20,10 @@
 //! The spot: every living game sends its own (block, position, rotation, last grace) once a second while another
 //! player asks (a dead player's game asks while it is dead; spectate_hud) or is dead. While held, a map move releases
 //! the guest quietly only once a living player's spot in the new block has arrived (boss_rules).
+//!
+//! 2026-12-05b (docs/plans/2026-12-05b/03-scripted-loss-return.md): a fight-off edge sends this player's place on the
+//! next tick ([`send_soon`], live switch `scripted_loss_ends_fight`), and every sent place whose block or fight changed
+//! is logged (at most 50 lines), so the host's place during cutscenes is seen rather than inferred.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -59,6 +63,9 @@ static LOGS: AtomicU32 = AtomicU32::new(0);
 type Seen = HashMap<u64, (u32, bool, bool)>;
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 static SEEN_LOGS: AtomicU32 = AtomicU32::new(0);
+/// The last sent place's (block, fight), for the sent line (2026-12-05b; written whatever the switches say).
+static SENT_KEY: Mutex<Option<(u32, bool)>> = Mutex::new(None);
+static SENT_LOGS: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn encode(s: &Spot) -> String {
     format!(
@@ -126,8 +133,29 @@ pub fn tick() {
         if let Ok(mut t) = LAST_SENT.lock() {
             *t = Some(Instant::now());
         }
+        let key = (spot.block, spot.fight);
+        let changed = SENT_KEY.lock().ok().is_some_and(|mut k| sent_line_due(k.replace(key), key));
+        if changed && crate::door_watch::take_line(&SENT_LOGS, 50, "respawn_target: sent places") {
+            log::info!(
+                "respawn_target: sent this player's place: block {:#x} pos ({:.1}, {:.1}, {:.1}) fight {}",
+                spot.block, spot.pos[0], spot.pos[1], spot.pos[2], spot.fight
+            );
+        }
         crate::progress::report(KIND_SPOT, SEQ.fetch_add(1, Ordering::Relaxed), encode(&spot));
     }));
+}
+
+/// The sent line is written when the place's (block, fight) differs from the last one sent.
+fn sent_line_due(prev: Option<(u32, bool)>, now: (u32, bool)) -> bool {
+    prev != Some(now)
+}
+
+/// 2026-12-05b (boss_rules, a fight-off edge with `scripted_loss_ends_fight` on): the next tick sends this player's
+/// place at once instead of up to [`SEND_EVERY`] later. It still sends only while another player asks or is dead.
+pub(crate) fn send_soon() {
+    if let Ok(mut t) = LAST_SENT.lock() {
+        *t = None;
+    }
 }
 
 /// Another game's place (flag_sync's progress dispatch).
@@ -315,5 +343,24 @@ mod tests {
         assert_eq!(decode("1 2 3"), None);
         assert_eq!(decode("1 2 3 4 5 6 7 8 2"), None);
         assert_eq!(decode("1 NaN 3 4 5 6 7 8 1"), None);
+    }
+
+    #[test]
+    fn a_sent_place_is_logged_when_its_block_or_fight_changes() {
+        assert!(sent_line_due(None, (0x1200_0000, false)));
+        assert!(!sent_line_due(Some((0x1200_0000, false)), (0x1200_0000, false)));
+        // The host's fight drops in the Stranded Graveyard.
+        assert!(sent_line_due(Some((0x1200_0000, true)), (0x1200_0000, false)));
+        // The host's block changes in its fight.
+        assert!(sent_line_due(Some((0x0A01_0000, true)), (0x1200_0000, true)));
+    }
+
+    #[test]
+    fn send_soon_makes_the_next_tick_due() {
+        if let Ok(mut t) = LAST_SENT.lock() {
+            *t = Some(Instant::now());
+        }
+        send_soon();
+        assert!(LAST_SENT.lock().ok().is_some_and(|t| t.is_none_or(|t| t.elapsed() >= SEND_EVERY)));
     }
 }

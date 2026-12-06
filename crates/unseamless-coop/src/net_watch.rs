@@ -72,9 +72,12 @@ static PEERS: Mutex<Option<HashMap<u64, Peer>>> = Mutex::new(None);
 struct Clock {
     last_frame: Option<Instant>,
     window_start: Instant,
-    /// Frames of [`SLOW_FRAME`] or more in this window, and the longest frame.
+    /// Frames of [`SLOW_FRAME`] or more in this window, and the longest frame, outside this game's cutscenes.
     slow: u32,
     longest: Duration,
+    /// Frames of [`SLOW_FRAME`] or more while this game's cutscene played (a 30 fps cutscene makes every frame one;
+    /// spec 2026-12-05b/06 item 6): counted apart, named in the note only.
+    slow_cut: u32,
 }
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 
@@ -102,6 +105,7 @@ fn with_peer(id: u64, f: impl FnOnce(&mut Peer)) {
 
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
+    install_pool_close(base);
     let site = base + RECV_OFFSET;
     if !code_reads(site, &RECV_PROLOGUE) {
         log::warn!("net_watch: the packet receive at {site:#x} does not read as expected; not hooked");
@@ -140,6 +144,85 @@ pub fn install(base: usize) {
         }
         Err(e) => log::warn!("net_watch: receive hook failed: {e:?}"),
     }
+}
+
+/// The receive deposit's close for an empty pool (docs/plans/2026-12-05b/01-cutscene-end-black-screen.md, live switch
+/// `recv_pool_watch`, log only). Static, 2.7.2.0 (read-only): the deposit `0x142042DF0` keeps its connection in rdi
+/// from its entry to its end (callee-saved, written once) and closes it with the reason 0x8000000800000000 (that
+/// reason's one producer in .text, at `0x142043190`; build 20: the guest's member list dropped the host with it) when
+/// the connection has no pool (`[conn+0x90]`) or the pool's free list (`[pool+0x20]`, the fixed-chunk allocator
+/// `0x1420436A0`) gives no chunk, also for a later chunk of a large message after the earlier ones went back. Three jumps
+/// reach the site; none lands inside the moved instructions. The pool's chunk size is at +0x10 and its chunk count at
+/// +0x14 (its set-up `0x1420436C0`).
+const POOL_CLOSE_OFFSET: usize = 0x1_4204_3183 - 0x1_4000_0000;
+/// mov byte [rdi+9Ch],1; mov rax,[rdi]; mov r8b,1; mov rdx,8000000800000000h: the 23 bytes the hook moves, no relative
+/// operand.
+const POOL_CLOSE_PROLOGUE: [u8; 23] = [
+    0xC6, 0x87, 0x9C, 0x00, 0x00, 0x00, 0x01, 0x48, 0x8B, 0x07, 0x41, 0xB0, 0x01, 0x48, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00,
+    0x80,
+];
+const POOL_LINES_MAX: u32 = 8;
+static POOL_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// The close hook, when `recv_pool_watch` is on at start (each call reads it again).
+fn install_pool_close(base: usize) {
+    if !crate::solo_rules::live_recv_pool_watch() {
+        log::info!("net_watch: the receive pool close is not hooked (recv_pool_watch is off)");
+        return;
+    }
+    let site = base + POOL_CLOSE_OFFSET;
+    if !code_reads(site, &POOL_CLOSE_PROLOGUE) {
+        log::warn!("net_watch: the receive pool close at {site:#x} does not read as expected; not hooked");
+        return;
+    }
+    // SAFETY: byte-checked instructions with no relative operand, none of them a jump target; the callback reads rdi
+    // and the fields the deposit itself read, and logs (registers untouched).
+    let hook = unsafe {
+        hook_closure_jmp_back(
+            site,
+            |regs: *mut Registers| {
+                let _ = catch_unwind(AssertUnwindSafe(|| on_pool_close((*regs).rdi as usize)));
+            },
+            CallbackOption::None,
+            HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            log::info!("net_watch: the receive pool close hooked at {site:#x}");
+        }
+        Err(e) => log::warn!("net_watch: receive pool close hook failed: {e:?}"),
+    }
+}
+
+/// The network library is closing `conn` for an empty receive pool (any thread: only cached views of the game).
+fn on_pool_close(conn: usize) {
+    if !crate::solo_rules::live_recv_pool_watch() || !crate::door_watch::cap_open(&POOL_LINES, POOL_LINES_MAX) || conn < 0x10000 {
+        return;
+    }
+    let pool = peek::<usize>(conn + 0x90);
+    // The deposit read the pool pointer and, with a pool, its free list: the same object's fields.
+    let fields = (pool >= 0x10000).then(|| (peek::<usize>(pool + 0x20) != 0, peek::<u32>(pool + 0x10), peek::<u32>(pool + 0x14)));
+    if crate::door_watch::take_line(&POOL_LINES, POOL_LINES_MAX, "net: receive pool closes") {
+        log::info!(
+            "{}",
+            pool_close_text(conn, fields, crate::cutscene_watch::lobby_text(), &crate::cutscene_watch::state_text_cached())
+        );
+    }
+}
+
+/// The close line (pure): the pool, its free list, its chunks, the lobby and the cutscene as the last frame read them.
+fn pool_close_text(conn: usize, pool: Option<(bool, u32, u32)>, lobby: &str, cutscene: &str) -> String {
+    let pool = match pool {
+        None => "pool null".to_string(),
+        Some((free, size, count)) => {
+            format!("pool set, free list {}, {count} chunks of {size} B", if free { "not empty" } else { "empty" })
+        }
+    };
+    format!(
+        "net: the network library closed a connection ({conn:#x}) for an empty receive pool ({pool}; lobby {lobby}, cutscene {cutscene}) — the member-left line that follows names the player"
+    )
 }
 
 /// From session_probe's hook on the game's send wrapper: a packet to `to`.
@@ -534,8 +617,8 @@ fn session_view() -> Option<(LobbyState, u32, u32, usize)> {
     })
 }
 
-/// SizeOfImage from the mapped header of the game image, or 0.
-fn image_size(base: usize) -> usize {
+/// SizeOfImage from the mapped header of an image (the game's, or this mod's own for solo_rules' warp line), or 0.
+pub(crate) fn image_size(base: usize) -> usize {
     let e = peek::<u32>(base + 0x3C) as usize;
     if e == 0 || e > 0x1000 {
         return 0;
@@ -846,17 +929,30 @@ fn frame() {
     }
     log_timeouts();
     let Ok(mut clock) = CLOCK.lock() else { return };
-    let c = clock.get_or_insert_with(|| Clock { last_frame: None, window_start: Instant::now(), slow: 0, longest: Duration::ZERO });
+    let c = clock.get_or_insert_with(|| Clock {
+        last_frame: None,
+        window_start: Instant::now(),
+        slow: 0,
+        longest: Duration::ZERO,
+        slow_cut: 0,
+    });
     let now = Instant::now();
     let sess = session();
     let in_session = sess.is_some_and(|(l, _)| matches!(l, LobbyState::Host | LobbyState::Client));
     let frame_time = c.last_frame.map(|last| now - last);
     if in_session && let Some(ft) = frame_time {
-        // Frames of 25 ms or more (a dropped frame at 60 fps) and the longest, per window: stutter on this game.
-        if ft >= SLOW_FRAME {
-            c.slow += 1;
+        // Frames of 25 ms or more (a dropped frame at 60 fps) and the longest, per window: stutter on this game. A frame
+        // while this game's cutscene plays (as cutscene_watch's tick read it this frame) is counted apart.
+        if crate::cutscene_watch::playing_cached() {
+            if ft >= SLOW_FRAME {
+                c.slow_cut += 1;
+            }
+        } else {
+            if ft >= SLOW_FRAME {
+                c.slow += 1;
+            }
+            c.longest = c.longest.max(ft);
         }
-        c.longest = c.longest.max(ft);
     }
     if let Some(last) = c.last_frame.replace(now)
         && now - last >= STALL
@@ -874,12 +970,9 @@ fn frame() {
     }
     let secs = (now - c.window_start).as_secs_f32().max(0.001);
     c.window_start = now;
-    let (slow, longest) = (std::mem::take(&mut c.slow), std::mem::take(&mut c.longest));
-    if in_session && slow > 0 {
-        log::info!(
-            "net: this game had {slow} frame(s) of 25 ms or more in the last {secs:.1} s, the longest {:.0} ms",
-            longest.as_secs_f32() * 1000.0
-        );
+    let (slow, longest, slow_cut) = (std::mem::take(&mut c.slow), std::mem::take(&mut c.longest), std::mem::take(&mut c.slow_cut));
+    if in_session && let Some(note) = slow_note(slow, longest, slow_cut, secs) {
+        log::info!("{note}");
     }
     let peers: Vec<(u64, Peer)> = PEERS
         .lock()
@@ -911,9 +1004,70 @@ fn frame() {
     }
 }
 
+/// The slow-frame note of a window (pure; spec 2026-12-05b/06 item 6): written only for slow frames outside this game's
+/// cutscenes; the cutscene's are named in it.
+fn slow_note(slow: u32, longest: Duration, slow_cut: u32, secs: f32) -> Option<String> {
+    if slow == 0 {
+        return None;
+    }
+    let mut note = format!(
+        "net: this game had {slow} frame(s) of 25 ms or more outside cutscenes in the last {secs:.1} s, the longest {:.0} ms",
+        longest.as_secs_f32() * 1000.0
+    );
+    if slow_cut > 0 {
+        note.push_str(&format!("; {slow_cut} more during a cutscene"));
+    }
+    Some(note)
+}
+
+/// A link step slower than this is named (spec 2026-12-05b/06 item 4).
+const STEP_SLOW: Duration = Duration::from_millis(50);
+const STEP_LINES_MAX: u32 = 50;
+static STEP_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a step that took `took` is named (pure).
+fn step_is_slow(took: Duration) -> bool {
+    took > STEP_SLOW
+}
+
+/// One of this mod's own steps ran from `started` until now on `thread` ("the game thread", "the co-op thread"): a step
+/// over [`STEP_SLOW`] logs `net: {step} took {ms} ms on {thread}`, at most [`STEP_LINES_MAX`] lines a game (live switch
+/// `net_watch`; log only). Costs one clock read; nothing else under the limit.
+pub(crate) fn step_took(step: &str, thread: &str, started: Instant) {
+    let took = started.elapsed();
+    if step_is_slow(took)
+        && crate::solo_rules::live_net_watch()
+        && crate::door_watch::take_line(&STEP_LINES, STEP_LINES_MAX, "net: slow steps")
+    {
+        log::info!("net: {step} took {:.0} ms on {thread}", took.as_secs_f32() * 1000.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_frames_of_a_cutscene_are_counted_apart() {
+        let ms = Duration::from_millis;
+        assert_eq!(slow_note(0, ms(0), 60, 2.0), None, "only cutscene frames: no note");
+        assert_eq!(
+            slow_note(3, ms(1136), 0, 2.0).as_deref(),
+            Some("net: this game had 3 frame(s) of 25 ms or more outside cutscenes in the last 2.0 s, the longest 1136 ms")
+        );
+        assert_eq!(
+            slow_note(1, ms(40), 58, 2.0).as_deref(),
+            Some("net: this game had 1 frame(s) of 25 ms or more outside cutscenes in the last 2.0 s, the longest 40 ms; 58 more during a cutscene")
+        );
+    }
+
+    #[test]
+    fn only_a_step_over_50_ms_is_named() {
+        assert!(!step_is_slow(Duration::from_millis(3)));
+        assert!(!step_is_slow(Duration::from_millis(50)));
+        assert!(step_is_slow(Duration::from_millis(51)));
+        assert!(step_is_slow(Duration::from_millis(1136)));
+    }
 
     /// A stand-in image base, and the five objects of a whole chain.
     const IMAGE: usize = 0x7ff6_1000_0000;
@@ -1041,6 +1195,17 @@ mod tests {
         assert_eq!(lost_load_words(&[9], &[7]), 0);
         assert_eq!(lost_load_words(&[9], &[]), 0, "the roster could not be read: no line");
         assert_eq!(lost_load_words(&[], &[7]), 0);
+    }
+
+    #[test]
+    fn the_pool_close_line_names_the_pool_and_the_moment() {
+        let text = pool_close_text(0x1234_0000, Some((false, 1024, 512)), "Client", "playing (0x401)");
+        assert!(text.contains("(0x12340000)"), "{text}");
+        assert!(text.contains("pool set, free list empty, 512 chunks of 1024 B; lobby Client, cutscene playing (0x401)"), "{text}");
+        let text = pool_close_text(0x1234_0000, Some((true, 64, 8)), "Host", "idle (0x0)");
+        assert!(text.contains("free list not empty"), "{text}");
+        let text = pool_close_text(0x1234_0000, None, "unknown", "unknown");
+        assert!(text.contains("(pool null; lobby unknown"), "{text}");
     }
 
     #[test]

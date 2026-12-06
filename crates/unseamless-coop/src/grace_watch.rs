@@ -291,11 +291,13 @@ pub(crate) fn reachable_here() -> Option<(bool, String)> {
             .min_by(|a, b| a.1.total_cmp(&b.1))
     })
     .flatten();
+    // Spec 2026-12-05b/06 item 7: the id is the grace's event flag (BonfireWarpParam's eventflag_id, e.g. 71800), not a
+    // row index or an entity id; the line says so.
     Some(match nearest {
         None => (false, format!("block {block:#x} has no grace")),
-        Some((flag, d)) if d > reach => (false, format!("nearest grace {flag} is {d:.0} m away")),
-        Some((flag, d)) if !lit_at_home(flag) => (false, format!("nearest grace {flag} ({d:.0} m) is not lit in its own world")),
-        Some((flag, d)) => (true, format!("nearest grace {flag} ({d:.0} m) is lit at home")),
+        Some((flag, d)) if d > reach => (false, format!("nearest grace (flag {flag}) is {d:.0} m away")),
+        Some((flag, d)) if !lit_at_home(flag) => (false, format!("nearest grace (flag {flag}, {d:.0} m) is not lit in its own world")),
+        Some((flag, d)) => (true, format!("nearest grace (flag {flag}, {d:.0} m) is lit at home")),
     })
 }
 
@@ -551,7 +553,9 @@ pub fn tick() {
     let _ = std::panic::catch_unwind(snapshot_own_world);
     let _ = std::panic::catch_unwind(|| {
         let gm = game_man();
-        if gm < 0x10000 {
+        // Spec 2026-12-05b/06 item 7: not while this game's player is out of the world (a load, a quit to the title);
+        // the last values are kept and compared again afterwards.
+        if gm < 0x10000 || !crate::runes::world_readable_for_logs() {
             return;
         }
         let now = fields(gm);

@@ -20,6 +20,15 @@
 //! its counts start over at every load and every spectate edge (an epoch), and each epoch ends with a summary line.
 //! Live switch `door_watch` (off: the hooks only call the original). The script dumps here are extended under
 //! `script_watch` (every map's start-up scripts in full, keyed by map block).
+//!
+//! Build 21 (docs/plans/2026-12-05b/02-guest-door-prompts.md), under `script_watch`: a dumped event whose event-flag
+//! test (3[0] IfEventFlag, 1003[1] SkipIfEventFlag, 1003[2] EndIfEventFlag; the flag id at argument +4) reads flag 200,
+//! 201 or 202 (event 710's "own world" / "in another player's world", event 711's multiplay state) is named once per
+//! event id: whether a map script needs those flags themselves (the guest's prompts are opened through the rows
+//! instead, guest_objacts.rs).
+//!
+//! Build 21 (docs/plans/2026-12-05b/05-melina-torrent-probes.md), under `melina_watch`: event 950 (Melina's first
+//! meeting) is dumped to its end, not cut at instruction 80 (its steps after the cutscene).
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -53,6 +62,9 @@ const DUMP_MAX: usize = 600;
 /// live switch `script_watch` (build 19 cut m18's event 0 at instruction 79).
 const DUMP_INSTRUCTIONS: usize = 80;
 const STARTUP_DUMP_INSTRUCTIONS: usize = 600;
+/// A watched story rest event (event 950, live switch `melina_watch`) is dumped to its end, up to this many instructions
+/// (build 20 cut event 950 at instruction 80, inside its cutscene steps).
+const STORY_DUMP_INSTRUCTIONS: usize = 400;
 /// (event, slot, button, entity).
 type Key = (u32, u16, i32, i32);
 /// Edge lines per key and epoch.
@@ -66,6 +78,13 @@ static WAS_SPECTATING: AtomicBool = AtomicBool::new(false);
 static DUMPED: Mutex<Option<HashSet<(u32, u32)>>> = Mutex::new(None);
 /// The one "script dumps: line cap reached" line was written (the set is shared by every dump asker).
 static DUMP_CAP_SAID: AtomicBool = AtomicBool::new(false);
+/// Event ids already named for a world-flag test, and the lines written (one cap line after [`FLAG_TEST_LOG_MAX`]).
+static FLAG_TESTED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+static FLAG_TEST_LOGS: AtomicU32 = AtomicU32::new(0);
+const FLAG_TEST_LOG_MAX: u32 = 200;
+/// The world flags a script test is named for: 200 "own world", 201 "in another player's world" (common event 710),
+/// 202 the multiplay state (event 711).
+const WORLD_FLAGS: [u32; 3] = [200, 201, 202];
 
 /// What one door key did in the current epoch.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -678,9 +697,13 @@ fn startup_script(id: u32) -> bool {
 /// The dump key and instruction limit of an event (pure). With live switch `script_watch` a map's start-up scripts
 /// (ids 0 and 50, a different script in every map block) are keyed by (id, block) and dumped up to
 /// [`STARTUP_DUMP_INSTRUCTIONS`]; every other script (a shared common script id >= 90000000 included) is dumped once
-/// per id, up to [`DUMP_INSTRUCTIONS`], as in build 19. Switch off: build 19's rule for every id.
-fn dump_key(id: u32, block: u32, script_watch: bool) -> ((u32, u32), usize) {
-    if script_watch && startup_script(id) {
+/// per id, up to [`DUMP_INSTRUCTIONS`], as in build 19. Switch off: build 19's rule for every id. `story` (a watched story
+/// rest event with live switch `melina_watch`, docs/plans/2026-12-05b/05-melina-torrent-probes.md): once per id, up to
+/// [`STORY_DUMP_INSTRUCTIONS`].
+fn dump_key(id: u32, block: u32, script_watch: bool, story: bool) -> ((u32, u32), usize) {
+    if story {
+        ((id, 0), STORY_DUMP_INSTRUCTIONS)
+    } else if script_watch && startup_script(id) {
         ((id, block), STARTUP_DUMP_INSTRUCTIONS)
     } else {
         ((id, 0), DUMP_INSTRUCTIONS)
@@ -709,9 +732,21 @@ fn dump_admit(set: &mut HashSet<(u32, u32)>, key: (u32, u32), max: usize, cap_sa
     CapStep::Write
 }
 
+/// Whether an instruction is an event-flag test of a world flag (pure): 3[0] IfEventFlag, 1003[1] SkipIfEventFlag or
+/// 1003[2] EndIfEventFlag (each holds the flag id at argument +4) reading 200, 201 or 202.
+fn world_flag_test(bank: u32, op: u32, flag: u32) -> bool {
+    matches!((bank, op), (3, 0) | (1003, 1) | (1003, 2)) && WORLD_FLAGS.contains(&flag)
+}
+
+/// Whether an event id is named for its world-flag tests now (pure apart from the set): once per id.
+fn first_flag_naming(set: &mut HashSet<u32>, id: u32) -> bool {
+    set.insert(id)
+}
+
 pub(crate) fn dump_event(id: u32, event: usize) {
     let block = peek::<u32>(event + 0x7c);
-    let (key, limit) = dump_key(id, block, crate::solo_rules::live_script_watch());
+    let story = crate::solo_rules::live_melina_watch() && crate::solo_rules::story_rest_event(id);
+    let (key, limit) = dump_key(id, block, crate::solo_rules::live_script_watch(), story);
     {
         let Ok(mut done) = DUMPED.try_lock() else { return };
         match dump_admit(done.get_or_insert_with(HashSet::new), key, DUMP_MAX, &DUMP_CAP_SAID) {
@@ -755,6 +790,8 @@ pub(crate) fn dump_event(id: u32, event: usize) {
         })
         .collect();
     let all_readable = argument_span(&spans).is_some_and(|(low, high)| readable(low, high - low));
+    let flag_tests = crate::solo_rules::live_script_watch() && cap_open(&FLAG_TEST_LOGS, FLAG_TEST_LOG_MAX);
+    let mut world_tests = Vec::new();
     let mut lines = Vec::new();
     for i in 0..count {
         let ins = first + i * 0x20;
@@ -762,18 +799,36 @@ pub(crate) fn dump_event(id: u32, event: usize) {
         let (len, off) = (peek::<u64>(ins + 8) as usize, peek::<i64>(ins + 0x10));
         let at = args.wrapping_add(off as usize);
         let shown = len.min(16);
-        let bytes = if off >= 0 && shown > 0 && (all_readable || readable(at, shown)) {
+        let args_readable = off >= 0 && shown > 0 && (all_readable || readable(at, shown));
+        let bytes = if args_readable {
             (0..shown).map(|k| format!("{:02x}", peek::<u8>(at + k))).collect::<Vec<_>>().join("")
         } else {
             String::new()
         };
+        // The flag id at +4 lies inside the shown bytes (at least 8 of them).
+        if flag_tests && args_readable && shown >= 8 {
+            let flag = peek::<u32>(at + 4);
+            if world_flag_test(bank, op, flag) {
+                world_tests.push((flag, bank, op, i));
+            }
+        }
         lines.push(format!("{bank}[{op}]({bytes})"));
+    }
+    if !world_tests.is_empty() && FLAG_TESTED.try_lock().is_ok_and(|mut set| first_flag_naming(set.get_or_insert_with(HashSet::new), id)) {
+        for (flag, bank, op, i) in world_tests {
+            if take_line(&FLAG_TEST_LOGS, FLAG_TEST_LOG_MAX, "door_watch: world-flag tests") {
+                log::info!("door_watch: event {id} tests flag {flag} (instruction {bank}[{op}], #{i})");
+            }
+        }
     }
     if limit == STARTUP_DUMP_INSTRUCTIONS {
         log::info!(
             "door_watch: event {id} dump for map block {block:#x} (L{}): {count} of {total} instructions",
             crate::world_load::seq()
         );
+    }
+    if limit == STORY_DUMP_INSTRUCTIONS {
+        log::info!("door_watch: event {id} dumped to its end (L{}): {count} of {total} instructions", crate::world_load::seq());
     }
     for (k, chunk) in lines.chunks(16).enumerate() {
         log::info!("door_watch: event {id} instructions {}-: {}", k * 16, chunk.join(" "));
@@ -899,16 +954,42 @@ mod tests {
     }
 
     /// A map's start-up scripts are dumped once per map block with the switch on; everything else once per id.
+    /// The world flags 200/201/202 are named for the three event-flag tests only, once per event id
+    /// (docs/plans/2026-12-05b/02-guest-door-prompts.md).
+    #[test]
+    fn a_world_flag_test_is_named_once_per_event() {
+        assert!(world_flag_test(3, 0, 201));
+        assert!(world_flag_test(1003, 1, 200));
+        assert!(world_flag_test(1003, 2, 202));
+        assert!(!world_flag_test(3, 0, 203));
+        assert!(!world_flag_test(3, 0, 6001));
+        assert!(!world_flag_test(2003, 66, 201));
+        assert!(!world_flag_test(1003, 3, 201));
+        let mut set = HashSet::new();
+        assert!(first_flag_naming(&mut set, 710));
+        assert!(!first_flag_naming(&mut set, 710));
+        assert!(first_flag_naming(&mut set, 950));
+    }
+
     #[test]
     fn a_start_up_script_is_dumped_once_per_block() {
-        assert_eq!(dump_key(0, 0x1200_0000, true), ((0, 0x1200_0000), STARTUP_DUMP_INSTRUCTIONS));
-        assert_eq!(dump_key(50, 0x0A01_0000, true), ((50, 0x0A01_0000), STARTUP_DUMP_INSTRUCTIONS));
-        assert_ne!(dump_key(0, 0x1200_0000, true).0, dump_key(0, 0x0A01_0000, true).0);
+        assert_eq!(dump_key(0, 0x1200_0000, true, false), ((0, 0x1200_0000), STARTUP_DUMP_INSTRUCTIONS));
+        assert_eq!(dump_key(50, 0x0A01_0000, true, false), ((50, 0x0A01_0000), STARTUP_DUMP_INSTRUCTIONS));
+        assert_ne!(dump_key(0, 0x1200_0000, true, false).0, dump_key(0, 0x0A01_0000, true, false).0);
         // A shared common script and an ordinary map script: once per id, the old length.
-        assert_eq!(dump_key(90005620, 0x1200_0000, true), ((90005620, 0), DUMP_INSTRUCTIONS));
-        assert_eq!(dump_key(18000050, 0x1200_0000, true), ((18000050, 0), DUMP_INSTRUCTIONS));
+        assert_eq!(dump_key(90005620, 0x1200_0000, true, false), ((90005620, 0), DUMP_INSTRUCTIONS));
+        assert_eq!(dump_key(18000050, 0x1200_0000, true, false), ((18000050, 0), DUMP_INSTRUCTIONS));
         // Switch off: build 19's rule.
-        assert_eq!(dump_key(0, 0x1200_0000, false), ((0, 0), DUMP_INSTRUCTIONS));
+        assert_eq!(dump_key(0, 0x1200_0000, false, false), ((0, 0), DUMP_INSTRUCTIONS));
+    }
+
+    /// Event 950 (melina_watch) is dumped once, to its end; with the switch off it keeps build 20's 80 instructions.
+    #[test]
+    fn a_story_rest_event_is_dumped_to_its_end() {
+        assert_eq!(dump_key(950, 0xFFFF_FFFF, true, true), ((950, 0), STORY_DUMP_INSTRUCTIONS));
+        assert_eq!(dump_key(950, 0xFFFF_FFFF, false, true), ((950, 0), STORY_DUMP_INSTRUCTIONS));
+        assert_eq!(dump_key(950, 0xFFFF_FFFF, true, false), ((950, 0), DUMP_INSTRUCTIONS));
+        assert_ne!(STORY_DUMP_INSTRUCTIONS, STARTUP_DUMP_INSTRUCTIONS, "the dump's header line tells the two apart");
     }
 
     /// The arguments of a dump are checked as one range when they lie close together.

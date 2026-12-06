@@ -65,6 +65,32 @@ fn type_name(t: u8) -> &'static str {
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static DETAIL_LINES: AtomicU32 = AtomicU32::new(0);
 
+/// The game's cutscene end message.
+const CUTSCENE_END: u8 = 0x66;
+/// When this game last read a cutscene end (0x66). In a session only the host sends it (build 20, both logs: the host
+/// sent 0x66 at its scene's end, the guest never sent one), so on a guest it is the host's scene ending. Recorded
+/// whatever the switch `net_watch` says; cutscene_watch's end wait reads it (docs/plans/2026-12-05b/
+/// 01-cutscene-end-black-screen.md). A game without the read hook has no time here and R1 falls back to its 3 s arm.
+static LAST_HOST_END: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// When this game last read a cutscene end (0x66) from another game, if it did.
+pub(crate) fn last_host_end() -> Option<Instant> {
+    LAST_HOST_END.try_lock().ok().and_then(|g| *g)
+}
+
+/// Whether a message read by the per-member read is the cutscene end (pure).
+fn is_cutscene_end(len: u32, kind: u32) -> bool {
+    len != 0 && (kind & 0xff) as u8 == CUTSCENE_END
+}
+
+/// The game's cutscene start message (the host's send `0x140CA39A0`).
+const CUTSCENE_START: u8 = 0x68;
+
+/// Whether a message read by the per-member read is a cutscene start (pure).
+fn is_cutscene_start(len: u32, kind: u32) -> bool {
+    len != 0 && (kind & 0xff) as u8 == CUTSCENE_START
+}
+
 struct Detail {
     until: Instant,
     since: Instant,
@@ -217,6 +243,16 @@ fn gate_read(regs: *mut Registers, ori: usize) -> usize {
     let len = unsafe {
         std::mem::transmute::<usize, extern "win64" fn(usize, usize, u32, usize, u32, u8) -> u32>(ori)(mgr, member, kind, buf, size, flag)
     };
+    if is_cutscene_end(len, kind)
+        && let Ok(mut g) = LAST_HOST_END.try_lock()
+    {
+        *g = Some(Instant::now());
+    }
+    // A cutscene start read by this game (the guest): its message and the guest's wait slot (live switch
+    // `melina_watch`, cutscene_watch.rs; docs/plans/2026-12-05b/05-melina-torrent-probes.md).
+    if is_cutscene_start(len, kind) {
+        let _ = catch_unwind(AssertUnwindSafe(|| crate::cutscene_watch::on_cutscene_read(buf, len.min(size))));
+    }
     if len != 0 {
         // The head is read from the handler's buffer: no further than that buffer goes.
         let _ = catch_unwind(AssertUnwindSafe(|| on_message(true, member, kind, buf, len, len.min(size))));
@@ -299,7 +335,9 @@ fn frame() {
     for ((peer, inbound, kind), (n, bytes)) in counts {
         by_peer.entry((peer, inbound)).or_default().push((kind, n, bytes));
     }
-    let mut keys: Vec<(u64, bool)> = by_peer.keys().copied().collect();
+    // Spec 2026-12-05b/06 item 7: the game's sends to this game's own member slot are not a peer's traffic.
+    let own = crate::steam::self_steam_id();
+    let mut keys: Vec<(u64, bool)> = by_peer.keys().copied().filter(|(peer, _)| listed_peer(*peer, own)).collect();
     keys.sort();
     for key in keys {
         let mut list = by_peer.remove(&key).unwrap_or_default();
@@ -318,9 +356,34 @@ fn frame() {
     }
 }
 
+/// Whether a member's counts get a line in the per-peer summary (pure): not this game's own slot.
+fn listed_peer(peer: u64, own: Option<u64>) -> bool {
+    own != Some(peer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_games_own_slot_is_left_out_of_the_summary() {
+        assert!(!listed_peer(7, Some(7)));
+        assert!(listed_peer(8, Some(7)));
+        assert!(listed_peer(7, None), "own id not known yet: listed as before");
+    }
+
+    #[test]
+    fn only_a_read_cutscene_end_counts_as_the_hosts_end() {
+        assert!(is_cutscene_end(4, 0x66));
+        assert!(is_cutscene_end(4, 0x1_0066), "the type is the low byte");
+        assert!(!is_cutscene_end(0, 0x66), "nothing read");
+        assert!(!is_cutscene_end(4, 0x68), "the cutscene start");
+        assert!(!is_cutscene_end(4, 0x39), "the skip");
+        assert!(is_cutscene_start(16, 0x68));
+        assert!(is_cutscene_start(16, 0x1_0068), "the type is the low byte");
+        assert!(!is_cutscene_start(0, 0x68), "nothing read");
+        assert!(!is_cutscene_start(4, 0x66), "the end");
+    }
 
     #[test]
     fn the_head_is_read_no_further_than_the_message_and_the_buffer() {

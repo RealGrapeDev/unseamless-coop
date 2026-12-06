@@ -91,6 +91,7 @@ mod quest_watch;
 mod grace_map;
 mod pad_glyphs;
 mod session_items;
+mod guest_objacts;
 mod solo_feel;
 mod respawn_target;
 mod spectate_hud;

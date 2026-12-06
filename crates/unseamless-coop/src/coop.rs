@@ -980,6 +980,8 @@ fn run_session(
     // The host (the lobby creator) is authoritative for the shared settings; the client adopts them.
     let host_id = if is_host { self_id } else { peer_id };
 
+    // Spec 2026-12-05b/06 item 4: the link steps are timed (log only; a step over 50 ms is named).
+    let setup_started = Instant::now();
     let Some(net) = Networking::resolve() else {
         log::warn!("coop: ISteamNetworkingMessages unavailable; side-channel not started");
         fail_session(generation, "Steam networking unavailable, couldn't open the co-op channel.");
@@ -1016,6 +1018,7 @@ fn run_session(
     }
     let mut session = Session::new(peer, transport);
     session.connect();
+    crate::net_watch::step_took("the side channel setup", "the co-op thread", setup_started);
 
     // Enable client log-forwarding for the session behind an RAII guard, so it's reset on *every* exit —
     // Leave, a panic unwinding the loop, anything — never left stuck on for the rest of the process.
@@ -1142,17 +1145,23 @@ fn run_session(
             }
         }
         // The host game's session lobby id, host -> joiner, over our lobby's data (see the steam module).
+        let step = Instant::now();
         discovery.exchange_game_lobby();
+        crate::net_watch::step_took("the game lobby exchange", "the co-op thread", step);
         // The build tokens, both ways, over the same lobby. Judged on every change of the reading, linked or not
         // (two builds whose wire versions differ never link, and are told so here); `linked` is the value the
         // last pass left and only labels the log line.
+        let step = Instant::now();
         discovery.exchange_build();
+        crate::net_watch::step_took("the lobby build read", "the co-op thread", step);
         if *discovery.partner_build() != partner_seen {
             partner_seen = discovery.partner_build().clone();
             let v = build_check::verdict(&our_build, &partner_seen);
             if v != build_verdict {
                 build_verdict = v;
+                let step = Instant::now();
                 note_build_verdict(generation, &our_build, &partner_seen, &build_verdict, linked);
+                crate::net_watch::step_took("the build check and its notice", "the co-op thread", step);
             }
         }
         if is_host {
@@ -1184,7 +1193,9 @@ fn run_session(
         adopt_host_config(&session, is_host, &mut mirrored);
 
         let was_linked = linked;
+        let step = Instant::now();
         update_link_status(&session, peer_id, &mut linked, &mut lost);
+        crate::net_watch::step_took("the link status update", "the co-op thread", step);
         if linked && !was_linked && !stale(generation) {
             // Handshake landed: mark the session connected and drop the setup banner (the connected
             // toast from `update_link_status` is the user-facing confirmation). Guarded on the generation

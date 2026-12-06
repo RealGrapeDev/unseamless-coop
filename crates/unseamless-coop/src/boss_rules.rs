@@ -45,7 +45,9 @@
 //! - there is no revive in place: every way back is a respawn load.
 //!
 //! So any death in a session while another player lives skips the first step (no banner, no fade). Spectating starts
-//! after [`SPECTATE_AFTER`] (the death animation). Released:
+//! on the first frame after the game calls that first step (2026-12-05b, live switch `spectate_at_death_end`: the call
+//! is the game's own YOU DIED moment, the end of the death animation; off: [`SPECTATE_AFTER_OLD`] after it, build 20).
+//! Released:
 //! - normally (the first step runs: YOU DIED, the usual respawn) when a living player rests at a grace, the boss is
 //!   defeated, every other player is down or gone, the session ends, or after [`HOLD_MAX`];
 //! - quietly (no banner: the late step runs directly, the first step stays skipped until the load) when this player's
@@ -62,7 +64,34 @@
 //! inside a fight waits (follow_host's trip) until that player's fight is over, then respawns next to it quietly; never
 //! while this game's own cutscene plays. Live switch `spectate_camera_guard`: a living, unheld player never keeps the
 //! camera override (`WorldChrManDbg+0xB8`; the door prompt finder `0x140509040` looks around that character).
-
+//!
+//! 2026-12-05b (build 21, docs/plans/2026-12-05b/03-scripted-loss-return.md), live switch `scripted_loss_ends_fight`:
+//! build 20 brought the dead guest back 19.45 s after the host's Grafted Scion cutscene, 14.96 s of it the fight mark's
+//! 15 s tail. A living player's fight mark now drops at once when it stands outside the area of its fight's own
+//! scripted-loss boss ([`SCRIPTED_LOSS_BLOCKS`]; [`left_lost_fight`], [`left_this_fight`]), and every fight-off edge
+//! sends this player's place on the next tick (respawn_target::send_soon). The scripted loss chains two cutscenes
+//! (10010000, then 60430000 from event 18000020) with a 40-70 ms gap: a held death's quiet release (both paths) waits
+//! until this game's cutscene has been off [`RELEASE_QUIET`] ([`cutscene_over`]). Other bosses keep the 15 s tail; a
+//! probe names any boss of another map found in another area during a fight's cutscene.
+//!
+//! 2026-12-05b (build 21, docs/plans/2026-12-05b/04-spectate-at-death-end.md), live switch `spectate_at_death_end`:
+//! build 20 spectated a fixed 4 s after the hold; the owner saw that as "a short delay". Static analysis of 2.7.2.0
+//! (read-only): the death watcher's poll (`0x1405AC380`) calls the first step only once a per-character death mark
+//! reads set (`0x1403F4740`: a plain bit test, no timer). Only `0x1403FCE20` (from `0x1403EDA70`) sets it, and that is
+//! reached from the anim-event handler (an ordinary death: the death animation's own end), the kill-volume code, and
+//! the HP-0 handler only under a per-character flag or a virtual check (falls, kill volumes: at about 0 HP). So the
+//! hold already is the end of the death animation: spectating now begins on the next frame ([`spectate_due`]; the
+//! camera is never written inside the game's event poll). The log gives 0 HP ([`DEAD_AT`]) -> the mark -> spectate
+//! and the camera's type, and a probe ([`cam_probe`], whatever the switch says) says whether ChrCam went (back) into
+//! type 7 within [`CAM_PROBE_FOR`] (the ChrCam switch at `0x1403B1549`; `0x1403F3A50` reads the fall camera request,
+//! ChrIns+0x1C8 bit 2). Re-traced for the review (2026-12-05, direct call sites only): `0x1403FCE20` sets the mark
+//! unconditionally and has four callers, `0x1403EDA70` and its twin `0x1403EDB60` (both skip a set mark; the anim-event
+//! handler `0x140428E70` calls the first and tail-calls the second), `0x1403EE830` (tail-jumped from `0x1405EEC10`) and
+//! a site at `0x1403F536C` in a split function not named here; `0x1403EDA70` has a fourth caller, `0x1403E93C0`, reached
+//! only indirectly. So other paths than the death animation can set the mark; the hold spectates at the mark whatever
+//! set it, and the timing lines show how long after 0 HP it came. Review 2026-12-05b: those camera reads check their links (WorldChrMan, ChrCam, this player)
+//! once per load ([`CAM_KNOWN`], asked on the 0 HP frame), never on the cut; a hold released inside the probe's 2 s
+//! still writes its camera line ([`cam_probe_release_text`]).
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -94,8 +123,18 @@ const DEATH_START_PROLOGUE: [u8; 32] = [
     0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xD9, 0x48, 0x81, 0xEC,
     0xD0, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x45, 0xC7, 0xFE, 0xFF, 0xFF, 0xFF,
 ];
-/// The death animation plays before spectating starts.
-const SPECTATE_AFTER: Duration = Duration::from_secs(4);
+/// Build 20: spectating began this long after the hold (the game's death mark). 2026-12-05b: used only with
+/// `spectate_at_death_end` off; on, spectating begins on the first frame after the mark ([`spectate_due`]).
+const SPECTATE_AFTER_OLD: Duration = Duration::from_secs(4);
+/// ChrCam's camera type (+0x7C) and its death camera (7).
+const CAM_TYPE: usize = 0x7C;
+const DEATH_CAM: u32 = 7;
+/// ChrIns+0x1C8 bit 2: the fall-death camera request (read by `0x1403F3A50`, called at `0x1403B14DA`; the ChrCam type
+/// switch at `0x1403B1549` enters type 7 on it).
+const FALL_CAM_REQUEST: usize = 0x1C8;
+/// The camera probe watches this long after spectating begins, once per hold, at most [`CAM_PROBE_LINES`] lines a game.
+const CAM_PROBE_FOR: Duration = Duration::from_secs(2);
+const CAM_PROBE_LINES: u32 = 20;
 /// A map block change that lasts this long releases quietly.
 const MOVED_FOR: Duration = Duration::from_secs(1);
 /// After a normal release the first step must run again within this; otherwise it is called once from here.
@@ -115,7 +154,9 @@ static ORI_GUEST: AtomicUsize = AtomicUsize::new(0);
 static ORI_START: AtomicUsize = AtomicUsize::new(0);
 /// The first step is hooked: without it, `death_hold` falls back to the late hold.
 static START_HOOKED: AtomicBool = AtomicBool::new(false);
+/// Rune lines printed (spec 2026-12-05b/06 item 1: only printed lines count, an amount of 0 is never logged).
 static RUNE_LOGS: AtomicU32 = AtomicU32::new(0);
+const RUNE_LOG_MAX: u32 = 2000;
 static OTHER_STARTS: AtomicU32 = AtomicU32::new(0);
 /// Boss defeats seen (flag_sync counts this game's boss flags and the partner's).
 pub static BOSS_DEFEATS: AtomicU32 = AtomicU32::new(0);
@@ -160,6 +201,13 @@ struct Early {
     /// The held-state line: when it was last written and how often (docs/plans/2026-12-05/01).
     state_logged_at: Option<Instant>,
     state_logs: u32,
+    /// A quiet release waited for this game's cutscene to stay off [`RELEASE_QUIET`] (logged once per hold).
+    debounce_logged: bool,
+    /// 2026-12-05b: when this player's HP went to 0 ([`DEAD_AT`] at the hold; `None`: unknown), when spectating began,
+    /// and whether the camera probe is done for this hold.
+    dead_at: Option<Instant>,
+    spectate_began: Option<Instant>,
+    cam_probe_done: bool,
 }
 
 /// What the first step does after a release, until this player is alive again or a load ran.
@@ -195,6 +243,30 @@ static CAM_GUARD_LOGS: AtomicU32 = AtomicU32::new(0);
 /// The held-state line comes this often while a death is held, at most [`HELD_LINES_MAX`] times per hold.
 const HELD_LINE_EVERY: Duration = Duration::from_secs(5);
 const HELD_LINES_MAX: u32 = 60;
+/// 2026-12-05b (`scripted_loss_ends_fight`): a held death's quiet release waits until this game's cutscene has been off
+/// this long (the Grafted Scion's scripted loss chains two cutscenes with a 40-70 ms gap between them).
+const RELEASE_QUIET: Duration = Duration::from_secs(1);
+/// Since when this game's cutscene has been off (`None` while one plays); set at the top of every frame.
+static NO_CUTSCENE_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+/// The handles of the boss bar slots that counted for this player's fight on the last frame any did (the fight's own
+/// bosses, `u64::MAX` for the other slots): only such a slot, left behind in a scripted loss's map, ends the fight at
+/// once (a stale Scion slot must not end a later fight elsewhere).
+static FIGHT_BOSSES: Mutex<[u64; 3]> = Mutex::new([u64::MAX; 3]);
+/// Probe: the "not a scripted loss" line was written in this fight (cleared at each fight-on edge), and how many were.
+static NOT_LOSS_LOGGED: AtomicBool = AtomicBool::new(false);
+static NOT_LOSS_LOGS: AtomicU32 = AtomicU32::new(0);
+/// 2026-12-05b (`spectate_at_death_end`'s timing lines): when this player's HP was first seen at 0 (`player_alive()`
+/// became `Some(false)`), cleared when it is alive again; set in [`frame`], read when a death is held.
+static DEAD_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Camera probe lines written this game ([`CAM_PROBE_LINES`] at most, then one cap line).
+static CAM_PROBE_LOGS: AtomicU32 = AtomicU32::new(0);
+/// Review 2026-12-05b: the camera reads' links (WorldChrMan, its ChrCam, this game's player), each checked once per
+/// load and pointer (`door_watch::Known`): one OS question per link a load, asked first on this player's 0 HP frame
+/// ([`cam_warm_due`]), not on the spectate cut. Taken with `try_lock`: busy reads as unknown.
+static CAM_KNOWN: Mutex<crate::door_watch::Known<3>> = Mutex::new(crate::door_watch::Known::new());
+const CAM_LINK_WCM: usize = 0;
+const CAM_LINK_CAM: usize = 1;
+const CAM_LINK_PLAYER: usize = 2;
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if addr < 0x10000 {
@@ -286,14 +358,171 @@ fn bar_state(handle: u64, lookup: Lookup, own: Option<u32>) -> Bar {
     }
 }
 
-/// `FIGHT_ON`'s next value: dropped when this player is dead, refreshed while `bar` or while a cutscene plays within
-/// [`FIGHT_RECENT`] of the last refresh (a phase change's cutscene), else kept (unknown HP: a load).
-fn next_fight(prev: Option<Instant>, now: Instant, alive: Option<bool>, bar: bool, playing: bool) -> Option<Instant> {
+/// `FIGHT_ON`'s next value: dropped when this player is dead; dropped too while this living player stands outside the
+/// area of its fight's scripted-loss boss with no bar of this area (`left`, `scripted_loss_ends_fight`: the stale slot
+/// keeps it true until the next load, so the cutscene clause cannot bring the mark back); refreshed while `bar` or while
+/// a cutscene plays within [`FIGHT_RECENT`] of the last refresh (a phase change's cutscene), else kept (unknown HP: a
+/// load).
+fn next_fight(prev: Option<Instant>, now: Instant, alive: Option<bool>, bar: bool, playing: bool, left: bool) -> Option<Instant> {
     match alive {
         Some(false) => None,
+        Some(true) if left && !bar => None,
         Some(true) if bar || (playing && fight_fresh(prev, now)) => Some(now),
         _ => prev,
     }
+}
+
+/// Whether a boss bar slot's boss is a scripted loss's (its map, the handle's high dword, in [`SCRIPTED_LOSS_BLOCKS`])
+/// while this player stands in another area (areas compared by `block >> 24`, as [`bar_state`]). No character lookup:
+/// a boss that reads Missing or Later counts the same. This player's block unknown: false (the 15 s tail).
+fn left_lost_fight(handle: u64, own: Option<u32>) -> bool {
+    if handle as u32 == u32::MAX {
+        return false;
+    }
+    let map = (handle >> 32) as u32;
+    SCRIPTED_LOSS_BLOCKS.contains(&map) && own.is_some_and(|own| own >> 24 != map >> 24)
+}
+
+/// Whether the slot that left a scripted loss ([`left_lost_fight`]) is one of this fight's own bosses (the slots that
+/// counted on the last frame any did): a slot left behind from an earlier fight never ends a later one.
+fn left_this_fight(handle: u64, bosses: &[u64; 3]) -> bool {
+    handle as u32 != u32::MAX && bosses.contains(&handle)
+}
+
+/// Why the fight mark went off, for its edge line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FightOff {
+    /// This player died (or the mark was dropped while its HP was unknown).
+    Died,
+    /// No bar counted for [`FIGHT_RECENT`].
+    NoBar,
+    /// This player stands outside the area of its fight's scripted-loss boss.
+    LeftLoss { map: u32, own: u32 },
+}
+
+/// The reason for a fight-off edge: the mark still set means it aged out; dropped while alive and outside a scripted
+/// loss's area means [`FightOff::LeftLoss`]; any other drop is a death.
+fn off_reason(marked: bool, alive: Option<bool>, left: Option<(u32, u32)>) -> FightOff {
+    match (marked, alive, left) {
+        (true, _, _) => FightOff::NoBar,
+        (false, Some(true), Some((map, own))) => FightOff::LeftLoss { map, own },
+        _ => FightOff::Died,
+    }
+}
+
+/// The fight-off edge line's reason text (`rule`: `fight_needs_boss_here`).
+fn off_text(off: FightOff, rule: bool) -> String {
+    match (off, rule) {
+        (FightOff::Died, _) => "this player died".to_string(),
+        (FightOff::LeftLoss { map, own }, _) => format!("this player left the scripted loss's map {map:#x} for {own:#x}"),
+        (FightOff::NoBar, true) => "no boss bar of this area for 15 s".to_string(),
+        (FightOff::NoBar, false) => "no boss bar for 15 s".to_string(),
+    }
+}
+
+/// [`NO_CUTSCENE_SINCE`]'s next value: `None` while a cutscene plays, else the first frame with none.
+fn cutscene_off_since(prev: Option<Instant>, playing: bool, now: Instant) -> Option<Instant> {
+    if playing { None } else { Some(prev.unwrap_or(now)) }
+}
+
+/// Whether a held death's quiet release may fire as far as this game's cutscene goes: none plays and (`wait`:
+/// `scripted_loss_ends_fight`) none has for [`RELEASE_QUIET`], so a release never lands between two chained cutscenes.
+/// `wait` false: build 20's `!playing`.
+fn cutscene_over(playing: bool, quiet_for: Option<Duration>, wait: bool) -> bool {
+    !playing && (!wait || quiet_for.is_some_and(|d| d >= RELEASE_QUIET))
+}
+
+/// The held line's cutscene part: `playing` or `off {s} s`.
+fn cutscene_text(playing: bool, quiet_for: Option<Duration>) -> String {
+    match (playing, quiet_for) {
+        (true, _) => "playing".to_string(),
+        (false, Some(d)) => format!("off {:.1} s", d.as_secs_f32()),
+        (false, None) => "off".to_string(),
+    }
+}
+
+/// 2026-12-05b (`spectate_at_death_end`): whether a held death spectates now. `at_end` (the switch on): at once, since
+/// the hold itself is the game's death mark (its YOU DIED moment, the end of the death animation); off: build 20's
+/// [`SPECTATE_AFTER_OLD`] after the hold.
+fn spectate_due(held_for: Duration, at_end: bool) -> bool {
+    at_end || held_for >= SPECTATE_AFTER_OLD
+}
+
+/// [`DEAD_AT`]'s next value: set on the first frame this player's HP reads 0, kept while dead or unknown (no active
+/// player: a load), cleared when alive.
+fn dead_at_step(prev: Option<Instant>, alive: Option<bool>, now: Instant) -> Option<Instant> {
+    match alive {
+        Some(true) => None,
+        Some(false) => Some(prev.unwrap_or(now)),
+        None => prev,
+    }
+}
+
+/// Review 2026-12-05b: whether this frame is this player's 0 HP frame ([`DEAD_AT`] newly set), where the camera links
+/// are checked ahead of the spectate cut.
+fn cam_warm_due(prev: Option<Instant>, next: Option<Instant>) -> bool {
+    prev.is_none() && next.is_some()
+}
+
+/// Review 2026-12-05b: the camera probe's closing line when a hold is released while it still watches (`done` false):
+/// how long it watched, or that spectating never began. `None` when the probe already wrote its line (or its cap shut).
+fn cam_probe_release_text(spectate_for: Option<Duration>, done: bool) -> Option<String> {
+    if done {
+        return None;
+    }
+    Some(match spectate_for {
+        Some(d) => format!(
+            "boss_rules: the camera stayed out of type 7 for {} ms after spectating began (the hold was released first)",
+            d.as_millis()
+        ),
+        None => "boss_rules: no camera probe for this death (the hold was released before spectating began)".to_string(),
+    })
+}
+
+/// The hold line's timing part: how long after 0 HP the game marked the death done (the first step's call).
+fn mark_text(dead_for: Option<Duration>) -> String {
+    match dead_for {
+        Some(d) => format!("the game marked the death done {:.2} s after 0 HP", d.as_secs_f32()),
+        None => "0 HP time unknown".to_string(),
+    }
+}
+
+/// The spectate line's timing part: since 0 HP, since the game's death mark (the hold), and the camera's type then.
+fn spectate_text(dead_for: Option<Duration>, mark_for: Duration, cam_type: Option<u32>) -> String {
+    let dead = match dead_for {
+        Some(d) => format!("{:.2} s after 0 HP", d.as_secs_f32()),
+        None => "0 HP time unknown".to_string(),
+    };
+    let cam = cam_type.map_or_else(|| "unknown".to_string(), |t| t.to_string());
+    format!("{dead}, {} ms after the game's death mark, camera type {cam}", mark_for.as_millis())
+}
+
+/// One frame of the camera probe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CamProbe {
+    /// Still watching.
+    Watch,
+    /// The camera reads the death camera (type 7) while the override is set: the line, then done.
+    Seen,
+    /// [`CAM_PROBE_FOR`] passed without that: the "stayed out" line, then done.
+    Never,
+}
+
+/// The camera probe's step: `since` spectating began, ChrCam's type now, whether the camera override is set now.
+fn cam_probe_step(since: Duration, cam_type: Option<u32>, override_set: bool) -> CamProbe {
+    if since <= CAM_PROBE_FOR && override_set && cam_type == Some(DEATH_CAM) {
+        CamProbe::Seen
+    } else if since >= CAM_PROBE_FOR {
+        CamProbe::Never
+    } else {
+        CamProbe::Watch
+    }
+}
+
+/// Probe: a slot whose boss was found in another area during a fight's cutscene and whose map is not a scripted loss's
+/// (does a real phase change ever cross an area?).
+fn elsewhere_not_a_loss(state: Bar, lookup: Lookup, fight: bool, playing: bool, handle: u64) -> bool {
+    state == Bar::Elsewhere && lookup == Lookup::Found && fight && playing && !SCRIPTED_LOSS_BLOCKS.contains(&((handle >> 32) as u32))
 }
 
 /// Whether a fight mark refreshed at `t` still holds at `now`.
@@ -301,18 +530,36 @@ fn fight_fresh(t: Option<Instant>, now: Instant) -> bool {
     t.is_some_and(|t| now.saturating_duration_since(t) <= FIGHT_RECENT)
 }
 
+/// What [`boss_bar_here`] saw this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct BarsHere {
+    /// A slot counts for this player's fight.
+    counts: bool,
+    /// The handles of the slots that count (`u64::MAX` for the others).
+    counting: [u64; 3],
+    /// The first slot whose boss is a scripted loss's while this player stands in another area ([`left_lost_fight`]):
+    /// its handle, its map block and this player's block.
+    left: Option<(u64, u32, u32)>,
+}
+
+impl BarsHere {
+    const NONE: BarsHere = BarsHere { counts: false, counting: [u64::MAX; 3], left: None };
+}
+
 /// Whether a boss bar's boss is in this player's own area now ([`bar_state`] per slot). Outside a session the raw
 /// test (the fight bit is only sent in sessions). Every slot's (handle, meaning) change is logged (at most 100 lines),
 /// whatever `fight_needs_boss_here` says: with it off the answer is not used, the lines are a probe. While the lookup
 /// cannot run (a load) no slot line is written and the slots' last values are kept, so loads do not use the budget.
-fn boss_bar_here() -> bool {
+/// 2026-12-05b: also the counting slots' handles and a slot that left a scripted loss (`playing`: this game's cutscene,
+/// for the "not a scripted loss" probe, written whatever `scripted_loss_ends_fight` says).
+fn boss_bar_here(playing: bool) -> BarsHere {
     if !in_session() {
-        return boss_bar_shown();
+        return BarsHere { counts: boss_bar_shown(), ..BarsHere::NONE };
     }
     let base = BASE.load(Ordering::Relaxed);
     let fe = peek::<usize>(base + FE_MAN_OFFSET);
     if fe < 0x10000 {
-        return false;
+        return BarsHere::NONE;
     }
     if !crate::horse_watch::lookup_ok() && base != 0 && !LOOKUP_WARNED.swap(true, Ordering::Relaxed) {
         log::info!("boss_rules: the character lookup does not read as expected — boss bars count as before");
@@ -320,8 +567,9 @@ fn boss_bar_here() -> bool {
     let usable = crate::horse_watch::lookup_ok();
     let ready = crate::horse_watch::lookup_ready();
     let own = own_block();
+    let fight = fight_on();
     let mut slots = SLOTS.lock().ok();
-    let mut any = false;
+    let mut out = BarsHere::NONE;
     for slot in 0..3 {
         let handle = peek::<u64>(fe + BOSS_BARS + slot * 0x20 + 8);
         let empty = handle as u32 == u32::MAX;
@@ -333,7 +581,25 @@ fn boss_bar_here() -> bool {
             (true, true, None) => Lookup::Missing,
         };
         let state = bar_state(handle, lookup, own);
-        any |= state == Bar::Counts;
+        if state == Bar::Counts {
+            out.counts = true;
+            out.counting[slot] = handle;
+        }
+        if out.left.is_none()
+            && let Some(own) = own.filter(|_| left_lost_fight(handle, own))
+        {
+            out.left = Some((handle, (handle >> 32) as u32, own));
+        }
+        if elsewhere_not_a_loss(state, lookup, fight, playing, handle)
+            && !NOT_LOSS_LOGGED.swap(true, Ordering::Relaxed)
+            && crate::door_watch::take_line(&NOT_LOSS_LOGS, 20, "boss_rules: bosses of other maps elsewhere in a fight")
+        {
+            log::info!(
+                "boss_rules: a boss bar's boss is in an area this player left (map {:#x}, this player {:#x}) — not a scripted loss, the 15 s tail applies",
+                (handle >> 32) as u32,
+                own.unwrap_or(0)
+            );
+        }
         if lookup != Lookup::Later
             && let Some(seen) = slots.as_mut()
             && seen[slot] != (handle, Some(state))
@@ -355,13 +621,22 @@ fn boss_bar_here() -> bool {
             }
         }
     }
-    any
+    out
 }
 
-/// The fight mark's edges, logged (at most 200 lines per game).
-fn log_fight_edge(bar: bool, died: bool, rule: bool) {
+/// The fight mark's edges, logged (at most 200 lines per game). 2026-12-05b: a fight-on edge re-arms the "not a scripted
+/// loss" probe; a fight-off edge (`send`: `scripted_loss_ends_fight`) sends this player's place on the next tick.
+fn log_fight_edge(bar: bool, off: FightOff, rule: bool, send: bool) {
     let on = fight_on();
-    if FIGHT_WAS.swap(on, Ordering::Relaxed) == on || !crate::door_watch::take_line(&FIGHT_LOGS, 200, "boss_rules: fight edges") {
+    if FIGHT_WAS.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    if on {
+        NOT_LOSS_LOGGED.store(false, Ordering::Relaxed);
+    } else if send {
+        crate::respawn_target::send_soon();
+    }
+    if !crate::door_watch::take_line(&FIGHT_LOGS, 200, "boss_rules: fight edges") {
         return;
     }
     if on {
@@ -372,12 +647,7 @@ fn log_fight_edge(bar: bool, died: bool, rule: bool) {
         };
         log::info!("boss_rules: fight on ({why})");
     } else {
-        let why = match (died, rule) {
-            (true, _) => "this player died",
-            (false, true) => "no boss bar of this area for 15 s",
-            (false, false) => "no boss bar for 15 s",
-        };
-        log::info!("boss_rules: fight off ({why})");
+        log::info!("boss_rules: fight off ({})", off_text(off, rule));
     }
 }
 
@@ -556,20 +826,54 @@ pub fn tick() {
 }
 
 fn frame() {
+    let now = Instant::now();
+    let playing = crate::cutscene_watch::playing();
+    // 2026-12-05b: since when this game's cutscene has been off (the quiet releases' wait, `scripted_loss_ends_fight`).
+    if let Ok(mut t) = NO_CUTSCENE_SINCE.lock() {
+        *t = cutscene_off_since(*t, playing, now);
+    }
     // 2026-12-05 (`fight_needs_boss_here`): a bar counts only while its boss is in this player's area; the filtered
     // test runs (and logs its slots) in a session whatever the switch says.
     let rule = crate::solo_rules::live_fight_needs_boss_here();
-    let here = boss_bar_here();
-    let bar = if rule { here } else { boss_bar_shown() };
+    let loss_rule = crate::solo_rules::live_scripted_loss_ends_fight();
+    let here = boss_bar_here(playing);
+    let bar = if rule { here.counts } else { boss_bar_shown() };
     if bar && let Ok(mut t) = LAST_FIGHT.lock() {
-        *t = Some(Instant::now());
+        *t = Some(now);
     }
-    let mut died = false;
+    // The fight's own bosses: the slots that counted on the last frame any did.
+    let bosses = match FIGHT_BOSSES.lock() {
+        Ok(mut b) => {
+            if here.counts {
+                *b = here.counting;
+            }
+            *b
+        }
+        Err(_) => [u64::MAX; 3],
+    };
+    // 2026-12-05b (`scripted_loss_ends_fight`, with `fight_needs_boss_here`): standing outside the area of this fight's
+    // scripted-loss boss ends the fight at once.
+    let left = here.left.filter(|(handle, _, _)| rule && loss_rule && left_this_fight(*handle, &bosses));
+    let alive = crate::solo_rules::player_alive();
+    // 2026-12-05b: when this player's HP went to 0 (the hold and spectate lines' timings).
+    let mut warm = false;
+    if let Ok(mut t) = DEAD_AT.lock() {
+        let next = dead_at_step(*t, alive, now);
+        warm = cam_warm_due(*t, next);
+        *t = next;
+    }
+    // Review 2026-12-05b: the camera links' OS questions (once per load) on the 0 HP frame, in a session only, so the
+    // spectate cut and the probe after it read from `CAM_KNOWN`.
+    if warm && in_session() {
+        let _ = cam_type();
+        let _ = fall_cam_request();
+    }
+    let mut off = FightOff::Died;
     if let Ok(mut f) = FIGHT_ON.lock() {
-        *f = next_fight(*f, Instant::now(), crate::solo_rules::player_alive(), bar, crate::cutscene_watch::playing());
-        died = f.is_none();
+        *f = next_fight(*f, now, alive, bar, playing, left.is_some());
+        off = off_reason(f.is_some(), alive, left.map(|(_, map, own)| (map, own)));
     }
-    log_fight_edge(bar, died, rule);
+    log_fight_edge(bar, off, rule, loss_rule);
     early_frame();
     camera_guard();
     let Ok(mut guard) = HELD.lock() else { return };
@@ -716,10 +1020,18 @@ fn alive_for_places_with(alive: Option<bool>, held: bool, released: bool) -> boo
 }
 
 /// Whether a held death's map change releases it quietly now: moved long enough, a living player's place there known,
-/// not inside that player's fight, and (`fight_needs_boss_here`) not while this game's own cutscene plays (test 2:
-/// the release fired at cutscene state 0x401).
-fn quiet_move_release(moved_long_enough: bool, place_known: bool, in_fight: bool, rule: bool, playing: bool) -> bool {
-    moved_long_enough && place_known && !in_fight && !(rule && playing)
+/// not inside that player's fight, and (`rule`) not while this game's own cutscene is busy (test 2: the release fired
+/// at cutscene state 0x401). `busy`: build 20 passed "a cutscene plays"; 2026-12-05b passes `!cutscene_over(..)` (with
+/// `scripted_loss_ends_fight`: also the first [`RELEASE_QUIET`] after one). `rule`: [`move_waits_for_cutscene`].
+fn quiet_move_release(moved_long_enough: bool, place_known: bool, in_fight: bool, rule: bool, busy: bool) -> bool {
+    moved_long_enough && place_known && !in_fight && !(rule && busy)
+}
+
+/// Whether the map path's quiet release waits for this game's cutscene: build 20 only with `fight_needs_boss_here`
+/// (`rule`); 2026-12-05b review: also whenever `scripted_loss_ends_fight` (`wait`) is on, so with either switch layout
+/// that switch's promise holds (no release between two chained cutscenes, both paths). Both off: build 20 exactly.
+fn move_waits_for_cutscene(rule: bool, wait: bool) -> bool {
+    rule || wait
 }
 
 /// Whether this game's player is held as a spectator now.
@@ -837,6 +1149,8 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
             return false;
         }
         crate::follow_host::trip_done();
+        // 2026-12-05b: this runs inside the game's event poll; a busy lock reads as "unknown", never waits.
+        let dead_at = DEAD_AT.try_lock().ok().and_then(|t| *t);
         *early = Some(Early {
             since: Instant::now(),
             defeats: BOSS_DEFEATS.load(Ordering::Relaxed),
@@ -850,10 +1164,15 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
             trip_logged: false,
             state_logged_at: None,
             state_logs: 0,
+            debounce_logged: false,
+            dead_at,
+            spectate_began: None,
+            cam_probe_done: false,
         });
         log::info!(
-            "boss_rules: died with another player alive — holding the death sequence (no YOU DIED){}",
-            if fight_recent() { " in a boss fight" } else { "" }
+            "boss_rules: died with another player alive — holding the death sequence (no YOU DIED){} — {}",
+            if fight_recent() { " in a boss fight" } else { "" },
+            mark_text(dead_at.map(|t| t.elapsed()))
         );
         true
     }))
@@ -930,12 +1249,23 @@ fn early_frame() {
         release_early(early, why, false, None);
         return;
     }
-    if trip == crate::follow_host::TripState::Arrived && !crate::cutscene_watch::playing() {
+    // 2026-12-05b (`scripted_loss_ends_fight`): both quiet releases wait until this game's cutscene has been off
+    // RELEASE_QUIET (the scripted loss's two cutscenes have a 40-70 ms gap), the map path whatever
+    // `fight_needs_boss_here` says (move_waits_for_cutscene); off: build 20's `!playing`.
+    let playing = crate::cutscene_watch::playing();
+    let quiet_for = NO_CUTSCENE_SINCE.lock().ok().and_then(|t| *t).map(|t| t.elapsed());
+    let wait = crate::solo_rules::live_scripted_loss_ends_fight();
+    let over = cutscene_over(playing, quiet_for, wait);
+    let arrived = trip == crate::follow_host::TripState::Arrived;
+    if arrived && over {
         let early = guard.take().expect("checked above");
         drop(guard);
         crate::follow_host::trip_done();
         release_early(early, "a living player travelled or was moved on", true, None);
         return;
+    }
+    if arrived && !playing {
+        note_debounce(early);
     }
     // 2026-12-03 (test 2): a guest's quiet release reloads at the host's place, so it waits until a living player's place
     // in the new block has arrived (respawn_target); meanwhile it stays held and spectating.
@@ -945,14 +1275,13 @@ fn early_frame() {
     // Inside the living player's boss fight (a phase change's cutscene), host or guest: still spectating (review
     // 2026-12-03: the host had no such guard).
     let in_fight = crate::respawn_target::living_in_fight();
-    let playing = crate::cutscene_watch::playing();
     // The held-state line (docs/plans/2026-12-05/01): every 5 s, at most 60 per hold.
     if early.state_logs < HELD_LINES_MAX && early.state_logged_at.is_none_or(|t| t.elapsed() >= HELD_LINE_EVERY) {
         early.state_logged_at = Some(Instant::now());
         early.state_logs += 1;
         let yes = |b: bool| if b { "yes" } else { "no" };
         log::info!(
-            "boss_rules: held {:.0} s — own block {:#x} -> {:#x} (moved {}), a living player's place here {}, that player in a fight {}, trip {:?}, cutscene playing {}",
+            "boss_rules: held {:.0} s — own block {:#x} -> {:#x} (moved {}), a living player's place here {}, that player in a fight {}, trip {:?}, cutscene {}",
             early.since.elapsed().as_secs_f32(),
             early.block.unwrap_or(0),
             block.unwrap_or(0),
@@ -960,7 +1289,7 @@ fn early_frame() {
             yes(block.is_some_and(crate::respawn_target::spot_in_block)),
             yes(in_fight),
             trip,
-            yes(playing)
+            cutscene_text(playing, quiet_for)
         );
     }
     if early.moved_since.is_some_and(|t| t.elapsed() >= MOVED_FOR) && (!place_known || in_fight) && !early.waiting_logged {
@@ -972,15 +1301,30 @@ fn early_frame() {
         }
     }
     let moved_long_enough = early.moved_since.is_some_and(|t| t.elapsed() >= MOVED_FOR);
-    if quiet_move_release(moved_long_enough, place_known, in_fight, crate::solo_rules::live_fight_needs_boss_here(), playing) {
+    let rule = move_waits_for_cutscene(crate::solo_rules::live_fight_needs_boss_here(), wait);
+    if quiet_move_release(moved_long_enough, place_known, in_fight, rule, !over) {
         let from = early.block;
         let early = guard.take().expect("checked above");
         drop(guard);
         release_early(early, "the host's world moved on (this player's map changed)", true, from.zip(block));
         return;
     }
-    if early.since.elapsed() >= SPECTATE_AFTER {
+    if quiet_move_release(moved_long_enough, place_known, in_fight, rule, playing) {
+        note_debounce(early);
+    }
+    // 2026-12-05b (`spectate_at_death_end`): spectating begins on the first frame after the game's death mark (the
+    // hold), still after every release check above; off: build 20's 4 s. The camera probe runs either way.
+    if spectate_due(early.since.elapsed(), crate::solo_rules::live_spectate_at_death_end()) {
         spectate_early(early, partner);
+    }
+    cam_probe(early);
+}
+
+/// A quiet release would have fired but for [`RELEASE_QUIET`]: logged once per hold.
+fn note_debounce(early: &mut Early) {
+    if !early.debounce_logged {
+        early.debounce_logged = true;
+        log::info!("boss_rules: a quiet release waits for this game's cutscene to stay off 1 s");
     }
 }
 
@@ -996,8 +1340,87 @@ fn spectate_early(early: &mut Early, partner: Option<usize>) {
     });
     if target.is_some() && !early.spectating {
         early.spectating = true;
+        early.spectate_began = Some(Instant::now());
+        // The camera's type before the reset leaves the death camera (2026-12-05b timing line).
+        let cam = cam_type();
         reset_camera(true);
-        log::info!("boss_rules: spectating the partner (after the death animation)");
+        log::info!(
+            "boss_rules: spectating the partner ({})",
+            spectate_text(early.dead_at.map(|t| t.elapsed()), early.since.elapsed(), cam)
+        );
+    }
+}
+
+/// ChrCam's camera type now (`[[0x143D6D018]+0x1ECF0]+0x7C`), when readable (no WorldChrMan or ChrCam, or the link
+/// cache busy: `None`). Review 2026-12-05b: the links go through [`CAM_KNOWN`], so each pointer is asked of the OS once
+/// per load, not once a second.
+fn cam_type() -> Option<u32> {
+    let base = BASE.load(Ordering::Relaxed);
+    let wcm = peek::<usize>(base + WORLD_CHR_MAN_OFFSET);
+    let mut known = CAM_KNOWN.try_lock().ok()?;
+    cam_type_known(&mut known, crate::world_load::seq(), wcm, peek::<usize>, peek::<u32>, &mut crate::door_watch::readable)
+}
+
+/// [`cam_type`]'s reads through `known` (link 0 WorldChrMan's ChrCam field, link 1 ChrCam's type): pure apart from
+/// `read_ptr`, `read_type` and `ask`, which is asked only about a pointer not yet answered in `load`.
+fn cam_type_known(
+    known: &mut crate::door_watch::Known<3>,
+    load: u32,
+    wcm: usize,
+    read_ptr: impl Fn(usize) -> usize,
+    read_type: impl Fn(usize) -> u32,
+    ask: &mut dyn FnMut(usize, usize) -> bool,
+) -> Option<u32> {
+    if !known.check(CAM_LINK_WCM, wcm, 8, load, |w, len| ask(w.wrapping_add(CHR_CAM), len)) {
+        return None;
+    }
+    let cam = read_ptr(wcm + CHR_CAM);
+    known.check(CAM_LINK_CAM, cam, 4, load, |c, len| ask(c.wrapping_add(CAM_TYPE), len)).then(|| read_type(cam + CAM_TYPE))
+}
+
+/// This game's player's fall-death camera request (ChrIns+0x1C8 bit 2), when readable (through [`CAM_KNOWN`]).
+fn fall_cam_request() -> Option<u8> {
+    let chr = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| wcm.main_player.as_ref().map(|p| p.as_ptr() as usize)).flatten()?;
+    let mut known = CAM_KNOWN.try_lock().ok()?;
+    known
+        .check(CAM_LINK_PLAYER, chr, 1, crate::world_load::seq(), |c, len| crate::door_watch::readable(c.wrapping_add(FALL_CAM_REQUEST), len))
+        .then(|| (peek::<u8>(chr + FALL_CAM_REQUEST) >> 2) & 1)
+}
+
+/// 2026-12-05b probe (written whatever `spectate_at_death_end` says): for [`CAM_PROBE_FOR`] after spectating began,
+/// once per hold, the first frame ChrCam reads the death camera (type 7) with the camera override set: the fall camera
+/// request then, the override, the time since spectating began; or one line that it stayed out of type 7.
+fn cam_probe(early: &mut Early) {
+    if early.cam_probe_done {
+        return;
+    }
+    let Some(began) = early.spectate_began else { return };
+    if !crate::door_watch::cap_open(&CAM_PROBE_LOGS, CAM_PROBE_LINES) {
+        early.cam_probe_done = true;
+        return;
+    }
+    let over = crate::sdk::with_instance::<WorldChrManDbg, _>(|dbg| dbg.cam_override_chr_ins.map(|p| p.as_ptr() as usize))
+        .flatten();
+    let since = began.elapsed();
+    match cam_probe_step(since, cam_type(), over.is_some()) {
+        CamProbe::Watch => {}
+        CamProbe::Seen => {
+            early.cam_probe_done = true;
+            if crate::door_watch::take_line(&CAM_PROBE_LOGS, CAM_PROBE_LINES, "boss_rules: camera probe") {
+                let bit = fall_cam_request().map_or_else(|| "unknown".to_string(), |b| b.to_string());
+                log::info!(
+                    "boss_rules: the camera went to type 7 {} ms after spectating began (fall camera request {bit}, override {:#x})",
+                    since.as_millis(),
+                    over.unwrap_or(0)
+                );
+            }
+        }
+        CamProbe::Never => {
+            early.cam_probe_done = true;
+            if crate::door_watch::take_line(&CAM_PROBE_LOGS, CAM_PROBE_LINES, "boss_rules: camera probe") {
+                log::info!("boss_rules: the camera stayed out of type 7 for 2 s after spectating began");
+            }
+        }
     }
 }
 
@@ -1026,6 +1449,12 @@ fn start_once() {
 }
 
 fn release_early(early: Early, why: &str, quiet: bool, moved: Option<(u32, u32)>) {
+    // Review 2026-12-05b: one camera line per held death, also when the release comes inside the probe's 2 s.
+    if let Some(line) = cam_probe_release_text(early.spectate_began.map(|t| t.elapsed()), early.cam_probe_done)
+        && crate::door_watch::take_line(&CAM_PROBE_LOGS, CAM_PROBE_LINES, "boss_rules: camera probe")
+    {
+        log::info!("{line}");
+    }
     let _ = crate::sdk::with_instance_mut::<WorldChrManDbg, _>(|dbg| dbg.cam_override_chr_ins = None);
     reset_camera(false);
     let load = crate::world_load::seq();
@@ -1076,13 +1505,22 @@ fn gate_add_runes(regs: *mut Registers, ori: usize) -> usize {
         "another source"
     };
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        if amount == 0 || !crate::solo_rules::live_net_watch() || !in_session() {
+            return;
+        }
+        let logged = RUNE_LOGS.load(Ordering::Relaxed);
+        let (print, count) = rune_log_step(amount, logged);
+        if !print || RUNE_LOGS.compare_exchange(logged, count, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
         let spectating = (RET_KILL.contains(&ret) || RET_BOSS.contains(&ret)) && amount > 0 && held();
-        if RUNE_LOGS.fetch_add(1, Ordering::Relaxed) < 2000 && crate::solo_rules::live_net_watch() && in_session() {
-            log::info!(
-                "runes: +{amount} (rate {}) from {cause} (rva {ret:#x}){}",
-                r.r8 as u8 != 0,
-                if spectating { " — while spectating: the death's rune drop takes them into the lost runes" } else { "" }
-            );
+        log::info!(
+            "runes: +{amount} (rate {}) from {cause} (rva {ret:#x}){}",
+            r.r8 as u8 != 0,
+            if spectating { " — while spectating: the death's rune drop takes them into the lost runes" } else { "" }
+        );
+        if count == RUNE_LOG_MAX {
+            log::info!("runes: the rune log reached its {RUNE_LOG_MAX} lines; later rune gains are not logged");
         }
     }));
     // SAFETY: `ori` is ilhook's trampoline of the (PlayerIns, amount, apply_rate) add.
@@ -1090,11 +1528,29 @@ fn gate_add_runes(regs: *mut Registers, ori: usize) -> usize {
     f(r.rcx, r.rdx, r.r8, r.r9) as usize
 }
 
+/// One rune add against the log's budget (pure): (print it, the printed count after it). An amount of 0 is neither
+/// printed nor counted; the budget's last line is printed (the caller adds the cap line); after it nothing.
+fn rune_log_step(amount: i32, logged: u32) -> (bool, u32) {
+    if amount == 0 || logged >= RUNE_LOG_MAX {
+        return (false, logged);
+    }
+    (true, logged + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SCION: u64 = 0x0A01_0000_1000_0042;
+
+    #[test]
+    fn the_rune_log_keeps_its_budget_for_real_gains() {
+        assert_eq!(rune_log_step(0, 10), (false, 10), "+0 is not logged and does not count");
+        assert_eq!(rune_log_step(5, 0), (true, 1));
+        assert_eq!(rune_log_step(5, 1999), (true, 2000), "the last line; the cap line follows it");
+        assert_eq!(rune_log_step(5, 2000), (false, 2000));
+        assert_eq!(rune_log_step(-3, 7), (true, 8), "a loss still logs");
+    }
 
     #[test]
     fn a_boss_counts_only_in_this_players_area() {
@@ -1142,27 +1598,27 @@ mod tests {
         let start = Instant::now();
         let at = |s: u64| start + Duration::from_secs(s);
         // The Scion's bar here at 0 s; the loss cutscene plays from 1 s to 10 s (t0) with no bar of this area.
-        let mut f = next_fight(None, at(0), Some(true), true, false);
+        let mut f = next_fight(None, at(0), Some(true), true, false, false);
         assert_eq!(f, Some(at(0)));
         for s in 1..=10 {
-            f = next_fight(f, at(s), Some(true), false, true);
+            f = next_fight(f, at(s), Some(true), false, true, false);
             assert_eq!(f, Some(at(s)));
         }
         // After t0 nothing refreshes it ...
         for s in [11, 15, 20, 25] {
-            f = next_fight(f, at(s), Some(true), false, false);
+            f = next_fight(f, at(s), Some(true), false, false, false);
             assert_eq!(f, Some(at(10)));
         }
         assert!(fight_fresh(f, at(25)));
         // ... and 15 s after t0 the fight is off.
         assert!(!fight_fresh(f, at(26)));
         // A later cutscene does not bring a stale fight back.
-        assert_eq!(next_fight(f, at(30), Some(true), false, true), Some(at(10)));
+        assert_eq!(next_fight(f, at(30), Some(true), false, true, false), Some(at(10)));
         // A phase change: a bar here again at t0 + 10 s refreshes it.
-        assert_eq!(next_fight(f, at(20), Some(true), true, false), Some(at(20)));
+        assert_eq!(next_fight(f, at(20), Some(true), true, false, false), Some(at(20)));
         // Unknown HP (a load) keeps it; death drops it.
-        assert_eq!(next_fight(f, at(20), None, true, true), Some(at(10)));
-        assert_eq!(next_fight(f, at(20), Some(false), true, true), None);
+        assert_eq!(next_fight(f, at(20), None, true, true, false), Some(at(10)));
+        assert_eq!(next_fight(f, at(20), Some(false), true, true, false), None);
     }
 
     #[test]
@@ -1197,5 +1653,315 @@ mod tests {
         assert!(!quiet_move_release(false, true, false, true, false));
         assert!(!quiet_move_release(true, false, false, true, false));
         assert!(!quiet_move_release(true, true, true, true, false));
+    }
+
+    /// The Scion's handle as build 20's host logged it (H:8814).
+    const SCION_LIVE: u64 = 0x0A01_0000_1010_0001;
+
+    #[test]
+    fn a_scripted_loss_is_left_only_by_its_own_area() {
+        // The Stranded Graveyard after the Scion's move: left.
+        assert!(left_lost_fight(SCION_LIVE, Some(0x1200_0000)));
+        assert!(left_lost_fight(SCION, Some(0x1200_0000)));
+        // Still in the Chapel (same area, another block too).
+        assert!(!left_lost_fight(SCION_LIVE, Some(0x0A01_0000)));
+        assert!(!left_lost_fight(SCION_LIVE, Some(0x0A00_0000)));
+        // This player's block unknown: the 15 s tail.
+        assert!(!left_lost_fight(SCION_LIVE, None));
+        // An empty selector.
+        assert!(!left_lost_fight(0x0A01_0000_FFFF_FFFF, Some(0x1200_0000)));
+        assert!(!left_lost_fight(u64::MAX, Some(0x1200_0000)));
+        // A map outside the list (another block of area 10, Limgrave tiles, a global-set boss).
+        assert!(!left_lost_fight(0x0A00_0000_1000_0001, Some(0x1200_0000)));
+        assert!(!left_lost_fight(0x3C2B_2400_1000_0001, Some(0x1200_0000)));
+        assert!(!left_lost_fight(0xFFFF_FFFF_1000_0001, Some(0x1200_0000)));
+    }
+
+    #[test]
+    fn only_this_fights_own_boss_ends_it() {
+        // The Scion counted in slot 0 during the fight.
+        assert!(left_this_fight(SCION_LIVE, &[SCION_LIVE, u64::MAX, u64::MAX]));
+        assert!(left_this_fight(SCION_LIVE, &[u64::MAX, u64::MAX, SCION_LIVE]));
+        // A later fight elsewhere (another boss counts) with the Scion's slot left behind: not this fight's boss.
+        assert!(!left_this_fight(SCION_LIVE, &[SCION_LIVE + 1, u64::MAX, u64::MAX]));
+        assert!(!left_this_fight(SCION_LIVE, &[u64::MAX; 3]));
+        // An empty handle is never a boss.
+        assert!(!left_this_fight(u64::MAX, &[u64::MAX; 3]));
+    }
+
+    #[test]
+    fn leaving_a_scripted_loss_ends_the_fight_but_a_phase_change_does_not() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let f = Some(at(0));
+        // Left, a cutscene plays, the mark fresh: dropped.
+        assert_eq!(next_fight(f, at(1000), Some(true), false, true, true), None);
+        // Not left, a cutscene plays, fresh: refreshed (a phase change).
+        assert_eq!(next_fight(f, at(1000), Some(true), false, true, false), Some(at(1000)));
+        // Dead: dropped either way.
+        assert_eq!(next_fight(f, at(1000), Some(false), false, true, false), None);
+        assert_eq!(next_fight(f, at(1000), Some(false), true, false, true), None);
+        // A bar of this area still counts: the fight stays on whatever the stale slot says.
+        assert_eq!(next_fight(f, at(1000), Some(true), true, true, true), Some(at(1000)));
+        // Unknown HP (a load): kept.
+        assert_eq!(next_fight(f, at(1000), None, false, true, true), f);
+    }
+
+    #[test]
+    fn the_fight_off_line_names_its_reason() {
+        assert_eq!(off_reason(true, Some(true), None), FightOff::NoBar);
+        assert_eq!(off_reason(true, Some(true), Some((0x0A01_0000, 0x1200_0000))), FightOff::NoBar);
+        assert_eq!(
+            off_reason(false, Some(true), Some((0x0A01_0000, 0x1200_0000))),
+            FightOff::LeftLoss { map: 0x0A01_0000, own: 0x1200_0000 }
+        );
+        assert_eq!(off_reason(false, Some(false), Some((0x0A01_0000, 0x1200_0000))), FightOff::Died);
+        assert_eq!(off_reason(false, Some(false), None), FightOff::Died);
+        assert_eq!(off_reason(false, None, None), FightOff::Died);
+        assert_eq!(
+            off_text(FightOff::LeftLoss { map: 0x0A01_0000, own: 0x1200_0000 }, true),
+            "this player left the scripted loss's map 0xa010000 for 0x12000000"
+        );
+        assert_eq!(off_text(FightOff::Died, true), "this player died");
+        assert_eq!(off_text(FightOff::NoBar, true), "no boss bar of this area for 15 s");
+        assert_eq!(off_text(FightOff::NoBar, false), "no boss bar for 15 s");
+    }
+
+    #[test]
+    fn a_quiet_release_waits_one_second_after_this_games_cutscene() {
+        // The 70 ms gap between the scripted loss's two cutscenes: not over.
+        assert!(!cutscene_over(false, Some(Duration::from_millis(70)), true));
+        assert!(!cutscene_over(false, Some(Duration::from_millis(999)), true));
+        assert!(cutscene_over(false, Some(Duration::from_secs(1)), true));
+        // Still playing, or never seen off.
+        assert!(!cutscene_over(true, Some(Duration::from_secs(5)), true));
+        assert!(!cutscene_over(false, None, true));
+        // Switch off: build 20's !playing.
+        assert!(cutscene_over(false, Some(Duration::from_millis(70)), false));
+        assert!(cutscene_over(false, None, false));
+        assert!(!cutscene_over(true, Some(Duration::from_secs(5)), false));
+        // The move path: the gap keeps it busy with the switch on.
+        assert!(!quiet_move_release(true, true, false, true, !cutscene_over(false, Some(Duration::from_millis(70)), true)));
+        assert!(quiet_move_release(true, true, false, true, !cutscene_over(false, Some(Duration::from_secs(1)), true)));
+    }
+
+    /// Review of 2026-12-05b: the map path waits for this game's cutscene (and its RELEASE_QUIET) whenever
+    /// `scripted_loss_ends_fight` is on, also with `fight_needs_boss_here` off; both off is build 20 (no wait).
+    #[test]
+    fn the_map_release_waits_for_the_cutscene_with_either_switch() {
+        assert!(move_waits_for_cutscene(true, false));
+        assert!(move_waits_for_cutscene(false, true));
+        assert!(move_waits_for_cutscene(true, true));
+        assert!(!move_waits_for_cutscene(false, false));
+        let gap = Some(Duration::from_millis(70));
+        // fight_needs_boss_here off, scripted_loss_ends_fight on: the 70 ms gap and a playing cutscene hold it.
+        assert!(!quiet_move_release(true, true, false, move_waits_for_cutscene(false, true), !cutscene_over(false, gap, true)));
+        assert!(!quiet_move_release(true, true, false, move_waits_for_cutscene(false, true), !cutscene_over(true, None, true)));
+        assert!(quiet_move_release(true, true, false, move_waits_for_cutscene(false, true), !cutscene_over(false, Some(Duration::from_secs(1)), true)));
+        // Both off: build 20, the release fires even while a cutscene plays.
+        assert!(quiet_move_release(true, true, false, move_waits_for_cutscene(false, false), !cutscene_over(true, None, false)));
+        // fight_needs_boss_here on, scripted_loss_ends_fight off: build 20's `!playing`.
+        assert!(!quiet_move_release(true, true, false, move_waits_for_cutscene(true, false), !cutscene_over(true, None, false)));
+        assert!(quiet_move_release(true, true, false, move_waits_for_cutscene(true, false), !cutscene_over(false, gap, false)));
+    }
+
+    #[test]
+    fn the_cutscene_clock_starts_at_the_first_frame_without_one() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        assert_eq!(cutscene_off_since(None, false, at(0)), Some(at(0)));
+        assert_eq!(cutscene_off_since(Some(at(0)), false, at(500)), Some(at(0)));
+        assert_eq!(cutscene_off_since(Some(at(0)), true, at(600)), None);
+        assert_eq!(cutscene_off_since(None, true, at(700)), None);
+        assert_eq!(cutscene_off_since(None, false, at(770)), Some(at(770)));
+        assert_eq!(cutscene_text(true, None), "playing");
+        assert_eq!(cutscene_text(false, Some(Duration::from_millis(1250))), "off 1.2 s");
+        assert_eq!(cutscene_text(false, None), "off");
+    }
+
+    #[test]
+    fn the_not_a_scripted_loss_probe_names_only_other_maps() {
+        use Lookup::{Found, Missing};
+        let stormveil = 0x0A00_0000_1000_0001;
+        assert!(elsewhere_not_a_loss(Bar::Elsewhere, Found, true, true, stormveil));
+        // The Scion itself is a scripted loss.
+        assert!(!elsewhere_not_a_loss(Bar::Elsewhere, Found, true, true, SCION_LIVE));
+        // Not found, no fight, no cutscene, or not elsewhere.
+        assert!(!elsewhere_not_a_loss(Bar::Elsewhere, Missing, true, true, stormveil));
+        assert!(!elsewhere_not_a_loss(Bar::Elsewhere, Found, false, true, stormveil));
+        assert!(!elsewhere_not_a_loss(Bar::Elsewhere, Found, true, false, stormveil));
+        assert!(!elsewhere_not_a_loss(Bar::Counts, Found, true, true, stormveil));
+    }
+
+    /// Build 20's host (H:8814-10331), replayed frame by frame (10 ms): the bar counts from t0, the first cutscene plays
+    /// from t0+33.4 s, the host stands in the Stranded Graveyard from t0+52.3 s, a 40 ms gap at t0+54.15 s, the second
+    /// cutscene until t0+109 s. Switch on: the fight is off from t0+52.3 s and stays off. Switch off: on until t0+124 s.
+    #[test]
+    fn the_scion_replay_ends_the_fight_when_the_host_leaves_the_chapel() {
+        let start = Instant::now();
+        let replay = |switch: bool| -> Vec<(u64, bool)> {
+            let mut f = None;
+            let mut bosses = [u64::MAX; 3];
+            let mut out = Vec::new();
+            for ms in (0..130_000u64).step_by(10) {
+                let now = start + Duration::from_millis(ms);
+                let own = if ms < 52_300 { 0x0A01_0000 } else { 0x1200_0000 };
+                let bar = bar_state(SCION_LIVE, Lookup::Found, Some(own)) == Bar::Counts;
+                if bar {
+                    bosses = [SCION_LIVE, u64::MAX, u64::MAX];
+                }
+                let playing = (33_400..54_150).contains(&ms) || (54_190..109_000).contains(&ms);
+                let left = switch && left_lost_fight(SCION_LIVE, Some(own)) && left_this_fight(SCION_LIVE, &bosses);
+                f = next_fight(f, now, Some(true), bar, playing, left);
+                out.push((ms, fight_fresh(f, now)));
+            }
+            out
+        };
+        for (ms, on) in replay(true) {
+            assert_eq!(on, ms < 52_300, "switch on at {ms} ms");
+        }
+        for (ms, on) in replay(false) {
+            assert_eq!(on, ms < 124_000, "switch off at {ms} ms");
+        }
+    }
+
+    /// A guest held through the scripted loss (build 20's G:8743/9037/9638): its first cutscene ends, 70 ms later the
+    /// second starts, it ends; frame by frame (10 ms), the trip release with the switch on fires only 1 s after the
+    /// second ends; with it off, already in the gap.
+    #[test]
+    fn a_held_guest_never_releases_between_the_two_cutscenes() {
+        let start = Instant::now();
+        let first_release = |wait: bool| -> Option<u64> {
+            let mut since = None;
+            for ms in (0..20_000u64).step_by(10) {
+                let now = start + Duration::from_millis(ms);
+                let playing = ms < 5_000 || (5_070..15_000).contains(&ms);
+                since = cutscene_off_since(since, playing, now);
+                let quiet_for = since.map(|t| now.saturating_duration_since(t));
+                if cutscene_over(playing, quiet_for, wait) {
+                    return Some(ms);
+                }
+            }
+            None
+        };
+        assert_eq!(first_release(true), Some(16_000));
+        assert_eq!(first_release(false), Some(5_000));
+    }
+
+    /// 2026-12-05b (`spectate_at_death_end`): on, a held death spectates at the game's death mark itself; off, build
+    /// 20's 4 s after it.
+    #[test]
+    fn spectating_starts_at_the_games_death_mark() {
+        assert!(spectate_due(Duration::ZERO, true));
+        assert!(spectate_due(Duration::from_millis(16), true));
+        assert!(!spectate_due(Duration::ZERO, false));
+        assert!(!spectate_due(Duration::from_millis(3_900), false));
+        assert!(spectate_due(Duration::from_secs(4), false));
+        assert!(spectate_due(Duration::from_millis(4_001), false));
+    }
+
+    /// Build 20's guest death replayed frame by frame (16 ms): the hold at 3.83 s after 0 HP; on, spectating on the
+    /// first frame after the mark; off, 4 s later.
+    #[test]
+    fn build_20s_death_spectates_one_frame_after_the_mark() {
+        let first = |at_end: bool| -> Option<u64> {
+            let mark = 3_834u64;
+            (mark..mark + 10_000).step_by(16).skip(1).find(|ms| spectate_due(Duration::from_millis(ms - mark), at_end)).map(|ms| ms - mark)
+        };
+        assert_eq!(first(true), Some(16));
+        assert_eq!(first(false), Some(4_000));
+    }
+
+    /// 0 HP is stamped once per death: on the first dead frame, kept while dead and through a load (no player), gone
+    /// when alive again; a second death gets its own time.
+    #[test]
+    fn zero_hp_is_stamped_on_the_first_dead_frame() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert_eq!(dead_at_step(None, Some(true), at(0)), None);
+        assert_eq!(dead_at_step(None, None, at(0)), None);
+        let dead = dead_at_step(None, Some(false), at(100));
+        assert_eq!(dead, Some(at(100)));
+        assert_eq!(dead_at_step(dead, Some(false), at(3_000)), Some(at(100)));
+        assert_eq!(dead_at_step(dead, None, at(5_000)), Some(at(100)));
+        assert_eq!(dead_at_step(dead, Some(true), at(9_000)), None);
+        assert_eq!(dead_at_step(None, Some(false), at(20_000)), Some(at(20_000)));
+    }
+
+    /// The hold and spectate lines carry 0 HP -> the mark -> spectate and the camera's type; an unknown part says so.
+    #[test]
+    fn the_timing_lines_read_as_specified() {
+        assert_eq!(mark_text(Some(Duration::from_millis(3_834))), "the game marked the death done 3.83 s after 0 HP");
+        assert_eq!(mark_text(None), "0 HP time unknown");
+        assert_eq!(
+            spectate_text(Some(Duration::from_millis(3_850)), Duration::from_millis(16), Some(7)),
+            "3.85 s after 0 HP, 16 ms after the game's death mark, camera type 7"
+        );
+        assert_eq!(
+            spectate_text(None, Duration::from_millis(4_001), None),
+            "0 HP time unknown, 4001 ms after the game's death mark, camera type unknown"
+        );
+    }
+
+    /// The camera probe: type 7 with the override set inside 2 s is seen; type 7 without the override, or another
+    /// type, keeps watching; 2 s without it ends the watch.
+    #[test]
+    fn the_camera_probe_sees_type_7_only_with_the_override_within_2_s() {
+        let ms = Duration::from_millis;
+        assert_eq!(cam_probe_step(ms(0), Some(0), true), CamProbe::Watch);
+        assert_eq!(cam_probe_step(ms(300), Some(7), true), CamProbe::Seen);
+        assert_eq!(cam_probe_step(ms(300), Some(7), false), CamProbe::Watch);
+        assert_eq!(cam_probe_step(ms(300), None, true), CamProbe::Watch);
+        assert_eq!(cam_probe_step(ms(1_999), Some(2), true), CamProbe::Watch);
+        assert_eq!(cam_probe_step(ms(2_000), Some(7), true), CamProbe::Seen);
+        assert_eq!(cam_probe_step(ms(2_000), Some(0), true), CamProbe::Never);
+        assert_eq!(cam_probe_step(ms(2_500), Some(7), true), CamProbe::Never);
+    }
+
+    /// Review 2026-12-05b: a hold released inside the probe's 2 s still gets its one camera line; a probe that already
+    /// wrote its line (or whose cap shut) adds none.
+    #[test]
+    fn a_release_inside_the_probe_still_writes_the_camera_line() {
+        assert_eq!(
+            cam_probe_release_text(Some(Duration::from_millis(640)), false).as_deref(),
+            Some("boss_rules: the camera stayed out of type 7 for 640 ms after spectating began (the hold was released first)")
+        );
+        assert_eq!(
+            cam_probe_release_text(None, false).as_deref(),
+            Some("boss_rules: no camera probe for this death (the hold was released before spectating began)")
+        );
+        assert_eq!(cam_probe_release_text(Some(Duration::from_millis(640)), true), None);
+        assert_eq!(cam_probe_release_text(None, true), None);
+    }
+
+    /// Review 2026-12-05b: the camera links are asked of the OS once per load and pointer (warmed on the 0 HP frame), so
+    /// the cut and 2 s of probe frames ask nothing more; a new load or a new ChrCam asks again; a refused link is `None`.
+    #[test]
+    fn the_camera_reads_ask_the_os_once_per_load() {
+        let (wcm, cam) = (0x7ff0_0000_0000usize, 0x7ff0_1000_0000usize);
+        let read_ptr = |a: usize| if a == wcm + CHR_CAM { cam } else { 0 };
+        let read_type = |a: usize| if a == cam + CAM_TYPE { 7 } else { 0 };
+        let mut known = crate::door_watch::Known::<3>::new();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut ask = |a: usize, _len: usize| {
+            asked.borrow_mut().push(a);
+            true
+        };
+        for _ in 0..125 {
+            assert_eq!(cam_type_known(&mut known, 4, wcm, read_ptr, read_type, &mut ask), Some(7));
+        }
+        assert_eq!(*asked.borrow(), vec![wcm + CHR_CAM, cam + CAM_TYPE]);
+        assert_eq!(cam_type_known(&mut known, 5, wcm, read_ptr, read_type, &mut ask), Some(7));
+        assert_eq!(asked.borrow().len(), 4);
+        let moved = |a: usize| if a == wcm + CHR_CAM { cam + 0x1000 } else { 0 };
+        assert_eq!(cam_type_known(&mut known, 5, wcm, moved, |_| 0, &mut ask), Some(0));
+        assert_eq!(asked.borrow().len(), 5);
+        assert_eq!(cam_type_known(&mut known, 5, 0, read_ptr, read_type, &mut ask), None);
+        let mut refuse = |_: usize, _: usize| false;
+        let mut fresh = crate::door_watch::Known::<3>::new();
+        assert_eq!(cam_type_known(&mut fresh, 5, wcm, read_ptr, read_type, &mut refuse), None);
+        assert!(cam_warm_due(None, Some(Instant::now())));
+        assert!(!cam_warm_due(Some(Instant::now()), Some(Instant::now())));
+        assert!(!cam_warm_due(None, None));
     }
 }

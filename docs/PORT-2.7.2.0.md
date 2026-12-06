@@ -3199,3 +3199,466 @@ below).
       read only; no new hooked or called address). Tests `the_load_word_goes_out_only_with_its_end_word`,
       `an_expired_load_word_of_a_player_who_left_logs_nothing`, `the_level_is_read_only_with_the_grace_list_there`.
       Not run in a game.
+
+101. **The guest's cutscene always ends (2026-12-05, built, NOT run in game; spec
+    docs/plans/2026-12-05b/01-cutscene-end-black-screen.md).** Owner, after the Gatefront grace: the guest was pulled
+    into the host's Melina scene, followed the host's skip, then sat in black until Alt+F4 while the host saw the
+    guest lose connection. Four parts: no world reset inside a scene, a bounded end wait, the host's scene end on the
+    side channel, a log line for the network library's empty-pool close.
+    - **The end wait (static, read-only).** The cutscene manager is `[[0x143D75AE8]+8]`; +0x14C bit 0 = playing.
+      The end step `0x140AAC220` sets +0x14C bit 0x400 and stays while the world-ready check `0x140622A10(FieldArea)`
+      returns false. That check has one caller (its return address `0x140AAC34F`). It needs this game's player
+      (WorldChrMan `[0x143D6D018]` +0x1E508), FieldArea +0x118 at 0, the area chain `0x140622100(FieldArea, area)`
+      (one caller, return address `0x140622B90`; it also asks the lighting done check `0x140647CF0`), and the end
+      block at FieldArea +0x180..+0x18C; when it passes it clears that block (+0x180 u16 0xFFFF, +0x184 f32 0,
+      +0x188 u32 0, +0x18C u8 0). An empty block (light id 0xFFFF, clock flag 0) passes that part by itself.
+    - **The world reset's rebuild request.** `0x1405F48C0` sets WorldChrMan +0x1E524 to 1; the rebuild machine
+      `0x14050F220` steps it 1 -> 2 -> 3 -> 0 over frames and polls the same geometry managers the area chain reads.
+      The guest's "following the host's world reset" ran inside the Melina scene (the host's rest reset arrives
+      while the guest still plays it), the leading suspect for the area chain staying false.
+    - **The map exit.** InGameStep's map exit goes from 7 to 8 only when `0x140A9E560` (through `0x140AABB90`) finds
+      the manager idle: queue count +0xB8 at 0 and +0x14C bit 0 clear. A scene stuck at 0x401 holds the trip home
+      at 7, and `cutscene_watch`'s fade rescue needed "no cutscene playing", so nothing ended the black.
+    - **The fade-in steps (research before F2).** `0x140AAC770` (IngameFadeInStartWait) and `0x140AAC6A0`
+      (FinishWait) read none of the world-ready check's inputs (no player, area chain or end block test); they clear
+      the state with the mask 0xFFFFFA04, bit 0 included. So a release after the end wait does not move the hang to
+      the next step.
+    - **The disconnect (static).** The reason 0x8000000800000000 has one producer in .text, set at `0x142043190`
+      right after the close site `0x142043183` inside the receive deposit `0x142042DF0` (three jumps reach it:
+      `0x142042FAE`, `0x142042FBF`, `0x142043058`). The deposit keeps its connection in rdi for the whole function;
+      it closes it when the connection has no pool (`[conn+0x90]`) or the pool's free list (pool +0x20, allocator
+      `0x1420436A0`) is empty. The pool's chunk size and count sit at +0x10/+0x14 (set by `0x1420436C0`). The
+      deposit gets its connection as an argument from three thunks; that it is the same object net_watch's receive
+      hook (`0x142646810`, rcx = connection + 0x20) sees was NOT confirmed, so the spec's periodic pool read (2b)
+      was dropped and only the close hook ships.
+    - **Run 33 / item 69 re-check (logs, read-only).** Item 69's guest leave (2026-12-02 19:48:17) carried MEMBER-LEFT
+      r8 = 0x8000000800000000, the empty-pool close; so did the partner's leave of 2026-12-03 01:02:53 and three
+      forwarded guest leaves of the 2026-12-01 rig runs. Item 26 read run 33's leave as the per-connection deadline
+      (`0x1423FF640`, connection +0x558): that function is where the leave is decided (it sees the member's connection
+      at state 0), but in every leave re-read here the connection had first been closed by the empty-pool deposit.
+      No guest log of run 33 remains (the rig host logs of that day show only 0x80002005 / 0x80002009), so run 33
+      itself stays unconfirmed; item 69's reading is corrected.
+    - **No reset inside a scene (`solo_rules`, switch `reset_after_cutscene`).** A world reset that arrives while
+      this game's scene plays or is queued, a load runs or the map exit is past 0 waits (`PendingReset`, one at a
+      time, later ones counted); it runs once all three have been over 1 s (`unseamless_core::cutscene::reset_due`),
+      and is dropped if this game loaded meanwhile or left that session role (`solo_rules: deferred world reset
+      dropped (<why>) — ...`).
+      Lines `solo_rules: world reset deferred (<why>) — ...` and `solo_rules: world reset — <why> (deferred X s; n
+      reset(s) came in meanwhile)`. The host's death publish waits while the host is busy the same way. The host's
+      own rest reset inside the rest step is unchanged.
+    - **A bounded end wait (`cutscene_watch`, switches `epilog_bound`, `epilog_watch`).** A retn hook on
+      `0x140622A10` (`EPILOG_READY_OFFSET`, 17-byte `EPILOG_READY_PROLOGUE`) calls the original first and acts only
+      when called from the end step; a wrapping (retn) hook on the area chain (`AREA_CHAIN_OFFSET`, 15-byte
+      `AREA_CHAIN_PROLOGUE`) calls the original and records its result (pass / fail) for the world-ready check's call
+      (a jmp-back entry hook could not see the result). `unseamless_core::cutscene::end_wait_action` decides,
+      at most once per scene: out of a session that the scene began in, 2 s (R2); the map exit at 5 or more, 3 s
+      (R3); a session guest whose hold is the time / lighting part only (class pending), once the hold is 1 s old and
+      the host's scene ended at least 1 s ago, else at 3 s (R1); any session hold, 20 s (R4). Plain single player keeps the game's own wait. A
+      release clears the end block as the check does and returns ready; it logs `cutscene: closed this game's
+      cutscene end (<rule>, class <c>, held X s) — <fields>` (WARN; the fields are read before the clears) and, for R2,
+      R3 and R4 only, the player sees "The cutscene did not end on this game; it was closed." With `epilog_bound` off
+      it logs `... would be closed by rule ... (switch epilog_bound off; it waits)`. Each end wait held over 0.5 s ends
+      with `cutscene: end wait over after X s, class <c> (by itself | closed by rule ... | the scene went idle ...)`. Probe lines `cutscene: end wait X s — <inputs> — class <c>` (once a second on a change, 60 per
+      scene, 600 per game): player, FieldArea +0x118, end block, area chain, WorldChrMan +0x1E524/+0x1E528/+0x1E530,
+      WorldAreaTime `[0x143D70388]` +0x45/+0x28..+0x30/+0x114, the graphics byte `[[[0x143D82150]+0x10]+0x720]+0x30`,
+      the lighting controller `[0x143D70410]`; its pointers are checked once per pointer, not per load. A trip home
+      still at its map exit after 10 s, out of a session and not in a load, logs every 10 s (30 lines).
+    - **The host's scene end on the side channel.** Progress kind 33 (`KIND_SCENE_END`; 29 and 32 are taken): the
+      host sends it when its scene goes idle; flag_sync's dispatch hands it to `cutscene_watch::on_host_scene_end`.
+      `net_trace`'s read hook also records every 0x66 read (only the host sends 0x66 in a session). Either counts as
+      "the host's end" for R1 only if it came after this game's scene started. An older partner logs `unknown
+      progress kind 33` and R1 falls back to 3 s.
+    - **The fade rescue alone (`fade_rescue_alone`).** The rescue's calm test is now this game's own state (player
+      active, not loading, map exit none or 0, no scene playing or queued), not "in a session", so a guest dropped out
+      of its session is rescued too. In a session (lobby Host or Client) protocol 6 is still required (Run 34).
+    - **The empty-pool close line (`net_watch`, switch `recv_pool_watch`, log only).** A jmp-back hook at
+      `0x142043183` (`POOL_CLOSE_OFFSET`, 23-byte `POOL_CLOSE_PROLOGUE`, registers untouched) logs at most 8 lines a
+      game: `net: the network library closed a connection (<address>) for an empty receive pool (<pool null, or free
+      list empty / not, chunk size, count>; lobby L, cutscene C)`. The peer is not named (its field is unknown); the
+      MEMBER-LEFT line that follows names it.
+    - **Switches and tests.** Live switches 112-116 `reset_after_cutscene`, `epilog_bound`, `fade_rescue_alone`,
+      `epilog_watch`, `recv_pool_watch`, all on, appended after `no_multiplay_walls`; defaults stamp `2026-12-05e`.
+      Hooks are installed at start when their switch is on. `join_speed::map_exit_state()` exposes the last map exit
+      state read (no new read). Tests `unseamless_core::cutscene::tests` (11: the spec's eight plus
+      `plain_single_player_keeps_the_games_own_end_wait`, `only_the_time_and_lighting_part_makes_a_pending_hold`,
+      `a_host_end_before_this_scene_does_not_count`), `cutscene_watch::tests` (8), `net_trace::tests::
+      only_a_read_cutscene_end_counts_as_the_hosts_end`, `net_watch::tests::
+      the_pool_close_line_names_the_pool_and_the_moment`, `solo_rules::live_default_tests::
+      the_cutscene_end_switches_sit_at_their_own_names`. `scripts/port/check-source.cjs` lists the three new
+      prologues as matches. Nothing of this ran in a game.
+    - **Review fixes (2026-12-05, built, NOT run in game).** (1) The release WARN reads its probe fields before the
+      clears (it showed the cleared block). (2) R1 means "1 s after the host's end": the hold 1 s old and the host's
+      end at least 1 s old (the code had released on the call the end arrived). (3) The trip-home watch also needs
+      "not in a load": the map exit state is the last InGameStep update's and stays non-zero through a load or the
+      title screen. (4) The 60 probe lines are per scene (a later hold in the same scene carries the count on). (5)
+      The end summaries name the class of the last "no". (6) Only the area chain's bytes differing (or its hook
+      failing) no longer leaves the end wait unhooked: the check is wrapped alone, the chain reads "unhooked" and no
+      end wait is closed (`would be closed ... (the area chain is not hooked; it waits)`). (7) This item said
+      "jmp-back hook" for the area chain: it is a wrapping hook (above). (8) The probe's pointer checks are once per
+      pointer (they ran in the cutscene step after every load). (9) R1 releases no longer show the player message
+      (logged only): a healthy pending hold may be cut, see below. (10) The fade rescue keeps the protocol-6 test in
+      a session. (11) A host's deferred "a guest rested" reset dropped for the host's own load is still published to
+      the guests (the load reset only the host's world). Tests `cutscene_watch::tests::
+      a_trip_home_is_watched_only_in_the_world_step_out_of_a_session`, `an_end_summary_names_the_class`,
+      `only_releases_beyond_r1_show_the_player_message`, `the_probe_budget_is_per_scene_not_per_hold`,
+      `the_rescue_keeps_the_session_protocol_test`, `solo_rules::live_default_tests::a_hosts_dropped_reset_is_still_published`,
+      and `unseamless_core::cutscene::tests::a_pending_hold_releases_1_s_after_the_hosts_end_or_at_3_s` extended.
+    - **Second review fixes (2026-12-05b, built, NOT run in game).** (1) "At most one release per cutscene" counted
+      busy stretches: the scene count went up only when the manager turned busy, and a queued scene (its request
+      count at +0xB8) keeps it busy between chained cutscenes (the Scion's loss), so after the first one's release the
+      second's end wait had no bound at all (R1-R4 skipped). The count now goes up each time +0x14C bit 0 turns on (an
+      unknown read is not a new cutscene), and the host's end counts from that cutscene's start; the busy signal still
+      drives the deferred world reset and the fade rescue. Test `cutscene_watch::tests::
+      chained_cutscenes_each_get_their_own_end_wait_bound`. (2) A deferred world reset still ran (and on the host was
+      still published) after the switch `rest_resets` was turned off: in a session a waiting reset is now dropped
+      while the switch is off (`deferred world reset dropped (...) — switch rest_resets off`), like the host's death
+      publish.
+    - **Open (needs a live run).** R1 can still close a guest's pending hold that would pass by itself: when the host
+      skipped, its end is already old, so R1 fires 1 s into the guest's hold, and R1_MAX is 3 s. Build 20's healthy
+      end waits took 3.7 s (host, Scion loss) and 5.5 s (guest, Scion loss: it read the host's 0x66 as the wait began
+      and its map changed m10_01 -> m18_00 while it held); their class was not logged. The receive pool lasted about
+      5.3 s after build 20's stuck 0x401, so R1 cannot simply wait past 5.5 s. The `class` in the probe and summary
+      lines of the next run (the Scion loss replayed, Melina at Gatefront) decides it: if a healthy guest hold reads
+      `pending`, R1 needs a "still moving" test or a later bound (an owner decision on the trade-off).
+    - **Probe 2b re-tried (static, read-only).** Two of the deposit's callers (`0x14263F870`, `0x142640F00`) are
+      callbacks that `0x14263FE60` / `0x142641A30` put into a callback table with a context pointer, handed to the
+      deposit as its connection; the third (`0x1426425D0`, a virtual method at slot +0x20) finds the connection in a
+      list by a key at +0x78. The receive function `0x142646810` calls its stored callbacks with the context at
+      `[rcx+0x38]`. The deposit's connection is most likely that context, not `rcx - 0x20`; not proven, so 2b stays
+      dropped until a run logs `[rcx+0x38]` beside the close hook's connection.
+
+102. **Door, lever and other "Open" prompts for the guest (2026-12-05, built, NOT run in game; spec
+    docs/plans/2026-12-05b/02-guest-door-prompts.md).** Owner, build 20: "The guest didn't get the prompt to open
+    doors." Behaviour on the guest's game only, in memory only; nothing in the game's files changes.
+    - **Live (build 20).** At the join the game's own common event 710 set event flag 200 off and 201 on on the guest
+      ("is this my world" answered 1 there; on the host it answered 0 and 200 went on); nothing turned 201 off. At the
+      Chapel exit (row 7200) and the Limgrave exit (row 7201) the guest's finder chose the door with clean inputs
+      (in reach, its own player as the actor, entry state watch, enable 1, menu gate 0, idle word 0, no camera
+      override); the guest logged no press. The finder's old "press" field is the button manager's "pressed this
+      frame" answer (`man+0x84`): 0 both for no prompt and for a prompt not pressed.
+    - **The prompt gate (static, read-only).** `0x140A64680(man [0x143D75498], abp id, ...)` looks up the
+      ActionButtonParam row, takes its invalid flag at row+0x38 (-1 counts as 0), runs the global disables
+      (`0x140A656D0`), then asks EventFlagMan (`[0x143D6F4D8]`, through `0x1405D2630`) whether that flag is on; on,
+      it returns "no prompt" before the registration `0x140A65870` and the press answer `0x140A65460`. The row's ride
+      and crouch bits (row+0x33) can only force "blocked"; category 11 (row+1) skips the HUD-byte test; the greyout
+      flag (row+0x3C) is asked the same way after it. Nothing on this path reads the session, the world owner or the
+      character type: the base game's "only the world owner opens doors" rule is made through a data flag.
+    - **The rows (static, the installed regulation read in memory only by the spec's judge; nothing written).** 39
+      rows carry invalid flag 201: 1050; the doors 7200, 7201, 7202, 7210, 7220, 8000; 8400-8403, 8420, 208405;
+      9230, 9280, 9527; 9600-9660 and 9700-9750; 208700-208710 and 209600-209620. Rows 7300, 7301, 7320 use flag 202
+      (event 711's multiplay state; never on today, solo_rules answers its test as solo on both games). Pickup row
+      4200, row 1000 and row 6001 have invalid flag 0. The library's ACTIONBUTTON_PARAM_ST puts `invalid_flag` at
+      +0x38 (its field order), checked once at run time against the raw u32 of row 7200.
+    - **The shown prompt (static, read-only).** The registration keeps one node per category in lists at
+      `man+0x8/+0x10/+0x18` (node+0x8 the row id, node+0x20 a flags byte). The manager's update `0x140A65F70` clears
+      `man+0x20` and sets it to the registered node whose +0x20 byte has bit 0x4 (the prompt shown); the press answer
+      needs that bit.
+    - **Change (`guest_objacts.rs`, live switch `guest_objacts`, index 117, stamp `[defaults 2026-12-05f]`).** While
+      this game is a lobby Client in the host's world (GameMan+0xBCA not 0) and in gameplay, every ActionButtonParam
+      row whose invalid flag is 201 gets invalid flag 0 (chosen by value; the ids are logged), through the SDK's
+      SoloParamRepository behind the loaded-param guard (`solo_param_holders[36]` has a res cap). Again after each
+      new load (`world_load::seq`) and when a changed row reads 201 again (a regulation re-apply). The old values are
+      kept in memory; each row still at 0 gets its old value back when the session ends, the role changes (host, or
+      a Client back in its own world) or the switch goes off; a row that reads anything else is left as it is and
+      logged (at most 20 lines). Rows gated by 202 are left alone and listed once. The flags 200/201/202 and event 710
+      are never touched, nor the host's rows. Runs every 30 frames; a layout mismatch or an unreadable param changes
+      nothing (one line each).
+    - **Probes.** objact_watch's finder line gains the candidate row's invalid flag and its value (the game's own flag
+      when guest_objacts opened the row: `invalid flag 201 = on (opened: the row reads 0)`), `pressed this frame`
+      (was `press`) and `shown row {id (flags) | none | ?}` (read once per frame from `[0x143D75498]+0x20`; the
+      manager checked once per load and pointer, a node once per load and node, see the review fixes; a change of it
+      writes a line for a sub-manager with a candidate).
+      door_watch's script dumps, under `script_watch`: a dumped event whose 3[0] / 1003[1] / 1003[2] flag test
+      (flag id at argument +4) reads 200, 201 or 202 is named once per event id (`door_watch: event {id} tests flag
+      {f} (instruction {bank}[{op}], #{i})`, 200 lines and a cap line).
+    - **No new game call or hook** (the shown-prompt read is a data static; no new `*_PROLOGUE`).
+    - **Tests.** `guest_objacts::tests` (the spec's seven, plus the layout check, the reasons' words and the id list),
+      `objact_watch::tests::the_shown_prompt_counts_only_with_a_candidate`, `the_invalid_flag_reads_the_games_own_flag`,
+      `door_watch::tests::a_world_flag_test_is_named_once_per_event`,
+      `solo_rules::live_default_tests::the_guest_objacts_switch_sits_at_its_own_name`.
+    - **Review fixes (2026-12-05, NOT run in game).** Five reviewer findings, all real. (1) The restore line accounts
+      for every kept row: `rows_to_restore` returns back / changed by someone else / already at the game's value (a
+      re-apply) / no longer found, and the line adds the last three when not empty. (2) Restore stays guarded by the
+      loaded-param check alone (rows go back at once at the title screen; the SDK's panic is the unwired holder, which
+      that check refuses); the re-apply read now runs only in gameplay. (3) The unreadable-param retry window (5 s
+      tries for 60 s) starts again in each load (`Unreadable { load, since, last }`). (4) The opening test carries
+      invalid flag 6001. (5) objact_watch's shown node no longer asks the OS at each new prompt: `NodeSeen` remembers
+      the nodes accepted in this load, uses `door_watch::readable_cached` (never asks the OS) first and asks the OS
+      about at most 4 new nodes per load; beyond that a node reads `?` with one line per load. Static: the
+      registration `0x140A65870` reuses a node from the manager's lists before it allocates a 0x78-byte one, and the
+      update `0x140A65F70` moves nodes between the lists without freeing them. Tests
+      `a_reapply_before_leaving_reads_in_the_restore_line`, `a_new_load_gets_its_own_retry_window`,
+      `objact_watch::tests::a_shown_node_asks_the_os_at_most_once_per_load`.
+    - **Open (needs a live run).** A guest-started press completing on both games has never been seen live; a lift
+      pulled by the guest is untested (its script answers stay the host's); which talk scripts read 200/201 is not
+      known (the new line covers map scripts only); the guest's regulation is assumed identical to the host's;
+      whether 4 node checks per load name the Chapel door's prompt (else `shown row ?` and the budget line).
+103. **The dead guest back about 5 s after the Grafted Scion's scripted loss (2026-12-05, built, NOT run in game; spec
+    docs/plans/2026-12-05b/03-scripted-loss-return.md).** Owner, build 20: "The guest spawned in about 15-20 seconds
+    in after the grafted scion cutscene, but they should spawn in with me instead right away.."
+    - **Live (build 20).** The guest came back by itself (item 97 worked), 19.45 s after the host's cutscene end:
+      14.96 s of the host's fight mark's 15 s tail ("fight off (no boss bar of this area for 15 s)" at 04:40:03.842,
+      H:10331; cutscene 2 ended at 04:39:48.880), about 0.5-0.7 s waiting for the next once-a-second place, 3.79 s of
+      the guest's own respawn load. The host's slot 0 kept the Scion's handle 0x0a01000010100001 and read "its boss is
+      in another area" from 04:38:52.1 (H:9284), during cutscene 1, when the host's block became 0x12000000.
+    - **The chained cutscenes (live).** The scripted loss plays 10010000, then 60430000 sent by event 18000020
+      (H:9479). The gap between them: about 40 ms on the host (H:9323/9483), about 70 ms on the guest (0x0 at G
+      04:39:01.500, 0x1 at 01.572; G:8743/9037). Both of build 20's quiet releases tested only this frame's
+      `!playing`: with the fight mark dropped early the map path would have fired in that gap and the guest would
+      have lost cutscene 2.
+    - **Change (`boss_rules.rs`, live switch `scripted_loss_ends_fight`, index 118, stamp `[defaults 2026-12-05g]`).**
+      Host side (every game for its own living player, with `fight_needs_boss_here` on): the fight mark drops at once
+      when a boss bar slot's boss map (the handle's high dword) is in `SCRIPTED_LOSS_BLOCKS` (the Chapel, 0x0A010000),
+      this player stands in another area (`block >> 24`), no bar of this area counts, and that slot's handle is one of
+      this fight's own bosses (`FIGHT_BOSSES`: the slots that counted on the last frame any did; a stale Scion slot
+      never ends a later fight). The stale slot keeps the rule true until the next load, so the cutscene clause cannot
+      re-arm the mark. Edge line `fight off (this player left the scripted loss's map 0xa010000 for 0x12000000)`.
+      Every fight-off edge clears respawn_target's `LAST_SENT` (`send_soon`): the place goes out on the same frame's
+      tick, still only while another player asks or is dead. Guest side (every held death): both quiet releases (the
+      trip path and the map path) wait until this game's cutscene has been off `RELEASE_QUIET` 1 s
+      (`NO_CUTSCENE_SINCE`, set at the top of each frame; `cutscene_over`); every quiet release comes at most 1 s
+      later; the held line reads `cutscene playing` / `cutscene off {s} s`; `a quiet release waits for this game's
+      cutscene to stay off 1 s` once per hold. Other bosses keep the 15 s tail; `LAST_FIGHT` (the own death hold) is
+      unchanged. Off: build 20 exactly (the probes still write).
+    - **Review fix (2026-12-05b).** As first built, the map path waited for the cutscene only with
+      `fight_needs_boss_here` also on (build 20's `rule &&`), so with that switch off the switch's promise (both paths
+      wait) was false. Now `move_waits_for_cutscene(rule, wait) = rule || wait`: with `scripted_loss_ends_fight` on the
+      map path always waits for `cutscene_over`; with it off the map path is build 20's (`fight_needs_boss_here &&
+      playing`). Test `the_map_release_waits_for_the_cutscene_with_either_switch`.
+    - **Probes.** `boss_rules: a boss bar's boss is in an area this player left (map ..., this player ...) — not a
+      scripted loss, the 15 s tail applies` (a slot found in another area during a fight's cutscene, its map not in the
+      list; once per fight, at most 20 a game); `respawn_target: sent this player's place: block ... pos (...) fight
+      ...` (on a change of block or fight, at most 50 a game).
+    - **No new game call or hook** (no new `*_PROLOGUE`). follow_host.rs: comments only (the host's move at its
+      cutscene end now carries fight 0 and takes the ordinary branch: a trip that has already arrived, and a living
+      guest left in the Chapel is warped after its own cutscene).
+    - **Tests.** `boss_rules::tests` `a_scripted_loss_is_left_only_by_its_own_area`, `only_this_fights_own_boss_ends_it`,
+      `leaving_a_scripted_loss_ends_the_fight_but_a_phase_change_does_not`, `the_fight_off_line_names_its_reason`,
+      `a_quiet_release_waits_one_second_after_this_games_cutscene`,
+      `the_cutscene_clock_starts_at_the_first_frame_without_one`, `the_not_a_scripted_loss_probe_names_only_other_maps`,
+      `the_scion_replay_ends_the_fight_when_the_host_leaves_the_chapel` (build 20's instants: on, the fight is off from
+      t0+52.3 s; off, on until t0+124 s), `a_held_guest_never_releases_between_the_two_cutscenes`,
+      `the_map_release_waits_for_the_cutscene_with_either_switch`;
+      `respawn_target::tests::a_sent_place_is_logged_when_its_block_or_fight_changes`, `send_soon_makes_the_next_tick_due`;
+      `solo_rules::live_default_tests::the_scripted_loss_switch_sits_at_its_own_name`.
+    - **Expected (prediction on build 20's timings).** The guest's release about 1 s after its cutscene 2 ends (G
+      04:39:56.2), its load done about 5.3 s after the host's cutscene end, before the host first moved.
+    - **Open (needs a live run).** Whether a real phase change ever crosses an area with the phase-1 boss still there
+      (the probe); the longest gap between chained cutscenes (only this chain seen; a gap over 1 s would still split
+      it); whether the synced cutscene always carries the dead guest's body (the trip path covers both); beating the
+      Scion instead of losing.
+104. **A held death spectates the living player when the game ends the death animation, not 4 s later (2026-12-05,
+    built, NOT run in game; spec docs/plans/2026-12-05b/04-spectate-at-death-end.md).** Owner, build 20: "The guest
+    experienced a death in the grafted scion fight, and after a short delay they spectated the player. Instead, right
+    as the player animation finishes dying, they should spectate the other player instead of the short delay."
+    - **Live (build 20, guest clock).** 0 HP at 04:38:26.705 ("fight off (this player died)", G:8337); the game's
+      death mark and the hold at 04:38:30.539 (G:8374), 3.83 s later; "spectating the partner (after the death
+      animation)" at 04:38:34.540 (G:8404), 4.001 s after the hold: build 20's own `SPECTATE_AFTER` timer.
+    - **Static (read-only, 2.7.2.0).** The death watcher's poll `0x1405AC380` calls the death sequence's first step
+      (`0x14059FB20`, hooked since test 1) only once `0x1403F4740` reads the death mark: a plain bit test (ChrIns+0x58,
+      then +0xC8, then the dword at +0x24, bit 0), no timer (bytes re-checked for this item). The bit is set only in
+      `0x1403FCE20` (from `0x1403EDA70`), reached from the anim-event handler (`0x140428E70` -> `0x1403EDB60`: an
+      ordinary death, the death animation's own end), the kill-volume code (`0x14042BB50`), and the HP-0 handler
+      `0x1403F8550` only under a per-character flag or a virtual check (falls, kill volumes: at about 0 HP). The ChrCam
+      type switch at `0x1403B1549` enters type 7 (the death camera) on the fall camera request: `0x1403F3A50` reads
+      ChrIns+0x1C8 bit 2 (re-checked: a byte read, shift by 2, mask 1), called at `0x1403B14DA` on the character
+      passed to that camera code. Re-traced in the review (direct call sites only): `0x1403FCE20` sets the dword bit
+      unconditionally after two calls of its own; its four direct callers are `0x1403EDA70`, its twin `0x1403EDB60`
+      (both return at once on a set mark), `0x1403EE830` (tail-jumped from `0x1405EEC10`) and a site at `0x1403F536C`
+      inside a split function (chunks from `0x1403F5279`, not named); `0x1403EDA70`'s callers are the three the judge
+      named (`0x1403F8550` at `0x1403F85D3`, `0x140428E70` at `0x140428F7B`, `0x14042BB50` at `0x14042BCAE`) and a
+      fourth, `0x1403E93C0` (no direct call: reached through a table); the anim-event handler `0x140428E70` also
+      tail-jumps to `0x1403EDB60` (`0x140428F41`). The watcher poll `0x1405AC380` calls the bit test at `0x1405AC466`
+      and `0x140595510` at `0x1405AC533` (confirmed). So the mark is not only the death animation's end: what set it in
+      a given death is for the live timing lines; the code does not depend on it (it spectates at the hold).
+    - **Change (`boss_rules.rs`, live switch `spectate_at_death_end`, index 119, stamp `[defaults 2026-12-05h]`).**
+      `spectate_due(held_for, at_end) = at_end || held_for >= SPECTATE_AFTER_OLD` (4 s, the renamed build 20 timer):
+      with the switch on, `early_frame` spectates on the first frame after the hold, still after every release check;
+      the camera is never written inside `gate_start` (the game's event poll). `DEAD_AT` is stamped in `frame()` on
+      this player's first frame at 0 HP (`dead_at_step`: kept while dead or during a load, cleared when alive) and
+      copied into the hold (`try_lock` in the event poll: busy = unknown). Off: build 20's 4 s.
+    - **Log lines (whatever the switch says).** The hold line ends `— the game marked the death done {s:.2} s after 0
+      HP` (or `— 0 HP time unknown`); `spectating the partner ({a:.2} s after 0 HP, {b} ms after the game's death mark,
+      camera type {t})` with the type read just before the reset leaves type 7. Camera probe (`cam_probe`, once per
+      hold, at most 20 lines a game and a cap line): for 2 s after spectating began, the first frame ChrCam+0x7C reads
+      7 with the override set: `the camera went to type 7 {ms} ms after spectating began (fall camera request {0|1},
+      override {ptr:#x})`, else `the camera stayed out of type 7 for 2 s after spectating began`.
+    - **Review fixes (2026-12-05).** (1) A hold released inside the probe's 2 s (a boss kill, a grace rest, a trip)
+      dropped the probe before its line: `release_early` now writes `the camera stayed out of type 7 for {ms} ms after
+      spectating began (the hold was released first)`, or `no camera probe for this death (the hold was released before
+      spectating began)`, through the same cap (`cam_probe_release_text`). (2) The camera reads asked the OS through
+      `door_watch::readable`'s 1 s answers, so the cut frame and the probe's 1 s and 2 s frames could each stall the game
+      thread 6-17 ms per question: the WorldChrMan, ChrCam and player links now go through `CAM_KNOWN`
+      (`door_watch::Known<3>`, keyed by `world_load::seq()`, `try_lock`: busy = unknown), checked once per load and
+      pointer, first on this player's 0 HP frame in a session (`cam_warm_due`), so the cut and the probe ask nothing.
+      Rejected: "off is not build 20 exactly" for the probe itself (the spec writes the timing and camera lines whatever
+      the switch says, by design).
+    - **No new hook, no new game call** (no new `*_PROLOGUE`); new reads only: ChrCam+0x7C (already written by the
+      camera reset) and this player's ChrIns+0x1C8.
+    - **Tests.** `boss_rules::tests` `spectating_starts_at_the_games_death_mark`,
+      `build_20s_death_spectates_one_frame_after_the_mark`, `zero_hp_is_stamped_on_the_first_dead_frame`,
+      `the_timing_lines_read_as_specified`, `the_camera_probe_sees_type_7_only_with_the_override_within_2_s`,
+      `a_release_inside_the_probe_still_writes_the_camera_line`, `the_camera_reads_ask_the_os_once_per_load`;
+      `solo_rules::live_default_tests::the_spectate_at_death_end_switch_sits_at_its_own_name`.
+    - **Expected.** The dead player's camera cuts to the living player at the game's own YOU DIED moment (one frame
+      after the hold line); a fall or kill-volume death cuts at about 0 HP. Disproven by a spectate line more than about
+      100 ms after the mark with the switch on.
+    - **Open (needs a live run).** Whether the game puts the camera back into type 7 after the cut (falls: does the
+      request bit stay set?); whether the owner still sees a wait (then it is the game's part, 0 HP -> the mark,
+      2.85-5.99 s across the five held deaths the spec's judge measured, which the timing lines now log); host deaths (none held in build 20).
+
+105. **Melina's first meeting and Torrent for both: probes only (2026-12-05, built, NOT run in game; spec
+    docs/plans/2026-12-05b/05-melina-torrent-probes.md).** Owner, build 20: "the guest sat at the grace and did not
+    start the cutscene for it. When the host sat down, the guest was pulled into the cutscene". Owner's rule: Melina's
+    Torrent offer is the first shared-progress case (both players get Torrent). No behaviour change in this build.
+    - **Event 950 (live, build 20's dump in both logs, decoded).** Common event 950 ends at once with flag 951 on. Else
+      it registers: "is this my world" (3[26], group 10); the player 10000 within 2 m of one of eight graces (3[3],
+      groups 1-8: entities 1042361950, 1043371950, 1046381950, 1041381950, 1044351950, 1042371950, 1044341950,
+      1043351950); flag 9000 on (3[0], group 11, with the OR of groups 1-8); the counter 955 (3 bits) == 2 and >= 3
+      (3[12], groups 12 and 13). Group 14 = 10 AND 11 AND (12 OR 13 OR grace 2 OR grace 6); the main group waits for 14
+      or 3 s (1[0]) and the event ends if 14 failed. If it passed: 9001, 951, 953 and 9021 on, a short-warp skip per
+      grace, cutscene 6042000N to player 10000 with method 16 (2002[3]), a warp and a camera per grace. Its steps after
+      instruction 80 were not in build 20's dump (the dump stopped at 80).
+    - **The 9000 window (live).** A guest's quick rest at The First Step turned 9000 off 2.6 s after sitting, before the
+      followed reset that restarts its 950 (04:41:57.3 vs 04:41:59.3): even with "my world" forced, the guest's 950
+      would miss its own rest. On a Client "is this my world" reads 0 (G:5698), so a guest's own rest never starts it.
+    - **`LOAD_SETTLE` (static).** 951 and 953 came on 0.28 s after the host's rest reset; Emevd story flags within 10 s
+      of a reset count as setup (flag_sync.rs `LOAD_SETTLE`), so they never reached the guest. Melina's conversation
+      flags 4651-4653 were applied on the guest as story flags (the host cleared them at 04:46:09).
+    - **Static answers (dumpbin read-only, output in the scratchpad only).** (a) The guest's 0x68 consumer
+      `0x14058A4B0` (rcx = the event system `[0x143D6EC60]`, lobby 6 only) queues the read 0x68s and handles one a
+      frame while its count +0x48 is not positive and the cutscene manager's check `0x140A9E4C0` says no; it looks for
+      a running event with the message's event id (+0) and key (+8, the sender's event+0x38) in the system's two lists:
+      none -> it plays the message's cutscene id (+0xC) directly (`0x1405F4CD0`, edx 0: build 20's guest, G:20104);
+      found and no wait stored (+0xF0 null) -> the message stays queued for the next frame (an early 0x68 waits for
+      the event to reach its wait); a stored wait with the same id (+0xE0) and key (+0xE8) -> the event's vtable +0x60
+      resumes the stored instruction (+0xFC) and the wait is emptied (`0x140589040`: +0xF0 0, +0xFC -1); another
+      event's wait -> the message is dropped. The slot is ONE wait (`0x140588A20` stores id and slot, key, a copy of
+      the arguments, their length, the instruction index). (b) The host's 0x68: the bank-2002 handler builds {event id,
+      slot, key, the cutscene id its play `0x140573C60` returned} and calls the send `0x140CA39A0`; the guest's direct
+      play passes rcx = a block whose first dword is the cutscene id, edx 0, r8 = rcx+8 (a zeroed dword). Whether the
+      mod's tick may call either: answered after the review (below). (c) Whether the host's skip (0x39) and end (0x66)
+      work for a play no event started: answered after the review for the host side (below). (d) The handler
+      `0x140573960(rcx = the bank, r8 = the event, xmm1)`: the instruction at `[event+0xD0]` (+4 index, +8 argument
+      length, +0x10 argument offset), the arguments at `[event+0xD8]` or resolved by `0x140CE3A30` from
+      `[event+0xC8]` (its +8 data, +0x78 the arguments' base) plus that offset; lobby word 3 = play and send, 6 =
+      `event+0xE8` = 1 and store the wait, else play locally. Also: the condition tests are called by the group
+      evaluator `0x1405835D0` with r8 = the event; `EcTestDistance`'s test `0x14057B770` (+0x2C entity A, +0x30 entity
+      B, +0x34 radius) and `EcTestEventValue`'s test `0x14057D0D0` (+0x28 flag, +0x2C bits, +0x2D comparison, +0x30
+      target) keep their verdict in bit 0 of +0x18.
+    - **Change (log only, live switch `melina_watch`, index 120, stamp `[defaults 2026-12-05i]`).**
+      - flag_sync.rs: every direct item give (`0x1405EBC80`) before the session check: `flag_sync: item give: category
+        {c} id {id} x{q} (caller rva {r:#x}, lobby {l})` (this mod's own copies marked), at most 300. At each of event
+        950's cutscene messages (the host's 0x68 send, the guest's 0x68 read, event 950's bank-2002 instruction):
+        `flag_sync: cutscene message for event 950 — here 9000 {v} 9001 {v} 9021 {v} 951 {v} 953 {v} ({why})`, at most
+        60. Flags 4651, 4653 or 4681 set by Talk (in a session) call talk_sync.
+      - cutscene_watch.rs: a log-only jmp-back hook on the bank-2002 handler (`CUTSCENE_EVENT_PROLOGUE`, 20 bytes since the review):
+        `cutscene: event instruction (bank 2002) in event {e}: args {hex} (lobby {l}; 2002[{i}], {n} argument bytes,
+        cutscene {c} method {m}; event slot {s} key {k:#x})`, at most 100. Each 0x68 this game reads (net_trace's read
+        hook calls in): the message and the wait slot at the read and when it next changes (at most 3 s later), whether
+        a wait was stored, and what the consumer does with it by (a), at most 100.
+      - door_watch.rs: event 950 is dumped to its end (up to 400 instructions, header `dumped to its end`).
+      - solo_rules.rs: two log-only wrappers (call the original, then read): `STORY_DISTANCE_TEST_PROLOGUE`
+        (`0x14057B770`) and `STORY_VALUE_TEST_PROLOGUE` (`0x14057D0D0`), acting only for event 950 (`STORY_REST_WATCH`,
+        the asking event's vtable and id); "is my world" comes from the existing log, flag 9000 is read with the game's
+        getter in that same call (the flag test itself is not hooked: hot). Per restart generation (load number, world
+        resets this mod ran or followed) the first answers and every change: `solo_rules: story rest event 950, reset
+        generation L{n}.{r}.{k}: my world {v}, resting (9000) {v}, near grace 1 {v} ... 8 {v}, counter 955 (==2) {v} (>=3)
+        {v} -> {passes | ends (...) | unknown (...)}`, written from the per-frame tick, at most 100.
+      - talk_sync.rs: the update hook keeps each talk script's values (ESD id, block, instance, active, base talk id,
+        line) for 250 ms; the flag line `talk_sync: flag {f} set by Talk — active talk scripts: {esd} block {b:#x}
+        ({grace|npc}[, updating now]) talk {base} line {l}; ...`, at most 20. "grace" = the script's talk instance
+        asked env 37 / 38 in this load (solo_rules' talk question log, in a session).
+    - **Failure paths.** A prologue mismatch: that hook is not installed and one line says so; the other probes run.
+      Nothing here writes game memory or calls a game function beyond the flag getter (already used by flag_sync).
+      `melina_watch` off in the switch file at start: the three hooks are not installed (build 20's code path).
+    - **Review fixes (2026-12-06; seven findings, all real; built and gated, NOT run in game).** (1) One host message
+      wrote two flag lines (the bank-2002 handler calls the send inside the same call): `flag_sync::melina_line_due`
+      writes one line per message (same values within 1 s = the same message; a changed value always writes). (2) The
+      play request now also triggers the flag line for cutscenes 60420000-60420007 (its rcx block starts with the id).
+      (3) A restart no counted reset started (a solo rest) began no generation: a test after 1 s without one
+      (`STORY_RESTART_GAP`) is a restart; the generation reads `L{load}.{resets}.{restart}`. (4) The condition test hooks
+      were not in the switch table and always installed, and the distance test's check covered 9 of the 14 bytes the
+      hook moves: `STORY_DISTANCE_TEST_PROLOGUE` 14 bytes, `CUTSCENE_EVENT_PROLOGUE` 20 (its moved bytes end in a
+      rip-relative load); `solo_rules::melina_watch_off_at_start` reads the switch file once at install and leaves the
+      three hooks out when it says off. (5) talk_sync's list keeps active scripts only (inactive updates never push one
+      out). (6) The bank-2002 line names the target (third argument word). (7) The bank-2002 hook asked the OS up to five
+      times per instruction (6-17 ms each): the handler itself reads the event, its instruction and the script data
+      (`0x140573960`, `0x140CE3A30`), so those are read without a question; the argument bytes on the script path only
+      inside the file's argument data (header +0x70, public EMEVD layout, inferred), a substituted copy after at most
+      one question. Tests `one_message_writes_one_flag_line`, `a_restart_the_mod_did_not_run_is_a_new_generation`,
+      `the_switch_file_is_read_for_one_switch_at_start`, `inactive_updates_never_push_out_an_active_script`,
+      `instruction_arguments_are_read_only_inside_the_file`, the event instruction line test extended.
+    - **Static (b), after the review (read-only).** The play `0x1405F4CD0(rcx, edx, r8)`: rcx = a block whose first
+      dword is the cutscene id; edx = the play's flags (the bank passes the method, the guest's direct play 0); r8 = a
+      block whose first dword is an entity id or 0 (not 0: that character is found through `0x1405EF480` and added to
+      the request). It builds the request on its stack and hands it to the cutscene manager (`[0x143D75AE8]`,
+      `0x140A9E5B0` -> `0x140AABAB0`: one allocation and an append to the request list +0xC0, count +0xD0); it takes no
+      event (the event's +0xE8 and its wait come from the bank's play `0x140573C60` around the call). The send
+      `0x140CA39A0(rdx = {event id, slot, key, cutscene id})` walks the session manager's member entries (+0x78..+0x80,
+      0x100 apart), skips an entry with byte +0xEE set, and sends type 0x68 (16 bytes) through `0x140CB2130`. Neither
+      takes a lock; each goes to the "singleton missing" error path `0x141EBCD00` with a null singleton. So the tick may
+      call either on the game thread only (where it already runs the world reset), the singleton checked first, outside
+      a load and a map exit. Not proven live.
+    - **Static (c), after the review (read-only, host side).** The skip and end messages are the cutscene manager's,
+      made from the scene it plays, never from an event: at a scene's end (`0x140AAC064`-`0x140AAC154`) the host
+      (session check `0x1409FA8C0`, lobby word 3) sends 0x39 and then 0x66 to all (`0x140CB2450`), 4 bytes each: the
+      cutscene id kept at manager+0x148; the host's skip (`0x140A9E5D0` -> `0x140AABC90`, matched by cutscene id) sends
+      0x39 with the playing scene's id (`0x140AAE094`). So a host play no event started sends the same skip and end. The
+      guest's 0x39/0x66 readers were not located (no plain type immediate); live, build 20: the guest's scene was a direct
+      play with no event (G:20104) and followed the host's skip.
+    - **Tests.** `solo_rules::live_default_tests::the_melina_watch_switch_sits_at_its_own_name`;
+      `solo_rules::story_rest_tests` (5); `flag_sync::melina_watch_tests` (2); `cutscene_watch::tests`
+      `the_event_instruction_line_names_the_cutscene_and_method`, `a_read_is_matched_against_the_one_stored_wait`,
+      `a_read_line_waits_for_the_slot_to_change`, `the_read_line_reads_as_specified`; `door_watch::tests::
+      a_story_rest_event_is_dumped_to_its_end`; `talk_sync::melina_watch_tests` (4); `net_trace` cutscene start test.
+    - **Next run (after item 101).** The host sits first at Gatefront; the scene plays on both; the host accepts
+      Torrent with the guest present. Read: the give line of goods 130 (caller rva; whether flag_sync copied it), the
+      acceptance flags and their setters, the talk line for 4651/4653/4681, event 950's full dump, the verdict lines.
+      Then at another grace of event 950 the guest sits first: the verdict lines say which test failed.
+    - **Open.** Live: which talk script starts the offer; how goods 130 is given; the acceptance flags; whether vanilla
+      offers Torrent again after 951 without an acceptance; whether Melina's grace talk reads the guest's flag 201; a
+      tick-side play and send (static (b)) and the guest's end of a scene no event started (static (c), guest side).
+      The fix (guest sits first; both get Torrent) is specified after the next run (the spec's "fix's direction").
+106. **Small defects the build 20 session showed (2026-12-06, built, NOT run in game; spec
+    docs/plans/2026-12-05b/06-session-side-fixes.md).** From the sweep of both build 20 logs. Live switches `talk_once`
+    (index 121) and `forward_priority` (index 122), both on, stamp `[defaults 2026-12-05j]` (123 entries); the rest is log
+    only, under `net_watch` or `reset_temp_flags`.
+    - **Rune log budget (boss_rules.rs).** An amount of 0 is neither logged nor counted, only printed lines count, and the
+      2000th line is followed by `runes: the rune log reached its 2000 lines; later rune gains are not logged`.
+    - **Talk repeat (talk_sync.rs, `talk_once`).** A listener starts the same (ESD, block, base talk id, line) at most once
+      in 0.5 s, whichever talk script reports it; a skipped repeat is logged once per start (at most 50) with both
+      scripts; the start line names the talk script and its ESD id. Review fix: the last start keeps its talk instance;
+      another script's instance of the same NPC never starts that talk while the first instance is seen playing it
+      (only 0.5 s after it stopped), so two scripts no longer give a second voice 0.5 s late.
+    - **Forward rules (forward.rs, `forward_priority`).** The presence and session probes and the periodic `net:` lines
+      (`messages`, `side channel`, the per-peer line) are not forwarded; warnings and the boss, session, cutscene, follow,
+      respawn, door and wall lines go first in each drain; a full queue drops its oldest ordinary line first; every line
+      starts with the guest's UTC time.
+    - **Link-step timings (log only).** The link steps run on the co-op driver thread (code fact, not the game thread):
+      the side channel setup, the game lobby exchange, the lobby build read, the build check and notice, the link status
+      update are timed there; on the game thread every module tick is timed; a step over 50 ms writes `net: {step} took
+      {ms} ms on {thread}` (at most 50 lines).
+    - **Left-over temp flags (flag_sync.rs, log only).** The first 5 followed resets of a session name the temp map flags
+      left as they are (at most 150 ids a line).
+    - **Texts.** Slow-frame notes count cutscene frames apart; the skip line carries its caller rva and names the map
+      exit's call (static: `0x140A9E5D0`'s callers are `0x1408BDB80` and InGameStep's update `0x140AFBEB0`, return
+      `0x140AFCE38`); the warp line says `caller: this mod` for any return address outside the game image, and names
+      the go-home hook's trampoline (review fix: ilhook moves the go-home wrapper `0x140596450`'s call of the warp core
+      into it, so a dead guest's reload returns there, in neither image); runes and grace_watch write nothing
+      while the player is out of the world (not active, a load, a map exit); the join prompt is said once per stay at
+      home (auto_session.rs, not coop_messages); net_trace leaves this game's own slot out; grace_watch names the grace's
+      event flag (`nearest grace (flag 71800, ...)`).
+    - **Tests.** `boss_rules::tests::the_rune_log_keeps_its_budget_for_real_gains`; `talk_sync::talk_once_tests` (1);
+      `forward::tests` (3); `net_watch::tests::only_a_step_over_50_ms_is_named`,
+      `slow_frames_of_a_cutscene_are_counted_apart`; `flag_sync::left_over_tests` (1);
+      `talk_sync::talk_once_tests::a_second_script_of_the_same_npc_does_not_start_the_talk_again` (review);
+      `cutscene_watch::tests::a_skip_from_the_map_exit_says_so`; `solo_rules::live_default_tests::
+      the_session_side_switches_sit_at_their_own_names`, `the_warp_line_names_its_caller`;
+      `runes::tests::nothing_is_logged_while_the_player_is_out_of_the_world`;
+      `features::auto_session::tests::the_join_prompt_is_said_once_per_stay_at_home`;
+      `net_trace::tests::this_games_own_slot_is_left_out_of_the_summary`.
+    - **Next run.** No talk line twice within 0.5 s; rune lines with causes late in the session and no `+0`; the host's
+      forwarded copy has the guest's time and mostly boss/session/cutscene/door lines; the guest's connect shows no long
+      host frame or a `took N ms` line names the step; the left-over ids of the first resets; no `skip requested` without
+      its caller.

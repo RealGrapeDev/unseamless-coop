@@ -33,64 +33,80 @@ impl SessionActionsTick {
         Self::default()
     }
 
-    /// Every co-op module's per-frame work (game thread).
+    /// Every co-op module's per-frame work (game thread). Each tick is timed (spec 2026-12-05b/06 item 4: the host's
+    /// 1.1 s frame at the guest's connect): one over 50 ms is named in the log ([`timed`]).
     fn module_ticks() {
         // Solo-like rules that switch with the session (no-op unless gameplay.solo_rules installed them).
-        crate::solo_rules::tick();
+        timed("solo_rules", crate::solo_rules::tick);
         // Shared progress from the other games (no-op unless flag_sync installed).
-        crate::flag_sync::tick();
+        timed("flag_sync", crate::flag_sync::tick);
         // The partner's movement meter (log only).
-        crate::partner_motion::tick();
+        timed("partner_motion", crate::partner_motion::tick);
         // The host's "<name> has joined" message.
-        crate::coop_messages::tick();
+        timed("coop_messages", crate::coop_messages::tick);
         // A build mismatch notice waiting for the game's message line.
-        crate::build_info::tick();
+        timed("build_info", crate::build_info::tick);
         // Travel together: report trips, and the partner's follow prompt.
-        crate::travel::tick();
+        timed("travel", crate::travel::tick);
         // A member whose character went missing in this game's reload is built again.
-        crate::rebuild_players::tick();
+        timed("rebuild_players", crate::rebuild_players::tick);
         // Cutscene logs and the black-screen rescue.
-        crate::cutscene_watch::tick();
+        timed("cutscene_watch", crate::cutscene_watch::tick);
         // Packets per player, Steam's link state, frame stalls (log only).
-        crate::net_watch::tick();
+        timed("net_watch", crate::net_watch::tick);
         // Every session message by type (summary; each one while a load is near).
-        crate::net_trace::tick();
+        timed("net_trace", crate::net_trace::tick);
         // Rune count changes (log; shared runes build on it).
-        crate::runes::tick();
+        timed("runes", crate::runes::tick);
         // Endings and the next journey: the host's held request, the guest's follow at home.
-        crate::ending::tick();
+        timed("ending", crate::ending::tick);
         // Unique treasures and event rewards: the other players' copies, the ledger seed.
-        crate::items_both::tick();
+        timed("items_both", crate::items_both::tick);
         // The host's graces on a guest's map.
-        crate::grace_map::tick();
+        timed("grace_map", crate::grace_map::tick);
         // The session's state for the player: goodbyes, the view, the sentences (right before the items, whose
         // use reads the view).
-        crate::session_flow::tick();
+        timed("session_flow", crate::session_flow::tick);
         // The session items: stamped rows, the give, and a use waiting to run.
-        crate::session_items::tick();
+        timed("session_items", crate::session_items::tick);
+        // The guest's door, lever and other "Open" prompts the game hides in another player's world (spec
+        // 2026-12-05b/02).
+        timed("guest_objacts", crate::guest_objacts::tick);
         // Boss fights: hold a dead player as a spectator, release on the boss's death / a rest.
-        crate::boss_rules::tick();
+        timed("boss_rules", crate::boss_rules::tick);
         // While another player is dead: this player's HUD gauges for its spectator.
-        crate::spectate_hud::tick();
-        crate::respawn_target::tick();
+        timed("spectate_hud", crate::spectate_hud::tick);
+        timed("respawn_target", crate::respawn_target::tick);
         // What moves the host moves the guest: moves without a load (cutscenes), a held death following a trip.
-        crate::follow_host::tick();
+        timed("follow_host", crate::follow_host::tick);
         // A guest's last grace (log, and the fix after its rest).
-        crate::grace_watch::tick();
+        timed("grace_watch", crate::grace_watch::tick);
         // The guest's load after a summon (timing logs, the texture cap, the sync nudge).
-        crate::join_speed::tick();
+        timed("join_speed", crate::join_speed::tick);
         // Another player's character left hidden after a load is shown (once, at the right moment).
-        crate::show_players::tick();
+        timed("show_players", crate::show_players::tick);
         // Another player's Torrent (log; the summon behind a switch).
-        crate::horse_watch::tick();
+        timed("horse_watch", crate::horse_watch::tick);
         // The in-place join's blocks and rest (instant_join.rs).
-        crate::instant_join::tick();
+        timed("instant_join", crate::instant_join::tick);
         // Log-only probes: the multiplayer-only walls, the door finder's inputs and uses per load, the script doors'
         // epoch summaries (docs/plans/2026-12-05/02-wall-and-door-probes.md).
-        crate::wall_watch::tick();
-        crate::objact_watch::tick();
-        crate::door_watch::tick();
+        timed("wall_watch", crate::wall_watch::tick);
+        timed("objact_watch", crate::objact_watch::tick);
+        timed("door_watch", crate::door_watch::tick);
     }
+}
+
+/// Run one module's per-frame tick; with `net_watch` on, a tick over 50 ms is named (`net: {module} took {ms} ms on the
+/// game thread`; net_watch::step_took, capped). Two clock reads per tick; nothing else.
+fn timed(module: &'static str, tick: fn()) {
+    if !crate::solo_rules::live_net_watch() {
+        tick();
+        return;
+    }
+    let started = Instant::now();
+    tick();
+    crate::net_watch::step_took(module, "the game thread", started);
 }
 
 /// Whether this process owns the foreground window (two games run on one PC on the test rig, and

@@ -160,7 +160,9 @@ died shouldnt show for the new host game moves script. it should only show when 
 boss is defeated."
 
 What was built:
-- The death animation plays; spectating starts 4 s after the death.
+- The death animation plays; spectating starts when the game itself ends the death animation (its YOU DIED moment,
+  the death sequence's first step), on the next frame (build 21, live switch `spectate_at_death_end`; off: 4 s after
+  that moment, as built here and through build 20).
 - **"YOU DIED" and the usual respawn** run when a living player rests at a grace or the boss is defeated. They also run
   when every other player is down, the session ends, or after 15 minutes.
 - **No "YOU DIED"** when the host's world moves on by script: the held player comes back with a respawn load and no

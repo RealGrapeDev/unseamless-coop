@@ -18,6 +18,7 @@ pub const LAUNCH_MARKER: &str = "UNSEAMLESS_LAUNCH";
 pub mod build_check;
 pub mod config;
 pub mod crypto;
+pub mod cutscene;
 pub mod death_debuffs;
 pub mod diagnostics;
 pub mod dlnw3d;

@@ -458,11 +458,22 @@ fn watch_steps() {
 /// the update's entry: the time spent in each state, once per change.
 static EXIT_STATE: Mutex<Option<(u8, Instant)>> = Mutex::new(None);
 static EXIT_LOGS: AtomicU32 = AtomicU32::new(0);
+/// The last value [`exit_state`] read (`u32::MAX` before the first read).
+static EXIT_NOW: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The map exit's state as [`exit_state`] last read it (None before the first read). No read of its own: the value is
+/// the one of the last InGameStep update, so it keeps its last value while no InGameStep runs (a load). Read by
+/// solo_rules' deferred world resets and cutscene_watch's end wait (docs/plans/2026-12-05b/01-cutscene-end-black-screen.md).
+pub(crate) fn map_exit_state() -> Option<u8> {
+    u8::try_from(EXIT_NOW.load(Ordering::Relaxed)).ok()
+}
+
 pub fn exit_state(ingame_step: usize) {
     if ingame_step < 0x10000 {
         return;
     }
     let state = peek::<u8>(ingame_step + 0x12a);
+    EXIT_NOW.store(u32::from(state), Ordering::Relaxed);
     let Ok(mut g) = EXIT_STATE.try_lock() else { return };
     match g.as_ref() {
         Some((s, _)) if *s == state => {}

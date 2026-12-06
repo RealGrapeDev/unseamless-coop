@@ -40,7 +40,7 @@ pub fn feature(config: &Config) -> Vec<Box<dyn Feature>> {
             armed: false,
             key_down: false,
             told: false,
-            prompted_at: None,
+            prompted: false,
             closed_logged: false,
         })],
     }
@@ -58,8 +58,9 @@ pub struct AutoSessionFeature {
     key_down: bool,
     /// Whether "press the key to join" was shown since the last attempt.
     told: bool,
-    /// Join, with session_flow active: the `world_load::seq()` value the join prompt was last said for.
-    prompted_at: Option<u32>,
+    /// Join, with session_flow active: the join prompt was said in this stay at home (the guest's view Home; spec
+    /// 2026-12-05b/06 item 7: build 20 said it once per load, twice 2 s apart at the start).
+    prompted: bool,
     /// Host, with session_flow not active: the "closed world" line was logged for the current closing.
     closed_logged: bool,
 }
@@ -102,6 +103,11 @@ impl Feature for AutoSessionFeature {
         // 2026-12-04 (session_flow.rs): with the flow active the connect key does what the own item does while
         // out of a session, on both roles: the host opens a closed world, the guest joins.
         let flow = crate::session_flow::active();
+        // The join prompt is re-armed whenever the guest's view leaves Home (every frame, before the early returns
+        // below; it is said only where the prompt is due, further down).
+        if !crate::session_flow::guest_is_home() {
+            self.prompted = false;
+        }
         let key = crate::state::with(|c| unseamless_core::config::function_key_code(&c.gameplay.connect_key));
         if flow && let Some(vk) = key {
             // SAFETY: a plain Win32 key-state query.
@@ -145,10 +151,9 @@ impl Feature for AutoSessionFeature {
             self.closed_logged = closed && !flow;
         }
         if self.intent == AutoSession::Join && flow && key.is_some() {
-            // The press edge above is the only way a join starts. Say so once per load while at home.
-            let seq = crate::world_load::seq();
-            if self.prompted_at != Some(seq) && crate::session_flow::guest_is_home() {
-                self.prompted_at = Some(seq);
+            // The press edge above is the only way a join starts. Say so once per stay at home (again only after
+            // the guest's view left Home and came back).
+            if join_prompt_due(&mut self.prompted, crate::session_flow::guest_is_home()) {
                 let name = crate::state::with(|c| c.gameplay.connect_key.trim().to_ascii_uppercase());
                 log::info!("auto-session: ready to join — waiting for {name}");
                 crate::session_flow::say(format!("Press {name} to join your partner's world."));
@@ -188,5 +193,29 @@ impl Feature for AutoSessionFeature {
         if self.attempts == MAX_ATTEMPTS {
             log::warn!("auto-session: giving up after {MAX_ATTEMPTS} attempts");
         }
+    }
+}
+
+/// The join prompt's step (pure): say it on a frame at home when it was not said in this stay; leaving home re-arms it.
+fn join_prompt_due(prompted: &mut bool, home: bool) -> bool {
+    if !home {
+        *prompted = false;
+        return false;
+    }
+    !std::mem::replace(prompted, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_join_prompt_is_said_once_per_stay_at_home() {
+        let mut prompted = false;
+        assert!(join_prompt_due(&mut prompted, true), "first frame at home");
+        assert!(!join_prompt_due(&mut prompted, true), "the next frame (build 20: again after the first load's end)");
+        assert!(!join_prompt_due(&mut prompted, true));
+        assert!(!join_prompt_due(&mut prompted, false), "searching, joining, in the world");
+        assert!(join_prompt_due(&mut prompted, true), "home again: said again");
     }
 }

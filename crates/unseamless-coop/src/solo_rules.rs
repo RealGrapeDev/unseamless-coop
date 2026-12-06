@@ -220,6 +220,14 @@ pub fn install(config: &unseamless_core::config::Config) {
     install_retn("condition log: is my world", base + MY_WORLD_TEST_OFFSET, &MY_WORLD_TEST_PROLOGUE, log_my_world);
     install_retn("condition log: is my world (immediate)", base + MY_WORLD_NOW_OFFSET, &MY_WORLD_NOW_PROLOGUE, log_my_world_now);
     install_retn("condition log: map owner", base + MAP_OWNER_TEST_OFFSET, &MAP_OWNER_TEST_PROLOGUE, log_map_owner);
+    // Build 21 (live switch `melina_watch`, log only): event 950's distance and counter tests. Off in the switch file at
+    // start: not installed (build 20's code path; turning the switch on later then logs no verdicts until a restart).
+    if melina_watch_off_at_start() {
+        log::info!("solo_rules: event 950's distance and counter test hooks not installed (live switch melina_watch is off in the switch file at start)");
+    } else {
+        install_retn("condition log: story rest distance", base + STORY_DISTANCE_TEST_OFFSET, &STORY_DISTANCE_TEST_PROLOGUE, log_story_distance);
+        install_retn("condition log: story rest counter", base + STORY_VALUE_TEST_OFFSET, &STORY_VALUE_TEST_PROLOGUE, log_story_value);
+    }
     install_retn("this game's own session id", base + LOCAL_ID_OFFSET, &LOCAL_ID_PROLOGUE, gate_local_id);
     install_retn("rest respawn wait", base + REST_WAIT_STEP_OFFSET, &REST_WAIT_STEP_PROLOGUE, gate_rest_wait);
     install_retn("warp core (a guest stays in the session)", base + WARP_CORE_OFFSET, &WARP_CORE_PROLOGUE, gate_warp_core);
@@ -899,6 +907,7 @@ fn log_my_world(regs: *mut Registers, ori: usize) -> usize {
             }
             let verdict = u64::from(peek::<u8>(this + 0x18) & 1);
             log_condition("is my world", r.r8 as usize, u64::from(operand), verdict, || format!("operand {operand}"));
+            story_my_world(r.r8 as usize, verdict != 0);
             dump_world_script(r.r8 as usize);
         }
     }));
@@ -922,6 +931,295 @@ fn log_my_world_now(regs: *mut Registers, ori: usize) -> usize {
         dump_world_script(r.rcx as usize);
     }));
     ret as usize
+}
+
+/// Build 21 (docs/plans/2026-12-05b/05-melina-torrent-probes.md, live switch `melina_watch`, log only): the story
+/// events whose rest test is logged at every restart, with every verdict, once per restart generation and again when
+/// a verdict changes. Event 950 (Melina's first meeting; its dump in build 20's logs, both games): it ends at once with
+/// flag 951 on; else it waits up to 3 s for "my world" (group 10) AND flag 9000 (resting) AND the player (10000) within
+/// 2 m of one of eight graces (groups 1-8) AND (the counter 955 (3 bits) == 2 OR >= 3 OR grace 2 OR grace 6), and
+/// ends if that failed when the 3 s ran out.
+const STORY_REST_WATCH: [u32; 1] = [950];
+/// Event 950's eight graces: the target entity of its 3[3] distance tests, groups 1 to 8 in order (build 20's dump).
+const STORY_REST_GRACES: [u32; 8] =
+    [1_042_361_950, 1_043_371_950, 1_046_381_950, 1_041_381_950, 1_044_351_950, 1_042_371_950, 1_044_341_950, 1_043_351_950];
+/// The graces (indices into [`STORY_REST_GRACES`], groups 2 and 6) that need no counter.
+const STORY_REST_NO_COUNTER: [usize; 2] = [1, 5];
+/// The "resting" flag event 950 tests (3[0], group 11), read when its "my world" test runs.
+const STORY_REST_FLAG: u32 = 9000;
+/// The counter event 950 tests (3[12], groups 12 and 13: flags 955.. as a 3-bit value, == 2 and >= 3).
+const STORY_REST_COUNTER: u32 = 955;
+const STORY_REST_LOG_MAX: u32 = 100;
+static STORY_REST_LOGS: AtomicU32 = AtomicU32::new(0);
+/// World resets seen on this game (its own and followed ones): with the load number, a restart generation.
+static STORY_RESETS: AtomicU32 = AtomicU32::new(0);
+/// A watched event's test after this long without one starts a new restart inside its generation: a restart by a world
+/// reset this mod did not run (a solo rest; the host's own rest before a guest joined). While the event waits (up to
+/// 3 s) its tests run every frame; after it ends or passes, none run until something restarts it.
+const STORY_RESTART_GAP: std::time::Duration = std::time::Duration::from_secs(1);
+/// `CS::EcTestDistance`'s test (`0x14057B770`, vtable `0x142A60D20` slot 1; static, read-only): +0x2C entity A, +0x30
+/// entity B, +0x34 radius (f32), +0x29 inside (1) or outside (0); verdict bit 0 of +0x18. Like every condition test it
+/// is called by the group evaluator `0x1405835D0` with r8 = the asking event (the same register the "is my world" log
+/// reads); the test itself does not read r8.
+/// The check covers every byte the hook moves (14: the entry and its first call, whose rel32 ilhook relocates).
+const STORY_DISTANCE_TEST_OFFSET: usize = 0x1_4057_b770 - 0x1_4000_0000;
+const STORY_DISTANCE_TEST_PROLOGUE: [u8; 14] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, 0x72, 0xFF, 0xFF, 0xFF];
+/// `CS::EcTestEventValue`'s test (`0x14057D0D0`, vtable `0x142A613C0` slot 1; static, read-only): +0x28 the first flag,
+/// +0x2C bits (u8), +0x2D comparison (u8: 0 ==, 1 !=, 2 >, 3 <, 4 >=, 5 <=), +0x30 the target; verdict bit 0 of +0x18;
+/// r8 = the asking event (the test reads its map block through it).
+const STORY_VALUE_TEST_OFFSET: usize = 0x1_4057_d0d0 - 0x1_4000_0000;
+const STORY_VALUE_TEST_PROLOGUE: [u8; 20] =
+    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x30];
+
+/// A restart generation: (this game's load number, world resets seen).
+type StoryGen = (u32, u32);
+
+/// A story rest event's tests as the game last answered them in the current generation (None = not asked yet).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StoryVerdicts {
+    my_world: Option<bool>,
+    resting: Option<bool>,
+    near: [Option<bool>; 8],
+    /// A distance test whose target is none of the eight graces: (entity, verdict).
+    other: Option<(u32, bool)>,
+    /// The counter tests: == 2 and >= 3.
+    counter_two: Option<bool>,
+    counter_three: Option<bool>,
+}
+
+/// One test of a story rest event, as its hook saw it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StoryTest {
+    /// "Is this my world", with this game's resting flag read in the same call.
+    MyWorld { verdict: bool, resting: Option<bool> },
+    Distance { target: u32, verdict: bool },
+    Value { flag: u32, compare: u8, target: u32, verdict: bool },
+}
+
+/// One watched event's verdicts.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct StoryRest {
+    event: u32,
+    generation: Option<StoryGen>,
+    /// Restarts inside the generation found by [`STORY_RESTART_GAP`] (0 = its first run).
+    restart: u32,
+    /// When the event last asked a test.
+    last_test: Option<std::time::Instant>,
+    now: StoryVerdicts,
+    written: Option<StoryVerdicts>,
+}
+
+impl StoryRest {
+    /// Note one test asked at `at` (pure): a new generation, or a restart inside it (a test after
+    /// [`STORY_RESTART_GAP`] without one), starts over (nothing asked, nothing written).
+    fn note(&mut self, generation: StoryGen, at: std::time::Instant, test: StoryTest) {
+        let restarted = self.generation == Some(generation)
+            && self.last_test.is_some_and(|last| at.saturating_duration_since(last) >= STORY_RESTART_GAP);
+        if self.generation != Some(generation) || restarted {
+            self.restart = if restarted { self.restart + 1 } else { 0 };
+            self.generation = Some(generation);
+            self.now = StoryVerdicts::default();
+            self.written = None;
+        }
+        self.last_test = Some(at);
+        match test {
+            StoryTest::MyWorld { verdict, resting } => {
+                self.now.my_world = Some(verdict);
+                self.now.resting = resting;
+            }
+            StoryTest::Distance { target, verdict } => match STORY_REST_GRACES.iter().position(|g| *g == target) {
+                Some(i) => self.now.near[i] = Some(verdict),
+                None => self.now.other = Some((target, verdict)),
+            },
+            StoryTest::Value { flag, compare, target, verdict } if flag == STORY_REST_COUNTER => match (compare, target) {
+                (0, 2) => self.now.counter_two = Some(verdict),
+                (4, 3) => self.now.counter_three = Some(verdict),
+                _ => {}
+            },
+            StoryTest::Value { .. } => {}
+        }
+    }
+
+    /// The line to write now, if one is due (pure): the generation's first answers, then every change.
+    fn take_line(&mut self) -> Option<String> {
+        let generation = self.generation?;
+        if !story_line_due(self.written.as_ref(), &self.now) {
+            return None;
+        }
+        self.written = Some(self.now);
+        Some(story_rest_text(self.event, generation, self.restart, &self.now))
+    }
+}
+
+static STORY_REST: std::sync::Mutex<Option<Vec<StoryRest>>> = std::sync::Mutex::new(None);
+
+/// Whether a story rest line is due (pure): something was asked, and it differs from the last line of this generation.
+fn story_line_due(written: Option<&StoryVerdicts>, now: &StoryVerdicts) -> bool {
+    *now != StoryVerdicts::default() && written != Some(now)
+}
+
+/// Kleene AND of the parts (pure): false if any is false, true if all are true, else unknown.
+fn all3(parts: &[Option<bool>]) -> Option<bool> {
+    if parts.contains(&Some(false)) {
+        Some(false)
+    } else if parts.iter().all(|p| *p == Some(true)) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Kleene OR of the parts (pure): true if any is true, false if all are false, else unknown.
+fn any3(parts: &[Option<bool>]) -> Option<bool> {
+    if parts.contains(&Some(true)) {
+        Some(true)
+    } else if parts.iter().all(|p| *p == Some(false)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Event 950's group 14 from the verdicts (pure): my world AND resting AND near one grace AND (counter == 2 OR >= 3 OR
+/// near grace 2 OR near grace 6). None while a test it needs was not asked in this generation.
+fn story_rest_passes(v: &StoryVerdicts) -> Option<bool> {
+    let near_any = any3(&v.near);
+    let counter_or_grace =
+        any3(&[v.counter_two, v.counter_three, v.near[STORY_REST_NO_COUNTER[0]], v.near[STORY_REST_NO_COUNTER[1]]]);
+    all3(&[v.my_world, v.resting, near_any, counter_or_grace])
+}
+
+fn bit3(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "?",
+    }
+}
+
+/// The verdict line (pure). The generation reads `L{load}.{world resets}.{restart inside them}`.
+fn story_rest_text(event: u32, generation: StoryGen, restart: u32, v: &StoryVerdicts) -> String {
+    let near: Vec<String> = v.near.iter().enumerate().map(|(i, n)| format!("{} {}", i + 1, bit3(*n))).collect();
+    let other = v.other.map(|(e, n)| format!(", near entity {e} {}", u8::from(n))).unwrap_or_default();
+    let outcome = match story_rest_passes(v) {
+        Some(true) => "passes",
+        Some(false) => "ends (unless a test changes inside its 3 s wait)",
+        None => "unknown (a test it needs was not asked yet)",
+    };
+    format!(
+        "solo_rules: story rest event {event}, reset generation L{}.{}.{restart}: my world {}, resting ({STORY_REST_FLAG}) {}, near grace {}{other}, counter {STORY_REST_COUNTER} (==2) {} (>=3) {} -> {outcome}",
+        generation.0,
+        generation.1,
+        bit3(v.my_world),
+        bit3(v.resting),
+        near.join(" "),
+        bit3(v.counter_two),
+        bit3(v.counter_three),
+    )
+}
+
+/// The watched story event asking a test, if `event` is one (an aligned `CSEmkEventIns` whose id is listed).
+fn story_event(event: usize) -> Option<u32> {
+    if !event.is_multiple_of(8) {
+        return None;
+    }
+    event_of(event).map(|(id, _)| id).filter(|id| STORY_REST_WATCH.contains(id))
+}
+
+/// Whether `id` is a watched story rest event (door_watch dumps it whole).
+pub(crate) fn story_rest_event(id: u32) -> bool {
+    STORY_REST_WATCH.contains(&id)
+}
+
+/// A world reset ran on this game (flag_sync::after_world_reset, its own or a followed one): a new restart generation.
+pub(crate) fn story_rest_world_reset() {
+    STORY_RESETS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn story_note(event: u32, test: StoryTest) {
+    let generation = (crate::world_load::seq(), STORY_RESETS.load(Ordering::Relaxed));
+    let at = std::time::Instant::now();
+    let Ok(mut guard) = STORY_REST.try_lock() else { return };
+    let list = guard.get_or_insert_with(Vec::new);
+    let slot = match list.iter().position(|s| s.event == event) {
+        Some(slot) => slot,
+        None => {
+            list.push(StoryRest { event, ..StoryRest::default() });
+            list.len() - 1
+        }
+    };
+    list[slot].note(generation, at, test);
+}
+
+/// From the "is my world" log (game thread): a watched event's verdict, with this game's resting flag read now.
+fn story_my_world(event: usize, verdict: bool) {
+    if !live(Live::MelinaWatch) {
+        return;
+    }
+    if let Some(id) = story_event(event) {
+        story_note(id, StoryTest::MyWorld { verdict, resting: crate::flag_sync::read_flag(STORY_REST_FLAG) });
+    }
+}
+
+fn log_story_distance(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
+    let r = unsafe { &*regs };
+    let ret = call_original(r, ori);
+    if live(Live::MelinaWatch) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let this = r.rcx as usize;
+            if this < 0x10000 {
+                return;
+            }
+            if let Some(id) = story_event(r.r8 as usize) {
+                let verdict = peek::<u8>(this + 0x18) & 1 != 0;
+                story_note(id, StoryTest::Distance { target: peek::<u32>(this + 0x30), verdict });
+            }
+        }));
+    }
+    ret as usize
+}
+
+fn log_story_value(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
+    let r = unsafe { &*regs };
+    let ret = call_original(r, ori);
+    if live(Live::MelinaWatch) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let this = r.rcx as usize;
+            if this < 0x10000 {
+                return;
+            }
+            if let Some(id) = story_event(r.r8 as usize) {
+                let test = StoryTest::Value {
+                    flag: peek::<u32>(this + 0x28),
+                    compare: peek::<u8>(this + 0x2d),
+                    target: peek::<u32>(this + 0x30),
+                    verdict: peek::<u8>(this + 0x18) & 1 != 0,
+                };
+                story_note(id, test);
+            }
+        }));
+    }
+    ret as usize
+}
+
+/// Every frame (game thread, outside the scripts' tests): the watched events' due lines, at most
+/// [`STORY_REST_LOG_MAX`] a game and one cap line.
+fn story_rest_tick() {
+    if !live(Live::MelinaWatch) || !crate::door_watch::cap_open(&STORY_REST_LOGS, STORY_REST_LOG_MAX) {
+        return;
+    }
+    let lines: Vec<String> = {
+        let Ok(mut guard) = STORY_REST.try_lock() else { return };
+        let Some(list) = guard.as_mut() else { return };
+        list.iter_mut().filter_map(StoryRest::take_line).collect()
+    };
+    for line in lines {
+        if crate::door_watch::take_line(&STORY_REST_LOGS, STORY_REST_LOG_MAX, "solo_rules: story rest verdicts") {
+            log::info!("{line}");
+        }
+    }
 }
 
 fn log_map_owner(regs: *mut Registers, ori: usize) -> usize {
@@ -972,6 +1270,9 @@ const TALK_ENV_PROLOGUE: [u8; 14] = [0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0
 /// Env 56 (static analysis): "the player is in this NPC's talk area and pressed it"; its answer starts a
 /// conversation. The env's talk instance is at `env+0x18`.
 const TALK_START_ENV: u32 = 56;
+/// Env 37 (grace usable) and env 38 (grace level), the grace talk queries ([`GRACE_QUERY_OFFSET`]): a talk script that
+/// asks them is taken for a grace's talk (melina_watch's talk script names).
+const GRACE_TALK_ENVS: [u32; 2] = [37, 38];
 /// Env 19: "is this player a client?" (`[talkEnv+0x21]`, see the talk client check in [`tick`]).
 const TALK_CLIENT_ENV: u32 = 19;
 static TALK_CLIENT_ANSWERS: AtomicU32 = AtomicU32::new(0);
@@ -1026,6 +1327,11 @@ fn log_talk_env(regs: *mut Registers, ori: usize) -> usize {
         }
         // SAFETY: the question's own id getter, which the dispatcher has just called on it.
         let id = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> u32>(getter)(question) };
+        // Build 21 (live switch `melina_watch`, log only): a script that asks the grace questions (env 37 usable, env
+        // 38 level) is the grace's talk; its talk instance (`env+0x18`) is remembered so talk_sync can name it.
+        if GRACE_TALK_ENVS.contains(&id) && live(Live::MelinaWatch) {
+            crate::talk_sync::note_grace_talk(peek::<usize>(script + 0x18));
+        }
         // Env 19 ("is this player a client?", `[talkEnv+0x21]`): the flag is only ever set, so a script that
         // read it in the instant before the per-frame switch (tick) kept "client" until it was rebuilt. A
         // guest in a session gets "no" here too, as the switch intends (live switch `guest_grace_usable`).
@@ -1450,6 +1756,8 @@ pub fn tick() {
         }
     });
     let _ = catch_unwind(crate::solo_feel::tick);
+    // Event 950's verdict lines (live switch `melina_watch`): written here, outside the game's script tests.
+    let _ = catch_unwind(story_rest_tick);
     if !TICKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(30) {
         return;
     }
@@ -1981,6 +2289,9 @@ fn gate_go_home(regs: *mut Registers, ori: usize) -> usize {
         // The wrapper returns `setne al` of the routine's result: report success.
         return 1;
     }
+    // Review of spec 2026-12-05b/06: the wrapper's first bytes hold its call of the warp core, which the hook moved into
+    // this trampoline, so the warp core's return address points here (the warp line names it).
+    GO_HOME_TRAMPOLINE.store(ori, Ordering::Relaxed);
     // SAFETY: `ori` is ilhook's trampoline for the wrapper, which takes one argument (rcx) and returns a
     // bool in al; the extra register arguments are inert under win64.
     let ori_fn: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
@@ -2105,9 +2416,20 @@ pub(crate) enum Live {
     WallWatch,
     ScriptWatch,
     NoMultiplayWalls,
+    ResetAfterCutscene,
+    EpilogBound,
+    FadeRescueAlone,
+    EpilogWatch,
+    RecvPoolWatch,
+    GuestObjacts,
+    ScriptedLossEndsFight,
+    SpectateAtDeathEnd,
+    MelinaWatch,
+    TalkOnce,
+    ForwardPriority,
 }
 
-const LIVE_NAMES: [(&str, &str); 112] = [
+const LIVE_NAMES: [(&str, &str); 123] = [
     ("near_bits", "each game works out 'near a player' itself in a session (patch 0x140400DC9)"),
     ("host_sync", "a guest skips the host-sync wait for host-synced characters (patch 0x1403F37AD)"),
     ("claim_blocks", "the host claims its owner map's blocks as its own (0x140C96BB0)"),
@@ -2220,9 +2542,20 @@ const LIVE_NAMES: [(&str, &str); 112] = [
     ("wall_watch", "log only: the multiplayer-only wall assets: the asset manager's multiplay mode, per loaded block, and this player's multiplayer-forbidden flag (wall_watch.rs)"),
     ("script_watch", "log only: world conditions keyed by map block, every map's start-up scripts dumped in full, map-owner / character-type / multiplayer-state askers dumped, talk questions with a per-load budget (solo_rules.rs, door_watch.rs)"),
     ("no_multiplay_walls", "no multiplayer-only walls: the asset manager stays in single-player mode in a session, except in Colosseum matches; it also skips the area-multiplay answer, so the game's own mode for a player alone needs this and solo_items_spells both off (0x1406D85DA; solo_feel.rs)"),
+    ("reset_after_cutscene", "no world reset runs while this game's cutscene plays, a load runs or a map exit runs; it runs once the scene has been over 1 s, or is dropped if this game loaded meanwhile (solo_rules.rs)"),
+    ("epilog_bound", "a guest's cutscene end wait that waits only on the end-of-scene time/lighting is closed 1 s after the host's scene ended (at most 3 s); an area wait after 20 s; out of a session or in a trip home after 2-3 s (cutscene_watch.rs)"),
+    ("fade_rescue_alone", "the black-screen rescue (a fade black 10 s in normal play) also works out of a session (cutscene_watch.rs)"),
+    ("epilog_watch", "log only: the cutscene end wait's inputs, each end wait's length and how it ended, a trip home that does not finish (cutscene_watch.rs)"),
+    ("recv_pool_watch", "log only: the network library closing a connection for an empty receive pool (net_watch.rs)"),
+    ("guest_objacts", "on the guest only, in memory only: the action-button rows the game hides in another player's world (invalid flag 201: doors, levers, lifts, other interactables) are opened; each goes back when the session ends, the role changes or this switch goes off (guest_objacts.rs)"),
+    ("scripted_loss_ends_fight", "a living player's boss fight ends at once when it stands outside the area of a scripted loss's boss (the Grafted Scion's move); a held death's quiet release waits until this game's cutscene has been off 1 s (boss_rules.rs)"),
+    ("spectate_at_death_end", "a held death spectates the living player as soon as the game ends the death animation (its first death step), not 4 s later (boss_rules.rs)"),
+    ("melina_watch", "log only: item gives with their caller (also out of a session), the cutscene event instruction's arguments and the guest's wait slot, event 950's verdicts at each restart and its flags at its cutscene, the talk script behind Melina's flags (flag_sync.rs, cutscene_watch.rs, door_watch.rs, talk_sync.rs, solo_rules.rs)"),
+    ("talk_once", "a listener starts the same talk line of the same NPC at most once in 0.5 s (talk_sync.rs)"),
+    ("forward_priority", "the guest's forwarded log leaves out probe and periodic network lines, sends boss, session, cutscene and door lines first, and carries the guest's time (forward.rs)"),
 ];
 
-static LIVE_ON: [AtomicBool; 112] = [
+static LIVE_ON: [AtomicBool; 123] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -2266,6 +2599,17 @@ static LIVE_ON: [AtomicBool; 112] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -2338,7 +2682,7 @@ static LIVE_ON: [AtomicBool; 112] = [
 ];
 /// The defaults' stamp in the live switch file; bump it whenever a switch's default changes, so every install's file
 /// is rewritten from the new defaults (nobody edits it by hand on a friend's PC).
-const LIVE_FILE_STAMP: &str = "[defaults 2026-12-05d]";
+const LIVE_FILE_STAMP: &str = "[defaults 2026-12-05j]";
 static LIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 /// The co-op modules (travel ... coop_messages) were installed: their per-frame ticks may run. Without it (a config
 /// with `gameplay.solo_rules` off) their image base is 0 and a tick would read `0 + offset` (run 48: the second PC
@@ -2645,6 +2989,82 @@ pub fn live_no_multiplay_walls() -> bool {
     live(Live::NoMultiplayWalls)
 }
 
+/// Live switch `reset_after_cutscene` (docs/plans/2026-12-05b/01-cutscene-end-black-screen.md F1): a world reset seen
+/// while this game's cutscene plays, a load runs or a map exit runs waits until the scene has been over 1 s (dropped if
+/// this game loaded meanwhile). Off: resets run the moment they are seen, as in build 20.
+pub fn live_reset_after_cutscene() -> bool {
+    live(Live::ResetAfterCutscene)
+}
+
+/// Live switch `epilog_bound` (cutscene_watch.rs, spec 01 F2): a cutscene end wait is closed by the rules R1-R4. Off: no
+/// end wait is ever closed by the mod and the host sends no scene-end word.
+pub fn live_epilog_bound() -> bool {
+    live(Live::EpilogBound)
+}
+
+/// Live switch `fade_rescue_alone` (cutscene_watch.rs, spec 01 F3): the black-screen rescue also works out of a
+/// session. Off: it needs a session, as in build 20.
+pub fn live_fade_rescue_alone() -> bool {
+    live(Live::FadeRescueAlone)
+}
+
+/// Live switch `epilog_watch` (cutscene_watch.rs, spec 01): log only, the end wait's inputs, each end wait's length and
+/// how it ended, a trip home that does not finish.
+pub fn live_epilog_watch() -> bool {
+    live(Live::EpilogWatch)
+}
+
+/// Live switch `recv_pool_watch` (net_watch.rs, spec 01): log only, the network library closing a connection for an
+/// empty receive pool.
+pub fn live_recv_pool_watch() -> bool {
+    live(Live::RecvPoolWatch)
+}
+
+/// Live switch `guest_objacts` (guest_objacts.rs, docs/plans/2026-12-05b/02-guest-door-prompts.md): on the guest's game
+/// only, in memory only, the ActionButtonParam rows gated by flag 201 ("in another player's world") are opened. Off: no
+/// row is changed; rows changed before are put back.
+pub fn live_guest_objacts() -> bool {
+    live(Live::GuestObjacts)
+}
+
+/// Live switch `scripted_loss_ends_fight` (boss_rules.rs, docs/plans/2026-12-05b/03-scripted-loss-return.md): a living
+/// player's fight mark drops at once when it stands outside the area of a scripted loss's boss (the Grafted Scion's
+/// move), with a place sent on the next tick; a held death's quiet release waits until this game's cutscene has been
+/// off 1 s. Off: build 20 (the 15 s tail, a release on the first frame with no cutscene, no early place).
+pub fn live_scripted_loss_ends_fight() -> bool {
+    live(Live::ScriptedLossEndsFight)
+}
+
+/// Live switch `spectate_at_death_end` (boss_rules.rs, docs/plans/2026-12-05b/04-spectate-at-death-end.md): a held
+/// death spectates the living player on the first frame after the game's death mark (its first death step, the end of
+/// the death animation). Off: build 20's 4 s after the mark. The timing lines and the camera probe write either way.
+pub fn live_spectate_at_death_end() -> bool {
+    live(Live::SpectateAtDeathEnd)
+}
+
+/// Live switch `melina_watch` (docs/plans/2026-12-05b/05-melina-torrent-probes.md): log only. Every direct item give
+/// with its caller (flag_sync.rs), the cutscene event instruction's arguments and the guest's wait slot around each
+/// 0x68 read (cutscene_watch.rs), event 950's full script dump (door_watch.rs), its verdicts at each restart
+/// ([`STORY_REST_WATCH`]), this game's Melina flags at each of its cutscene messages (flag_sync.rs), and the talk
+/// scripts behind Melina's flags (talk_sync.rs). Off: none of those lines (build 20).
+pub fn live_melina_watch() -> bool {
+    live(Live::MelinaWatch)
+}
+
+/// Live switch `talk_once` (talk_sync.rs, docs/plans/2026-12-05b/06-session-side-fixes.md item 2): a listener starts the
+/// same (base talk id, line) of the same NPC (talk ESD, block) at most once in 0.5 s, whichever talk script reports it;
+/// a skipped repeat is logged. Off: build 20's start on every report (the line with the script's address stays).
+pub fn live_talk_once() -> bool {
+    live(Live::TalkOnce)
+}
+
+/// Live switch `forward_priority` (forward.rs, docs/plans/2026-12-05b/06-session-side-fixes.md item 3): the guest's
+/// forwarded log leaves out the probe lines and the periodic network lines, sends boss, session, cutscene and door lines
+/// (and every warning) first, and starts each line with the guest's UTC time. Off: build 20's forwarding.
+pub fn live_forward_priority() -> bool {
+    live(Live::ForwardPriority)
+}
+
 pub(crate) fn live(which: Live) -> bool {
     LIVE_ON[which as usize].load(Ordering::Relaxed)
 }
@@ -2679,6 +3099,33 @@ pub(crate) fn live_patch(which: Live, name: &str, landmark: &[pelite::pattern::A
 
 fn live_file() -> Option<std::path::PathBuf> {
     Some(crate::logger::active_log_dir()?.parent()?.join("live-switches.txt"))
+}
+
+/// A switch's value in the switch file's text (pure): None when the file was written with older defaults ([`live_poll`]
+/// rewrites it from this build's) or does not name it; the last line naming it wins, as in [`live_poll`].
+fn live_file_value(text: &str, name: &str) -> Option<bool> {
+    if !text.contains(LIVE_FILE_STAMP) {
+        return None;
+    }
+    text.lines()
+        .filter_map(|line| {
+            let (n, v) = line.split('#').next()?.trim().split_once('=')?;
+            (n.trim() == name).then(|| v.trim())
+        })
+        .filter_map(|v| match v {
+            "on" | "true" | "1" => Some(true),
+            "off" | "false" | "0" => Some(false),
+            _ => None,
+        })
+        .next_back()
+}
+
+/// Whether the switch file says `melina_watch` is off when the hooks are installed (read once, at install: its log-only
+/// hooks are then not installed at all, build 20's code path). Any other answer (no file, older defaults, on) installs
+/// them; the switch still gates every line.
+pub(crate) fn melina_watch_off_at_start() -> bool {
+    let Some(path) = live_file() else { return false };
+    std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::MelinaWatch as usize].0) == Some(false))
 }
 
 /// Read the switch file (every ~4th tick) and apply changes; writes it when missing.
@@ -2838,6 +3285,7 @@ static HOST_DEATH_LOAD: AtomicU32 = AtomicU32::new(u32::MAX);
 fn host_death_resets(session: Option<LobbyState>) {
     if session != Some(LobbyState::Host) || !live(Live::RestResets) {
         HOST_DEATH_LOAD.store(u32::MAX, Ordering::Relaxed);
+        HOST_DEATH_PUBLISH_WAITS.store(false, Ordering::Relaxed);
         return;
     }
     let load = crate::world_load::seq();
@@ -2850,11 +3298,153 @@ fn host_death_resets(session: Option<LobbyState>) {
         Some(true) => {
             let at = HOST_DEATH_LOAD.swap(u32::MAX, Ordering::Relaxed);
             if at != u32::MAX && at != load {
-                crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
-                log::info!("solo_rules: the host respawned after its death (its world was reset) — the guests reset theirs");
+                // Spec 2026-12-05b/01 F1 (belt and braces: the guest's follow waits for its own scene anyway): the
+                // publish waits while the host's own scene plays.
+                if reset_quiet_now() {
+                    publish_host_death("");
+                } else if !HOST_DEATH_PUBLISH_WAITS.swap(true, Ordering::Relaxed) {
+                    log::info!(
+                        "solo_rules: the host respawned after its death — the guests are told once this game's cutscene / load / map exit has been over 1 s"
+                    );
+                }
             }
         }
         None => {}
+    }
+    if HOST_DEATH_PUBLISH_WAITS.load(Ordering::Relaxed) && reset_quiet_now() && HOST_DEATH_PUBLISH_WAITS.swap(false, Ordering::Relaxed) {
+        publish_host_death(" (after this game's cutscene)");
+    }
+}
+
+/// The host's death reset waits for its own scene (spec 2026-12-05b/01 F1).
+static HOST_DEATH_PUBLISH_WAITS: AtomicBool = AtomicBool::new(false);
+
+fn publish_host_death(when: &str) {
+    crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
+    log::info!("solo_rules: the host respawned after its death (its world was reset) — the guests reset theirs{when}");
+}
+
+/// A world reset waiting for this game's cutscene, load or map exit (docs/plans/2026-12-05b/01-cutscene-end-black-
+/// screen.md F1). Build 20: the guest followed the host's rest reset 1.7 s into Melina's scene and its scene's end wait
+/// never passed (the reset starts a rebuild of the character and geometry managers the end wait checks).
+struct PendingReset {
+    why: &'static str,
+    /// The host's branch (a guest rested: the host resets and publishes), else the guest's (it follows).
+    host: bool,
+    /// This game's load count when the first one came in: a load since then reset the world already.
+    load_at: u32,
+    first_seen: std::time::Instant,
+    /// How many resets came in while it waited (the first included); they run as one.
+    count: u32,
+}
+static PENDING_RESET: std::sync::Mutex<Option<PendingReset>> = std::sync::Mutex::new(None);
+
+/// Whether this game's cutscene plays (or one is queued), a load runs or a map exit runs.
+fn reset_busy() -> bool {
+    crate::cutscene_watch::scene_busy()
+        || crate::join_speed::in_load()
+        || crate::join_speed::map_exit_state().is_some_and(|s| s != 0)
+}
+
+/// Whether a world reset (or its publish) may run now: the switch `reset_after_cutscene` off, or nothing busy and the
+/// scene over for a second.
+fn reset_quiet_now() -> bool {
+    !crate::solo_rules::live_reset_after_cutscene()
+        || unseamless_core::cutscene::reset_due(reset_busy(), crate::cutscene_watch::idle_for(), 0, 0)
+            == unseamless_core::cutscene::ResetStep::Run
+}
+
+/// Run the reset of a branch: the host publishes it to its guests, a guest follows. Returns whether it ran.
+fn run_reset(base: usize, host: bool, why: &str) -> bool {
+    let ran = world_reset(base, why, !host);
+    if ran && host {
+        crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
+    }
+    ran
+}
+
+/// A reset came in: it runs now unless this game is busy (or the scene ended less than a second ago); then it waits,
+/// joining a reset already waiting.
+fn reset_seen(base: usize, host: bool, why: &'static str) {
+    let Ok(mut pending) = PENDING_RESET.lock() else {
+        run_reset(base, host, why);
+        return;
+    };
+    if pending.as_ref().is_some_and(|p| p.host != host) {
+        *pending = None;
+    }
+    if let Some(p) = pending.as_mut() {
+        p.count += 1;
+        return;
+    }
+    if reset_quiet_now() {
+        drop(pending);
+        run_reset(base, host, why);
+        return;
+    }
+    log::info!(
+        "solo_rules: world reset deferred ({why}) — this game's cutscene / load / map exit is busy; it runs once that has been over 1 s"
+    );
+    *pending = Some(PendingReset { why, host, load_at: crate::world_load::seq(), first_seen: std::time::Instant::now(), count: 1 });
+}
+
+/// Per tick: a waiting reset of this branch runs, waits or is dropped ([`unseamless_core::cutscene::reset_due`]). With the
+/// switch off a waiting one runs at once (build 20 would have run it when it came in), unless this game loaded since.
+fn pending_reset_tick(base: usize, host: bool) {
+    use unseamless_core::cutscene::{ResetStep, reset_due};
+    let Ok(mut pending) = PENDING_RESET.lock() else { return };
+    let Some(p) = pending.as_ref() else { return };
+    if p.host != host {
+        *pending = None;
+        return;
+    }
+    let load = crate::world_load::seq();
+    let on = live_reset_after_cutscene();
+    let idle = if on { crate::cutscene_watch::idle_for() } else { std::time::Duration::MAX };
+    match reset_due(on && reset_busy(), idle, p.load_at, load) {
+        ResetStep::Wait => {}
+        ResetStep::Drop => {
+            if dropped_reset_publishes(p.host) {
+                // Review 2026-12-05: the host's load reset its world, but the guests' copies were not; they follow it
+                // as build 20 would have had them follow the rest reset (each guest defers it for its own scene).
+                crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
+                log::info!(
+                    "solo_rules: deferred world reset dropped ({}) — this game loaded meanwhile (load {} -> {load}); the guests reset theirs",
+                    p.why,
+                    p.load_at
+                );
+            } else {
+                log::info!("solo_rules: deferred world reset dropped ({}) — this game loaded meanwhile (load {} -> {load})", p.why, p.load_at);
+            }
+            *pending = None;
+        }
+        ResetStep::Run => {
+            let Some(p) = pending.take() else { return };
+            drop(pending);
+            let why = format!(
+                "{} (deferred {:.1} s; {} reset(s) came in meanwhile)",
+                p.why,
+                p.first_seen.elapsed().as_secs_f32(),
+                p.count
+            );
+            run_reset(base, host, &why);
+        }
+    }
+}
+
+/// Whether a deferred reset dropped for this game's load is still published to the guests (pure): on the host (a guest
+/// rested), yes: its load reset the host's world, not the guests' copies (risk P10). A guest's follow is not: its own
+/// load reset its world.
+fn dropped_reset_publishes(host: bool) -> bool {
+    host
+}
+
+/// Out of a session (or with the switch `rest_resets` off): nothing waits.
+fn pending_reset_clear(why_dropped: &str) {
+    if let Ok(mut pending) = PENDING_RESET.lock()
+        && let Some(p) = pending.take()
+    {
+        log::info!("solo_rules: deferred world reset dropped ({}) — {why_dropped}", p.why);
     }
 }
 
@@ -2868,6 +3458,16 @@ fn rests_step(last: u32, now: u32) -> (u32, bool) {
     (now, last != u32::MAX && now != last)
 }
 
+/// A waiting reset's step in a session: it runs when due, or is dropped once the switch `rest_resets` is off
+/// (review 2026-12-05b: like `host_death_resets`, the off switch also stops a reset deferred while it was on).
+fn pending_reset_step(base: usize, host: bool) {
+    if live(Live::RestResets) {
+        pending_reset_tick(base, host);
+    } else {
+        pending_reset_clear("switch rest_resets off");
+    }
+}
+
 /// Per tick: the host answers its guests' rests; a guest follows the host's resets.
 fn world_resets(base: usize, lobby: Option<LobbyState>) {
     match lobby {
@@ -2876,21 +3476,25 @@ fn world_resets(base: usize, lobby: Option<LobbyState>) {
             let (next, changed) =
                 rests_step(RESTS_ANSWERED.load(Ordering::Relaxed), crate::steam::GUEST_RESTS_FROM_GUESTS.load(Ordering::Relaxed));
             RESTS_ANSWERED.store(next, Ordering::Relaxed);
-            if changed && live(Live::RestResets) && world_reset(base, "a guest rested", false) {
-                crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
+            if changed && live(Live::RestResets) {
+                // Spec 2026-12-05b/01 F1: never inside this game's cutscene, load or map exit.
+                reset_seen(base, true, "a guest rested");
             }
+            pending_reset_step(base, true);
         }
         Some(LobbyState::Client) => {
             RESTS_ANSWERED.store(u32::MAX, Ordering::Relaxed);
             let (next, changed) = rests_step(RESETS_FOLLOWED.load(Ordering::Relaxed), crate::steam::world_resets_from_host());
             RESETS_FOLLOWED.store(next, Ordering::Relaxed);
             if changed && live(Live::RestResets) {
-                world_reset(base, "following the host's world reset", true);
+                reset_seen(base, false, "following the host's world reset");
             }
+            pending_reset_step(base, false);
         }
         _ => {
             RESETS_FOLLOWED.store(u32::MAX, Ordering::Relaxed);
             RESTS_ANSWERED.store(u32::MAX, Ordering::Relaxed);
+            pending_reset_clear("this game is no longer in that session role");
         }
     }
 }
@@ -2935,6 +3539,55 @@ const WARP_CORE_OFFSET: usize = 0x1_405f_8e70 - 0x1_4000_0000;
 const WARP_CORE_PROLOGUE: [u8; 12] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xB1, 0x01];
 static TRAVELS: AtomicU32 = AtomicU32::new(0);
 
+/// This mod's own image (base, size), found once from an address inside it ((0, 0) when Windows does not say).
+fn own_image() -> (usize, usize) {
+    static OWN: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        };
+        let mut module = windows::Win32::Foundation::HMODULE::default();
+        // SAFETY: a plain query; with FROM_ADDRESS the name argument is an address inside this mod's own code, and the
+        // handle is not counted (nothing to free).
+        let got = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                windows::core::PCWSTR(own_image as *const u16),
+                &mut module,
+            )
+        };
+        let base = module.0 as usize;
+        if got.is_err() || base == 0 {
+            return (0, 0);
+        }
+        (base, crate::net_watch::image_size(base))
+    })
+}
+
+/// ilhook's trampoline of the go-home hook (the moved first bytes of the game's go-home wrapper, `0x140596450`), set
+/// before each call of it; 0 until the first. An address to compare, never read.
+static GO_HOME_TRAMPOLINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How far into a trampoline its moved call returns: the wrapper's `sub rsp, 0x28` (4 bytes) and the call, moved as a
+/// 6-byte `call [rip+x]`, so the return lands 10 bytes in; the span leaves room.
+const TRAMPOLINE_SPAN: usize = 0x40;
+
+/// The caller part of the warp line (pure): an rva inside the game image; outside it the caller is this mod (spec
+/// 2026-12-05b/06 item 7): inside this mod's own image, the go-home hook's trampoline (the wrapper's call of the warp
+/// core, moved there by the hook: a dead guest's stay-in-session reload, build 20's G:9784), or elsewhere with the address.
+/// Without the game image's size (0), build 20's wrapped rva.
+fn warp_caller_text(ret: usize, game: (usize, usize), own: (usize, usize), go_home: usize) -> String {
+    let inside = |(base, size): (usize, usize)| size != 0 && ret >= base && ret - base < size;
+    if game.1 == 0 || inside(game) {
+        format!("caller rva {:#x}", ret.wrapping_sub(game.0))
+    } else if inside(own) {
+        "caller: this mod".to_string()
+    } else if go_home != 0 && inside((go_home, TRAMPOLINE_SPAN)) {
+        "caller: this mod (the go-home wrapper's call, run from this mod's go-home hook)".to_string()
+    } else {
+        format!("caller: this mod ({ret:#x}, outside the game image)")
+    }
+}
+
 fn gate_warp_core(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
@@ -2948,7 +3601,16 @@ fn gate_warp_core(regs: *mut Registers, ori: usize) -> usize {
         let (lobby, protocol) = (peek::<u32>(manager + 0xc), peek::<u32>(manager + 0x10));
         let gm = peek::<usize>(base + GAME_MAN_OFFSET);
         let remote = peek::<u8>(gm + 0xbca) != 0;
-        log::info!("solo_rules: warp requested (caller rva {caller:#x}, lobby {lobby}, protocol {protocol}, remote world {remote})");
+        // 2026-12-05b/06 item 7: a return address outside the game image (this mod's own warp call) is named as such,
+        // not printed as a negative rva.
+        let ret = if r.rsp != 0 { peek::<usize>(r.rsp as usize) } else { 0 };
+        let who = warp_caller_text(
+            ret,
+            (base, crate::net_watch::image_size(base)),
+            own_image(),
+            GO_HOME_TRAMPOLINE.load(Ordering::Relaxed),
+        );
+        log::info!("solo_rules: warp requested ({who}, lobby {lobby}, protocol {protocol}, remote world {remote})");
         // Travel together: a trip of a living player is offered to the partner once it arrives.
         crate::travel::on_warp_requested(player_alive() == Some(true), caller);
         // A guest's warp that leaves the host's world (it stays only as a client in protocol 7, or 6 with
@@ -3109,6 +3771,143 @@ mod live_default_tests {
         assert_eq!(LIVE_NAMES[Live::SoloItemsSpells as usize].0, "solo_items_spells");
     }
 
+    /// The cutscene end switches (docs/plans/2026-12-05b/01-cutscene-end-black-screen.md) are found under their own
+    /// names, sit in order right after the wall switch, and start on.
+    #[test]
+    fn the_cutscene_end_switches_sit_at_their_own_names() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        let switches = [
+            (Live::ResetAfterCutscene, "reset_after_cutscene"),
+            (Live::EpilogBound, "epilog_bound"),
+            (Live::FadeRescueAlone, "fade_rescue_alone"),
+            (Live::EpilogWatch, "epilog_watch"),
+            (Live::RecvPoolWatch, "recv_pool_watch"),
+        ];
+        assert_eq!(Live::ResetAfterCutscene as usize, Live::NoMultiplayWalls as usize + 1);
+        for (i, (which, name)) in switches.iter().enumerate() {
+            assert_eq!(*which as usize, Live::ResetAfterCutscene as usize + i, "{name}");
+            assert_eq!(LIVE_NAMES[*which as usize].0, *name);
+            assert!(LIVE_ON[*which as usize].load(Ordering::Relaxed), "{name}");
+        }
+        assert!(
+            live_reset_after_cutscene() && live_epilog_bound() && live_fade_rescue_alone() && live_epilog_watch() && live_recv_pool_watch()
+        );
+        // The probes say they only log.
+        assert!(LIVE_NAMES[Live::EpilogWatch as usize].1.starts_with("log only"));
+        assert!(LIVE_NAMES[Live::RecvPoolWatch as usize].1.starts_with("log only"));
+    }
+
+    /// The guest prompt switch (docs/plans/2026-12-05b/02-guest-door-prompts.md) is found under its own name, sits right
+    /// after the cutscene end switches, and starts on.
+    #[test]
+    fn the_guest_objacts_switch_sits_at_its_own_name() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(LIVE_NAMES[Live::GuestObjacts as usize].0, "guest_objacts");
+        assert_eq!(Live::GuestObjacts as usize, Live::RecvPoolWatch as usize + 1);
+        assert!(LIVE_ON[Live::GuestObjacts as usize].load(Ordering::Relaxed));
+        assert!(live_guest_objacts());
+        assert!(LIVE_NAMES[Live::GuestObjacts as usize].1.contains("guest_objacts.rs"));
+    }
+
+    /// The scripted loss switch (docs/plans/2026-12-05b/03-scripted-loss-return.md) is found under its own name, sits
+    /// right after the guest prompt switch, and starts on.
+    #[test]
+    fn the_scripted_loss_switch_sits_at_its_own_name() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(LIVE_NAMES[Live::ScriptedLossEndsFight as usize].0, "scripted_loss_ends_fight");
+        assert_eq!(Live::ScriptedLossEndsFight as usize, Live::GuestObjacts as usize + 1);
+        assert!(LIVE_ON[Live::ScriptedLossEndsFight as usize].load(Ordering::Relaxed));
+        assert!(live_scripted_loss_ends_fight());
+        assert!(LIVE_NAMES[Live::ScriptedLossEndsFight as usize].1.contains("boss_rules.rs"));
+    }
+
+    /// The spectate timing switch (docs/plans/2026-12-05b/04-spectate-at-death-end.md) is found under its own name,
+    /// sits right after the scripted loss switch, and starts on.
+    #[test]
+    fn the_spectate_at_death_end_switch_sits_at_its_own_name() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(LIVE_NAMES[Live::SpectateAtDeathEnd as usize].0, "spectate_at_death_end");
+        assert_eq!(Live::SpectateAtDeathEnd as usize, Live::ScriptedLossEndsFight as usize + 1);
+        assert!(LIVE_ON[Live::SpectateAtDeathEnd as usize].load(Ordering::Relaxed));
+        assert!(live_spectate_at_death_end());
+        assert!(LIVE_NAMES[Live::SpectateAtDeathEnd as usize].1.contains("boss_rules.rs"));
+    }
+
+    /// The Melina probe switch (docs/plans/2026-12-05b/05-melina-torrent-probes.md) is found under its own name, sits
+    /// right after the spectate timing switch, and starts on.
+    #[test]
+    fn the_melina_watch_switch_sits_at_its_own_name() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(LIVE_NAMES[Live::MelinaWatch as usize].0, "melina_watch");
+        assert_eq!(Live::MelinaWatch as usize, Live::SpectateAtDeathEnd as usize + 1);
+        assert!(LIVE_ON[Live::MelinaWatch as usize].load(Ordering::Relaxed));
+        assert!(live_melina_watch());
+        assert!(LIVE_NAMES[Live::MelinaWatch as usize].1.contains("talk_sync.rs"));
+    }
+
+    /// The two switches of spec 06 (docs/plans/2026-12-05b/06-session-side-fixes.md) are found under their own names,
+    /// sit right after the Melina probe switch, and start on; the table ends with them under this batch's last stamp.
+    #[test]
+    fn the_session_side_switches_sit_at_their_own_names() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(LIVE_NAMES.len(), 123);
+        assert_eq!(LIVE_NAMES[Live::TalkOnce as usize].0, "talk_once");
+        assert_eq!(LIVE_NAMES[Live::ForwardPriority as usize].0, "forward_priority");
+        assert_eq!(Live::TalkOnce as usize, Live::MelinaWatch as usize + 1);
+        assert_eq!(Live::ForwardPriority as usize, Live::TalkOnce as usize + 1);
+        assert_eq!(Live::ForwardPriority as usize, LIVE_NAMES.len() - 1);
+        assert!(LIVE_ON[Live::TalkOnce as usize].load(Ordering::Relaxed));
+        assert!(LIVE_ON[Live::ForwardPriority as usize].load(Ordering::Relaxed));
+        assert!(live_talk_once() && live_forward_priority());
+        assert!(LIVE_NAMES[Live::TalkOnce as usize].1.contains("talk_sync.rs"));
+        assert!(LIVE_NAMES[Live::ForwardPriority as usize].1.contains("forward.rs"));
+        assert_eq!(LIVE_FILE_STAMP, "[defaults 2026-12-05j]");
+    }
+
+    /// Spec 06 item 7 and its review: the warp line's caller. Inside the game image an rva; outside it "this mod":
+    /// inside this mod's image, inside the go-home hook's trampoline (build 20's G:9784: a return 10 bytes into it, an
+    /// address in neither image), or elsewhere with the address; no game image size: the old wrapped rva.
+    #[test]
+    fn the_warp_line_names_its_caller() {
+        let game = (0x1_4000_0000, 0x500_0000);
+        let own = (0x7ff8_0000_0000, 0x80_0000);
+        let tramp = 0x294_ff06_60cd;
+        assert_eq!(warp_caller_text(0x1_405f_9000, game, own, tramp), "caller rva 0x5f9000");
+        assert_eq!(warp_caller_text(0x7ff8_0012_3456, game, own, tramp), "caller: this mod");
+        assert_eq!(
+            warp_caller_text(0x294_ff06_60d7, game, own, tramp),
+            "caller: this mod (the go-home wrapper's call, run from this mod's go-home hook)",
+            "G:9784's return address, 10 bytes into the trampoline"
+        );
+        assert_eq!(
+            warp_caller_text(0x294_ff06_60d7, game, own, 0),
+            "caller: this mod (0x294ff0660d7, outside the game image)",
+            "outside both images, the trampoline not known yet"
+        );
+        assert_eq!(
+            warp_caller_text(0x294_ff06_610d, game, own, tramp),
+            "caller: this mod (0x294ff06610d, outside the game image)",
+            "past the trampoline's span"
+        );
+        assert_eq!(warp_caller_text(0x7ff9_0000_0010, game, own, tramp), "caller: this mod (0x7ff900000010, outside the game image)");
+        assert_eq!(warp_caller_text(0x1_4500_0000, game, own, tramp), "caller: this mod (0x145000000, outside the game image)", "one past the end");
+        assert_eq!(warp_caller_text(0x1_405f_9000, (0x1_4000_0000, 0), own, tramp), "caller rva 0x5f9000");
+        assert_eq!(warp_caller_text(0x7ff8_0012_3456, (0x1_4000_0000, 0), (0, 0), 0), format!("caller rva {:#x}", 0x7ff8_0012_3456usize - 0x1_4000_0000));
+    }
+
+    /// Review of spec 05: the switch file read at install. Off with this build's stamp keeps the hooks out; no stamp
+    /// (older defaults, rewritten later), no line, or a value it cannot read leaves them in; the last line wins.
+    #[test]
+    fn the_switch_file_is_read_for_one_switch_at_start() {
+        let file = |body: &str| format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n{body}");
+        assert_eq!(live_file_value(&file("melina_watch = off    # log only\n"), "melina_watch"), Some(false));
+        assert_eq!(live_file_value(&file("melina_watch = on\n"), "melina_watch"), Some(true));
+        assert_eq!(live_file_value(&file("melina_watch = on\nmelina_watch = 0\n"), "melina_watch"), Some(false));
+        assert_eq!(live_file_value(&file("melina_watch = maybe\n"), "melina_watch"), None);
+        assert_eq!(live_file_value(&file("other = off\n# melina_watch = off\n"), "melina_watch"), None);
+        assert_eq!(live_file_value("melina_watch = off\n", "melina_watch"), None, "older defaults");
+    }
+
     /// A host that keeps its session reads "no count" between two guests: the next guest's lower count is a new
     /// baseline, not a rest.
     #[test]
@@ -3122,6 +3921,12 @@ mod live_default_tests {
         assert_eq!((gone, changed), (u32::MAX, false));
         assert_eq!(rests_step(gone, 0), (0, false));
         assert_eq!(rests_step(0, 1), (1, true));
+    }
+
+    #[test]
+    fn a_hosts_dropped_reset_is_still_published() {
+        assert!(dropped_reset_publishes(true), "the guests' copies of the host's world were not reset by its load");
+        assert!(!dropped_reset_publishes(false), "a guest's own load reset its world");
     }
 }
 
@@ -3233,5 +4038,137 @@ mod script_watch_tests {
         assert_eq!(budget.admit(9, (2, 1, 0)), TalkAdmit::Skip);
         assert_eq!(budget.admit(9, (1, 0, 0)), TalkAdmit::Skip);
         assert_eq!(budget.admit(10, (2, 0, 0)), TalkAdmit::Log);
+    }
+}
+
+#[cfg(test)]
+mod story_rest_tests {
+    use super::*;
+
+    const GATEFRONT: u32 = STORY_REST_GRACES[5];
+
+    fn rest() -> StoryRest {
+        StoryRest { event: 950, ..StoryRest::default() }
+    }
+
+    /// Review of spec 05: a restart of the event that no counted world reset started (a solo rest, or the host's own
+    /// rest before a guest joined) is found by the gap in its tests, and writes its first answers again.
+    #[test]
+    fn a_restart_the_mod_did_not_run_is_a_new_generation() {
+        let t = std::time::Instant::now();
+        let ms = |n: u64| t + std::time::Duration::from_millis(n);
+        let mut s = rest();
+        let world = StoryTest::MyWorld { verdict: true, resting: Some(true) };
+        s.note((4, 2), t, world);
+        assert!(s.take_line().unwrap().contains("reset generation L4.2.0:"));
+        // The 3 s wait: a test every frame, the same answers, no line.
+        for f in 1..180 {
+            s.note((4, 2), ms(f * 16), world);
+        }
+        assert_eq!(s.take_line(), None);
+        // A rest 20 s later restarts it with the same answers: a new line.
+        s.note((4, 2), ms(23_000), world);
+        assert!(s.take_line().unwrap().contains("reset generation L4.2.1:"));
+        // A counted reset starts the count over.
+        s.note((4, 3), ms(23_016), world);
+        assert!(s.take_line().unwrap().contains("reset generation L4.3.0:"));
+    }
+
+    /// The host at Gatefront in build 20 (H:20346-20438): resting, within 2 m of grace 6, "my world" 1: event 950
+    /// passes without the counter (grace 6 needs none).
+    #[test]
+    fn a_rest_at_gatefront_passes_without_the_counter() {
+        let t = std::time::Instant::now();
+        let mut s = rest();
+        s.note((3, 1), t, StoryTest::MyWorld { verdict: true, resting: Some(true) });
+        for (i, g) in STORY_REST_GRACES.iter().enumerate() {
+            s.note((3, 1), t, StoryTest::Distance { target: *g, verdict: i == 5 });
+        }
+        s.note((3, 1), t, StoryTest::Value { flag: STORY_REST_COUNTER, compare: 0, target: 2, verdict: false });
+        s.note((3, 1), t, StoryTest::Value { flag: STORY_REST_COUNTER, compare: 4, target: 3, verdict: false });
+        assert_eq!(story_rest_passes(&s.now), Some(true));
+        let line = s.take_line().expect("the generation's first line");
+        assert_eq!(
+            line,
+            "solo_rules: story rest event 950, reset generation L3.1.0: my world 1, resting (9000) 1, near grace 1 0 2 0 3 0 4 0 5 0 6 1 7 0 8 0, counter 955 (==2) 0 (>=3) 0 -> passes"
+        );
+        // Nothing changed: no second line in this generation.
+        assert_eq!(s.take_line(), None);
+    }
+
+    /// The guest's rest in build 20 (G:19865, 5698): resting by the grace, but "my world" reads 0 on a Client: the
+    /// event ends; a grace that needs the counter fails on it too.
+    #[test]
+    fn a_guest_fails_only_on_my_world() {
+        let t = std::time::Instant::now();
+        let mut s = rest();
+        s.note((2, 0), t, StoryTest::MyWorld { verdict: false, resting: Some(true) });
+        s.note((2, 0), t, StoryTest::Distance { target: GATEFRONT, verdict: true });
+        assert_eq!(story_rest_passes(&s.now), Some(false));
+        assert!(s.take_line().unwrap().ends_with("-> ends (unless a test changes inside its 3 s wait)"));
+        // Grace 1 (needs the counter) with my world and resting: the counter decides.
+        let mut s = rest();
+        s.note((2, 0), t, StoryTest::MyWorld { verdict: true, resting: Some(true) });
+        for g in STORY_REST_GRACES {
+            s.note((2, 0), t, StoryTest::Distance { target: g, verdict: g == STORY_REST_GRACES[0] });
+        }
+        assert_eq!(story_rest_passes(&s.now), None, "the counter was not asked yet");
+        s.note((2, 0), t, StoryTest::Value { flag: STORY_REST_COUNTER, compare: 0, target: 2, verdict: false });
+        s.note((2, 0), t, StoryTest::Value { flag: STORY_REST_COUNTER, compare: 4, target: 3, verdict: false });
+        assert_eq!(story_rest_passes(&s.now), Some(false));
+        s.note((2, 0), t, StoryTest::Value { flag: STORY_REST_COUNTER, compare: 4, target: 3, verdict: true });
+        assert_eq!(story_rest_passes(&s.now), Some(true));
+    }
+
+    /// Every restart generation writes its first answers even when they equal the last generation's; inside a
+    /// generation only a change writes.
+    #[test]
+    fn each_generation_writes_its_first_answers_then_only_changes() {
+        let t = std::time::Instant::now();
+        let mut s = rest();
+        assert_eq!(s.take_line(), None, "nothing asked");
+        let quick = |s: &mut StoryRest, g: StoryGen, resting: bool| {
+            s.note(g, t, StoryTest::MyWorld { verdict: false, resting: Some(resting) });
+        };
+        quick(&mut s, (1, 0), false);
+        assert!(s.take_line().is_some());
+        quick(&mut s, (1, 0), false);
+        assert_eq!(s.take_line(), None);
+        quick(&mut s, (1, 0), true);
+        assert!(s.take_line().unwrap().contains("resting (9000) 1"));
+        // A followed reset: the same answers, a new generation, one more line.
+        quick(&mut s, (1, 1), true);
+        let line = s.take_line().unwrap();
+        assert!(line.contains("reset generation L1.1.0"), "{line}");
+        // A load: the generation starts over, the earlier answers are forgotten.
+        s.note((2, 1), t, StoryTest::Distance { target: GATEFRONT, verdict: true });
+        assert_eq!(s.now.my_world, None);
+        assert_eq!(s.now.near[5], Some(true));
+    }
+
+    /// Other events' counters and other distance targets are kept apart.
+    #[test]
+    fn other_tests_are_named_or_left_out() {
+        let t = std::time::Instant::now();
+        let mut s = rest();
+        s.note((1, 0), t, StoryTest::Distance { target: 1_234, verdict: true });
+        s.note((1, 0), t, StoryTest::Value { flag: 4_000, compare: 0, target: 2, verdict: true });
+        s.note((1, 0), t, StoryTest::Value { flag: STORY_REST_COUNTER, compare: 1, target: 7, verdict: true });
+        assert_eq!(s.now.other, Some((1_234, true)));
+        assert_eq!(s.now.counter_two, None);
+        assert_eq!(s.now.counter_three, None);
+        assert!(s.take_line().unwrap().contains(", near entity 1234 1,"));
+    }
+
+    #[test]
+    fn kleene_and_or() {
+        assert_eq!(all3(&[Some(true), None]), None);
+        assert_eq!(all3(&[Some(false), None]), Some(false));
+        assert_eq!(all3(&[Some(true), Some(true)]), Some(true));
+        assert_eq!(any3(&[Some(false), None]), None);
+        assert_eq!(any3(&[Some(true), None]), Some(true));
+        assert_eq!(any3(&[Some(false), Some(false)]), Some(false));
+        assert!(story_rest_event(950));
+        assert!(!story_rest_event(951));
     }
 }

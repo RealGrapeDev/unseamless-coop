@@ -634,6 +634,70 @@ pub fn install(base: usize) {
 
 static GIVE_HOOKED: AtomicBool = AtomicBool::new(false);
 
+/// Build 21 (docs/plans/2026-12-05b/05-melina-torrent-probes.md, live switch `melina_watch`, log only): every direct
+/// give, with its caller, before the session check (so a solo give and this mod's own copies show too).
+const GIVE_PROBE_LOG_MAX: u32 = 300;
+static GIVE_PROBE_LOGS: AtomicU32 = AtomicU32::new(0);
+/// The flags of Melina's first meeting (common event 950) read at each of its cutscene messages: 9000 resting, 9001
+/// and 9021 the scene's own, 951 and 953 "met" (build 20, H:20409).
+const MELINA_FLAGS: [u32; 5] = [9000, 9001, 9021, 951, 953];
+const MELINA_FLAG_LOG_MAX: u32 = 60;
+static MELINA_FLAG_LOGS: AtomicU32 = AtomicU32::new(0);
+/// One message reaches several hooks (the host: the bank-2002 instruction, its play and its 0x68 send in one call; a
+/// guest: the 0x68 read and the direct play a frame later): the same values within this time are one message.
+const MELINA_SAME_MESSAGE: std::time::Duration = std::time::Duration::from_secs(1);
+/// The values and time of the last Melina flag line written.
+static MELINA_LAST: Mutex<Option<([Option<bool>; 5], std::time::Instant)>> = Mutex::new(None);
+/// Melina's conversation flags set by Talk (build 20: 4653 and 4651 at the scene's end, 4681 at the acceptance): the
+/// talk scripts running then are named (talk_sync.rs).
+const MELINA_TALK_FLAGS: [u32; 3] = [4651, 4653, 4681];
+
+/// The item-give probe line (pure).
+fn give_probe_text(category: i32, id: i32, qty: i32, caller: usize, lobby: Option<LobbyState>, ours: bool) -> String {
+    let ours = if ours { "; this mod's own copy" } else { "" };
+    format!("flag_sync: item give: category {category} id {id} x{qty} (caller rva {caller:#x}, lobby {lobby:?}{ours})")
+}
+
+fn flag_bit(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "?",
+    }
+}
+
+/// The line of this game's Melina flags at one of event 950's cutscene messages (pure).
+fn melina_flags_text(why: &str, values: &[Option<bool>; 5]) -> String {
+    let parts: Vec<String> = MELINA_FLAGS.iter().zip(values).map(|(id, v)| format!("{id} {}", flag_bit(*v))).collect();
+    format!("flag_sync: cutscene message for event 950 — here {} ({why})", parts.join(" "))
+}
+
+/// Whether a Melina flag line is due (pure): not when the last line, written less than [`MELINA_SAME_MESSAGE`] ago,
+/// showed the same values (the same message seen by another hook); a changed value is always written.
+fn melina_line_due(last: Option<&([Option<bool>; 5], std::time::Instant)>, values: &[Option<bool>; 5], now: std::time::Instant) -> bool {
+    !last.is_some_and(|(seen, at)| seen == values && now.saturating_duration_since(*at) < MELINA_SAME_MESSAGE)
+}
+
+/// At one of event 950's cutscene messages (cutscene_watch.rs, game thread: the host's 0x68 send, the guest's 0x68
+/// read, the event's own cutscene instruction, the play request of one of its scenes): this game's Melina flags (live
+/// switch `melina_watch`), once per message ([`melina_line_due`]: the first hook that sees it writes the line).
+pub(crate) fn melina_flags_line(why: &str) {
+    if !crate::solo_rules::live_melina_watch() || !crate::door_watch::cap_open(&MELINA_FLAG_LOGS, MELINA_FLAG_LOG_MAX) {
+        return;
+    }
+    let values = MELINA_FLAGS.map(flag_value);
+    let now = std::time::Instant::now();
+    let Ok(mut last) = MELINA_LAST.try_lock() else { return };
+    if !melina_line_due(last.as_ref(), &values, now) {
+        return;
+    }
+    *last = Some((values, now));
+    drop(last);
+    if crate::door_watch::take_line(&MELINA_FLAG_LOGS, MELINA_FLAG_LOG_MAX, "flag_sync: cutscene messages for event 950") {
+        log::info!("{}", melina_flags_text(why, &values));
+    }
+}
+
 /// After the original: an item an NPC's conversation gave directly is copied to the other players.
 /// Event-script gives are logged only (each game runs those scripts itself; a copy could double them).
 fn gate_give_item(regs: *mut Registers, ori: usize) -> usize {
@@ -641,12 +705,18 @@ fn gate_give_item(regs: *mut Registers, ori: usize) -> usize {
     let r = unsafe { &*regs };
     let ret = call_original(r, ori);
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if APPLYING.load(Ordering::Relaxed) {
-            return;
-        }
         let base = BASE.load(Ordering::Relaxed);
         let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(base) } else { 0 };
         let (category, id, qty) = (r.rcx as i32, r.rdx as i32, r.r8 as i32);
+        let applying = APPLYING.load(Ordering::Relaxed);
+        if crate::solo_rules::live_melina_watch()
+            && crate::door_watch::take_line(&GIVE_PROBE_LOGS, GIVE_PROBE_LOG_MAX, "flag_sync: item give")
+        {
+            log::info!("{}", give_probe_text(category, id, qty, caller, lobby(), applying));
+        }
+        if applying {
+            return;
+        }
         // A hand-in (solo play too: its NPC is learned; in a session the others at this step hand theirs in).
         if caller == RET_TALK_GIVE_DIRECT && qty < 0 {
             handins::handed_in(category, id, -qty);
@@ -884,6 +954,10 @@ fn after_set(r: &Registers, id: u32, old: bool) {
     let ret = ret_va.wrapping_sub(base);
     let class = classify(id, kind, ret);
     note_local_change(id, class == Class::NetSynced);
+    // Build 21 (live switch `melina_watch`, log only): which talk scripts run when Melina's conversation flags come on.
+    if state && class == Class::Talk && MELINA_TALK_FLAGS.contains(&id) && crate::solo_rules::live_melina_watch() {
+        crate::talk_sync::note_talk_flag(id);
+    }
     if class == Class::Object
         && state
         && crate::solo_rules::live_objact_watch()
@@ -1552,6 +1626,9 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         }
         // Another game's load started (2026-12-05 spec 05 item 2): the network period keeps 33 ms until its word above.
         crate::net_watch::KIND_LOADING => crate::net_watch::partner_loading(e.from),
+        // The host's own cutscene ended (docs/plans/2026-12-05b/01-cutscene-end-black-screen.md): a guest's end wait
+        // that holds only on the end-of-scene time/lighting is closed 1 s after it (R1).
+        crate::cutscene_watch::KIND_SCENE_END => crate::cutscene_watch::on_host_scene_end(lobby),
         crate::instant_join::KIND_REST => crate::instant_join::on_rest(&e.who),
         crate::ending::KIND_ENDING => crate::ending::on_host_ending(e.id, &e.who),
         crate::grace_map::KIND_GRACE_MAP => crate::grace_map::on_host_group(e.id, &e.who),
@@ -2574,6 +2651,7 @@ fn session_over() {
         *temp = None;
     }
     TEMP_FULL_LOGGED.store(false, Ordering::Relaxed);
+    LEFT_OVER_LINES.store(0, Ordering::Relaxed);
     // A running reset watch is left to finish (it only logs). `HOME_TEMP` is kept too: it is read back at home.
 }
 
@@ -2615,6 +2693,8 @@ pub(crate) fn before_world_reset() {
 pub(crate) fn after_world_reset(followed: bool) {
     // The world's scripts restart after the reset: draw_watch logs their instructions anew.
     crate::draw_watch::new_generation(if followed { "the host's world reset, followed" } else { "this world's reset" });
+    // Event 950's verdict lines start a new restart generation (live switch `melina_watch`).
+    crate::solo_rules::story_rest_world_reset();
     if !ARMED.load(Ordering::Relaxed) {
         return;
     }
@@ -2661,9 +2741,15 @@ fn follow_reset() {
         seen_temp().into_iter().filter(|(id, _)| flag_value(*id) == Some(true)).collect();
     let more = on_now.len().saturating_sub(TEMP_ASK_MAX);
     if more > 0 {
-        log::info!(
-            "flag_sync: following a world reset — {more} more temp map flag(s) are on here and left as they are (over the limit of {TEMP_ASK_MAX})"
-        );
+        // Spec 2026-12-05b/06 item 5 (log only): the first resets of a session name the ids left as they are.
+        if LEFT_OVER_LINES.fetch_add(1, Ordering::Relaxed) < LEFT_OVER_LINES_MAX {
+            let left: Vec<u32> = on_now.iter().skip(TEMP_ASK_MAX).map(|(id, _)| *id).collect();
+            log::info!("{}", left_over_text(&left));
+        } else {
+            log::info!(
+                "flag_sync: following a world reset — {more} more temp map flag(s) are on here and left as they are (over the limit of {TEMP_ASK_MAX})"
+            );
+        }
     }
     let (mut kept, mut cleared, mut asked) = (Vec::new(), Vec::new(), Vec::new());
     for (id, other_on) in on_now.into_iter().take(TEMP_ASK_MAX) {
@@ -2686,6 +2772,23 @@ fn follow_reset() {
     if let Ok(mut ask) = RESET_ASK.lock() {
         *ask = Some(ResetAsk { at: now, asked_at: now, tries: 1, pending: asked });
     }
+}
+
+/// Followed resets of a session whose left-over temp flags are named (spec 2026-12-05b/06 item 5), and the ids a line.
+const LEFT_OVER_LINES_MAX: u32 = 5;
+const LEFT_OVER_IDS_MAX: usize = 150;
+static LEFT_OVER_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// The line naming the temp map flags a followed reset leaves as they are (pure): at most [`LEFT_OVER_IDS_MAX`] ids.
+fn left_over_text(left: &[u32]) -> String {
+    let shown: Vec<String> = left.iter().take(LEFT_OVER_IDS_MAX).map(u32::to_string).collect();
+    let rest = left.len().saturating_sub(LEFT_OVER_IDS_MAX);
+    format!(
+        "flag_sync: following a world reset — {} more temp map flag(s) are on here and left as they are (over the limit of {TEMP_ASK_MAX}): [{}]{}",
+        left.len(),
+        shown.join(", "),
+        if rest > 0 { format!(" and {rest} more") } else { String::new() }
+    )
 }
 
 fn send_temp_ask(ids: &[u32]) {
@@ -3586,5 +3689,64 @@ run-a|77|1|a|b
         assert_eq!(kept.lines().count(), PROOF_MAX_LINES);
         assert_eq!(kept.lines().next(), Some("run-now|11|1|Tarnished"));
         assert_eq!(kept.lines().last(), Some(format!("run-now|{}|1|Tarnished", PROOF_MAX_LINES + 10).as_str()));
+    }
+}
+
+#[cfg(test)]
+mod left_over_tests {
+    use super::*;
+
+    #[test]
+    fn a_followed_reset_names_the_temp_flags_it_leaves() {
+        assert_eq!(
+            left_over_text(&[10352650, 10352651]),
+            "flag_sync: following a world reset — 2 more temp map flag(s) are on here and left as they are (over the limit of 56): [10352650, 10352651]"
+        );
+        let many: Vec<u32> = (1..=160).collect();
+        let line = left_over_text(&many);
+        assert!(line.contains("— 160 more temp map flag(s)"));
+        assert!(line.contains(", 150]"), "{line}");
+        assert!(!line.contains("151"), "at most 150 ids");
+        assert!(line.ends_with(" and 10 more"));
+    }
+}
+
+#[cfg(test)]
+mod melina_watch_tests {
+    use super::*;
+
+    /// The give probe's line (docs/plans/2026-12-05b/05-melina-torrent-probes.md): category, id, quantity, caller and
+    /// lobby; this mod's own copies are marked.
+    #[test]
+    fn the_give_probe_line_reads_as_specified() {
+        assert_eq!(
+            give_probe_text(4, 130, 1, RET_TALK_GIVE_DIRECT, Some(LobbyState::Host), false),
+            "flag_sync: item give: category 4 id 130 x1 (caller rva 0xea9cf5, lobby Some(Host))"
+        );
+        assert!(give_probe_text(4, 130, 1, 0, None, true).ends_with("(caller rva 0x0, lobby None; this mod's own copy)"));
+    }
+
+    /// The Melina flag line names each flag with 1, 0 or ? (unreadable).
+    #[test]
+    fn the_melina_flag_line_reads_as_specified() {
+        let line = melina_flags_text("the host's 0x68 send", &[Some(true), Some(true), Some(true), Some(true), None]);
+        assert_eq!(line, "flag_sync: cutscene message for event 950 — here 9000 1 9001 1 9021 1 951 1 953 ? (the host's 0x68 send)");
+        assert!(MELINA_TALK_FLAGS.contains(&4681));
+    }
+
+    /// One message seen by several hooks writes one line (review of spec 05: the host's instruction, play and send in
+    /// one call); a changed value, or the same values a second later, is a new line.
+    #[test]
+    fn one_message_writes_one_flag_line() {
+        let t = std::time::Instant::now();
+        let v = [Some(true), Some(true), Some(true), Some(true), Some(true)];
+        assert!(melina_line_due(None, &v, t), "the first line");
+        let last = (v, t);
+        assert!(!melina_line_due(Some(&last), &v, t), "the same call's other hooks");
+        assert!(!melina_line_due(Some(&last), &v, t + std::time::Duration::from_millis(40)), "the guest's play a frame later");
+        let mut changed = v;
+        changed[2] = Some(false);
+        assert!(melina_line_due(Some(&last), &changed, t + std::time::Duration::from_millis(40)), "9021 changed in between");
+        assert!(melina_line_due(Some(&last), &v, t + MELINA_SAME_MESSAGE), "a later message");
     }
 }
