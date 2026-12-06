@@ -2491,12 +2491,19 @@ fn log_type5_validator(_name: &'static str, regs: *mut Registers) {
         if n < 16 {
             log::info!(
                 "session-probe: ★★ TYPE5-VALIDATOR FIRED #{n} — 0x142406e90(conn={conn:#x}, reader={reader:#x}) \
-                 [conn+0x80](identity)={identity:#x} ({}) — a type-5 WAS DELIVERED + dispatched to the pump; \
+                 [conn+0x80](identity) {} — a type-5 WAS DELIVERED + dispatched to the pump; \
                  TYPE5-AUTH-RESULT records whether Steam accepted it",
-                unseamless_core::diagnostics::peer_tag(identity),
+                identity_text(identity),
             );
         }
     }));
+}
+
+/// A player identity read from a game object, for a log line: its keyed tag, or `0 (none)` when the field is empty
+/// (the run-16 watch item was "a real id, not a handle or zero"). The raw value is never printed (2026-12-05 spec 05
+/// item 1: build 19's final dumps caught it once at this tracer's source).
+fn identity_text(identity: u64) -> String {
+    if identity == 0 { "0 (none)".to_string() } else { unseamless_core::diagnostics::peer_tag(identity) }
 }
 
 /// Post-call validator tracer. `eax` is the Steam auth result and `rdi` is still the peer member.
@@ -3219,7 +3226,7 @@ fn log_member_reset(_name: &'static str, regs: *mut Registers) {
         let (rva, trail) = caller_of(r);
         log::info!(
             "session-probe: ★ MEMBER-RESET — member={member:#x} state(+0x68)={state} host member(+0x150)={owner} identity(+0x80)={} authed(+0x168)={authed} caller rva={rva:#x} stack code rvas:{trail}",
-            unseamless_core::diagnostics::peer_tag(identity)
+            identity_text(identity)
         );
         crate::net_watch::log_links_now("a session member's connection was reset");
     }));
@@ -7696,6 +7703,15 @@ mod tests {
         assert!(!is_lobby_steam_id(0x0110_0001_0000_1234));
         assert!(!is_lobby_steam_id(0));
         assert!(!is_lobby_steam_id(0x0286_0000_0000_1234)); // another universe
+    }
+
+    #[test]
+    fn an_identity_is_printed_as_its_tag_or_as_none() {
+        assert_eq!(identity_text(0), "0 (none)");
+        let id = 0x0110_0001_0123_4567u64;
+        let text = identity_text(id);
+        assert_eq!(text, unseamless_core::diagnostics::peer_tag(id));
+        assert!(!text.contains(&format!("{id:x}")) && !text.contains(&id.to_string()), "raw identity printed: {text}");
     }
 
     #[test]

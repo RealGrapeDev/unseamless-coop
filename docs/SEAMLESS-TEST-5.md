@@ -1,6 +1,6 @@
 # Seamless test 5: open, close, join and leave without a restart (the 2026-12-04 fixes)
 
-The build with the fixes from docs/plans/2026-12-04/ (build 18, published 2026-12-05). Everything is
+The build with the fixes from docs/plans/2026-12-04/ (build 19; build 18 froze the host while a new character loaded, fixed in 19). Everything is
 switched on, on both PCs. You don't need to change anything.
 
 - **This PC (host):** `run\unseamless_launcher.exe`

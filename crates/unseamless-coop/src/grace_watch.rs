@@ -111,8 +111,11 @@ pub(crate) fn own_spot() -> Option<(u32, [f32; 3], [f32; 3])> {
     if !slot_functions_ok(base) {
         return None;
     }
+    // 2026-12-05 (`fight_needs_boss_here`, docs/plans/2026-12-05/01): the death flag can be clear at 0 HP (the game's
+    // per-character death handler clears it); HP and the hold decide. Read before the player is borrowed below.
+    let rule = crate::solo_rules::live_fight_needs_boss_here().then(crate::boss_rules::alive_for_places);
     let player = crate::sdk::with_active_main_player(|p| {
-        let alive = !p.superclass().chr_flags1c5.death_flag();
+        let alive = rule.unwrap_or_else(|| !p.superclass().chr_flags1c5.death_flag());
         (alive && peek::<usize>(p as *mut eldenring::cs::PlayerIns as usize + 0x5c8) >= 0x10000)
             .then_some(p as *mut eldenring::cs::PlayerIns as usize)
     })

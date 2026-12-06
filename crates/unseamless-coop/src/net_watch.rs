@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
@@ -244,9 +244,10 @@ pub fn tick() {
 ///
 /// The settled rule ([`unsettled`], [`wanted_period`]): the period is [`NET_TICK_MS`] only while the session
 /// is settled (lobby Host or Client, protocol 6, two or more players, this game not loading, no instant join
-/// running, every other player's character in this game) and has been for [`NET_SETTLE`], counted again from
-/// every world reset this mod runs; it is 33 again on the frame that stops being true. A join and this
-/// game's own loads keep the game's 33 ms. A host has no join stage of its own, and a guest's blocks may be
+/// running, no other player loading ([`KIND_LOADING`]), every other player's character in this game) and has been
+/// for [`NET_SETTLE`], counted again from every world reset this mod runs; it is 33 again on the frame that stops
+/// being true. A join, this game's own loads (from the moment it leaves the in-world step) and another player's
+/// loads keep the game's 33 ms. A host has no join stage of its own, and a guest's blocks may be
 /// waited for as long as the settle time itself, so on a host a guest's join counts as running from the
 /// roster's growth to the world reset the host runs for it ([`joins_open`]; given up after
 /// [`NET_JOIN_WAIT`], for a guest that loads as usual). When the session ends while the period is 8, a
@@ -285,6 +286,88 @@ static NET_RESET_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// From instant_join::rest. Sets NET_RESET_SEEN, nothing else.
 pub(crate) fn world_reset_seen() {
     NET_RESET_SEEN.store(true, Ordering::Relaxed);
+}
+
+/// `Progress` kind: "this game's load has started" (`id` = its `world_load::seq`, `who` empty), sent by join_speed's
+/// step hook when the step machine leaves the in-world step. 2026-12-05 spec 05 item 2: in build 19 the host kept
+/// 8 ms through the guest's 4.5 s death reload, because the guest's phantom stayed Active in the host's player set
+/// the whole time. The load ends with that game's "finished loading" word (show_players' `KIND_LOADED`), or with its
+/// session goodbye. That game sends this word only while its live switch `show_players` is on, because only then is
+/// the "finished" word sent (join_speed's `load_word_due`); with it off, its loads do not hold this game's period
+/// (as in build 19), and the 30 s expiry stays the fallback for a lost word. An older
+/// build sends neither this nor reads it (it logs `unknown progress kind 32` once per load of this game).
+pub const KIND_LOADING: u8 = 32;
+/// Another player's load word older than this counts as done (a lost "finished" word never holds 33 ms for good).
+const NET_PARTNER_LOAD_MAX: Duration = Duration::from_secs(30);
+const NET_PARTNER_LOAD_LOGS_MAX: u32 = 20;
+static NET_PARTNER_LOAD_LOGS: AtomicU32 = AtomicU32::new(0);
+/// The other players whose load started and has not ended, by Steam id, with when the word arrived (game thread:
+/// progress delivery and [`quick_net_tick`]).
+static PARTNER_LOADS: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
+
+/// Game thread (flag_sync's progress dispatch): another player's load started.
+pub(crate) fn partner_loading(from: u64) {
+    if let Ok(mut g) = PARTNER_LOADS.lock() {
+        g.get_or_insert_with(HashMap::new).insert(from, Instant::now());
+    }
+}
+
+/// Game thread (flag_sync's progress dispatch): another player's load ended (its "finished loading" word). Also
+/// called by session_flow for that player's session goodbye: a player who leaves mid-load (quit to the title screen)
+/// never sends the "finished" word (review 2026-12-05).
+pub(crate) fn partner_loaded(from: u64) {
+    if let Ok(mut g) = PARTNER_LOADS.lock()
+        && let Some(loads) = g.as_mut()
+    {
+        loads.remove(&from);
+    }
+}
+
+/// Whether another player's load runs at `now`: the words older than [`NET_PARTNER_LOAD_MAX`] are dropped first
+/// (counted as done). Returns (a load runs, the senders dropped now).
+fn partner_loads_due(loads: &mut HashMap<u64, Instant>, now: Instant) -> (bool, Vec<u64>) {
+    let mut dropped = Vec::new();
+    loads.retain(|from, since| {
+        let keep = now.saturating_duration_since(*since) < NET_PARTNER_LOAD_MAX;
+        if !keep {
+            dropped.push(*from);
+        }
+        keep
+    });
+    (!loads.is_empty(), dropped)
+}
+
+/// How many of the expired senders `dropped` look like a lost "finished" word: those still in this game's session
+/// roster `members`. One no longer there left the session mid-load (no goodbye seen): no line for it.
+fn lost_load_words(dropped: &[u64], members: &[u64]) -> usize {
+    dropped.iter().filter(|from| members.contains(from)).count()
+}
+
+/// The Steam ids of the other players in this game's session roster (read only when a load word expires).
+fn other_members() -> Vec<u64> {
+    crate::sdk::with_instance::<CSSessionManager, _>(|s| {
+        s.players.iter().filter(|p| !p.is_local_player).map(|p| p.base.steam_id).collect::<Vec<u64>>()
+    })
+    .unwrap_or_default()
+}
+
+/// [`partner_loads_due`] on the live map, with its capped line; out of a session the map is emptied.
+fn partner_loading_now(in_session: bool, now: Instant) -> bool {
+    let Ok(mut g) = PARTNER_LOADS.lock() else { return false };
+    let Some(loads) = g.as_mut() else { return false };
+    if !in_session {
+        loads.clear();
+        return false;
+    }
+    let (running, dropped) = partner_loads_due(loads, now);
+    if !dropped.is_empty() {
+        for _ in 0..lost_load_words(&dropped, &other_members()) {
+            if crate::door_watch::take_line(&NET_PARTNER_LOAD_LOGS, NET_PARTNER_LOAD_LOGS_MAX, "net: expired load words") {
+                log::info!("net: another player's load word is {} s old; counted as done", NET_PARTNER_LOAD_MAX.as_secs());
+            }
+        }
+    }
+    running
 }
 
 /// A link of the chain from the session manager to its network thread's manager.
@@ -351,7 +434,15 @@ fn net_manager(read: &dyn Fn(usize) -> usize, base: usize) -> Result<usize, Link
 }
 
 /// None when the session is settled, else why not (the first reason that holds).
-fn unsettled(in_session: bool, protocol: u32, players: usize, loading: bool, joining: bool, others_here: usize) -> Option<&'static str> {
+fn unsettled(
+    in_session: bool,
+    protocol: u32,
+    players: usize,
+    loading: bool,
+    joining: bool,
+    partner_loading: bool,
+    others_here: usize,
+) -> Option<&'static str> {
     if !in_session {
         Some("this game is not in a session")
     } else if protocol != 6 {
@@ -362,6 +453,8 @@ fn unsettled(in_session: bool, protocol: u32, players: usize, loading: bool, joi
         Some("this game is loading")
     } else if joining {
         Some("an instant join is running")
+    } else if partner_loading {
+        Some("another player is loading")
     } else if others_here.saturating_add(1) < players {
         Some("another player's character is not in this game")
     } else {
@@ -600,7 +693,8 @@ fn quick_net_tick() {
     let (lobby, lobby_word, protocol, players) = session_view().unwrap_or((LobbyState::None, 0, 0, 0));
     // Settled or not, every frame (the period drops on the frame the session stops being settled).
     let in_session = matches!(lobby, LobbyState::Host | LobbyState::Client);
-    let loading = crate::join_speed::loading();
+    // From the moment this game leaves the in-world step (join_speed::in_load), not only from step 0.
+    let loading = crate::join_speed::loading() || crate::join_speed::in_load();
     let reset = NET_RESET_SEEN.swap(false, Ordering::Relaxed);
     let at = Instant::now();
     // A host has no join stage of its own: a guest's join is open from the roster's growth to the world reset
@@ -625,9 +719,11 @@ fn quick_net_tick() {
         t.joins_open = 0;
     }
     let joining = crate::instant_join::busy() || t.joins_open > 0;
+    let partner_loading = partner_loading_now(in_session, at);
     // The player-set walk runs only when every earlier term passes.
-    let why = unsettled(in_session, protocol, players, loading, joining, players)
-        .or_else(|| unsettled(in_session, protocol, players, loading, joining, crate::show_players::others_here()));
+    let why = unsettled(in_session, protocol, players, loading, joining, partner_loading, players).or_else(|| {
+        unsettled(in_session, protocol, players, loading, joining, partner_loading, crate::show_players::others_here())
+    });
     t.settled_since = match (why, t.settled_since) {
         (Some(_), _) => None,
         (None, Some(since)) if !reset => Some(since),
@@ -893,19 +989,73 @@ mod tests {
 
     #[test]
     fn settled_needs_ingame_two_players_no_load_no_join_and_their_characters() {
-        assert_eq!(unsettled(true, 6, 2, false, false, 1), None);
-        assert_eq!(unsettled(false, 6, 2, false, false, 1), Some("this game is not in a session"));
-        assert_eq!(unsettled(true, 7, 2, false, false, 1), Some("a join or a reload is running"));
-        assert_eq!(unsettled(true, 6, 1, false, false, 1), Some("no other player is in the session"));
-        assert_eq!(unsettled(true, 6, 2, true, false, 1), Some("this game is loading"));
-        assert_eq!(unsettled(true, 6, 2, false, true, 1), Some("an instant join is running"));
-        assert_eq!(unsettled(true, 6, 2, false, false, 0), Some("another player's character is not in this game"));
-        assert_eq!(unsettled(true, 6, 3, false, false, 1), Some("another player's character is not in this game"));
+        assert_eq!(unsettled(true, 6, 2, false, false, false, 1), None);
+        assert_eq!(unsettled(false, 6, 2, false, false, false, 1), Some("this game is not in a session"));
+        assert_eq!(unsettled(true, 7, 2, false, false, false, 1), Some("a join or a reload is running"));
+        assert_eq!(unsettled(true, 6, 1, false, false, false, 1), Some("no other player is in the session"));
+        assert_eq!(unsettled(true, 6, 2, true, false, false, 1), Some("this game is loading"));
+        assert_eq!(unsettled(true, 6, 2, false, true, false, 1), Some("an instant join is running"));
+        assert_eq!(unsettled(true, 6, 2, false, false, false, 0), Some("another player's character is not in this game"));
+        assert_eq!(unsettled(true, 6, 3, false, false, false, 1), Some("another player's character is not in this game"));
         // The first reason that holds is the one named.
-        assert_eq!(unsettled(false, 3, 0, true, true, 0), Some("this game is not in a session"));
-        assert_eq!(unsettled(true, 6, 2, true, true, 0), Some("this game is loading"));
+        assert_eq!(unsettled(false, 3, 0, true, true, false, 0), Some("this game is not in a session"));
+        assert_eq!(unsettled(true, 6, 2, true, true, false, 0), Some("this game is loading"));
         // No overflow: more characters than players reads as settled.
-        assert_eq!(unsettled(true, 6, 2, false, false, usize::MAX), None);
+        assert_eq!(unsettled(true, 6, 2, false, false, false, usize::MAX), None);
+        // 2026-12-05: another player's load (its word arrived, its "finished" word not yet) keeps 33 ms, though its
+        // character stays in this game's player set (build 19: Active through the guest's whole death reload).
+        assert_eq!(unsettled(true, 6, 2, false, false, true, 1), Some("another player is loading"));
+        // After a join and this game's own load, before the player-set walk.
+        assert_eq!(unsettled(true, 6, 2, true, false, true, 1), Some("this game is loading"));
+        assert_eq!(unsettled(true, 6, 2, false, true, true, 1), Some("an instant join is running"));
+        assert_eq!(unsettled(true, 6, 2, false, false, true, 0), Some("another player is loading"));
+    }
+
+    #[test]
+    fn a_partner_load_ends_with_its_word_or_after_30_s() {
+        let t0 = Instant::now();
+        let mut loads = HashMap::new();
+        assert_eq!(partner_loads_due(&mut loads, t0), (false, vec![]), "nobody loading");
+        loads.insert(7u64, t0);
+        assert_eq!(partner_loads_due(&mut loads, t0 + Duration::from_millis(4_500)), (true, vec![]), "a 4.5 s death reload");
+        // Its "finished loading" word (or its session goodbye) removes it (partner_loaded).
+        loads.remove(&7);
+        assert_eq!(partner_loads_due(&mut loads, t0 + Duration::from_secs(5)), (false, vec![]));
+        // A lost "finished" word: counted as done at 30 s, once.
+        loads.insert(7, t0);
+        loads.insert(9, t0 + Duration::from_secs(20));
+        assert_eq!(partner_loads_due(&mut loads, t0 + Duration::from_millis(29_999)), (true, vec![]));
+        assert_eq!(partner_loads_due(&mut loads, t0 + Duration::from_secs(30)), (true, vec![7]), "the older word dropped");
+        assert!(!loads.contains_key(&7) && loads.contains_key(&9));
+        assert_eq!(partner_loads_due(&mut loads, t0 + Duration::from_secs(50)), (false, vec![9]));
+        assert_eq!(partner_loads_due(&mut loads, t0 + Duration::from_secs(60)), (false, vec![]));
+        // An instant from before the word (a clock read earlier) is not an overflow.
+        loads.insert(3, t0 + Duration::from_secs(70));
+        assert_eq!(partner_loads_due(&mut loads, t0 + Duration::from_secs(69)), (true, vec![]));
+    }
+
+    #[test]
+    fn an_expired_load_word_of_a_player_who_left_logs_nothing() {
+        // 7 is still in the roster (its "finished" word was lost): one line. 9 left mid-load: none.
+        assert_eq!(lost_load_words(&[7, 9], &[7]), 1);
+        assert_eq!(lost_load_words(&[9], &[7]), 0);
+        assert_eq!(lost_load_words(&[9], &[]), 0, "the roster could not be read: no line");
+        assert_eq!(lost_load_words(&[], &[7]), 0);
+    }
+
+    #[test]
+    fn the_progress_kind_for_a_load_start_is_free() {
+        let others = [
+            crate::show_players::KIND_LOADED,
+            crate::follow_host::KIND_MOVED,
+            crate::session_flow::KIND_SESSION,
+            crate::spectate_items::KIND_ITEMS,
+            crate::respawn_target::KIND_SPOT,
+            crate::spectate_hud::KIND_WATCHING,
+            unseamless_core::protocol::progress_kind::GRACE,
+        ];
+        assert_eq!(KIND_LOADING, 32);
+        assert!(!others.contains(&KIND_LOADING));
     }
 
     #[test]
@@ -970,7 +1120,7 @@ mod tests {
         // The wait covers the guest's whole block wait, so the reset cannot come after it by the guest's clock.
         assert!(NET_JOIN_WAIT > crate::instant_join::BLOCKS_MAX);
         // An open join reads as a join that is running.
-        assert_eq!(unsettled(true, 6, 2, false, joins_open(0, 1, 2, false) > 0, 1), Some("an instant join is running"));
+        assert_eq!(unsettled(true, 6, 2, false, joins_open(0, 1, 2, false) > 0, false, 1), Some("an instant join is running"));
     }
 
     #[test]

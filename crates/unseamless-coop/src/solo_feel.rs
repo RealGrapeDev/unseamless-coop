@@ -39,6 +39,25 @@ const SPIRIT_DELETE_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x
 const SESSION_MAN_OFFSET: usize = 0x1_43d8_1560 - 0x1_4000_0000;
 const REPOINT_OFFSET: usize = 0x1_405f_adf0 - 0x1_4000_0000;
 const REPOINT_PROLOGUE: [u8; 14] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x18, 0x89, 0x54, 0x24, 0x10];
+/// `CSWorldGeomManImp`'s instance pointer and its multiplay mode byte (docs/plans/2026-12-05/03-white-walls.md; the same
+/// fields wall_watch.rs reads).
+const GEOM_MAN_OFFSET: usize = 0x1_43d7_0c38 - 0x1_4000_0000;
+const GEOM_MODE_FIELD: usize = 0x194;
+/// The multiplay mode decision's first jump ("player count is not 1 -> mode 1"), as the file holds it (03-white-walls.md):
+/// its landmark starts 3 bytes before it, at 0x1406D85D7.
+const WALL_JUMP_SITE: usize = 0x1_406d_85da;
+const WALL_LANDMARK_AT: usize = 0x1_406d_85d7;
+/// The game's `jne +9` there, and ours: `jmp +5`, straight to the Colosseum match test.
+const WALL_JUMP_ORIGINAL: [u8; 2] = [0x75, 0x09];
+const WALL_JUMP_PATCHED: [u8; 2] = [0xEB, 0x05];
+/// The Colosseum match test that follows the two player tests (it sets mode 1 only during a quick match).
+#[cfg(test)]
+const WALL_ARENA_TEST: usize = 0x1_406d_85e1;
+/// The test of the region-multiplay answer (0x1409FAAB0) between the two. Our jump skips it too: that predicate has its
+/// own player-count arm (the count at its argument's +0x1C above 1), so keeping it would keep the walls in a session.
+/// Alone it reads only the area flag, which solo_items_spells already answers 0 (review of 03, 2026-12-05).
+#[cfg(test)]
+const WALL_REGION_TEST: usize = 0x1_406d_85dc;
 
 /// Personal flag groups (id / 1000): NPC gifts (400xxx), key and event items (700xxx, 710xxx, 720xxx).
 const PERSONAL_GROUPS: [u32; 4] = [400, 700, 710, 720];
@@ -168,6 +187,15 @@ fn install_patches() {
     // ends the rune for every player, as it does in solo (`0x14068F070`, from the death handler `0x1403FCF6E`).
     live_patch(Live::GuestGreatRunes, "Great Runes work on a guest", pelite::pattern!("48 8D 55 48 49 8B CC E8 59 7A F4 FF 48 8B C8 E8 B1 12 02 00"), 15, 0xE8, AL_ONE);
     live_patch(Live::GuestGreatRunes, "a guest's death ends its Great Rune as in solo", pelite::pattern!("E8 9B FD D5 FF 48 8B C8 E8 F3 95 E3 FF 84 C0"), 8, 0xE8, AL_ONE);
+    // 2026-12-05 (owner: "It appeared to the fogwall that prevents multiplayer from exploring the map together"; static,
+    // docs/plans/2026-12-05/03-white-walls.md): the co-op boundary walls are assets whose AssetEnvironmentGeometryParam
+    // row has isCreateMultiPlayOnly (byte 0x102 bit 0x04, asset +0x19C). They are enabled only while the asset
+    // manager's multiplay mode (CSWorldGeomManImp +0x194, copied to each block's +0x18E) is 1. Its update 0x1406D8560
+    // sets the mode when the player count is not 1, the area is multiplayer, or a Colosseum match runs. The first
+    // jump becomes a jump to the Colosseum test (0x1406D85E1): the mode is 1 only in a match. The landmark is unique at
+    // 0x1406D85D7 and holds no relocated byte (scripts/port/check-source.cjs).
+    live_patch(Live::NoMultiplayWalls, "assets: no multiplayer-only walls", pelite::pattern!("83 FD 01 75 09 40 84 FF 75 04 84 C0 74 02 B3 01 38 9E 94 01 00 00"), (WALL_JUMP_SITE - WALL_LANDMARK_AT) as isize, WALL_JUMP_ORIGINAL[0], &WALL_JUMP_PATCHED);
+    geom_mode_line();
     // Read only: whether the loader relocated the address in the padding between the two area getters (why the removed
     // +0x2F landmark never matched; scripts/port/check-source.cjs now refuses a landmark or guard on such bytes).
     let base = BASE.load(Ordering::Relaxed);
@@ -177,6 +205,23 @@ fn install_patches() {
         if pad == base + AREA_GETTER_PAD_TARGET { "yes" } else { "no" }
     );
     install_spirit_ashes();
+}
+
+/// Read only, once at install: the asset manager's multiplay mode (it is recomputed every update; wall_watch.rs logs
+/// each change). Nothing is logged while the manager does not exist yet (the world is built after install).
+fn geom_mode_line() {
+    let manager = peek::<usize>(BASE.load(Ordering::Relaxed) + GEOM_MAN_OFFSET);
+    if manager < 0x10000 || !crate::door_watch::readable(manager + GEOM_MODE_FIELD, 1) {
+        return;
+    }
+    let mode = peek::<u8>(manager + GEOM_MODE_FIELD);
+    log::info!("solo_feel: the asset manager's multiplay mode reads {mode} at install (0x143D70C38 -> +0x194; it is recomputed every update)");
+}
+
+/// Where a short jump (`EB`/`7x` + rel8) at `site` lands (pure; the patch's arithmetic, checked by the tests).
+#[cfg(test)]
+fn short_jump_target(site: usize, bytes: [u8; 2]) -> usize {
+    site.wrapping_add(2).wrapping_add_signed(isize::from(bytes[1] as i8))
 }
 
 /// Spirit ashes (owner, Q3: "both players should be able to summon and callback their spirits as normal"). The
@@ -773,6 +818,23 @@ fn quiet_session_messages() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 03-white-walls.md: our short jump at 0x1406D85DA lands on the Colosseum match test, skipping both player tests;
+    /// the game's `jne` lands on "mode 1". The site is 3 bytes into the landmark, on the byte live_patch expects.
+    #[test]
+    fn the_wall_patch_lands_on_the_colosseum_test() {
+        assert_eq!(short_jump_target(WALL_JUMP_SITE, WALL_JUMP_PATCHED), WALL_ARENA_TEST);
+        assert_eq!(short_jump_target(0x1_406d_85da, [0xEB, 0x05]), 0x1_406d_85e1);
+        assert_eq!(short_jump_target(WALL_JUMP_SITE, WALL_JUMP_ORIGINAL), 0x1_406d_85e5);
+        assert_eq!(WALL_JUMP_SITE - WALL_LANDMARK_AT, 3);
+        assert_eq!(WALL_JUMP_PATCHED[0], 0xEB);
+        assert_eq!(WALL_JUMP_ORIGINAL[0], 0x75);
+        // The region test sits between the site and our landing, so it is skipped as well (see WALL_REGION_TEST).
+        assert_eq!(WALL_JUMP_SITE + WALL_JUMP_PATCHED.len(), WALL_REGION_TEST);
+        assert!(WALL_REGION_TEST < short_jump_target(WALL_JUMP_SITE, WALL_JUMP_PATCHED));
+        // A backward short jump decodes as one too.
+        assert_eq!(short_jump_target(0x1000, [0xEB, 0xFE]), 0x1000);
+    }
 
     #[test]
     fn a_script_the_player_works_by_hand_is_the_guests_own() {

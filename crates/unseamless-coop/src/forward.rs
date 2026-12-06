@@ -20,7 +20,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 
 use log::{LevelFilter, Log, Metadata, Record};
@@ -38,6 +38,9 @@ static QUEUE: OnceLock<Mutex<VecDeque<(LogLevel, String)>>> = OnceLock::new();
 /// off, [`ForwardLogger::log`] does nothing past a relaxed atomic load, so a normal session pays
 /// nothing for this logger being installed.
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Records dropped because the queue was full (the oldest unsent line each), counted for the whole process
+/// (2026-12-05 spec 05 item 6: nothing said that the host's forwarded copy is a sample).
+static QUEUE_DROPS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// Set on the driver thread for the duration of a [`drain`] send loop (via core's
@@ -90,11 +93,19 @@ pub fn drain(mut f: impl FnMut(LogLevel, String)) {
 }
 
 /// Enqueue a record for forwarding, dropping the oldest when full (the shared host-tested
-/// drop-oldest discipline, [`push_capped`]).
+/// drop-oldest discipline, [`push_capped`]); each dropped record is counted ([`queue_drops`]).
 fn push(level: LogLevel, message: String) {
     let Some(m) = QUEUE.get() else { return };
     let mut q = m.lock().unwrap_or_else(|p| p.into_inner());
-    push_capped(&mut q, (level, message), CAP);
+    let evicted = push_capped(&mut q, (level, message), CAP);
+    if evicted > 0 {
+        QUEUE_DROPS.fetch_add(evicted as u64, Ordering::Relaxed);
+    }
+}
+
+/// How many records this process dropped from the full forward queue (never sent to the host).
+pub fn queue_drops() -> u64 {
+    QUEUE_DROPS.load(Ordering::Relaxed)
 }
 
 /// A `simplelog::SharedLogger` that tees records into the forward queue — but only while [`ENABLED`]

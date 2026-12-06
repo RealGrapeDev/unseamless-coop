@@ -95,13 +95,16 @@ fn moved(before: (u32, [f32; 3]), after: (u32, [f32; 3])) -> bool {
 /// This player's live place: `PlayerIns.current_block_id` (a level-00 block) and `block_position` (local to it, as the
 /// home slots hold it), refreshed by the game every frame (`0x14065B1B0`, docs/PORT-2.7.2.0.md item 16). The replay
 /// recorder's last safe spot (grace_watch::own_spot) can lag behind a move with no load. Alive and active only.
+/// 2026-12-05 (`fight_needs_boss_here`): alive is HP > 0 and no held death (boss_rules::alive_for_places); build 19's
+/// held guest sent its cutscene move as a living one at 0 HP with the death flag clear.
 pub(crate) fn live_place() -> Option<(u32, [f32; 3], f32)> {
     use fromsoftware_shared::Subclass;
+    let rule = crate::solo_rules::live_fight_needs_boss_here().then(crate::boss_rules::alive_for_places);
     crate::sdk::with_instance::<eldenring::cs::WorldChrMan, _>(|wcm| {
         wcm.main_player.as_ref().and_then(|p| {
             let player = &**p;
             let c = player.superclass();
-            (c.chr_flags1c8.is_active() && !c.chr_flags1c5.death_flag()).then(|| {
+            (c.chr_flags1c8.is_active() && rule.unwrap_or_else(|| !c.chr_flags1c5.death_flag())).then(|| {
                 let bp = &player.block_position;
                 (i32::from(player.current_block_id) as u32, [bp.x, bp.y, bp.z], bp.yaw)
             })
@@ -144,8 +147,16 @@ pub fn trip_started(from: u64, target: u32) {
 }
 
 fn arrived(trip: &Trip, spot: &Spot, received: Instant) -> bool {
+    arrived_with(crate::solo_rules::live_fight_needs_boss_here(), trip, spot, received)
+}
+
+/// [`arrived`] with the switch `fight_needs_boss_here` as a parameter: on, a place sent while the traveller is still in a
+/// boss fight is never its arrival (2026-12-05: the Grafted Scion's scripted loss moved the host inside the fight; the
+/// dead guest waits until the host's fight is over, then respawns next to it), [`ARRIVE_ANYWAY`] included.
+fn arrived_with(fight_rule: bool, trip: &Trip, spot: &Spot, received: Instant) -> bool {
     received >= trip.at
         && spot.alive
+        && !(fight_rule && spot.fight)
         && (spot.block == trip.target
             // Moved from its last place, open-world tiles compared on one grid (review 2026-12-03: a raw block compare
             // took a spot sent across a tile edge before the trip's load as the arrival).
@@ -160,15 +171,32 @@ pub fn trip_state() -> TripState {
     }
     let Ok(mut guard) = TRIP.lock() else { return TripState::None };
     let Some(trip) = guard.as_ref() else { return TripState::None };
+    let newest = crate::respawn_target::spot_from(trip.from);
     if trip.at.elapsed() > TRIP_WAIT {
         *guard = None;
-        log::info!("follow_host: no new place from the traveller within {} s — the usual release applies", TRIP_WAIT.as_secs());
+        if newest.is_some_and(|(s, _)| s.fight) {
+            log::info!("follow_host: the traveller was still in a boss fight after {} s — the usual release applies", TRIP_WAIT.as_secs());
+        } else {
+            log::info!("follow_host: no new place from the traveller within {} s — the usual release applies", TRIP_WAIT.as_secs());
+        }
         return TripState::None;
     }
-    match crate::respawn_target::spot_from(trip.from) {
+    // 2026-12-05 (`fight_needs_boss_here`): a traveller that went down after its trip began never arrives; waiting for
+    // it would hold "every other player is down" back for the whole TRIP_WAIT (a boss wipe after a phase change's move).
+    if crate::solo_rules::live_fight_needs_boss_here() && newest.is_some_and(|(s, received)| traveller_down(trip, &s, received)) {
+        *guard = None;
+        log::info!("follow_host: the traveller is down — the usual release applies");
+        return TripState::None;
+    }
+    match newest {
         Some((spot, received)) if arrived(trip, &spot, received) => TripState::Arrived,
         _ => TripState::Waiting,
     }
+}
+
+/// The traveller's place sent after its trip began says it is dead (respawn_target sends `alive 0` only at 0 HP).
+fn traveller_down(trip: &Trip, spot: &Spot, received: Instant) -> bool {
+    received >= trip.at && !spot.alive
 }
 
 /// boss_rules: a hold began (an older trip is not this death's), or it was released for the trip.
@@ -310,6 +338,21 @@ pub fn on_moved(from: u64, text: &str) {
     // Inside a boss fight (a second phase's cutscene): the game moves the players in the arena itself; a dead player
     // stays spectating until the boss is defeated or someone rests, a living guest is not warped.
     if spot.fight {
+        // 2026-12-05 (`fight_needs_boss_here`, build 19): the Grafted Scion's scripted loss moved the host inside its
+        // fight; returning here kept the dead guest spectating until a rest. Now the move is a trip whose arrival
+        // waits until that player's fight is over (`arrived`); a real phase change keeps its fight on, the trip runs
+        // out after TRIP_WAIT and the dead keep spectating. A living guest is still never warped during a fight.
+        if crate::solo_rules::live_fight_needs_boss_here() {
+            if crate::solo_rules::live_respawn_near_living() {
+                trip_started(from, spot.block);
+            }
+            crate::respawn_target::record(from, spot);
+            log::info!(
+                "follow_host: that move was inside a boss fight — a dead player waits until that player's fight is over (up to {} s); nobody is warped",
+                TRIP_WAIT.as_secs()
+            );
+            return;
+        }
         crate::respawn_target::record(from, spot);
         log::info!("follow_host: that move was inside a boss fight — the dead keep spectating, nobody is warped");
         return;
@@ -405,5 +448,44 @@ mod tests {
         assert!(arrived(&trip, &spot(0x0A01_0000), at + ARRIVE_ANYWAY));
         // A dead traveller's place is not an arrival.
         assert!(!arrived(&trip, &Spot { alive: false, ..spot(0x1200_0000) }, at));
+    }
+
+    /// 2026-12-05 (docs/plans/2026-12-05/01): the Grafted Scion's scripted loss moved the host to the Stranded
+    /// Graveyard inside its fight. Its places that still say "fight" are not the trip's arrival (ARRIVE_ANYWAY
+    /// included); the first one without the fight is. With the switch off, today's rule.
+    #[test]
+    fn a_trip_inside_a_fight_arrives_once_the_fight_is_over() {
+        let at = Instant::now();
+        let trip = Trip { from: 1, at, target: 0x1200_0000, before: Some((0x0A01_0000, [0.0; 3])) };
+        let spot = |block, fight| Spot { block, pos: [0.0; 3], rot: [0.0; 3], grace: 0, alive: true, fight };
+        // In the target block, still fighting: not yet; once the fight is over: arrived.
+        assert!(!arrived_with(true, &trip, &spot(0x1200_0000, true), at));
+        assert!(arrived_with(true, &trip, &spot(0x1200_0000, false), at + Duration::from_secs(16)));
+        // Moved from its last place (another block than the target), still fighting: not yet; then arrived.
+        assert!(!arrived_with(true, &trip, &spot(0x3C2A_2400, true), at));
+        assert!(arrived_with(true, &trip, &spot(0x3C2A_2400, false), at));
+        // ARRIVE_ANYWAY waits for the fight too.
+        assert!(!arrived_with(true, &trip, &spot(0x0A01_0000, true), at + ARRIVE_ANYWAY));
+        assert!(arrived_with(true, &trip, &spot(0x0A01_0000, false), at + ARRIVE_ANYWAY));
+        // Switch off: the fight is not looked at.
+        assert!(arrived_with(false, &trip, &spot(0x1200_0000, true), at));
+        // A place from before the trip never counts.
+        if let Some(earlier) = at.checked_sub(Duration::from_secs(1)) {
+            assert!(!arrived_with(true, &trip, &spot(0x1200_0000, false), earlier));
+        }
+    }
+
+    /// A traveller whose place after the trip began says it is dead is down (the trip ends: the usual release); one
+    /// sent before the trip, or a living one, is not.
+    #[test]
+    fn a_traveller_down_after_its_trip_ends_the_wait() {
+        let at = Instant::now();
+        let trip = Trip { from: 1, at, target: 0x1200_0000, before: None };
+        let dead = Spot { block: 0, pos: [0.0; 3], rot: [0.0; 3], grace: 7, alive: false, fight: false };
+        assert!(traveller_down(&trip, &dead, at));
+        assert!(!traveller_down(&trip, &Spot { alive: true, ..dead }, at));
+        if let Some(earlier) = at.checked_sub(Duration::from_secs(1)) {
+            assert!(!traveller_down(&trip, &dead, earlier));
+        }
     }
 }

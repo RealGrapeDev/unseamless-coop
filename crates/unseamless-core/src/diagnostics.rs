@@ -320,6 +320,7 @@ impl LogBundle {
                  run_id  = {run_id}\n\
                  peer    = {peer}\n\
                  records = {}\n\
+                 sampled = yes: the guest sends at most 8 lines a second; its own log is complete\n\
                  privacy = keyed-1 kf={}, rewrites on arrival = {rewrites}\n\
                  ==== begin forwarded log ====\n\
                  {}",
@@ -1147,6 +1148,14 @@ mod tests {
             artifacts[0].contents
         );
         assert!(artifacts[1].contents.contains("rewrites on arrival = 0\n"), "{}", artifacts[1].contents);
+        // 2026-12-05: the header says the file is a sample (rate-limited on the guest), right after the record count.
+        for a in &artifacts {
+            let sampled = format!(
+                "\nrecords = {}\nsampled = yes: the guest sends at most 8 lines a second; its own log is complete\nprivacy = ",
+                a.records
+            );
+            assert!(a.contents.contains(&sampled), "the header says it is a sample:\n{}", a.contents);
+        }
         assert_eq!(artifacts[1].peer, "peer-other");
         assert_eq!(artifacts[1].records, 1);
     }

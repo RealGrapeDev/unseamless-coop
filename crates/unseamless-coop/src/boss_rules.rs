@@ -51,6 +51,17 @@
 //! - quietly (no banner: the late step runs directly, the first step stays skipped until the load) when this player's
 //!   map block changes while held: the host's world moved on by script (test 1: the Grafted Scion's scripted loss
 //!   carried the dead guest to the Stranded Graveyard, where it stayed held).
+//!
+//! 2026-12-05 (build 19, docs/plans/2026-12-05/01-scripted-death-no-spectate.md), live switch `fight_needs_boss_here`:
+//! the Grafted Scion's scripted loss left the host at 1 HP and its boss bar slot kept the Scion's handle (static: only
+//! the event's "bar off", a boss clear / phantom leave and world setup empty the slots; the HUD loop `0x140771C10`
+//! never does), so the host's fight stayed on in the Stranded Graveyard and the dead guest spectated until a rest. A
+//! bar now counts only while its boss is in this player's own area: the slot's handle names the boss's map block in
+//! its high dword (the game's lookup `0x140508CD0` is keyed on it), compared by the area byte (`block >> 24`); a
+//! global-set boss (block 0 or `u32::MAX`) and an unusable lookup count as before. A held death that hears of a move
+//! inside a fight waits (follow_host's trip) until that player's fight is over, then respawns next to it quietly; never
+//! while this game's own cutscene plays. Live switch `spectate_camera_guard`: a living, unheld player never keeps the
+//! camera override (`WorldChrManDbg+0xB8`; the door prompt finder `0x140509040` looks around that character).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -146,6 +157,9 @@ struct Early {
     waiting_logged: bool,
     /// A living player's trip is being waited for (logged once per trip).
     trip_logged: bool,
+    /// The held-state line: when it was last written and how often (docs/plans/2026-12-05/01).
+    state_logged_at: Option<Instant>,
+    state_logs: u32,
 }
 
 /// What the first step does after a release, until this player is alive again or a load ran.
@@ -165,7 +179,22 @@ static LAST_FIGHT: Mutex<Option<Instant>> = Mutex::new(None);
 /// This living player's boss fight, for moves (follow_host): refreshed while a boss bar shows and through a cutscene
 /// that began during the fight (a boss's second phase: the bar goes, a cutscene moves the players, a new bar comes);
 /// dropped when this player dies (a fight it lost is over for it: the Grafted Scion's scripted loss).
+/// 2026-12-05 (`fight_needs_boss_here`): "a boss bar shows" means a bar whose boss is in this player's own area
+/// ([`boss_bar_here`]), for this mark and [`LAST_FIGHT`] alike.
 static FIGHT_ON: Mutex<Option<Instant>> = Mutex::new(None);
+/// [`fight_on`]'s value on the last frame (its edges are logged), and how many edge lines were written.
+static FIGHT_WAS: AtomicBool = AtomicBool::new(false);
+static FIGHT_LOGS: AtomicU32 = AtomicU32::new(0);
+/// Each boss bar slot's last (handle, meaning), for the slot line; and how many slot lines were written.
+static SLOTS: Mutex<[(u64, Option<Bar>); 3]> = Mutex::new([(u64::MAX, None); 3]);
+static SLOT_LOGS: AtomicU32 = AtomicU32::new(0);
+/// The character lookup's guard did not match (logged once).
+static LOOKUP_WARNED: AtomicBool = AtomicBool::new(false);
+/// Camera overrides cleared on a living, unheld player (logged at most 20 times).
+static CAM_GUARD_LOGS: AtomicU32 = AtomicU32::new(0);
+/// The held-state line comes this often while a death is held, at most [`HELD_LINES_MAX`] times per hold.
+const HELD_LINE_EVERY: Duration = Duration::from_secs(5);
+const HELD_LINES_MAX: u32 = 60;
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if addr < 0x10000 {
@@ -195,12 +224,169 @@ fn boss_bar_shown() -> bool {
     fe >= 0x10000 && (0..3).any(|slot| peek::<u64>(fe + BOSS_BARS + slot * 0x20 + 8) != u64::MAX)
 }
 
+/// What one boss bar slot means for this living player's fight (docs/plans/2026-12-05/01).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Bar {
+    /// No boss in the slot (selector `0xFFFFFFFF`).
+    Empty,
+    /// Its boss exists in this player's area (a global-set boss that exists; or the lookup cannot be used: the raw
+    /// test; or it cannot run now, a load, and the boss's map is not in another area).
+    Counts,
+    /// Its boss's map is in another area than this player's (found or not).
+    Elsewhere,
+    /// Its boss no longer exists (a slot left behind).
+    Gone,
+}
+
+impl Bar {
+    fn text(self) -> &'static str {
+        match self {
+            Bar::Empty => "empty",
+            Bar::Counts => "counts",
+            Bar::Elsewhere => "its boss is in another area",
+            Bar::Gone => "its boss is gone",
+        }
+    }
+}
+
+/// What the game's character lookup said for one boss bar slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lookup {
+    /// It found the character.
+    Found,
+    /// It ran and did not find it.
+    Missing,
+    /// It cannot run now (this game's main player is not active: a load).
+    Later,
+    /// Its guard did not match (`horse_watch::lookup_ok`): never used this run.
+    Unusable,
+}
+
+/// handle: the slot's u64 at +8 (low dword the selector, high dword the boss's map block); lookup: what the game's
+/// lookup said; own: this player's block. A bar counts only for a character that exists, in this player's area (areas
+/// compared by `block >> 24`, so the tiles and blocks of one area never read as elsewhere); global-set characters
+/// (block 0 or `u32::MAX`) have no area and count when they exist. The area needs no lookup: a boss in another area is
+/// elsewhere during a load too (review 2026-12-05: a stale slot must not refresh the fight on load frames); only a
+/// lookup whose guard failed keeps today's raw test for every slot.
+fn bar_state(handle: u64, lookup: Lookup, own: Option<u32>) -> Bar {
+    if handle as u32 == u32::MAX {
+        return Bar::Empty;
+    }
+    if lookup == Lookup::Unusable {
+        return Bar::Counts;
+    }
+    let block = (handle >> 32) as u32;
+    let has_area = block != 0 && block != u32::MAX;
+    if has_area && own.is_some_and(|own| own >> 24 != block >> 24) {
+        return Bar::Elsewhere;
+    }
+    match lookup {
+        Lookup::Found | Lookup::Later | Lookup::Unusable => Bar::Counts,
+        Lookup::Missing => Bar::Gone,
+    }
+}
+
+/// `FIGHT_ON`'s next value: dropped when this player is dead, refreshed while `bar` or while a cutscene plays within
+/// [`FIGHT_RECENT`] of the last refresh (a phase change's cutscene), else kept (unknown HP: a load).
+fn next_fight(prev: Option<Instant>, now: Instant, alive: Option<bool>, bar: bool, playing: bool) -> Option<Instant> {
+    match alive {
+        Some(false) => None,
+        Some(true) if bar || (playing && fight_fresh(prev, now)) => Some(now),
+        _ => prev,
+    }
+}
+
+/// Whether a fight mark refreshed at `t` still holds at `now`.
+fn fight_fresh(t: Option<Instant>, now: Instant) -> bool {
+    t.is_some_and(|t| now.saturating_duration_since(t) <= FIGHT_RECENT)
+}
+
+/// Whether a boss bar's boss is in this player's own area now ([`bar_state`] per slot). Outside a session the raw
+/// test (the fight bit is only sent in sessions). Every slot's (handle, meaning) change is logged (at most 100 lines),
+/// whatever `fight_needs_boss_here` says: with it off the answer is not used, the lines are a probe. While the lookup
+/// cannot run (a load) no slot line is written and the slots' last values are kept, so loads do not use the budget.
+fn boss_bar_here() -> bool {
+    if !in_session() {
+        return boss_bar_shown();
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    let fe = peek::<usize>(base + FE_MAN_OFFSET);
+    if fe < 0x10000 {
+        return false;
+    }
+    if !crate::horse_watch::lookup_ok() && base != 0 && !LOOKUP_WARNED.swap(true, Ordering::Relaxed) {
+        log::info!("boss_rules: the character lookup does not read as expected — boss bars count as before");
+    }
+    let usable = crate::horse_watch::lookup_ok();
+    let ready = crate::horse_watch::lookup_ready();
+    let own = own_block();
+    let mut slots = SLOTS.lock().ok();
+    let mut any = false;
+    for slot in 0..3 {
+        let handle = peek::<u64>(fe + BOSS_BARS + slot * 0x20 + 8);
+        let empty = handle as u32 == u32::MAX;
+        let chr = if ready && !empty { crate::horse_watch::chr_by_handle(handle) } else { None };
+        let lookup = match (usable, ready, chr) {
+            (false, _, _) => Lookup::Unusable,
+            (true, false, _) => Lookup::Later,
+            (true, true, Some(_)) => Lookup::Found,
+            (true, true, None) => Lookup::Missing,
+        };
+        let state = bar_state(handle, lookup, own);
+        any |= state == Bar::Counts;
+        if lookup != Lookup::Later
+            && let Some(seen) = slots.as_mut()
+            && seen[slot] != (handle, Some(state))
+        {
+            seen[slot] = (handle, Some(state));
+            if crate::door_watch::take_line(&SLOT_LOGS, 100, "boss_rules: boss bar slots") {
+                let found = match chr {
+                    _ if !usable => "lookup unusable".to_string(),
+                    _ if empty => "no character".to_string(),
+                    Some(a) => format!("character {a:#x}, ChrIns block {:#x}", peek::<u32>(a + 0x30)),
+                    None => "not found".to_string(),
+                };
+                log::info!(
+                    "boss_rules: boss bar slot {slot}: handle {handle:#x} (its map {:#x}) -> {found}, this player in {:#x} — {} for the fight",
+                    (handle >> 32) as u32,
+                    own.unwrap_or(0),
+                    state.text()
+                );
+            }
+        }
+    }
+    any
+}
+
+/// The fight mark's edges, logged (at most 200 lines per game).
+fn log_fight_edge(bar: bool, died: bool, rule: bool) {
+    let on = fight_on();
+    if FIGHT_WAS.swap(on, Ordering::Relaxed) == on || !crate::door_watch::take_line(&FIGHT_LOGS, 200, "boss_rules: fight edges") {
+        return;
+    }
+    if on {
+        let why = match (bar, rule) {
+            (true, true) => "a boss bar of this area",
+            (true, false) => "a boss bar",
+            (false, _) => "a cutscene in the fight",
+        };
+        log::info!("boss_rules: fight on ({why})");
+    } else {
+        let why = match (died, rule) {
+            (true, _) => "this player died",
+            (false, true) => "no boss bar of this area for 15 s",
+            (false, false) => "no boss bar for 15 s",
+        };
+        log::info!("boss_rules: fight off ({why})");
+    }
+}
+
 /// Whether this (living) player is in a boss fight now, its phase cutscenes included (owner, 2026-12-03: "There are
 /// bosses in the game with second phases followed by a cutscene that moves the player. If the guest is dead while that
 /// happens, would our current rule make the guest alive again"). Sent with its place; such a move never revives a dead
 /// player nor warps a living guest (the game's own cutscene moves the players in the arena).
 pub(crate) fn fight_on() -> bool {
-    FIGHT_ON.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed() <= FIGHT_RECENT)
+    FIGHT_ON.lock().ok().is_some_and(|t| fight_fresh(*t, Instant::now()))
 }
 
 fn fight_recent() -> bool {
@@ -370,20 +556,22 @@ pub fn tick() {
 }
 
 fn frame() {
-    let bar = boss_bar_shown();
+    // 2026-12-05 (`fight_needs_boss_here`): a bar counts only while its boss is in this player's area; the filtered
+    // test runs (and logs its slots) in a session whatever the switch says.
+    let rule = crate::solo_rules::live_fight_needs_boss_here();
+    let here = boss_bar_here();
+    let bar = if rule { here } else { boss_bar_shown() };
     if bar && let Ok(mut t) = LAST_FIGHT.lock() {
         *t = Some(Instant::now());
     }
+    let mut died = false;
     if let Ok(mut f) = FIGHT_ON.lock() {
-        match crate::solo_rules::player_alive() {
-            Some(false) => *f = None,
-            Some(true) if bar || (crate::cutscene_watch::playing() && f.is_some_and(|t| t.elapsed() <= FIGHT_RECENT)) => {
-                *f = Some(Instant::now())
-            }
-            _ => {}
-        }
+        *f = next_fight(*f, Instant::now(), crate::solo_rules::player_alive(), bar, crate::cutscene_watch::playing());
+        died = f.is_none();
     }
+    log_fight_edge(bar, died, rule);
     early_frame();
+    camera_guard();
     let Ok(mut guard) = HELD.lock() else { return };
     let Some(held) = guard.as_mut() else { return };
     let partner = partner_alive();
@@ -472,6 +660,66 @@ fn release(held: Held, why: &str) {
     if ori != 0 {
         call_step(ori, this as u64, proxy as u64, held.r8);
     }
+}
+
+/// Whether the camera guard acts: its switch on, this player alive (HP > 0), no death held (early or late) and no
+/// release pending.
+fn camera_guard_acts(on: bool, alive: Option<bool>, holding: bool, after_idle: bool) -> bool {
+    on && alive == Some(true) && !holding && after_idle
+}
+
+/// `spectate_camera_guard` (docs/plans/2026-12-05/01): a living player whose game holds no death never keeps the
+/// camera override; the door prompt finder (`0x140509040`) and the camera follow that character. A value found there
+/// is cleared and logged. The locks are taken with `lock()`: a busy lock must never read as "not held".
+fn camera_guard() {
+    let on = crate::solo_rules::live_spectate_camera_guard();
+    if !on {
+        return;
+    }
+    let alive = crate::solo_rules::player_alive();
+    if alive != Some(true) {
+        return;
+    }
+    let Ok(early) = EARLY.lock() else { return };
+    let early_held = early.is_some();
+    drop(early);
+    let Ok(late) = HELD.lock() else { return };
+    let late_held = late.is_some();
+    drop(late);
+    let Ok(after) = AFTER.lock() else { return };
+    let idle = *after == After::Idle;
+    drop(after);
+    if !camera_guard_acts(on, alive, early_held || late_held, idle) {
+        return;
+    }
+    let Some(left) = crate::sdk::with_instance::<WorldChrManDbg, _>(|dbg| dbg.cam_override_chr_ins.map(|p| p.as_ptr() as usize))
+        .flatten()
+    else {
+        return;
+    };
+    let _ = crate::sdk::with_instance_mut::<WorldChrManDbg, _>(|dbg| dbg.cam_override_chr_ins = None);
+    reset_camera(false);
+    if crate::door_watch::take_line(&CAM_GUARD_LOGS, 20, "boss_rules: camera guard") {
+        log::info!("boss_rules: cleared a stale camera override (it followed {left:#x}); this player is alive and not held");
+    }
+}
+
+/// Whether this player counts as alive for its place and moves (follow_host::live_place, grace_watch::own_spot):
+/// HP > 0, no held death and no release pending. Build 19: the held guest's death flag was clear at 0 HP (game code
+/// clears it), so it sent its cutscene move as a living one.
+pub(crate) fn alive_for_places() -> bool {
+    alive_for_places_with(crate::solo_rules::player_alive(), held(), released_from_hold())
+}
+
+fn alive_for_places_with(alive: Option<bool>, held: bool, released: bool) -> bool {
+    alive == Some(true) && !held && !released
+}
+
+/// Whether a held death's map change releases it quietly now: moved long enough, a living player's place there known,
+/// not inside that player's fight, and (`fight_needs_boss_here`) not while this game's own cutscene plays (test 2:
+/// the release fired at cutscene state 0x401).
+fn quiet_move_release(moved_long_enough: bool, place_known: bool, in_fight: bool, rule: bool, playing: bool) -> bool {
+    moved_long_enough && place_known && !in_fight && !(rule && playing)
 }
 
 /// Whether this game's player is held as a spectator now.
@@ -600,6 +848,8 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
             moved_since: None,
             waiting_logged: false,
             trip_logged: false,
+            state_logged_at: None,
+            state_logs: 0,
         });
         log::info!(
             "boss_rules: died with another player alive — holding the death sequence (no YOU DIED){}",
@@ -695,6 +945,24 @@ fn early_frame() {
     // Inside the living player's boss fight (a phase change's cutscene), host or guest: still spectating (review
     // 2026-12-03: the host had no such guard).
     let in_fight = crate::respawn_target::living_in_fight();
+    let playing = crate::cutscene_watch::playing();
+    // The held-state line (docs/plans/2026-12-05/01): every 5 s, at most 60 per hold.
+    if early.state_logs < HELD_LINES_MAX && early.state_logged_at.is_none_or(|t| t.elapsed() >= HELD_LINE_EVERY) {
+        early.state_logged_at = Some(Instant::now());
+        early.state_logs += 1;
+        let yes = |b: bool| if b { "yes" } else { "no" };
+        log::info!(
+            "boss_rules: held {:.0} s — own block {:#x} -> {:#x} (moved {}), a living player's place here {}, that player in a fight {}, trip {:?}, cutscene playing {}",
+            early.since.elapsed().as_secs_f32(),
+            early.block.unwrap_or(0),
+            block.unwrap_or(0),
+            yes(moved),
+            yes(block.is_some_and(crate::respawn_target::spot_in_block)),
+            yes(in_fight),
+            trip,
+            yes(playing)
+        );
+    }
     if early.moved_since.is_some_and(|t| t.elapsed() >= MOVED_FOR) && (!place_known || in_fight) && !early.waiting_logged {
         early.waiting_logged = true;
         if in_fight {
@@ -703,7 +971,8 @@ fn early_frame() {
             log::info!("boss_rules: this player's map changed while held — waiting for the host's place there before the quiet respawn");
         }
     }
-    if early.moved_since.is_some_and(|t| t.elapsed() >= MOVED_FOR) && place_known && !in_fight {
+    let moved_long_enough = early.moved_since.is_some_and(|t| t.elapsed() >= MOVED_FOR);
+    if quiet_move_release(moved_long_enough, place_known, in_fight, crate::solo_rules::live_fight_needs_boss_here(), playing) {
         let from = early.block;
         let early = guard.take().expect("checked above");
         drop(guard);
@@ -821,3 +1090,112 @@ fn gate_add_runes(regs: *mut Registers, ori: usize) -> usize {
     f(r.rcx, r.rdx, r.r8, r.r9) as usize
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCION: u64 = 0x0A01_0000_1000_0042;
+
+    #[test]
+    fn a_boss_counts_only_in_this_players_area() {
+        use Lookup::{Found, Missing, Unusable};
+        // The Grafted Scion's slot in the Stranded Graveyard: elsewhere, found or not.
+        assert_eq!(bar_state(SCION, Found, Some(0x1200_0000)), Bar::Elsewhere);
+        assert_eq!(bar_state(SCION, Missing, Some(0x1200_0000)), Bar::Elsewhere);
+        // In the Chapel itself.
+        assert_eq!(bar_state(SCION, Found, Some(0x0A01_0000)), Bar::Counts);
+        assert_eq!(bar_state(SCION, Missing, Some(0x0A01_0000)), Bar::Gone);
+        // Same area, another block.
+        assert_eq!(bar_state(0x0B05_0000_1000_0001, Found, Some(0x0B00_0000)), Bar::Counts);
+        // Open-world tiles of one area.
+        assert_eq!(bar_state(0x3C2B_2400_1000_0001, Found, Some(0x3C2A_2400)), Bar::Counts);
+        // Empty slots.
+        assert_eq!(bar_state(0x0A01_0000_FFFF_FFFF, Found, Some(0x0A01_0000)), Bar::Empty);
+        assert_eq!(bar_state(u64::MAX, Unusable, None), Bar::Empty);
+        // Global-set bosses: no area.
+        assert_eq!(bar_state(0xFFFF_FFFF_1000_0001, Found, Some(0x1200_0000)), Bar::Counts);
+        assert_eq!(bar_state(0xFFFF_FFFF_1000_0001, Missing, Some(0x1200_0000)), Bar::Gone);
+        assert_eq!(bar_state(0x0000_0000_1000_0001, Found, Some(0x1200_0000)), Bar::Counts);
+        assert_eq!(bar_state(0x0000_0000_1000_0001, Missing, Some(0x1200_0000)), Bar::Gone);
+        // The lookup's guard failed: today's raw test for every slot; this player's block unknown: found counts.
+        assert_eq!(bar_state(SCION, Unusable, Some(0x1200_0000)), Bar::Counts);
+        assert_eq!(bar_state(SCION, Found, None), Bar::Counts);
+    }
+
+    #[test]
+    fn a_load_keeps_a_stale_slot_of_another_area_out_of_the_fight() {
+        // Review 2026-12-05: the host rests in the Stranded Graveyard with the Scion's slot left behind; during the load
+        // the lookup cannot run, and the slot must stay elsewhere (it would refresh LAST_FIGHT on every load frame).
+        assert_eq!(bar_state(SCION, Lookup::Later, Some(0x1200_0000)), Bar::Elsewhere);
+        // A boss of this area, or one with no area, is not called gone because of a load.
+        assert_eq!(bar_state(SCION, Lookup::Later, Some(0x0A01_0000)), Bar::Counts);
+        assert_eq!(bar_state(0xFFFF_FFFF_1000_0001, Lookup::Later, Some(0x1200_0000)), Bar::Counts);
+        assert_eq!(bar_state(0x0000_0000_1000_0001, Lookup::Later, Some(0x1200_0000)), Bar::Counts);
+        // This player's block unknown too: today's raw test.
+        assert_eq!(bar_state(SCION, Lookup::Later, None), Bar::Counts);
+        // An empty slot stays empty.
+        assert_eq!(bar_state(0x0A01_0000_FFFF_FFFF, Lookup::Later, Some(0x1200_0000)), Bar::Empty);
+    }
+
+    #[test]
+    fn a_fight_ends_15_s_after_its_cutscene_without_a_boss_here() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        // The Scion's bar here at 0 s; the loss cutscene plays from 1 s to 10 s (t0) with no bar of this area.
+        let mut f = next_fight(None, at(0), Some(true), true, false);
+        assert_eq!(f, Some(at(0)));
+        for s in 1..=10 {
+            f = next_fight(f, at(s), Some(true), false, true);
+            assert_eq!(f, Some(at(s)));
+        }
+        // After t0 nothing refreshes it ...
+        for s in [11, 15, 20, 25] {
+            f = next_fight(f, at(s), Some(true), false, false);
+            assert_eq!(f, Some(at(10)));
+        }
+        assert!(fight_fresh(f, at(25)));
+        // ... and 15 s after t0 the fight is off.
+        assert!(!fight_fresh(f, at(26)));
+        // A later cutscene does not bring a stale fight back.
+        assert_eq!(next_fight(f, at(30), Some(true), false, true), Some(at(10)));
+        // A phase change: a bar here again at t0 + 10 s refreshes it.
+        assert_eq!(next_fight(f, at(20), Some(true), true, false), Some(at(20)));
+        // Unknown HP (a load) keeps it; death drops it.
+        assert_eq!(next_fight(f, at(20), None, true, true), Some(at(10)));
+        assert_eq!(next_fight(f, at(20), Some(false), true, true), None);
+    }
+
+    #[test]
+    fn a_living_player_is_alive_for_places_only_with_hp() {
+        assert!(alive_for_places_with(Some(true), false, false));
+        // Build 19: 0 HP with the death flag clear.
+        assert!(!alive_for_places_with(Some(false), false, false));
+        // An unwired or loading player.
+        assert!(!alive_for_places_with(None, false, false));
+        // Held, or just released by the mod.
+        assert!(!alive_for_places_with(Some(true), true, false));
+        assert!(!alive_for_places_with(Some(true), false, true));
+    }
+
+    #[test]
+    fn the_camera_guard_acts_only_on_a_living_unheld_player() {
+        assert!(camera_guard_acts(true, Some(true), false, true));
+        assert!(!camera_guard_acts(false, Some(true), false, true));
+        assert!(!camera_guard_acts(true, Some(false), false, true));
+        assert!(!camera_guard_acts(true, None, false, true));
+        assert!(!camera_guard_acts(true, Some(true), true, true));
+        assert!(!camera_guard_acts(true, Some(true), false, false));
+    }
+
+    #[test]
+    fn a_quiet_move_release_waits_for_this_games_cutscene() {
+        assert!(quiet_move_release(true, true, false, true, false));
+        // Test 2: the release fired while the guest's own cutscene still played.
+        assert!(!quiet_move_release(true, true, false, true, true));
+        // Switch off: today's rule.
+        assert!(quiet_move_release(true, true, false, false, true));
+        assert!(!quiet_move_release(false, true, false, true, false));
+        assert!(!quiet_move_release(true, false, false, true, false));
+        assert!(!quiet_move_release(true, true, true, true, false));
+    }
+}

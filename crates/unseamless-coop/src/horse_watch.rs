@@ -22,8 +22,8 @@
 //!   `0x14065ACB0(player, &pos, &rot, 0, 1)` (r9 = 0, the stack byte = 1).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use eldenring::cs::{CSSessionManager, LobbyState, WorldChrMan};
 
@@ -155,6 +155,56 @@ pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
 }
 
+/// The character lookup's entry (with the callee its rel32 names) read as expected, checked once: a mismatch stops
+/// every lookup for good. False before [`install`].
+static LOOKUP_CHECKED: OnceLock<bool> = OnceLock::new();
+
+/// Whether the game's character lookup `0x140508CD0` may be called (its 9-byte guard matched; boss_rules logs once
+/// when it does not).
+pub(crate) fn lookup_ok() -> bool {
+    let base = BASE.load(Ordering::Relaxed);
+    base != 0 && *LOOKUP_CHECKED.get_or_init(|| code_reads(base + LOOKUP_OFFSET, &LOOKUP_PROLOGUE))
+}
+
+/// The game's lookup `(WorldChrMan, &FieldInsHandle) -> ChrIns*` on a copy of `handle` (never a pointer into game
+/// memory that could change under the call). Callers have checked [`lookup_ok`] and a non-null WorldChrMan.
+fn lookup_in(base: usize, wcm: usize, handle: u64) -> usize {
+    let local = handle;
+    // SAFETY: the byte-checked lookup the game calls from 266 sites (its own HUD loop for the boss bars among them):
+    // no lock, no allocation, no write; WorldChrMan is non-null (the block path reads +0x10ED8 without a check); the
+    // handle is a local copy. Game thread only.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, *const u64) -> usize>(base + LOOKUP_OFFSET)(wcm, &local) }
+}
+
+/// WorldChrMan's address while this game's main player is active (not in a load), else `None`.
+fn ready_world() -> Option<usize> {
+    crate::sdk::with_instance::<WorldChrMan, _>(|w| {
+        let active = w.main_player.as_ref().is_some_and(|p| {
+            use fromsoftware_shared::Subclass;
+            p.superclass().chr_flags1c8.is_active()
+        });
+        active.then_some(w as *const WorldChrMan as usize)
+    })
+    .flatten()
+}
+
+/// Whether [`chr_by_handle`] can run now: the lookup's guard matched, WorldChrMan exists and this game's main player is
+/// active (not a load). `false` means "unknown", not "not found".
+pub(crate) fn lookup_ready() -> bool {
+    lookup_ok() && ready_world().is_some()
+}
+
+/// The character a FieldInsHandle names, through the game's own lookup (boss_rules: a boss bar's boss). `None`: not
+/// found, or the lookup cannot run now (see [`lookup_ready`]). Game thread only.
+pub(crate) fn chr_by_handle(handle: u64) -> Option<usize> {
+    if !lookup_ok() {
+        return None;
+    }
+    let wcm = ready_world()?;
+    let chr = lookup_in(BASE.load(Ordering::Relaxed), wcm, handle);
+    (chr >= 0x10000).then_some(chr)
+}
+
 /// Every frame on the game thread (reads; the summon only at a pending mount's first frame).
 pub fn tick() {
     let _ = std::panic::catch_unwind(frame);
@@ -166,7 +216,7 @@ fn frame() {
         matches!(crate::session::read(s).lobby_state, LobbyState::Host | LobbyState::Client)
     })
     .unwrap_or(false);
-    if base == 0 || !in_session || !code_reads(base + LOOKUP_OFFSET, &LOOKUP_PROLOGUE) {
+    if base == 0 || !in_session || !lookup_ok() {
         return;
     }
     let Some((wcm, main, others)) = crate::sdk::with_instance::<WorldChrMan, _>(|w| {
@@ -197,15 +247,16 @@ fn frame() {
     let state = guard.get_or_insert_with(State::default);
     state.logged.retain(|a, _| others.contains(a));
     state.pending.retain(|a, _| others.contains(a));
-    // SAFETY: the byte-checked lookup (WorldChrMan, &FieldInsHandle) -> ChrIns* or null, on the game thread.
-    let lookup = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, *const u64) -> usize>(base + LOOKUP_OFFSET) };
+    // The byte-checked lookup (WorldChrMan, &FieldInsHandle) -> ChrIns* or null, on the game thread, on a copy of the
+    // handle (chr_by_handle's own call; this frame keeps its own guards, without the main player's active test).
+    let lookup = |wcm: usize, handle: u64| lookup_in(base, wcm, handle);
     for rider in others {
         let pgd = peek::<usize>(rider + 0x580);
         if pgd < 0x10000 {
             continue;
         }
         let handle_at = (pgd + 0x950) as *const u64;
-        let horse = lookup(wcm, handle_at);
+        let horse = lookup(wcm, peek::<u64>(handle_at as usize));
         let rider_ride = peek::<usize>(rider + 0x18);
         let (rp, rpp) = (peek::<i32>(rider_ride + 0x84), peek::<u64>(rider_ride + 0x88));
         let text = if horse < 0x10000 {
@@ -261,7 +312,7 @@ fn frame() {
             keep.push((rider, handle, at, done));
             continue;
         }
-        let horse = lookup(wcm, &handle);
+        let horse = lookup(wcm, handle);
         log::info!(
             "horse_watch: {:.1} s after the summon — horse {} (backread {}, +1C4 {:#x}); rider {}",
             due,

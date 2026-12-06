@@ -2970,6 +2970,10 @@ below).
       new constants.
     - **Second look (2026-12-05).** `pad-glyphs.txt` is read 65 bytes far at most (`sidecar_bytes`); it was
       read whole before its length was looked at. Same verdict, same log lines.
+    - **Third look (2026-12-05, item 100).** Build 19's probe read `PadSettingDialog built: PS4 no, PS5 no, XboxOne
+      no, Scarlette no`: the PC Controller Settings dialog has no PlayStation picture node to show (its PC picture is
+      the `Win64` node, which goes to its own set-up function `0x1409476D0`, not to the hide call); the Key Bindings
+      dialog has them. The probe was right; stage 2 of the PlayStation icons cannot use the game's own nodes there.
     - **Not done / unknown (the spec's one-run proof settles each from one log):** nothing here ran in a
       game. Whether the installed layout lists all 42 PlayStation names; whether every pad prompt goes
       through the one getter; whether the row's grid takes four entries (a fault or a broken row right
@@ -2977,3 +2981,221 @@ below).
       already on screen refresh on a pick; whether the game's code protection leaves these sites alone;
       whether the PC menus contain the PS4/PS5 controller picture nodes (the probe's answer decides whether
       a second stage gets its own spec). No automatic pad detection; the entry labels are not translated.
+
+96. **The memory check no longer asks Windows every time (build 19).** Live, build 18, 2026-12-05: the host's game
+   was closed by Windows as hung (Application Hang, exit code 0xcfffffff; not a crash) while a new character's
+   first world loaded. The host's log shows why: every `door_watch: event N instructions` dump stalled the game
+   thread 0.2 to 0.8 s, 99 dumps, 29 s in all. `door_watch::readable` asked Windows (VirtualQuery) once per
+   instruction, and inside this game one such call takes 6 to 17 ms (the same cost per instruction is in the
+   logs of builds 16 and 17, where only 12 scripts were dumped). Build 17 began dumping every script that asks
+   "is this my world" (`solo_rules::dump_world_script`, up to 600), which a new character's first load hits
+   about 100 times in one frame. Fix: `readable` keeps the regions Windows reported for one second (16 slots)
+   and answers from them; an address outside all of them is asked as before. One log line per 64 real questions
+   says what they cost (`door_watch: memory checks so far: ...`). Four unit tests. Built, NOT run in game.
+   What that run did prove for item 95: the prompt-device row took four entries, both PlayStation sets read
+   21 of 21 glyph names, and the choice was saved and read back.
+
+97. **No spectating after a scripted loss (2026-12-05, built, NOT run in game; spec
+    docs/plans/2026-12-05/01-scripted-death-no-spectate.md).** Live, build 19: the guest died to the Grafted Scion,
+    the host's scripted loss stopped at 1 HP, the cutscene moved the host to the Stranded Graveyard (m18) without a
+    load, and the guest spectated until the host rested (102 s; test 3 the same, 68 s), because the host's game
+    still said "in a boss fight". Static reading of 2.7.2.0 (read-only):
+    - **The boss bar slots.** CSFeMan `[0x143D72910]` +0x5BF0 + slot * 0x20 (3 slots), +8 the boss's
+      FieldInsHandle. A slot is set only by the event instruction "display boss health bar, on" (dispatcher call
+      `0x14056D9A7`, writer `0x1405F58B0`) and one slot is emptied only by the same instruction with "off"
+      (`0x14056D9B1` -> `0x1405ED570`). All three are emptied only by `0x14076EAE0`, reached from the multiplay
+      map-event steps of a boss clear or a phantom leave (via `0x140592D90`) and from world setup (via
+      `0x140593860`, most likely every load). The HUD loop `0x140771C10` never writes a slot's handle: a handle
+      that no longer resolves only draws an empty bar. So a fight that ends without "bar off" (the Scion's scripted
+      loss, unless the Chapel's script hides it) leaves its slot set until the next load.
+    - **The boss's map.** The handle's low dword is the selector (`0xFFFFFFFF` = empty; top nibble 1 = a
+      character), its high dword the map block whose character set holds it: the game's lookup
+      `0x140508CD0(WorldChrMan, &handle)` is keyed on exactly that block (helper `0x1401D2F70`; the area byte
+      `block >> 24` picks the area's set at WorldChrMan+0x10DC8). Block 0 or `0xFFFFFFFF` is a global set (no
+      map). The lookup takes no lock, allocates and writes nothing in the code read, and is called by the game
+      from 266 sites (its HUD loop 3 times a frame for these slots); it needs a non-null WorldChrMan (the block
+      path reads +0x10ED8 without a check) and a pointer to a handle (the mod passes a local copy). Its 9-byte
+      guard `LOOKUP_PROLOGUE` (horse_watch.rs) also pins the callee `0x140508BF0` through its rel32; it is now
+      checked once per run (`horse_watch::lookup_ok`) and shared through `horse_watch::chr_by_handle`.
+    - **The death flag.** ChrIns +0x1C5 bit 7 is set only by the kill helpers `0x1403EE730` (which also sets HP
+      0) and `0x1403F91D0` (debug kill-all); it is cleared with HP unchanged by the per-character death handler
+      `0x1403F8550` under a per-character state bit, and with HP refilled by every revive or place path (ChrIns
+      vtable slots 180/181, `0x1403FCC60`). Build 19's held guest read "alive" by the flag at 0 HP and sent its
+      cutscene move as a living one. HP decides now.
+    - **The camera override.** `[0x143D6D228]` is WorldChrManDbg; its +0xB8 is `cam_override_chr_ins`, which
+      boss_rules writes while spectating. `0x140509040` ("who is the player" for the door prompt finder, and via
+      `0x140B01800` for the camera update `0x1403B11D0`) returns that character when it is set, else this game's
+      own player: while it is set, door prompts are looked for around the followed character.
+    - **Built.** `boss_rules`: a bar counts only while its boss is in this player's own area (`bar_state`: area
+      byte compare, global-set bosses and an unusable lookup count as before), for `FIGHT_ON` and `LAST_FIGHT`
+      alike (review fix: a boss in another area is elsewhere during a load too, when the lookup cannot run; only
+      a failed lookup guard keeps the raw test; no slot lines during loads; spec implementation note 10); `next_fight` extracted; the quiet map-change release waits for this game's own cutscene; a held-state
+      line every 5 s; slot lines and fight on/off lines; `alive_for_places()` (HP > 0, nothing held or just
+      released); a camera guard clears an override left on a living, unheld player. `follow_host`: a move inside
+      a fight starts a trip whose arrival waits until that player's place says its fight is over (`ARRIVE_ANYWAY`
+      too); a traveller whose place says it is down ends the trip; `live_place` uses `alive_for_places`.
+      `grace_watch::own_spot` the same. `respawn_target` logs each player's place changes. Switches (new, on):
+      `fight_needs_boss_here`, `spectate_camera_guard`; stamp `2026-12-05a`. No new hooked or called game
+      address. Unit tests for every new decision. Nothing of this ran in a game; the spec's one-run proof says
+      which lines settle it.
+98. **Probes for the white walls and the door prompt (2026-12-05, built, NOT run in game; spec
+    docs/plans/2026-12-05/02-wall-and-door-probes.md).** Log only: nothing here changes the game, and no probe calls
+    a game function except `flag_sync::read_flag` for a door's flag in a line that is written. Owner, build 19: "It
+    appeared to the fogwall that prevents multiplayer from exploring the map together" and "The guest was unable to
+    open the doors, the prompt never appeared." Static reading of 2.7.2.0 for the probes (read-only, 2026-12-05):
+    - **The ObjAct update.** `0x1405C0C50(man, _)` tests `man+0x10` and only when it is set runs the candidate
+      registration `0x1405C1D30` and the finder `0x1405C1080` with the same `man`, then updates every entry of
+      `[man+0x78]` (count `[man+0x80]`, stride 0xE0). So the finder's object carries the enable byte, and a
+      finder line can only read enable 1 (a sub-manager that is off has no finder line).
+    - **The asset manager's block map.** `CSWorldGeomManImp` (`[0x143D70C38]`) keeps its blocks in an ordered tree
+      whose head node is `[manager+0x20]`; `0x1406D8560` walks it in order (left `+0`, parent `+8`, right `+0x10`,
+      is-nil byte `+0x19`) and hands each node's `+0x28` (the block) to the toggle `0x1406A7170` (block mode
+      `+0x18E`, assets `[+0x3B0, +0x3B8)`). The lookup `0x1406D0B30`, called by the same caller `0x1406D44F0` with
+      the same manager, compares a u32 at node `+0x20`: the sort key. That it equals the map block id is inferred,
+      so the line names it "block key" and also prints the block object's address. The enable decision
+      `0x1406CAF30` reads the asset's `+0x19C` and its block `[asset+0x10]`; the builder `0x1406C6120` works on the
+      asset's `+0x18` part, so its geometry id (`+0x10` there) is the asset's `+0x28`.
+    - **The bank handlers.** The EMEVD dispatcher `0x140569040` calls each bank handler with four register
+      arguments (r8 = the running event, verdict in al); the 2006 handler takes the arguments from `[event+0xD8]`
+      or through the resolver `0x140CE3A30` (`[[event+0xC8]+8]`, `+0x78`, -1 = none).
+    - **Built.** `draw_watch.rs` (2005 / 2006 / 2012 handlers, once per generation: a load, a world reset, a dead
+      guest's reload); `objact_watch.rs` (finder `0x1405C1080`, reach `0x1405B98B0`, press `0x1405BBC20` as Retn
+      hooks; this game's door use `0x1405C04A0` and the other game's applied use `0x1405C05D0` as jump-back
+      hooks; a per-load use count; flag_sync's "object flag ... applied without this game's own door use
+      arriving" line); `door_watch.rs` repaired (out = not reached or not in it, region edges and verdict changes,
+      epochs per load and spectate edge, a summary per epoch, a live switch); `wall_watch.rs` (the multiplay mode
+      byte per frame, the block walk on a change to 1 and at load ends, the player's `+0x1CA` bit 0x04);
+      `script_watch` (condition lines keyed and printed by the asking event's map block, every map's event 0 and
+      50 dumped per block up to 600 instructions, map-owner / character-type / multiplay-state askers dumped,
+      talk lines once per (script, question, answer) per load, 300 a load); `show_players` sends its load number
+      with "finished loading" and writes two `probe sync` lines per load. Every new hooked address has a
+      `*_PROLOGUE` guard (`DRAW_2005/2006/2012`, `OBJACT_FINDER/REACH/PRESS/USE_HERE/USE_REMOTE`), all matching.
+      Switches (new, on): `draw_watch`, `objact_watch`, `door_watch`, `wall_watch`, `script_watch`; stamp
+      `2026-12-05b`. Unit tests for every pure decision. Nothing of this ran in a game; the spec's decision table
+      and one-run proof say which lines settle what, and its implementation notes list where the build differs
+      from the spec.
+    - **Review fixes (2026-12-05, NOT run in game; spec implementation note 14).** Every capped probe line kind
+      writes one cap line when it runs out (`door_watch::take_line`; draw_watch's could never be written before). No
+      probe asks Windows about memory per frame any more: exe statics and the SDK's active player are peeked, other
+      pointers are checked once per load and pointer (`door_watch::Known`), the entry walk asks once per array. The
+      finder's inputs are read once a frame and logged once a value has held 1 s; reach lines are real edges only;
+      entry states start over per load and array; the load-end use line is written with zeros too; door_watch
+      summarises an epoch the frame it ends. wall_watch's block walk is spread over frames: at most one OS question a
+      frame and 32 a walk, 1 ms a frame, checked per page, mode-change walks rate-limited, a cut walk says so. No new
+      hooked or called game address; no new switch. Unit tests for each.
+    - **Second review fix (2026-12-05, NOT run in game; spec implementation note 15).** The capped log kinds still
+      silent at their caps now write one cap line too: another player's place, boss bar slots, fight edges, the
+      camera guard, the expired load word, the memory-check note, the shared script-dump set and the session-wide
+      talk-question cap (so the per-load "until the next load" line is followed by a session cap line once that is
+      spent). Log text only; no new hooked or called game address; no new switch. Test for the dump set.
+99. **No multiplayer-only walls in a session (2026-12-05, built, NOT run in game; spec
+    docs/plans/2026-12-05/03-white-walls.md).** Owner, build 19: "there was not a statue next to it, it wasn't one of
+    the stonesword key fogwalls. It was on both of our screens. It appeared to the fogwall that prevents multiplayer
+    from exploring the map together." Static reading of 2.7.2.0 (read-only, 2026-12-05; medium confidence that the
+    walls seen are these assets, `wall_watch` (item 98) settles it in one run):
+    - **The param bit.** No event script raises these walls. They are assets whose `AssetEnvironmentGeometryParam`
+      row (param index `0x45`, looked up at `0x140D256F0`) has byte `0x102` bit `0x04` set (`isCreateMultiPlayOnly`;
+      behavior type `+0x0D` must not be 1). The asset info builder `0x1406C6120` (at `0x1406C66A6`) turns the bit
+      into a 1 at the asset's `+0x19C`.
+    - **The enable decision.** `0x1406CAF30` (`0x1406CAFC5`..`0x1406CAFDB`) turns such an asset (and its collision)
+      off whenever its block's multiplay mode byte (`+0x18E`) is 0.
+    - **The mode decision and its three inputs.** `CSWorldGeomManImp` (`[0x143D70C38]`) recomputes its mode at
+      `+0x194` every update in `0x1406D8560` (from `0x1406D44F0`, from `0x140624710`): the result starts at 0 and
+      becomes 1 when the party's player count is not 1, or the region-multiplay predicate `0x1409FAAB0` is true, or
+      a Colosseum quick match runs (`[CSNetMan]+0xB0`, states 1-5 and 8-11, asked through `0x140A4E710`). A change
+      is pushed to every loaded block (`0x1406A7170`, applied by `0x1406B11E0`), which re-runs the enable decision
+      for every asset; a new block copies the manager's mode (`0x1406A38B1`). solo_feel's "areas: no multiplayer
+      item restriction" (`0x1406F38A0` returns 0) only removes the area-flag arm of the predicate; the player-count
+      arms still made the mode 1 with two players.
+    - **The patch.** `solo_feel.rs`: the first jump of the decision (`0x1406D85DA`, "count is not 1 -> mode 1", a
+      short conditional jump over 9 bytes) becomes a short unconditional jump over 5 bytes, straight to the
+      Colosseum test at `0x1406D85E1`. Landmark: 22 bytes at `0x1406D85D7`, offset 3, expected byte `0x75`, new
+      bytes `EB 05`; one match, no fixed byte on a relocated address (check-source). Both player tests are skipped,
+      so the mode is 1 only during a quick match. On both games, from install, through `live_patch`; switching it
+      off restores the game's bytes and the next update brings the walls back (and on removes them the same way).
+      One read-only boot line names the mode at install when the manager already exists.
+    - **What else reads the mode.** `+0x194` of this manager is read only by the compare-and-store in `0x1406D8560`
+      and the block-creation copy `0x1406A38B1`; a block's `+0x18E` only by the enable test (`0x1406CAFD2`), the
+      toggle (`0x1406A7176`) and the apply (`0x1406B121A`). Spell, item, summon and sign rules, the distance rule,
+      grace, rune and flask rules, boss fogs (9005800 family) and imp-statue seals (90005620 / 90005621) do not read
+      it. The predicates `0x1409FAAB0` / `0x1409FA7E0` were left alone (other callers: `0x1405807B8`, SpEffect 4271
+      at `0x140661252`, `0x1409135C5`, spirit leaders, items).
+    - **At the old boundary.** The stay-in-multiplay-area tether (`CSStayInMultiplayAreaWarpStep`, step
+      `0x140CBB110`) arms only with a non-zero start area id at `CSStayInMultiplayAreaWarpData +0x20`
+      (`0x140CBB1D8`), the global `0x143D778D1` set and `+0x104` at 0 (`0x140CBB248`); this mod joins with start
+      area id 0 (live) and holds `+0x104` at 1. The "too far from the host" countdown is patched (`no_distance_limit`)
+      and the go-home wrapper `0x140596450` is skipped while alive. `CSMultiForbiddenRegion` (MSB region type 47,
+      update `0x140A7A020`) only sets the player's `+0x1CA` bit `0x04` (through `0x1403FBF00`); what reads it is
+      not known; `wall_watch` logs it.
+    - **Built.** Switch `no_multiplay_walls` (new, on, appended at index 111), stamp `2026-12-05c`; wall_watch's mode
+      line now names the switch's position. No new hooked or called game address (a byte patch, not a call). Unit
+      tests: the switch's place and default, the jump's landing (`0x1406D85E1` patched, `0x1406D85E5` original),
+      the mode line's switch text. Nothing of this ran in a game.
+    - **Review (2026-12-05).** `EB 05` also skips the region-multiplay test (`0x1406D85DC`), so with
+      `solo_items_spells` off and this switch on, a player alone in an area flagged multiplayer sees no
+      multiplayer-only assets either; the game's own solo mode needs both switches off. Kept on purpose: the predicate
+      `0x1409FAAB0` is also true when the count at its argument's `+0x1C` is above 1, so keeping its test (`EB 00`)
+      would leave the walls up in a session. The switch's text and the spec now say so; a test pins that the region
+      test lies between the site and the landing.
+
+100. **Small defects the build 19 session showed (2026-12-05, built, NOT run in game; spec
+    docs/plans/2026-12-05/05-session-side-fixes.md).** Log texts and one network-period rule; no new live switch.
+    - **A raw identity at its source.** session_probe's TYPE5-VALIDATOR line printed `[conn+0x80](identity)=` with the
+      raw value before its tag (build 19's final dumps: `id_catch_lines = 1` on both games; the log sink replaced it).
+      It prints the tag only, or `0 (none)` (`identity_text`; the MEMBER-RESET line uses it too). Every other
+      `session_probe` line with a player id already printed a tag.
+    - **The 8 ms network period and loads.** Live, build 19: the host kept 8 ms through the guest's 4.5 s death reload
+      (the guest's phantom stayed Active in the host's player set), and its own load stepped back 0.2 s late, because
+      `join_speed::loading()` (`step <= 16`) reads false for steps 18 and 19, the first 0.7 s of every load.
+      `join_speed::in_load()`: the last step seen is known and not 17 (`MOVE_MAP_STEP`, the in-world step). On the
+      advance that leaves 17, in a session, the step hook sends the new progress kind `net_watch::KIND_LOADING` (32,
+      id = `world_load::seq`); flag_sync's dispatch notes it (`partner_loading`) and the existing `KIND_LOADED` arm
+      clears it (`partner_loaded`). net_watch's settled rule gains "another player is loading" (after the join test,
+      before the player-set walk); a load word older than 30 s counts as done (`net: another player's load word is
+      30 s old; counted as done`, at most 20 lines). This game's loading term is `loading() || in_load()`. An older
+      partner sends neither word (today's behaviour) and logs `unknown progress kind 32` once per load of this game.
+      `quick_net_tick`'s text names the partner's loads; defaults stamp `2026-12-05d`.
+    - **"level now 0" after a grace repair.** The game lights the grace from the touch request on a later frame, so
+      the level read in the same call was always 0. The repair line now says the touch was requested; the solo_rules
+      tick (twice a second) reads the level once 3 s later (`solo_rules: grace F (entity E) level N 3 s after the
+      repair`, in the same 200-line cap; at most 8 waiting, the oldest dropped; held while this game loads, dropped
+      out of a session). Level 0 then means the repair did not take. `grace_list_level` is now also called from the
+      tick (game thread, in the world), not only inside the grace check.
+    - **`coop = off (no co-op password, ...)`.** Every leave sets the phase Off, and a too-short password stops the
+      game at start. The text is `off (no session started yet)` before this process's first attempt, then
+      `off (no session running; the last one ended)`.
+    - **The Controller Settings picture probe.** Static (read-only): after its fourth hide call the dialog looks up
+      `Win64` (`lea r8` at `0x1409693EF`) and calls `0x1409476D0` with it (at `0x14096940E`), not the hide call. At
+      install the probe checks both in the image (no hook, no call); the Controller Settings line then ends `(no =
+      not a picture in this PC layout; its PC picture is the Win64 node, set up by 0x1409476D0 and not probed)`, or
+      `(no = not a picture in this layout)` when either differs. See item 95's third look.
+    - **The guest's forwarded log is a sample.** It did not stop after 27 s: `+26923 ms` counted from a 20 s
+      message-log window; the forwarded copy ran to the guest's leave, at most 32 lines and then 8 a second
+      (1754 of about 12,700 lines). forward.rs counts queue drops (`queue_drops`); a forwarding client logs every
+      60 s and when the link ends `coop: forwarded N line(s) to the host so far; L held back by the rate limit (8 a
+      second), D dropped from the full queue — the host's copy is a sample, this log is complete` (its own log only:
+      the coop module is not forwarded). The host's forwarded file header gains `sampled = yes: the guest sends at
+      most 8 lines a second; its own log is complete` before its `privacy` line.
+    - **Tests.** `join_speed::tests::the_load_starts_when_the_world_step_ends`, `net_watch::tests::
+      a_partner_load_ends_with_its_word_or_after_30_s`, `the_progress_kind_for_a_load_start_is_free`, the settled
+      rule's test with the new term, `solo_rules::grace_readback_tests` (2), `coop::tests::
+      the_off_text_follows_the_first_attempt`, `the_forwarding_note_names_the_three_counts`, the probe line test
+      (all four clear, the bracket either way), `session_probe::tests::an_identity_is_printed_as_its_tag_or_as_none`,
+      the forwarded-file header test. No new hooked or called game address; `scripts/port/check-source.cjs` passes.
+      Nothing of this ran in a game.
+    - **Review fixes (2026-12-05, three reviewers).** (1) The "load started" word goes out only while the live switch
+      `show_players` is on (`join_speed::load_word_due`), because show_players' "finished loading" word is sent only
+      then: with `show_players` off, a start word alone held the partner's period at 33 ms for the 30 s expiry after
+      every load. `show_players` off now leaves the partner's period as build 19 had it; its other receivers (horse
+      re-send, grace map, spirit share) are unchanged. (2) A player's session goodbye also ends its load
+      (`session_flow` calls `net_watch::partner_loaded`, whether or not the session_flow switch is on), and an expired
+      load word logs the "30 s old" line only if its sender is still in this game's session roster
+      (`lost_load_words`); a player who left mid-load is not a lost message. (3) `grace_list_level` reads the grace
+      manager `[0x143D61EE0]` and its database `+0x88` first and does not call when either is missing (static,
+      read-only: `0x1401C9B50` does not test the manager again after its error report, and the lookup `0x1401CAAD0`
+      reads the database's list fields before its own test, so a call without them is an access violation that
+      `catch_unwind` does not catch); the read-back line then reads `? (no grace list in this game right now)`. The
+      SAFETY comment names both callers and the guards the tick relies on. New constant `GRACE_MANAGER_OFFSET` (data,
+      read only; no new hooked or called address). Tests `the_load_word_goes_out_only_with_its_end_word`,
+      `an_expired_load_word_of_a_player_who_left_logs_nothing`, `the_level_is_read_only_with_the_grace_list_there`.
+      Not run in a game.

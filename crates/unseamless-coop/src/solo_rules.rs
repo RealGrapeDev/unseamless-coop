@@ -247,6 +247,10 @@ pub fn install(config: &unseamless_core::config::Config) {
     crate::flag_sync::install(base);
     crate::coop_messages::install(base);
     crate::door_watch::install(base);
+    // Log-only probes of the white walls and the door prompt (docs/plans/2026-12-05/02-wall-and-door-probes.md).
+    crate::draw_watch::install(base);
+    crate::objact_watch::install(base);
+    crate::wall_watch::install(base);
     crate::solo_feel::install(base);
     MODULES_INSTALLED.store(true, Ordering::Relaxed);
     install_retn("talk question log", base + TALK_ENV_OFFSET, &TALK_ENV_PROLOGUE, log_talk_env);
@@ -562,6 +566,10 @@ fn gate_multiplay_state(regs: *mut Registers, ori: usize) -> usize {
             log_condition("multiplay state", r.r8 as usize, u64::from(state), u64::from(verdict), || {
                 format!("state {state}")
             });
+            // Build 19 never dumped the scripts that ask only this (live switch `script_watch`).
+            if live(Live::ScriptWatch) {
+                dump_world_script(r.r8 as usize);
+            }
         }
     }));
     ret as usize
@@ -655,6 +663,10 @@ fn gate_chr_type(regs: *mut Registers, ori: usize) -> usize {
         log_condition("character type", r.r8 as usize, ops, u64::from(verdict), || {
             format!("entity {entity} type {chr_type} op {op} target {target} (vanilla {vanilla})")
         });
+        // Build 19 never dumped 9005811 / 9005813, which ask this (live switch `script_watch`).
+        if live(Live::ScriptWatch) {
+            dump_world_script(r.r8 as usize);
+        }
     }));
     ret as usize
 }
@@ -681,9 +693,78 @@ const CONDITION_LOG_MAX: u32 = 8000;
 /// Talk-question lines, counted apart from [`CONDITION_LOG_MAX`] so they cannot use up the world conditions' log.
 const TALK_LOG_MAX: u32 = 1500;
 static TALK_LOGS: AtomicU32 = AtomicU32::new(0);
+/// The session cap line's name: [`TALK_LOG_MAX`] is counted through `door_watch::take_line`, so the session's last talk
+/// line is followed by one cap line (the per-load cap line promises more at the next load, which this one overrides).
+const TALK_CAP_NAME: &str = "solo_rules: talk questions (whole session)";
 static CONDITION_LOGS: AtomicU32 = AtomicU32::new(0);
-static CONDITION_SEEN: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, u64), u64>>> =
-    std::sync::Mutex::new(None);
+/// Last verdict per (kind, event and operands, the asking event's map block): the block is 0 with live switch
+/// `script_watch` off (build 19's keys) or when the asker is not a script event.
+static CONDITION_SEEN: std::sync::Mutex<Option<std::collections::HashMap<ConditionKey, u64>>> = std::sync::Mutex::new(None);
+/// (kind, event and operands, map block).
+type ConditionKey = (&'static str, u64, u32);
+
+/// A world condition's log key (pure). Build 19 keyed a condition by (kind, event, slot, operands) alone, so the m18
+/// copies of a shared common script (the same event id and slot in another map block) were never logged: with
+/// `block` (the asking event's map block, `+0x7C`) each block's copy gets its own line (live switch `script_watch`).
+fn condition_key(kind: &'static str, id: u32, slot: u16, operands: u64, block: Option<u32>) -> ConditionKey {
+    (kind, (u64::from(id) << 32) ^ (u64::from(slot) << 16) ^ operands, block.unwrap_or(0))
+}
+
+/// The asking event's map block (`CSEmkEventIns+0x7C`, the field `log_map_owner` reads), when `event` is one.
+fn event_block(event: usize) -> Option<u32> {
+    event_of(event).map(|_| peek::<u32>(event + 0x7c))
+}
+
+/// Talk lines per load (live switch `script_watch`): build 19 used the whole [`TALK_LOG_MAX`] by 18:56:28 (host) and
+/// 18:56:27 (guest), most of it one grace script's env 15 at about 120 lines a second, so nothing of the Stranded
+/// Graveyard's talk was logged. Now a (script, question, answer) is written only the first time it is seen in a load,
+/// at most [`TALK_LOAD_MAX`] lines a load, with one line when that cap is reached.
+const TALK_LOAD_MAX: u32 = 300;
+
+#[derive(Default)]
+struct TalkBudget {
+    load: u32,
+    seen: std::collections::HashSet<(u64, u32, i32)>,
+    lines: u32,
+    cap_said: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TalkAdmit {
+    /// Write the line.
+    Log,
+    /// Write the one cap line of this load.
+    Cap,
+    /// Write nothing.
+    Skip,
+}
+
+impl TalkBudget {
+    /// Whether `(script, env, answer)` is written in load `load` (pure).
+    fn admit(&mut self, load: u32, key: (u64, u32, i32)) -> TalkAdmit {
+        if load != self.load {
+            self.load = load;
+            self.seen.clear();
+            self.lines = 0;
+            self.cap_said = false;
+        }
+        if self.seen.contains(&key) {
+            return TalkAdmit::Skip;
+        }
+        if self.lines >= TALK_LOAD_MAX {
+            if self.cap_said {
+                return TalkAdmit::Skip;
+            }
+            self.cap_said = true;
+            return TalkAdmit::Cap;
+        }
+        self.seen.insert(key);
+        self.lines += 1;
+        TalkAdmit::Log
+    }
+}
+
+static TALK_BUDGET: std::sync::Mutex<Option<TalkBudget>> = std::sync::Mutex::new(None);
 
 /// The asking event's (id, slot), if `event` is a `CSEmkEventIns`.
 fn event_of(event: usize) -> Option<(u32, u16)> {
@@ -701,7 +782,8 @@ fn log_condition(kind: &'static str, event: usize, operands: u64, verdict: u64, 
     }
     let ev = event_of(event);
     let (id, slot) = ev.unwrap_or((0, 0));
-    let key = (kind, (u64::from(id) << 32) ^ (u64::from(slot) << 16) ^ operands);
+    let block = if live(Live::ScriptWatch) { event_block(event) } else { None };
+    let key = condition_key(kind, id, slot, operands, block);
     let Ok(mut seen) = CONDITION_SEEN.try_lock() else {
         return;
     };
@@ -710,9 +792,23 @@ fn log_condition(kind: &'static str, event: usize, operands: u64, verdict: u64, 
         return;
     }
     drop(seen);
-    if kind == "talk question" && TALK_LOGS.fetch_add(1, Ordering::Relaxed) >= TALK_LOG_MAX {
+    if kind == "talk question" && !crate::door_watch::take_line(&TALK_LOGS, TALK_LOG_MAX, TALK_CAP_NAME) {
         return;
     }
+    let script_watch = live(Live::ScriptWatch);
+    write_condition(kind, event, ev, verdict, || {
+        let what = what();
+        match (script_watch, block) {
+            (true, Some(block)) => format!("{what}; block {block:#x} L{}", crate::world_load::seq()),
+            (true, None) => format!("{what}; L{}", crate::world_load::seq()),
+            (false, _) => what,
+        }
+    });
+}
+
+/// One condition line (counted in [`CONDITION_LOG_MAX`]). Under live switch `script_watch` the asking event's map
+/// block and this game's load number go inside the parentheses, so the line's shape stays build 19's.
+fn write_condition(kind: &str, event: usize, ev: Option<(u32, u16)>, verdict: u64, what: impl FnOnce() -> String) {
     let n = CONDITION_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
     let lobby = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state);
     let asker = match ev {
@@ -720,6 +816,33 @@ fn log_condition(kind: &'static str, event: usize, operands: u64, verdict: u64, 
         None => format!("caller object {event:#x}"),
     };
     log::info!("solo_rules: condition #{n} [{lobby:?}] {kind} ({}) from {asker} -> {verdict}", what());
+}
+
+/// A talk question's line under live switch `script_watch` ([`TalkBudget`]): once per (script, question, answer) and
+/// load, outside the condition change map, inside [`TALK_LOG_MAX`] and [`CONDITION_LOG_MAX`].
+fn log_talk_line(script: usize, id: u32, value: i32, kind: u32) {
+    if CONDITION_LOGS.load(Ordering::Relaxed) >= CONDITION_LOG_MAX || !crate::door_watch::cap_open(&TALK_LOGS, TALK_LOG_MAX) {
+        return;
+    }
+    let load = crate::world_load::seq();
+    let admit = {
+        let Ok(mut budget) = TALK_BUDGET.try_lock() else { return };
+        budget.get_or_insert_with(TalkBudget::default).admit(load, (script as u64, id, value))
+    };
+    match admit {
+        TalkAdmit::Skip => {}
+        TalkAdmit::Cap => {
+            log::info!("solo_rules: talk questions: {TALK_LOAD_MAX} lines in load L{load}; no more talk lines until the next load");
+        }
+        TalkAdmit::Log => {
+            if !crate::door_watch::take_line(&TALK_LOGS, TALK_LOG_MAX, TALK_CAP_NAME) {
+                return;
+            }
+            write_condition("talk question", 0, None, u64::from(value as u32), || {
+                format!("script {script:#x} env {id} answer {value} (type {kind}); L{load}")
+            });
+        }
+    }
 }
 
 fn call_original(r: &Registers, ori: usize) -> u64 {
@@ -823,6 +946,10 @@ fn log_map_owner(regs: *mut Registers, ori: usize) -> usize {
             log_condition("is my map owner", r.r8 as usize, u64::from(expected) | u64::from(block) << 8, verdict, || {
                 format!("expected {expected} block {block:#x} SM+8={:#x}", session_word())
             });
+            // Build 19 never dumped 90005680, which asks only this (live switch `script_watch`).
+            if live(Live::ScriptWatch) {
+                dump_world_script(r.r8 as usize);
+            }
         }
     }));
     ret as usize
@@ -917,6 +1044,10 @@ fn log_talk_env(regs: *mut Registers, ori: usize) -> usize {
         if kind == 1 {
             return;
         }
+        if live(Live::ScriptWatch) {
+            log_talk_line(script, id, value, kind);
+            return;
+        }
         log_condition("talk question", 0, (script as u64) << 8 ^ u64::from(id), u64::from(value as u32), || {
             format!("script {script:#x} env {id} answer {value} (type {kind})")
         });
@@ -991,6 +1122,12 @@ const GRACE_TOUCH_REQUEST_OFFSET: usize = 0x1_43d6_1eb0 - 0x1_4000_0000;
 /// `0x1401CAAD0`, the item's +0x10; 0 = not lit or not listed). Prologue: push rbx; sub rsp,20h; mov rbx,rcx.
 const GRACE_LIST_LEVEL_OFFSET: usize = 0x1_401c_9b50 - 0x1_4000_0000;
 const GRACE_LIST_LEVEL_PROLOGUE: [u8; 9] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9];
+/// The grace manager whose bonfire database (`+0x88`) the level function reads. Review 2026-12-05 (read-only in the
+/// executable): with the manager null, `0x1401C9B50` reports an error, loads the global again and reads `+0x88` with
+/// no second test; the lookup `0x1401CAAD0` reads the database's list fields before its own test. So a call while
+/// either is missing is an access violation, which `catch_unwind` does not catch: both are read first.
+const GRACE_MANAGER_OFFSET: usize = 0x1_43d6_1ee0 - 0x1_4000_0000;
+const GRACE_MANAGER_DATABASE: usize = 0x88;
 /// Bonfire entity -> its BonfireWarpParam `eventflagId` (built once the params are loaded).
 static GRACE_FLAGS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = std::sync::Mutex::new(None);
 /// (world_load sequence, entities repaired in it): each grace is repaired at most once per load.
@@ -1015,16 +1152,40 @@ fn grace_flag_of(entity: u32) -> Option<u32> {
     guard.as_ref()?.get(&entity).copied()
 }
 
-/// This game's own grace-list level of a grace (0 = not lit there), or None when the lookup moved.
+/// Whether the level function's manager and its bonfire database are there (both read as pointers).
+fn grace_database_ready() -> bool {
+    let manager = peek::<usize>(IMAGE_BASE.load(Ordering::Relaxed) + GRACE_MANAGER_OFFSET);
+    grace_pointers_ok(manager, peek::<usize>(manager + GRACE_MANAGER_DATABASE))
+}
+
+/// [`grace_database_ready`] for the two values read (`peek` gives 0 for an address under 0x10000).
+fn grace_pointers_ok(manager: usize, database: usize) -> bool {
+    manager >= 0x10000 && database >= 0x10000
+}
+
+/// This game's own grace-list level of a grace (0 = not lit there), or None when the lookup moved or the grace
+/// manager or its database is missing ([`grace_database_ready`]).
 fn grace_list_level(entity: u32) -> Option<u8> {
     let site = IMAGE_BASE.load(Ordering::Relaxed) + GRACE_LIST_LEVEL_OFFSET;
-    if !code_reads(site, &GRACE_LIST_LEVEL_PROLOGUE) {
+    if !code_reads(site, &GRACE_LIST_LEVEL_PROLOGUE) || !grace_database_ready() {
         return None;
     }
     let id = entity;
     // SAFETY: byte-checked entry; one argument (a pointer to the entity id, as the game's own callers pass
-    // `&condition+0x20`), returns the level byte in al; called on the game thread inside the grace check.
+    // `&condition+0x20`), returns the level byte in al. The function does not test its manager or database itself,
+    // so both were read just above. Two callers, both on the game thread: the grace check (`grace_repair_before`,
+    // inside the game's own check, the world loaded) and the read-back in the solo_rules tick (`grace_readback`,
+    // which calls only in a session while this game is not loading: `loading()` / `in_load()`).
     Some(unsafe { std::mem::transmute::<usize, extern "win64" fn(*const u32) -> u8>(site)(&id) })
+}
+
+/// The read-back line's level text: the level, or why there is none.
+fn readback_level_text(level: Option<u8>, database_ready: bool) -> String {
+    match (level, database_ready) {
+        (Some(l), _) => l.to_string(),
+        (None, false) => "? (no grace list in this game right now)".to_string(),
+        (None, true) => "? (the level function does not read as expected)".to_string(),
+    }
 }
 
 /// Test 3 (2026-12-04, live switch `grace_list_repair`): the guest reached the Stranded Graveyard after the host had lit
@@ -1083,12 +1244,73 @@ fn grace_repair_after(entity: u32, flag: u32, before: u32) {
     let base = IMAGE_BASE.load(Ordering::Relaxed);
     // SAFETY: as in grace_repair_before: the request goes back to what it was.
     unsafe { ((base + GRACE_TOUCH_REQUEST_OFFSET) as *mut u32).write_volatile(before) };
-    let level = grace_list_level(entity).unwrap_or(0);
+    // The game lights the grace from the request on a later frame: a level read here is always 0 (build 19 said
+    // "level now 0" every time; the level read 2 about 3 s later). It is read again in [`grace_readback`].
+    if let Ok(mut list) = GRACE_READBACK.lock() {
+        readback_push(&mut list, (entity, flag, std::time::Instant::now()));
+        GRACE_READBACK_WAITING.store(true, Ordering::Relaxed);
+    }
     if GRACE_REPAIR_LOGS.fetch_add(1, Ordering::Relaxed) < 200 {
         log::info!(
-            "solo_rules: grace {flag} (entity {entity}) read lit but was missing from this game's grace list — lit the game's own way (level now {level}, lobby {:?})",
+            "solo_rules: grace {flag} (entity {entity}) read lit but was missing from this game's grace list — the game's own touch was requested (the level is read again in {} s, lobby {:?})",
+            GRACE_READBACK_AFTER.as_secs(),
             crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state)
         );
+    }
+}
+
+/// Repairs waiting for their level read-back: (entity, flag, when the touch was requested), oldest first.
+static GRACE_READBACK: std::sync::Mutex<Vec<(u32, u32, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+/// The list above is not empty (the tick looks at it without the lock otherwise).
+static GRACE_READBACK_WAITING: AtomicBool = AtomicBool::new(false);
+const GRACE_READBACK_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+const GRACE_READBACK_MAX: usize = 8;
+
+/// Adds a repair to the read-back list; at most [`GRACE_READBACK_MAX`], the oldest dropped.
+fn readback_push(list: &mut Vec<(u32, u32, std::time::Instant)>, entry: (u32, u32, std::time::Instant)) {
+    if list.len() >= GRACE_READBACK_MAX {
+        list.remove(0);
+    }
+    list.push(entry);
+}
+
+/// The repairs whose [`GRACE_READBACK_AFTER`] has passed at `now`, in order; each comes out once (removed).
+fn readback_due(list: &mut Vec<(u32, u32, std::time::Instant)>, now: std::time::Instant) -> Vec<(u32, u32)> {
+    let mut due = Vec::new();
+    list.retain(|(entity, flag, at)| {
+        let ready = now.saturating_duration_since(*at) >= GRACE_READBACK_AFTER;
+        if ready {
+            due.push((*entity, *flag));
+        }
+        !ready
+    });
+    due
+}
+
+/// Tick (game thread, twice a second): each grace repair's level, read once 3 s after its touch request. Level 0
+/// then means the repair did not take. Out of a session the list is dropped; during a load of this game it waits.
+fn grace_readback(in_session: bool) {
+    if !GRACE_READBACK_WAITING.load(Ordering::Relaxed) {
+        return;
+    }
+    let due = {
+        let Ok(mut list) = GRACE_READBACK.lock() else { return };
+        if !in_session {
+            list.clear();
+        }
+        if in_session && (crate::join_speed::loading() || crate::join_speed::in_load()) {
+            return;
+        }
+        let due = readback_due(&mut list, std::time::Instant::now());
+        GRACE_READBACK_WAITING.store(!list.is_empty(), Ordering::Relaxed);
+        due
+    };
+    for (entity, flag) in due {
+        let ready = grace_database_ready();
+        let level = readback_level_text(if ready { grace_list_level(entity) } else { None }, ready);
+        if GRACE_REPAIR_LOGS.fetch_add(1, Ordering::Relaxed) < 200 {
+            log::info!("solo_rules: grace {flag} (entity {entity}) level {level} 3 s after the repair");
+        }
     }
 }
 
@@ -1245,6 +1467,8 @@ pub fn tick() {
         }
         // Torrent's whistle.
         whistle_for_session(in_session);
+        // The grace repairs' read-back (spec 2026-12-05/05 item 3).
+        grace_readback(in_session);
         // Live switches (the text file next to the logs).
         live_poll();
         // World resets shared through the side channel.
@@ -1721,6 +1945,8 @@ fn dead_guest_stays() -> bool {
         "solo_rules: the guest died — reloading at its respawn point in the host's world (protocol now {}) #{n}",
         peek::<u32>(manager + 0x10)
     );
+    // The scripts that run after this reload draw again: draw_watch logs their instructions anew.
+    crate::draw_watch::new_generation("the guest died and reloads in the host's world");
     true
 }
 
@@ -1871,9 +2097,17 @@ pub(crate) enum Live {
     PadGlyphs,
     PadMenuEntries,
     PadPictureProbe,
+    FightNeedsBossHere,
+    SpectateCameraGuard,
+    DrawWatch,
+    ObjactWatch,
+    DoorWatch,
+    WallWatch,
+    ScriptWatch,
+    NoMultiplayWalls,
 }
 
-const LIVE_NAMES: [(&str, &str); 104] = [
+const LIVE_NAMES: [(&str, &str); 112] = [
     ("near_bits", "each game works out 'near a player' itself in a session (patch 0x140400DC9)"),
     ("host_sync", "a guest skips the host-sync wait for host-synced characters (patch 0x1403F37AD)"),
     ("claim_blocks", "the host claims its owner map's blocks as its own (0x140C96BB0)"),
@@ -1922,7 +2156,7 @@ const LIVE_NAMES: [(&str, &str); 104] = [
     ("items_both", "unique treasures and event rewards one player gets, the other gets too (per-character ledger, items_both.rs)"),
     ("grace_map", "a guest's map shows its own graces and the host's while in the host's world; writes go to its own save (grace_map.rs)"),
     ("session_items", "two items in every inventory: Co-op: Open / Close World (host) and Co-op: Join / Leave World (guest) (session_items.rs)"),
-    ("quick_net_tick", "the game's network thread wakes every 8 ms instead of 33 ms once a session has settled; a join and this game's loads keep 33 ms (net_watch.rs)"),
+    ("quick_net_tick", "the game's network thread wakes every 8 ms instead of 33 ms once a session has settled; a join, this game's loads and another player's loads keep 33 ms (net_watch.rs)"),
     ("solo_flasks", "a guest's flasks after a load are its single-player ones: no phantom cut, the normal refill (0x140AFDB94, 0x140AFDDAD)"),
     ("cutscenes_kept", "cutscenes keep reaching a guest after a boss kill or its death (no skip mark: 0x140598899, 0x14059DED9)"),
     ("no_distance_limit", "no 'too far from the host' warning or countdown for a guest (0x1405AF2CE)"),
@@ -1978,9 +2212,17 @@ const LIVE_NAMES: [(&str, &str); 104] = [
     ("pad_glyphs", "button prompts show the PlayStation pictures the game already carries when the pad style is DualShock 4 or DualSense (the glyph name getter 0x140D13DF0, checked against the live layout each time; pad_glyphs.rs)"),
     ("pad_menu_entries", "the game's own \"Device for On-Screen Prompts\" row also lists DualShock 4 and DualSense (the row's list answers through our table; find 0x140963E90, pick 0x140962A20); without it the row is the game's and [input] pad_glyphs decides (pad_glyphs.rs)"),
     ("pad_picture_probe", "log only: which per-platform controller picture nodes the PC menus contain, seen when the Key Bindings and Controller Settings dialogs are built (0x140D87970; pad_glyphs.rs)"),
+    ("fight_needs_boss_here", "a living player's boss fight counts only while a boss bar's boss is in its own area or for 15 s after a fight cutscene; a dead player held through a move inside a fight respawns next to that player quietly once its fight is over, never during its own cutscene; a player at 0 HP never sends its place as alive (boss_rules.rs, follow_host.rs, grace_watch.rs)"),
+    ("spectate_camera_guard", "a living player that is not held as a spectator never keeps the spectate camera override; one left behind is cleared (door prompts follow the overridden character) (boss_rules.rs)"),
+    ("draw_watch", "log only: every asset show/hide, asset effect, map part and ObjAct state the world's scripts run (bank 2005/2006/2012 handlers; draw_watch.rs)"),
+    ("objact_watch", "log only: why an ObjAct door, lever or chest shows or refuses its prompt on this game, and whether the other game's door use arrived (finder 0x1405C1080, reach 0x1405B98B0, press 0x1405BBC20, uses 0x1405C04A0 / 0x1405C05D0; objact_watch.rs)"),
+    ("door_watch", "log only: the script door and lever prompts (action-button regions): region edges, verdict changes and a per-load summary (door_watch.rs)"),
+    ("wall_watch", "log only: the multiplayer-only wall assets: the asset manager's multiplay mode, per loaded block, and this player's multiplayer-forbidden flag (wall_watch.rs)"),
+    ("script_watch", "log only: world conditions keyed by map block, every map's start-up scripts dumped in full, map-owner / character-type / multiplayer-state askers dumped, talk questions with a per-load budget (solo_rules.rs, door_watch.rs)"),
+    ("no_multiplay_walls", "no multiplayer-only walls: the asset manager stays in single-player mode in a session, except in Colosseum matches; it also skips the area-multiplay answer, so the game's own mode for a player alone needs this and solo_items_spells both off (0x1406D85DA; solo_feel.rs)"),
 ];
 
-static LIVE_ON: [AtomicBool; 104] = [
+static LIVE_ON: [AtomicBool; 112] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -2024,6 +2266,14 @@ static LIVE_ON: [AtomicBool; 104] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -2088,7 +2338,7 @@ static LIVE_ON: [AtomicBool; 104] = [
 ];
 /// The defaults' stamp in the live switch file; bump it whenever a switch's default changes, so every install's file
 /// is rewritten from the new defaults (nobody edits it by hand on a friend's PC).
-const LIVE_FILE_STAMP: &str = "[defaults 2026-12-04i]";
+const LIVE_FILE_STAMP: &str = "[defaults 2026-12-05d]";
 static LIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 /// The co-op modules (travel ... coop_messages) were installed: their per-frame ticks may run. Without it (a config
 /// with `gameplay.solo_rules` off) their image base is 0 and a tick would read `0 + offset` (run 48: the second PC
@@ -2344,6 +2594,55 @@ pub fn live_pad_menu_entries() -> bool {
 /// Live switch `pad_picture_probe` (for pad_glyphs.rs): the log-only controller picture probe.
 pub fn live_pad_picture_probe() -> bool {
     live(Live::PadPictureProbe)
+}
+
+/// Live switch `fight_needs_boss_here` (boss_rules.rs, follow_host.rs, grace_watch.rs): a boss fight counts only while
+/// a bar's boss is in this player's own area; a dead player held through a move inside a fight respawns next to the
+/// moved player once its fight is over; a player at 0 HP never sends its place as alive.
+pub fn live_fight_needs_boss_here() -> bool {
+    live(Live::FightNeedsBossHere)
+}
+
+/// Live switch `spectate_camera_guard` (boss_rules.rs): a camera override left on a living, unheld player is cleared.
+pub fn live_spectate_camera_guard() -> bool {
+    live(Live::SpectateCameraGuard)
+}
+
+/// Live switch `draw_watch` (draw_watch.rs): log only, the asset / effect / map part / ObjAct state instructions the
+/// world's scripts run.
+pub fn live_draw_watch() -> bool {
+    live(Live::DrawWatch)
+}
+
+/// Live switch `objact_watch` (objact_watch.rs, flag_sync.rs): log only, the ObjAct door prompt and door uses.
+pub fn live_objact_watch() -> bool {
+    live(Live::ObjactWatch)
+}
+
+/// Live switch `door_watch` (door_watch.rs): log only, the script action-button regions. Off: its hooks only call the
+/// original.
+pub fn live_door_watch() -> bool {
+    live(Live::DoorWatch)
+}
+
+/// Live switch `wall_watch` (wall_watch.rs): log only, the asset manager's multiplay mode and its multiplayer-only
+/// assets.
+pub fn live_wall_watch() -> bool {
+    live(Live::WallWatch)
+}
+
+/// Live switch `script_watch` (solo_rules.rs, door_watch.rs): log only, the condition and script dump blind spots
+/// of build 19 closed. Off: the logging of build 19.
+pub fn live_script_watch() -> bool {
+    live(Live::ScriptWatch)
+}
+
+/// Live switch `no_multiplay_walls` (solo_feel.rs, docs/plans/2026-12-05/03-white-walls.md): the asset manager's
+/// multiplay mode is 1 only in a Colosseum match, so the multiplayer-only walls stay down in a session. Off: the
+/// game's mode decision as shipped. The patch also skips the area-multiplay answer (the predicate 0x1409FAAB0 has its
+/// own player-count arm, so it cannot be kept); alone that arm is already 0 while `solo_items_spells` is on.
+pub fn live_no_multiplay_walls() -> bool {
+    live(Live::NoMultiplayWalls)
 }
 
 pub(crate) fn live(which: Live) -> bool {
@@ -2763,6 +3062,53 @@ mod live_default_tests {
         assert!(live_pad_glyphs() && live_pad_menu_entries() && live_pad_picture_probe());
     }
 
+    /// The scripted-death switches (docs/plans/2026-12-05/01-scripted-death-no-spectate.md) are found under their own
+    /// names, sit together right after the pad switches, and start on.
+    #[test]
+    fn the_new_switches_sit_at_their_own_names() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(LIVE_NAMES[Live::FightNeedsBossHere as usize].0, "fight_needs_boss_here");
+        assert_eq!(LIVE_NAMES[Live::SpectateCameraGuard as usize].0, "spectate_camera_guard");
+        assert_eq!(Live::FightNeedsBossHere as usize, Live::PadPictureProbe as usize + 1);
+        assert_eq!(Live::SpectateCameraGuard as usize, Live::FightNeedsBossHere as usize + 1);
+        assert!(live_fight_needs_boss_here() && live_spectate_camera_guard());
+    }
+
+    /// The probe switches (docs/plans/2026-12-05/02-wall-and-door-probes.md) are found under their own names, sit
+    /// together right after the scripted-death switches, and start on.
+    #[test]
+    fn the_probe_switches_sit_at_their_own_names() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        let probes = [
+            (Live::DrawWatch, "draw_watch"),
+            (Live::ObjactWatch, "objact_watch"),
+            (Live::DoorWatch, "door_watch"),
+            (Live::WallWatch, "wall_watch"),
+            (Live::ScriptWatch, "script_watch"),
+        ];
+        assert_eq!(Live::DrawWatch as usize, Live::SpectateCameraGuard as usize + 1);
+        for (i, (which, name)) in probes.iter().enumerate() {
+            assert_eq!(*which as usize, Live::DrawWatch as usize + i, "{name}");
+            assert_eq!(LIVE_NAMES[*which as usize].0, *name);
+            assert!(live(*which), "{name}");
+        }
+        assert!(live_draw_watch() && live_objact_watch() && live_door_watch() && live_wall_watch() && live_script_watch());
+    }
+
+    /// The multiplayer wall switch (docs/plans/2026-12-05/03-white-walls.md) is found under its own name, sits right
+    /// after the probe switches, and starts on.
+    #[test]
+    fn the_wall_switch_sits_at_its_own_name() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(LIVE_NAMES[Live::NoMultiplayWalls as usize].0, "no_multiplay_walls");
+        assert_eq!(Live::NoMultiplayWalls as usize, Live::ScriptWatch as usize + 1);
+        assert!(LIVE_ON[Live::NoMultiplayWalls as usize].load(Ordering::Relaxed));
+        assert!(live_no_multiplay_walls());
+        // Its text names the other switch the game's solo mode needs off too (review of 03, 2026-12-05).
+        assert!(LIVE_NAMES[Live::NoMultiplayWalls as usize].1.contains("solo_items_spells"));
+        assert_eq!(LIVE_NAMES[Live::SoloItemsSpells as usize].0, "solo_items_spells");
+    }
+
     /// A host that keeps its session reads "no count" between two guests: the next guest's lower count is a new
     /// baseline, not a rest.
     #[test]
@@ -2776,6 +3122,54 @@ mod live_default_tests {
         assert_eq!((gone, changed), (u32::MAX, false));
         assert_eq!(rests_step(gone, 0), (0, false));
         assert_eq!(rests_step(0, 1), (1, true));
+    }
+}
+
+#[cfg(test)]
+mod grace_readback_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_level_is_read_only_with_the_grace_list_there() {
+        assert!(grace_pointers_ok(0x7ff6_0000_1000, 0x7ff6_0000_2000));
+        // A null manager (its +0x88 read as 0 by peek) or a null database: no call.
+        assert!(!grace_pointers_ok(0, 0));
+        assert!(!grace_pointers_ok(0x7ff6_0000_1000, 0));
+        assert!(!grace_pointers_ok(0x7ff6_0000_1000, 0x88));
+        assert_eq!(readback_level_text(Some(1), true), "1");
+        assert_eq!(readback_level_text(None, false), "? (no grace list in this game right now)");
+        assert_eq!(readback_level_text(None, true), "? (the level function does not read as expected)");
+    }
+
+    #[test]
+    fn a_repair_is_read_back_once_after_3_s() {
+        let t0 = Instant::now();
+        let mut list = Vec::new();
+        readback_push(&mut list, (18001951, 71801, t0));
+        readback_push(&mut list, (18001952, 71802, t0 + Duration::from_secs(1)));
+        assert!(readback_due(&mut list, t0 + Duration::from_millis(2_999)).is_empty(), "too early");
+        assert_eq!(readback_due(&mut list, t0 + Duration::from_secs(3)), vec![(18001951, 71801)]);
+        assert!(readback_due(&mut list, t0 + Duration::from_millis(3_500)).is_empty(), "each comes out once");
+        assert_eq!(readback_due(&mut list, t0 + Duration::from_secs(10)), vec![(18001952, 71802)]);
+        assert!(list.is_empty());
+        // Due ones come out in order.
+        readback_push(&mut list, (1, 10, t0));
+        readback_push(&mut list, (2, 20, t0 + Duration::from_secs(1)));
+        assert_eq!(readback_due(&mut list, t0 + Duration::from_secs(5)), vec![(1, 10), (2, 20)]);
+    }
+
+    #[test]
+    fn the_read_back_list_keeps_the_newest_eight() {
+        let t0 = Instant::now();
+        let mut list = Vec::new();
+        for i in 0..10u32 {
+            readback_push(&mut list, (i, 100 + i, t0));
+        }
+        assert_eq!(list.len(), GRACE_READBACK_MAX);
+        let due = readback_due(&mut list, t0 + GRACE_READBACK_AFTER);
+        assert_eq!(due.first(), Some(&(2, 102)), "the two oldest were dropped");
+        assert_eq!(due.last(), Some(&(9, 109)));
     }
 }
 
@@ -2795,5 +3189,49 @@ mod owner_join_tests {
         assert!(join_must_ask(0, 0));
         assert!(!join_must_ask(2, 0));
         assert!(join_must_ask(2, 1));
+    }
+}
+
+#[cfg(test)]
+mod script_watch_tests {
+    use super::*;
+
+    /// The m18 copy of a shared common script (same event, slot and operands, another map block) is its own key; with
+    /// no block (the switch off, or no script event) the key is build 19's.
+    #[test]
+    fn the_condition_key_differs_by_block() {
+        let chapel = condition_key("is my world", 90005620, 3, 0, Some(0x0A01_0000));
+        let graveyard = condition_key("is my world", 90005620, 3, 0, Some(0x1200_0000));
+        assert_ne!(chapel, graveyard);
+        assert_eq!(chapel, condition_key("is my world", 90005620, 3, 0, Some(0x0A01_0000)));
+        // Blocks that differ only in their high byte (a plain shift by 40 would have dropped it) still differ.
+        assert_ne!(condition_key("x", 1, 0, 0, Some(0x1200_0000)), condition_key("x", 1, 0, 0, Some(0x0A00_0000)));
+        let old = condition_key("is my world", 90005620, 3, 0, None);
+        assert_eq!(old, ("is my world", (90005620u64 << 32) ^ (3u64 << 16), 0));
+        assert_ne!(condition_key("a", 1, 0, 0, None), condition_key("b", 1, 0, 0, None));
+    }
+
+    /// A talk answer is written the first time it is seen in a load; the next load writes it again; the per-load cap
+    /// writes one cap line and then nothing.
+    #[test]
+    fn a_talk_answer_is_logged_once_per_load() {
+        let mut budget = TalkBudget::default();
+        let key = (0x7ff0_1234_0000u64, 15, 1);
+        assert_eq!(budget.admit(3, key), TalkAdmit::Log);
+        assert_eq!(budget.admit(3, key), TalkAdmit::Skip);
+        // The other answer of the same question is its own line.
+        assert_eq!(budget.admit(3, (key.0, 15, 0)), TalkAdmit::Log);
+        assert_eq!(budget.admit(3, (key.0, 15, 1)), TalkAdmit::Skip);
+        // A new load starts over.
+        assert_eq!(budget.admit(4, key), TalkAdmit::Log);
+        // The cap: TALK_LOAD_MAX lines, one cap line, then nothing (a seen key stays quiet).
+        let mut budget = TalkBudget::default();
+        for i in 0..TALK_LOAD_MAX {
+            assert_eq!(budget.admit(9, (1, i, 0)), TalkAdmit::Log);
+        }
+        assert_eq!(budget.admit(9, (2, 0, 0)), TalkAdmit::Cap);
+        assert_eq!(budget.admit(9, (2, 1, 0)), TalkAdmit::Skip);
+        assert_eq!(budget.admit(9, (1, 0, 0)), TalkAdmit::Skip);
+        assert_eq!(budget.admit(10, (2, 0, 0)), TalkAdmit::Log);
     }
 }

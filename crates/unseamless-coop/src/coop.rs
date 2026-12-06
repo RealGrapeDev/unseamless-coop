@@ -63,6 +63,8 @@ const MAINTAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Persist the host's staged forwarded-log artifacts at most this often. Staging happens when the
 /// in-memory bundle changes; this cadence is only disk IO, and it runs on the co-op driver thread.
 const FORWARDED_LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+/// How often a forwarding client says how much of its log reached the host ([`note_forwarded`]).
+const FORWARD_NOTE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Banner ids for the persistent connection conditions, so each updates in place / clears cleanly.
 const BANNER_VERSION: &str = "coop-version";
@@ -288,8 +290,15 @@ pub fn status_line() -> &'static str {
         Phase::Linked => "linked",
         Phase::Lost => "partner lost (silent)",
         Phase::Failed => "attempted, but couldn't start (see log)",
-        Phase::Off => "off (no co-op password, or discovery disabled)",
+        Phase::Off => off_text(ATTEMPTED.load(Ordering::Relaxed)),
     }
+}
+
+/// [`status_line`]'s text for [`Phase::Off`]. Every leave sets `Off`, and a password that is too short stops the game
+/// at start (`guard.rs`), so "no co-op password" was never the reason in a running game (build 19's guest dump after
+/// going home said so). Before this process's first connection attempt nothing started; after it, one ended.
+fn off_text(attempted: bool) -> &'static str {
+    if attempted { "off (no session running; the last one ended)" } else { "off (no session started yet)" }
 }
 
 /// Whether the rung-2 side-channel handshake is currently complete (`Phase::Linked`), read from the
@@ -1050,6 +1059,11 @@ fn run_session(
     let mut absent_logged: Option<Absence> = None;
     // When the side channel last received a frame from the partner (the start counts: nothing heard yet).
     let mut heard_at = Instant::now();
+    // A forwarding client's sample counts (docs/plans/2026-12-05/05-session-side-fixes.md item 6): lines sent this
+    // link, and the queue drops of this process before it.
+    let mut forwarded_sent = 0u64;
+    let queue_drops_before = crate::forward::queue_drops();
+    let mut forward_note_at = Instant::now();
 
     loop {
         // Teardown: the user Left (or a new session superseded us). The caller then drops `discovery` (the
@@ -1063,6 +1077,9 @@ fn run_session(
                 session.broadcast(out);
                 log::info!("coop: said goodbye (code {code})");
             }
+            if forward {
+                note_forwarded(forwarded_sent, session.peer().dropped_logs(), crate::forward::queue_drops().saturating_sub(queue_drops_before));
+            }
             return SessionEnd::Ended;
         }
 
@@ -1071,8 +1088,15 @@ fn run_session(
         if forward {
             crate::forward::drain(|level, message| {
                 let out = session.peer_mut().forward_log(level, message);
+                if !out.is_empty() {
+                    forwarded_sent += 1;
+                }
                 session.broadcast(out);
             });
+            if forward_note_at.elapsed() >= FORWARD_NOTE_INTERVAL {
+                forward_note_at = Instant::now();
+                note_forwarded(forwarded_sent, session.peer().dropped_logs(), crate::forward::queue_drops().saturating_sub(queue_drops_before));
+            }
         }
 
         // Fork: shared progress, game thread -> side channel.
@@ -1182,11 +1206,28 @@ fn run_session(
                 );
             }
             fail_session(generation, "Couldn't reach your friend, no response. Try again.");
+            if forward {
+                note_forwarded(forwarded_sent, session.peer().dropped_logs(), crate::forward::queue_drops().saturating_sub(queue_drops_before));
+            }
             return SessionEnd::Ended;
         }
 
         std::thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// A forwarding client's note on how much of its log reached the host: every [`FORWARD_NOTE_INTERVAL`] and once when
+/// the link ends. The coop module's lines are not forwarded (forward.rs's noise filter), so this stays in the guest's
+/// own log, which is complete. Build 19's forwarded copy was read as "stopped after 27 s"; it was a sample running to
+/// the guest's leave (32 lines at once, then 8 a second; a full queue drops its oldest line).
+fn note_forwarded(sent: u64, limited: u64, dropped: u64) {
+    log::info!("{}", forwarded_text(sent, limited, dropped));
+}
+
+fn forwarded_text(sent: u64, limited: u64, dropped: u64) -> String {
+    format!(
+        "coop: forwarded {sent} line(s) to the host so far; {limited} held back by the rate limit (8 a second), {dropped} dropped from the full queue — the host's copy is a sample, this log is complete"
+    )
 }
 
 /// A changed build verdict: one log line, the notice for the game's message line (`build_info`, which a
@@ -1386,6 +1427,21 @@ impl Transport for SteamP2PTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_forwarding_note_names_the_three_counts() {
+        assert_eq!(
+            forwarded_text(1754, 10_900, 3),
+            "coop: forwarded 1754 line(s) to the host so far; 10900 held back by the rate limit (8 a second), 3 dropped from the full queue — the host's copy is a sample, this log is complete"
+        );
+    }
+
+    #[test]
+    fn the_off_text_follows_the_first_attempt() {
+        assert_eq!(off_text(false), "off (no session started yet)");
+        assert_eq!(off_text(true), "off (no session running; the last one ended)");
+        assert!(!off_text(true).contains("password") && !off_text(false).contains("password"));
+    }
 
     #[test]
     fn a_host_goes_back_to_waiting_only_over_its_own_state() {

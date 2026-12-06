@@ -85,6 +85,11 @@ impl SessionActionsTick {
         crate::horse_watch::tick();
         // The in-place join's blocks and rest (instant_join.rs).
         crate::instant_join::tick();
+        // Log-only probes: the multiplayer-only walls, the door finder's inputs and uses per load, the script doors'
+        // epoch summaries (docs/plans/2026-12-05/02-wall-and-door-probes.md).
+        crate::wall_watch::tick();
+        crate::objact_watch::tick();
+        crate::door_watch::tick();
     }
 }
 

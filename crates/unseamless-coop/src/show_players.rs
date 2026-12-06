@@ -18,6 +18,10 @@
 //!   spawn invincibility (bit 4, cleared by event 4064 normally) cleared with it.
 //!
 //! Live switch `show_players`.
+//!
+//! 2026-12-05 (docs/plans/2026-12-05/02-wall-and-door-probes.md, "Lining the two games up"): each game counts its own
+//! loads (`world_load::seq`), so the probe lines carry `L{seq}`, the "finished loading" word carries this game's load
+//! number (older builds ignore it), and two `probe sync` lines a load (no switch) pair the two logs' numbers.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -30,6 +34,20 @@ use fromsoftware_shared::Subclass;
 pub const KIND_LOADED: u8 = 18;
 
 static REPORTED_LOAD: AtomicU32 = AtomicU32::new(0);
+/// The load whose end the `probe sync` line has named.
+static SYNC_LOAD: AtomicU32 = AtomicU32::new(0);
+/// When `boss_rules::in_session_now()` last turned true on this game ("into the session" in the sync lines).
+static SESSION_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Seconds since this game's session began (0 when not in one).
+fn session_seconds() -> f32 {
+    SESSION_SINCE.try_lock().ok().and_then(|s| s.map(|t| t.elapsed().as_secs_f32())).unwrap_or(0.0)
+}
+
+/// The partner's load number as a sync line prints it (pure): `L?` for an older build's 0.
+fn partner_load_text(id: u32) -> String {
+    if id == 0 { "L?".to_string() } else { format!("L{id}") }
+}
 
 #[derive(Default)]
 struct State {
@@ -50,8 +68,9 @@ fn session() -> Option<(LobbyState, u32)> {
     })
 }
 
-/// From flag_sync's receiver: `from`'s game finished a load.
-pub fn on_loaded(from: u64) {
+/// From flag_sync's receiver: `from`'s game finished a load (`load`: its own load number; 0 from an older build).
+pub fn on_loaded(from: u64, load: u32) {
+    log::info!("probe sync: L{} here; the partner finished its load {}", crate::world_load::seq(), partner_load_text(load));
     // If this game's player is riding, its mount is sent again so that game shows the horse (horse_watch).
     crate::horse_watch::resend_mount_soon();
     // The host's lit graces for the guest's map (grace_map).
@@ -127,6 +146,18 @@ pub fn tick() {
 fn frame() {
     let Some((lobby, protocol)) = session() else { return };
     let in_session = matches!(lobby, LobbyState::Host | LobbyState::Client);
+    // The probes' clock and load line (no switch: two lines per load).
+    if let Ok(mut since) = SESSION_SINCE.try_lock() {
+        match (crate::boss_rules::in_session_now(), since.is_some()) {
+            (true, false) => *since = Some(std::time::Instant::now()),
+            (false, true) => *since = None,
+            _ => {}
+        }
+    }
+    let load = crate::world_load::seq();
+    if in_session && protocol == 6 && SYNC_LOAD.swap(load, Ordering::Relaxed) != load {
+        log::info!("probe sync: this game finished load L{load} ({:.1} s into the session)", session_seconds());
+    }
     let Ok(mut guard) = STATE.lock() else { return };
     let state = guard.get_or_insert_with(State::default);
     if !in_session {
@@ -137,10 +168,9 @@ fn frame() {
     if !crate::solo_rules::live_show_players() {
         return;
     }
-    // This game finished a load in the world: tell the others once.
-    let load = crate::world_load::seq();
+    // This game finished a load in the world: tell the others once, with this game's load number.
     if protocol == 6 && REPORTED_LOAD.swap(load, Ordering::Relaxed) != load {
-        crate::progress::report(KIND_LOADED, 0, crate::flag_sync::own_name());
+        crate::progress::report(KIND_LOADED, load, crate::flag_sync::own_name());
     }
     // Other players' characters here: (address, Steam id, hidden).
     let others = others();
@@ -170,5 +200,16 @@ fn frame() {
         flags.set_enable_render(true);
         flags.set_is_invincible(false);
         log::info!("show_players: another player's character was left hidden; shown (its game is in the world)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_builds_load_word_reads_as_unknown() {
+        assert_eq!(partner_load_text(0), "L?");
+        assert_eq!(partner_load_text(7), "L7");
     }
 }

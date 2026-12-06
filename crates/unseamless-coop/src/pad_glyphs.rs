@@ -218,6 +218,16 @@ const PROBE_NAMES: [&str; 12] = [
     "Scarlette",
 ];
 const KEY_SITES: usize = 8;
+/// Controller Settings, after its fourth hide call: the dialog looks up a fifth node, its PC picture `Win64` (the
+/// `lea r8` here), and hands it to its own set-up function instead of the hide call (static, 2026-12-05; spec
+/// docs/plans/2026-12-05/05-session-side-fixes.md item 5). So a "no" of the four sites means the PC layout has no
+/// display node of that name. Both are only checked in the image at install, for the probe line's text; neither is
+/// hooked or called.
+const PC_PICTURE_LEA_OFFSET: usize = 0x1_4096_93ef - 0x1_4000_0000;
+const PC_PICTURE_SETUP_OFFSET: usize = 0x1_4094_76d0 - 0x1_4000_0000;
+const PC_PICTURE_NAME: &str = "Win64";
+/// From that `lea` to the call of the set-up function (the lookup's own call lies between, at +0xF).
+const PC_PICTURE_CALL_AFTER: usize = 0x1F;
 const KEY_BITS: u32 = 0x0FF;
 const PAD_BITS: u32 = 0xF00;
 /// A call instruction's length: a site plus this is its return address.
@@ -296,6 +306,8 @@ static PAD_SEEN: AtomicU32 = AtomicU32::new(0);
 static PAD_REPORTED: AtomicU32 = AtomicU32::new(0);
 static PAD_LINES: AtomicU32 = AtomicU32::new(0);
 const PROBE_LINES_MAX: u32 = 6;
+/// The Controller Settings dialog's PC picture is set up as charted ([`pc_picture_ok`], checked at install).
+static PC_PICTURE_KNOWN: AtomicBool = AtomicBool::new(false);
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if addr < 0x10000 {
@@ -798,8 +810,9 @@ fn on_key_dialog(regs: *mut Registers) {
     });
 }
 
-/// The probe's log line for one dialog (`key`: Key Bindings, with its mode byte; else Controller Settings).
-fn probe_line(key: bool, mode: u8, seen: u32, object: u32) -> String {
+/// The probe's log line for one dialog (`key`: Key Bindings, with its mode byte; else Controller Settings, whose line
+/// says what "no" means; `pc_picture`: its PC picture node was found set up as charted at install).
+fn probe_line(key: bool, mode: u8, seen: u32, object: u32, pc_picture: bool) -> String {
     let result = |i: usize| match (seen >> i & 1, object >> i & 1) {
         (1, 1) => "yes",
         (1, _) => "other",
@@ -817,7 +830,15 @@ fn probe_line(key: bool, mode: u8, seen: u32, object: u32) -> String {
         (true, mode) => {
             format!("pad picture probe: KeyConfigDialog built (mode {mode}): none of the probed calls runs in this mode")
         }
-        (false, _) => format!("pad picture probe: PadSettingDialog built: {}", list(KEY_SITES..PROBE_NAMES.len())),
+        (false, _) => format!(
+            "pad picture probe: PadSettingDialog built: {} {}",
+            list(KEY_SITES..PROBE_NAMES.len()),
+            if pc_picture {
+                "(no = not a picture in this PC layout; its PC picture is the Win64 node, set up by 0x1409476D0 and not probed)"
+            } else {
+                "(no = not a picture in this layout)"
+            }
+        ),
     }
 }
 
@@ -839,7 +860,13 @@ fn probe_report(key: bool) {
     reported.store(count, Ordering::Relaxed);
     if lines.load(Ordering::Relaxed) < PROBE_LINES_MAX {
         lines.fetch_add(1, Ordering::Relaxed);
-        let line = probe_line(key, KEY_MODE.load(Ordering::Relaxed), SEEN.load(Ordering::Relaxed), OBJECT.load(Ordering::Relaxed));
+        let line = probe_line(
+            key,
+            KEY_MODE.load(Ordering::Relaxed),
+            SEEN.load(Ordering::Relaxed),
+            OBJECT.load(Ordering::Relaxed),
+            PC_PICTURE_KNOWN.load(Ordering::Relaxed),
+        );
         log::info!("pad_glyphs: {line}");
     }
 }
@@ -959,20 +986,40 @@ fn image_size(base: usize) -> usize {
 /// return address to its node by the image itself.
 fn probe_site_ok(base: usize, size: usize, i: usize) -> bool {
     let site = base + PROBE_CALL_RVAS[i];
-    let target = (site + CALL_LEN).wrapping_add(peek::<i32>(site + 1) as isize as usize);
-    if peek::<u8>(site) != 0xE8 || target != base + NODE_SHOW_OFFSET {
+    if peek::<u8>(site) != 0xE8 || call_target(site) != base + NODE_SHOW_OFFSET {
         return false;
     }
-    let lea = site - NAME_LEA_BACK[usize::from(i >= KEY_SITES)];
+    lea_loads_name(base, size, site - NAME_LEA_BACK[usize::from(i >= KEY_SITES)], PROBE_NAMES[i])
+}
+
+/// Whether the instruction at `lea` is `lea r8, [rip + x]` with `x` the address of exactly `name` (zero-terminated)
+/// inside the image.
+fn lea_loads_name(base: usize, size: usize, lea: usize, name: &str) -> bool {
     if !crate::patch::code_matches(lea, &[0x4C, 0x8D, 0x05]) {
         return false;
     }
     let text = (lea + 7).wrapping_add(peek::<i32>(lea + 3) as isize as usize);
-    let name = PROBE_NAMES[i].as_bytes();
+    let name = name.as_bytes();
     if text < base || text - base + name.len() + 1 > size {
         return false;
     }
     name.iter().enumerate().all(|(n, b)| peek::<u8>(text + n) == *b) && peek::<u8>(text + name.len()) == 0
+}
+
+/// Whether the Controller Settings dialog's fifth lookup loads the name `Win64` and its next call (after the lookup's
+/// own) goes to the dialog's picture set-up function, as charted. Only the probe line's wording depends on it.
+fn pc_picture_ok(base: usize, size: usize) -> bool {
+    let lea = base + PC_PICTURE_LEA_OFFSET;
+    if !lea_loads_name(base, size, lea, PC_PICTURE_NAME) {
+        return false;
+    }
+    let call = lea + PC_PICTURE_CALL_AFTER;
+    peek::<u8>(call) == 0xE8 && call_target(call) == base + PC_PICTURE_SETUP_OFFSET
+}
+
+/// The target of the `call rel32` at `site`.
+fn call_target(site: usize) -> usize {
+    (site + CALL_LEN).wrapping_add(peek::<i32>(site + 1) as isize as usize)
 }
 
 fn install_probe(base: usize) -> bool {
@@ -993,6 +1040,14 @@ fn install_probe(base: usize) -> bool {
         let (name, at) = (PROBE_NAMES[i], base + PROBE_CALL_RVAS[i]);
         log::warn!("pad_glyphs: the hide call for {name} at {at:#x} does not read as expected; {OFF}");
         return false;
+    }
+    let pc_picture = pc_picture_ok(base, size);
+    PC_PICTURE_KNOWN.store(pc_picture, Ordering::Relaxed);
+    if !pc_picture {
+        log::info!(
+            "pad_glyphs: the Controller Settings dialog's PC picture lookup ({PC_PICTURE_NAME} at {:#x}) does not read as charted; its probe line says less",
+            base + PC_PICTURE_LEA_OFFSET
+        );
     }
     type Body = fn(*mut Registers);
     // P0 last, and only when the two dialog hooks are in: it is the one that runs for every menu node.
@@ -1234,22 +1289,35 @@ mod tests {
         let seen = 0b1110_1100;
         let object = 0b0110_1100;
         assert_eq!(
-            probe_line(true, 0, seen, object),
+            probe_line(true, 0, seen, object, true),
             "pad picture probe: KeyConfigDialog built (pad mode): SelectKey/Win64 yes, SelectKey/PS4 yes, SelectKey/PS5 no, \
              Help/Win64 yes, Help/PS4 yes, Help/PS5 other"
         );
         assert_eq!(
-            probe_line(true, 1, 0b01, 0b01),
+            probe_line(true, 1, 0b01, 0b01, true),
             "pad picture probe: KeyConfigDialog built (keyboard mode): SelectKey yes, Help no (the platform pictures are not \
              touched in this mode)"
         );
         assert_eq!(
-            probe_line(true, 2, 0, 0),
+            probe_line(true, 2, 0, 0, true),
             "pad picture probe: KeyConfigDialog built (mode 2): none of the probed calls runs in this mode"
         );
         assert_eq!(
-            probe_line(false, 0, 0xD00, 0xC00),
-            "pad picture probe: PadSettingDialog built: PS4 other, PS5 no, XboxOne yes, Scarlette yes"
+            probe_line(false, 0, 0xD00, 0xC00, true),
+            "pad picture probe: PadSettingDialog built: PS4 other, PS5 no, XboxOne yes, Scarlette yes (no = not a picture \
+             in this PC layout; its PC picture is the Win64 node, set up by 0x1409476D0 and not probed)"
+        );
+        // Build 19 (2026-12-05): all four clear. "no" is the PC layout's answer, not a broken probe.
+        assert_eq!(
+            probe_line(false, 0, 0, 0, true),
+            "pad picture probe: PadSettingDialog built: PS4 no, PS5 no, XboxOne no, Scarlette no (no = not a picture in \
+             this PC layout; its PC picture is the Win64 node, set up by 0x1409476D0 and not probed)"
+        );
+        // The PC picture's set-up did not read as charted at install: the bracket says less.
+        assert_eq!(
+            probe_line(false, 0, 0, 0, false),
+            "pad picture probe: PadSettingDialog built: PS4 no, PS5 no, XboxOne no, Scarlette no (no = not a picture in \
+             this layout)"
         );
     }
 

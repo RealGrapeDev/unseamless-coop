@@ -689,8 +689,11 @@ fn tick_inner() {
         log::info!("session_flow: role {}", role.name());
     }
     if !active() {
-        // Nothing follows the views: goodbyes and driver failures are not kept for a later switch-on.
-        let _ = crate::progress::take_session();
+        // Nothing follows the views: goodbyes and driver failures are not kept for a later switch-on. A goodbye
+        // still ends its sender's load for net_watch (a player who leaves mid-load never sends "finished").
+        for e in crate::progress::take_session() {
+            crate::net_watch::partner_loaded(e.from);
+        }
         if let Ok(mut f) = FAILED.lock() {
             f.clear();
         }
@@ -706,6 +709,7 @@ fn tick_inner() {
             _ => "unknown",
         };
         log::info!("session_flow: goodbye from {}: {what}", unseamless_core::diagnostics::peer_tag(e.from));
+        crate::net_watch::partner_loaded(e.from);
         *LAST_BYE.lock().unwrap_or_else(|e| e.into_inner()) = Some((e.id, e.who, Instant::now()));
     }
     // 2. The partner's name (and id, for its log tag), while the roster has it.

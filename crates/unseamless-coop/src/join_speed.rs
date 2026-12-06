@@ -246,6 +246,36 @@ pub(crate) fn loads() -> u32 {
 /// The step machine's last logged step value (`[step+0x48]` at the advance).
 static CUR_STEP: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// The step value of MoveMap, the step the machine sits in while this game's player is in the world. A load of this
+/// game runs 17 -> 18 (Cleanup) -> 19 (Finish) -> 0 .. 16 -> 17 (live, build 19: steps 18, 19 and 0 logged 12 ms and
+/// 0.7 s apart), so [`loading`] (`step <= 16`) reads false for the load's first 0.7 s.
+const MOVE_MAP_STEP: u32 = 17;
+
+/// Whether a load of this game runs, from the moment it leaves the in-world step (2026-12-05 spec 05 item 2: the
+/// network period stepped back 0.2 s late, at step 0). [`loading`] and its other users are unchanged.
+pub(crate) fn in_load() -> bool {
+    in_load_at(CUR_STEP.load(Ordering::Relaxed))
+}
+
+/// [`in_load`] for a step value: known (not the start value `u32::MAX`) and not the in-world step.
+fn in_load_at(step: u32) -> bool {
+    step != u32::MAX && step != MOVE_MAP_STEP
+}
+
+/// Whether an advance from `prev` to `step` leaves the in-world step: the start of a load of this game (once per load).
+fn leaves_world_step(prev: u32, step: u32) -> bool {
+    prev == MOVE_MAP_STEP && step != MOVE_MAP_STEP
+}
+
+/// Whether the step hook sends the "load started" word (`net_watch::KIND_LOADING`) for an advance from `prev` to
+/// `step`: the load starts, this game is in a session, and its "finished loading" word will be sent too (show_players'
+/// `KIND_LOADED` goes out only while the live switch `show_players` is on). Review 2026-12-05: with `show_players`
+/// off, a start word alone held the partner's network period at 33 ms for the 30 s expiry after every load, and its
+/// "30 s old" line read like a lost message. So `show_players` off leaves the partner's period as build 19 had it.
+fn load_word_due(prev: u32, step: u32, in_session: bool, end_word_sent: bool) -> bool {
+    leaves_world_step(prev, step) && in_session && end_word_sent
+}
+
 /// The area-lighting controller's update (`0x14064B400`, rcx = `[0x143D70410]`).
 const AREA_LIGHT_UPDATE: usize = 0x1_4064_b400 - 0x1_4000_0000;
 const AREA_LIGHT_HEAD: [u8; 18] = [0x48, 0x8B, 0xC4, 0x55, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA1, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00];
@@ -634,7 +664,13 @@ pub fn install(base: usize) {
                         let step = peek::<u32>((*regs).rcx as usize + 0x48);
                         log_step(step);
                         split_step(step);
-                        CUR_STEP.store(step, Ordering::Relaxed);
+                        let prev = CUR_STEP.swap(step, Ordering::Relaxed);
+                        // The others hear the moment this game's load starts (net_watch keeps 33 ms on their side
+                        // until this game's "finished loading" word, show_players' KIND_LOADED). Only while that end
+                        // word is sent (live switch show_players), so start and end always come as a pair.
+                        if load_word_due(prev, step, crate::boss_rules::in_session_now(), crate::solo_rules::live_show_players()) {
+                            crate::progress::report(crate::net_watch::KIND_LOADING, crate::world_load::seq(), String::new());
+                        }
                         if step == 16 && let Ok(mut h) = HORSE_SINCE.lock() {
                             *h = Some(Instant::now());
                         }
@@ -839,5 +875,38 @@ fn make_sync_due(g: usize) {
     unsafe {
         ((g + 0x1d4) as *mut f32).write_volatile(3.0);
         ((g + 0x1d8) as *mut f32).write_volatile(5.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_load_starts_when_the_world_step_ends() {
+        // Start (nothing seen), a load's steps 0..=16, the world (17), the next load's 18, 19 and 0.
+        let steps: Vec<u32> = std::iter::once(u32::MAX).chain(0..=16).chain([17, 18, 19, 0]).collect();
+        let read: Vec<bool> = steps.iter().map(|s| in_load_at(*s)).collect();
+        let mut want = vec![false];
+        want.extend([true; 17]);
+        want.extend([false, true, true, true]);
+        assert_eq!(read, want);
+        // The word is sent once per load: on leaving 17 only.
+        let leaves: Vec<bool> = steps.windows(2).map(|w| leaves_world_step(w[0], w[1])).collect();
+        assert_eq!(leaves.iter().filter(|l| **l).count(), 1);
+        assert!(leaves_world_step(17, 18));
+        assert!(!leaves_world_step(17, 17) && !leaves_world_step(16, 17) && !leaves_world_step(18, 19));
+        assert!(!leaves_world_step(u32::MAX, 0));
+    }
+
+    #[test]
+    fn the_load_word_goes_out_only_with_its_end_word() {
+        // In a session, show_players on: the start word goes out as the load starts.
+        assert!(load_word_due(17, 18, true, true));
+        // show_players off: no "finished loading" word will follow, so no start word either.
+        assert!(!load_word_due(17, 18, true, false));
+        // Out of a session, or not the start of a load: never.
+        assert!(!load_word_due(17, 18, false, true));
+        assert!(!load_word_due(18, 19, true, true) && !load_word_due(16, 17, true, true));
     }
 }

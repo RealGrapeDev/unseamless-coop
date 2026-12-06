@@ -54,6 +54,11 @@ static SEQ: AtomicU32 = AtomicU32::new(0);
 type Received = HashMap<u64, (Spot, Instant)>;
 static RECEIVED: Mutex<Option<Received>> = Mutex::new(None);
 static LOGS: AtomicU32 = AtomicU32::new(0);
+/// Each sender's last (block, alive, fight), for the change line (docs/plans/2026-12-05/01; written with
+/// `fight_needs_boss_here` on or off).
+type Seen = HashMap<u64, (u32, bool, bool)>;
+static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+static SEEN_LOGS: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn encode(s: &Spot) -> String {
     format!(
@@ -133,6 +138,11 @@ pub fn on_spot(from: u64, text: &str) {
     };
     if let Ok(mut r) = RECEIVED.lock() {
         r.get_or_insert_with(HashMap::new).insert(from, (spot, Instant::now()));
+    }
+    let now = (spot.block, spot.alive, spot.fight);
+    let changed = SEEN.lock().ok().is_some_and(|mut m| m.get_or_insert_with(HashMap::new).insert(from, now) != Some(now));
+    if changed && crate::door_watch::take_line(&SEEN_LOGS, 200, "respawn_target: places") {
+        log::info!("respawn_target: another player's place: block {:#x} alive {} fight {}", spot.block, spot.alive, spot.fight);
     }
 }
 

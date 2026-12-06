@@ -364,7 +364,7 @@ fn frame() {
             crate::progress::report(KIND_REST, 0, crate::flag_sync::own_name());
             // A load would have raised this game's 4069 (OnEnableDraw) on its arrival, which is what the other
             // games' show_players waits for; none ran, so say it now.
-            crate::progress::report(crate::show_players::KIND_LOADED, 0, crate::flag_sync::own_name());
+            crate::progress::report(crate::show_players::KIND_LOADED, crate::world_load::seq(), crate::flag_sync::own_name());
             // No load ran, so the load-time ask for the host's block-owner table did not either: ask now if the
             // join-time table is missing or has gaps.
             crate::solo_rules::owners_after_instant_join();

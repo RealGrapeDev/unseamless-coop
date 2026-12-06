@@ -372,6 +372,19 @@ static FLAG_LOGS: AtomicU32 = AtomicU32::new(0);
 static HELD_BACK: AtomicU32 = AtomicU32::new(0);
 const FLAG_LOG_MAX: u32 = 20_000;
 
+/// When this game last set an ObjAct flag on itself (`[Object]`: its own door use, or the game's replay of the other
+/// game's door use), by flag id (live switch `objact_watch`, log only; docs/plans/2026-12-05/02-wall-and-door-probes.md).
+static OBJECT_SETS: Mutex<Option<HashMap<u32, std::time::Instant>>> = Mutex::new(None);
+static OBJECT_ALONE_LOGS: AtomicU32 = AtomicU32::new(0);
+/// How far back a door use of this game counts for a peer's object flag of the same id.
+const OBJECT_USE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a peer's object flag arrives with no `[Object]` set of the same id on this game within
+/// [`OBJECT_USE_WINDOW`] (pure): the door's use did not reach this game (it was not loaded here), or not yet.
+fn object_use_missing(since_last_set: Option<std::time::Duration>) -> bool {
+    since_last_set.is_none_or(|d| d > OBJECT_USE_WINDOW)
+}
+
 #[derive(Default)]
 struct Tables {
     /// Grace event flag -> place name text id.
@@ -871,6 +884,17 @@ fn after_set(r: &Registers, id: u32, old: bool) {
     let ret = ret_va.wrapping_sub(base);
     let class = classify(id, kind, ret);
     note_local_change(id, class == Class::NetSynced);
+    if class == Class::Object
+        && state
+        && crate::solo_rules::live_objact_watch()
+        && let Ok(mut sets) = OBJECT_SETS.try_lock()
+    {
+        let sets = sets.get_or_insert_with(HashMap::new);
+        if sets.len() >= 4096 {
+            sets.clear();
+        }
+        sets.insert(id, std::time::Instant::now());
+    }
     if FLAG_LOGS.fetch_add(1, Ordering::Relaxed) < FLAG_LOG_MAX {
         let name = if kind == 1 { c_string(peek::<usize>(tag + 8)) } else { String::new() };
         let on = if state { "on" } else { "off" };
@@ -1421,6 +1445,23 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
             }
         }
         KIND_OBJECT | KIND_BOSS | KIND_DEATH | KIND_STORY | KIND_WORLD => {
+            if e.kind == KIND_OBJECT && crate::solo_rules::live_objact_watch() {
+                let since = OBJECT_SETS.try_lock().ok().and_then(|s| s.as_ref().and_then(|m| m.get(&e.id).map(|t| t.elapsed())));
+                if object_use_missing(since)
+                    && crate::door_watch::take_line(&OBJECT_ALONE_LOGS, 100, "flag_sync: object flags applied without a door use")
+                {
+                    log::info!(
+                        "flag_sync: object flag {} applied without this game's own door use arriving (the door here may stay shut, and a later press would turn the flag off on both games); it read {} here (L{})",
+                        e.id,
+                        match flag_value(e.id) {
+                            Some(true) => "on",
+                            Some(false) => "off",
+                            None => "?",
+                        },
+                        crate::world_load::seq()
+                    );
+                }
+            }
             if flag_value(e.id) != Some(true) {
                 set_flag(e.id);
                 if let Ok(mut m) = LAST_APPLIED.lock() {
@@ -1505,9 +1546,12 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         crate::follow_host::KIND_MOVED => crate::follow_host::on_moved(e.from, &e.who),
         crate::solo_rules::KIND_OWNERS_PLEASE => crate::solo_rules::owners_requested(e.from, e.id),
         crate::show_players::KIND_LOADED => {
-            crate::show_players::on_loaded(e.from);
+            crate::show_players::on_loaded(e.from, e.id);
             crate::spirit_share::member_loaded();
+            crate::net_watch::partner_loaded(e.from);
         }
+        // Another game's load started (2026-12-05 spec 05 item 2): the network period keeps 33 ms until its word above.
+        crate::net_watch::KIND_LOADING => crate::net_watch::partner_loading(e.from),
         crate::instant_join::KIND_REST => crate::instant_join::on_rest(&e.who),
         crate::ending::KIND_ENDING => crate::ending::on_host_ending(e.id, &e.who),
         crate::grace_map::KIND_GRACE_MAP => crate::grace_map::on_host_group(e.id, &e.who),
@@ -2569,6 +2613,8 @@ pub(crate) fn before_world_reset() {
 /// reset left its copy on and its restarted scripts sent the stale ones back (2026-12-04: 10012805), so the stale
 /// copies are turned off without sending anything, and the host is asked for its values of every one that was on.
 pub(crate) fn after_world_reset(followed: bool) {
+    // The world's scripts restart after the reset: draw_watch logs their instructions anew.
+    crate::draw_watch::new_generation(if followed { "the host's world reset, followed" } else { "this world's reset" });
     if !ARMED.load(Ordering::Relaxed) {
         return;
     }
@@ -3199,6 +3245,21 @@ mod world_change_tests {
         }
         assert!(!WORLD_CHANGE_FLAGS.contains(&1_042_363_740));
         assert!(!WORLD_CHANGE_FLAGS.contains(&71_100));
+    }
+}
+
+#[cfg(test)]
+mod objact_flag_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A peer's object flag is "alone" when this game set no `[Object]` flag of that id in the last 10 s.
+    #[test]
+    fn an_object_flag_with_no_door_use_here_is_noted() {
+        assert!(object_use_missing(None));
+        assert!(!object_use_missing(Some(Duration::from_secs(3))));
+        assert!(!object_use_missing(Some(OBJECT_USE_WINDOW)));
+        assert!(object_use_missing(Some(Duration::from_secs(11))));
     }
 }
 
