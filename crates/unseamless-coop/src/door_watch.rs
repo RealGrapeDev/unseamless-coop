@@ -7,7 +7,7 @@
 //! the condition holds the ActionButtonParam id at +0x28, the entity at +0x2C, the verdict in bit 0 of +0x18. The
 //! test first gives up if an earlier condition of its group already decides it (an AND with a false one, an OR
 //! with a true one), then finds the player and the entity, then asks the region system `0x140A67800(sys,
-//! player, target, abp id, key)` (the only caller is this test), and only then the button manager (invalid /
+//! player, target, abp id, key, dummy-poly offset, margin)` (the only caller is this test), and only then the button manager (invalid /
 //! greyout flags, riding, HUD state), which shows the prompt. Nothing in that path reads the session, the world
 //! owner or the chr type. So this logs, per (event, slot, button, entity), whether the region was reached and its
 //! answer, and the verdict; and once per event its EMEVD instructions (bank[id] and the first argument bytes):
@@ -29,6 +29,14 @@
 //!
 //! Build 21 (docs/plans/2026-12-05b/05-melina-torrent-probes.md), under `melina_watch`: event 950 (Melina's first
 //! meeting) is dumped to its end, not cut at instruction 80 (its steps after the cutscene).
+//!
+//! Build 22 (docs/plans/2026-12-06/01-boss-fog-prompts.md, PORT item 107): the region hook passed the region function 5
+//! of its 7 arguments since build 13. The two left out (a dummy-poly offset and a radius margin) were junk, so a box
+//! region (every boss fog wall, imp seal and script lever) fell back to its asset's origin and never held the player:
+//! no 3[24] prompt was drawn on any game. The hook now forwards all three stack slots (`hook::forward_with_stack`), is
+//! installed only when both callers and its two stack reads still read as charted, and only with `door_watch` on at
+//! start (off: the region function is not hooked at all). The first in-region line of each key in a load names the
+//! forwarded offset and margin.
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -42,6 +50,31 @@ const TEST_PROLOGUE: [u8; 18] =
     [0x48, 0x8B, 0xC4, 0x55, 0x57, 0x41, 0x56, 0x48, 0x8D, 0x68, 0x88, 0x48, 0x81, 0xEC, 0x60, 0x01, 0x00, 0x00];
 const REGION_OFFSET: usize = 0x1_40a6_7800 - 0x1_4000_0000;
 const REGION_PROLOGUE: [u8; 16] = [0x48, 0x8B, 0xC4, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00];
+/// The region function takes seven arguments (PORT item 107): sys, player, target, the ActionButtonParam id in
+/// registers, then on the stack the key (entry `+0x28`), a dword dummy-poly offset (`+0x30`, read by all three shape
+/// tests: the box test adds it to the row's dummy poly before the lookup) and a float radius margin (`+0x38`, the
+/// cylinder test). The hook forwards all three stack slots.
+pub(crate) const REGION_STACK_SLOTS: usize = 3;
+/// Its two callers in the condition test `0x140577F90`, from the zeroing of xmm6 through the call: xmm6 stored as the
+/// margin at `[rsp+0x30]`, a dword 0 as the dummy-poly offset at `[rsp+0x28]`, the key at `[rsp+0x20]`, r9d/r8/rdx (and
+/// at B rcx), the call. The install refuses the hook when either differs (fail closed: the game's own test runs).
+const REGION_CALL_A_OFFSET: usize = 0x1_4057_80da - 0x1_4000_0000;
+const REGION_CALL_A_PROLOGUE: [u8; 37] = [
+    0x0F, 0x57, 0xF6, 0xF3, 0x0F, 0x11, 0x74, 0x24, 0x30, 0xC7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0x7C, 0x24, 0x20, 0x44, 0x8B, 0x4B, 0x28, 0x4D, 0x8B, 0xC6, 0x48, 0x8B, 0xD6, 0xE8, 0x01, 0xF7, 0x4E, 0x00,
+];
+const REGION_CALL_B_OFFSET: usize = 0x1_4057_8174 - 0x1_4000_0000;
+const REGION_CALL_B_PROLOGUE: [u8; 40] = [
+    0x0F, 0x57, 0xF6, 0xF3, 0x0F, 0x11, 0x74, 0x24, 0x30, 0xC7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0x44, 0x24, 0x20, 0x44, 0x8B, 0x4B, 0x28, 0x4D, 0x8B, 0xC6, 0x48, 0x8B, 0xD6, 0x48, 0x8B, 0xCF, 0xE8, 0x64, 0xF6, 0x4E,
+    0x00,
+];
+/// The region function's own reads of its stack arguments (three pushes and a 0x80 frame: entry `+0x30` is `[rsp+0xC8]`,
+/// `+0x38` is `[rsp+0xD0]`): the dummy-poly offset (a dword load) and the margin (a float load).
+const REGION_READ_DUMMY_OFFSET: usize = 0x1_40a6_7916 - 0x1_4000_0000;
+const REGION_READ_DUMMY_PROLOGUE: [u8; 7] = [0x8B, 0x84, 0x24, 0xC8, 0x00, 0x00, 0x00];
+const REGION_READ_MARGIN_OFFSET: usize = 0x1_40a6_7976 - 0x1_4000_0000;
+const REGION_READ_MARGIN_PROLOGUE: [u8; 9] = [0xF3, 0x0F, 0x10, 0x84, 0x24, 0xD0, 0x00, 0x00, 0x00];
 /// `CSEmkEventIns`'s vtable (the asking event).
 const EVENT_VTABLE_OFFSET: usize = 0x1_42a6_2d40 - 0x1_4000_0000;
 
@@ -49,6 +82,19 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 /// Inside a test: the region system was asked (1 = false, 2 = true; 0 = not asked).
 static IN_TEST: AtomicBool = AtomicBool::new(false);
 static REGION: AtomicU8 = AtomicU8::new(0);
+/// Inside a test: the dummy-poly offset and the margin's bits the region system was asked with (forwarded unchanged).
+static REGION_DUMMY: AtomicU32 = AtomicU32::new(0);
+/// The region function was hooked at start ([`install_region`]). Without it the condition hook never sees a region
+/// answer (REGION stays 0, which would read as "not reached"): its lines then say `unhooked` instead.
+static REGION_HOOKED: AtomicBool = AtomicBool::new(false);
+/// The one "on, but the region function is not hooked" line was written.
+static UNHOOKED_SAID: AtomicBool = AtomicBool::new(false);
+static REGION_MARGIN: AtomicU32 = AtomicU32::new(0);
+/// Keys whose first in-region line of the current load was written (with the forwarded offset and margin), and the
+/// lines written (one cap line after [`FIRST_IN_LOG_MAX`]).
+static FIRST_IN: Mutex<Option<FirstIn>> = Mutex::new(None);
+static FIRST_IN_LOGS: AtomicU32 = AtomicU32::new(0);
+const FIRST_IN_LOG_MAX: u32 = 300;
 /// Region and edge lines per session (the verdict lines have their own ceiling, [`VERDICT_LOG_MAX`]).
 const LOG_MAX: u32 = 1500;
 static LOGS: AtomicU32 = AtomicU32::new(0);
@@ -110,6 +156,52 @@ struct KeyState {
 struct Seen {
     epoch: u64,
     keys: HashMap<Key, KeyState>,
+}
+
+/// The keys of one load that already wrote their first in-region line.
+#[derive(Default)]
+struct FirstIn {
+    load: u32,
+    keys: HashSet<Key>,
+}
+
+/// Whether this in-region edge is the key's first in `load` (pure): a new load forgets the keys of the last one.
+fn first_in_load(seen: &mut FirstIn, load: u32, key: Key) -> bool {
+    if seen.load != load {
+        seen.load = load;
+        seen.keys.clear();
+    }
+    seen.keys.insert(key)
+}
+
+/// What the region hook does at start (pure): hooked only with `door_watch` on at start and every byte check passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Install {
+    Hook,
+    /// `door_watch` off at start: nothing hooked on the region function.
+    Off,
+    /// A caller, the entry or one of its stack reads differs from what was charted: nothing hooked.
+    Differs,
+}
+
+/// The region part of a verdict line (pure): the region answer (0 not reached, 1 not in it, 2 in it), or `unhooked` when
+/// the region function was not hooked at start and no answer is seen.
+fn region_text(region: u8, hooked: bool) -> String {
+    if hooked { region.to_string() } else { "unhooked".to_string() }
+}
+
+/// A summary line's text (pure): with the region function not hooked, its "reached" and "in" counts were not measured
+/// (every test reads as not reached), and the line says so.
+fn summary_text(text: &str, hooked: bool) -> String {
+    if hooked { text.to_string() } else { format!("{text} (region function not hooked: reached and in not measured)") }
+}
+
+fn region_install(on: bool, checks_ok: bool) -> Install {
+    match (on, checks_ok) {
+        (false, _) => Install::Off,
+        (true, true) => Install::Hook,
+        (true, false) => Install::Differs,
+    }
 }
 
 /// A region edge.
@@ -302,34 +394,152 @@ fn readable_region(addr: usize) -> Option<(usize, usize)> {
 }
 
 /// Whether `len` bytes at `addr` are committed, readable memory. Answered from the regions the OS reported in the
-/// last second where it can be ([`Regions`]); the OS is asked only for an address outside all of them.
+/// last second where it can be ([`Regions`]); the OS is asked only for an address outside all of them, and with
+/// `os_check_budget` on only within the budget ([`readable_now`]: an ask over it reads "no" here, so a probe skips its
+/// line).
+#[track_caller]
 pub(crate) fn readable(addr: usize, len: usize) -> bool {
+    let budgeted = crate::solo_rules::live_os_check_budget() && !OS_ASK_EXEMPT.with(std::cell::Cell::get);
+    readable_with(addr, len, budgeted, std::panic::Location::caller()).unwrap_or(false)
+}
+
+/// [`readable`] with the over-budget answer told apart: None when the cache does not know the address and the OS may
+/// not be asked now (`os_check_budget`); the caller can try again on a later frame.
+#[track_caller]
+pub(crate) fn readable_now(addr: usize, len: usize) -> Option<bool> {
+    let budgeted = crate::solo_rules::live_os_check_budget() && !OS_ASK_EXEMPT.with(std::cell::Cell::get);
+    readable_with(addr, len, budgeted, std::panic::Location::caller())
+}
+
+/// [`readable`] without the budget (build 21): for the callers whose answer decides behaviour (solo_feel's boss fog
+/// rules through [`instruction_ids`] / [`current_index`], spirit_share's create guard) and the probes with their own
+/// budget of OS questions (wall_watch's walk, objact_watch's node walk, horse_watch's origin probe: 2 a load key),
+/// and the one-shot reads a refusal would lose for the session ([`dump_event`]: its key is kept before it reads, once
+/// per (event, block) and at most [`DUMP_MAX`] a session; solo_feel's install-time mode line) or for the load
+/// (sign_watch's placed line through `draw_watch::script_args`: once per NPC and load). A caller that keeps its answers
+/// and has no budget of its own uses [`readable_now`] and keeps nothing on None (objact_watch's entry array, talk_sync's
+/// grace talk poll).
+#[track_caller]
+pub(crate) fn readable_always(addr: usize, len: usize) -> bool {
+    readable_with(addr, len, false, std::panic::Location::caller()).unwrap_or(false)
+}
+
+fn readable_with(addr: usize, len: usize, budgeted: bool, at: &'static std::panic::Location<'static>) -> Option<bool> {
     if addr < 0x10000 {
-        return false;
+        return Some(false);
     }
-    let Some(last) = addr.checked_add(len) else { return false };
+    let Some(last) = addr.checked_add(len) else { return Some(false) };
     let now = std::time::Instant::now();
     if REGIONS.try_lock().is_ok_and(|regions| regions.holds(addr, last, now)) {
         REGION_HITS.fetch_add(1, Ordering::Relaxed);
-        return true;
+        return Some(true);
+    }
+    if budgeted && !claim_os_ask(now) {
+        REGION_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        note_asker(at, None);
+        return None;
     }
     let answer = readable_region(addr);
     let micros = u32::try_from(now.elapsed().as_micros()).unwrap_or(u32::MAX);
+    note_asker(at, Some(micros));
+    if !budgeted {
+        REGION_UNBUDGETED.fetch_add(1, Ordering::Relaxed);
+    }
     let total = REGION_ASK_MICROS.fetch_add(micros, Ordering::Relaxed).saturating_add(micros);
     let asked = REGION_ASKED.fetch_add(1, Ordering::Relaxed) + 1;
     // Evidence for the next log: how often the OS was asked and what it cost (one line per 64 questions, 40 at most).
     if asked.is_multiple_of(64) && take_line(&REGION_NOTES, 40, "door_watch: memory checks") {
+        let top = ASKERS.try_lock().map(|t| askers_text(&t.rows)).unwrap_or_default();
         log::info!(
-            "door_watch: memory checks so far: {asked} asked of the OS ({} ms in all), {} answered from the last second's answers",
+            "door_watch: memory checks so far: {asked} asked of the OS ({} ms in all; {} of them outside the budget), {} answered from the last second's answers, {} skipped over the budget; top askers: {top}",
             total / 1000,
-            REGION_HITS.load(Ordering::Relaxed)
+            REGION_UNBUDGETED.load(Ordering::Relaxed),
+            REGION_HITS.load(Ordering::Relaxed),
+            REGION_SKIPPED.load(Ordering::Relaxed)
         );
     }
-    let Some((base, end)) = answer else { return false };
+    let Some((base, end)) = answer else { return Some(false) };
     if let Ok(mut regions) = REGIONS.try_lock() {
         regions.put(base, end, now);
     }
-    last <= end
+    Some(last <= end)
+}
+
+/// docs/plans/2026-12-06/13-session-side-fixes.md item 2 (live switch `os_check_budget`): build 21 asked the OS 960
+/// times on the guest in 35 minutes, 9.7 ms each on the asking thread (the game thread for the probes). With the switch
+/// on the OS is asked at most once per [`OS_ASK_GAP`] (per process) by the budgeted callers.
+const OS_ASK_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+/// When the OS was last asked by a budgeted caller: microseconds since [`OS_EPOCH`] plus one (0: never).
+static LAST_OS_ASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OS_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// Asks refused by the budget.
+static REGION_SKIPPED: AtomicU32 = AtomicU32::new(0);
+/// Asks made outside the budget (`readable_always`, [`Known::check`], or every ask with `os_check_budget` off): the
+/// "at most twice a second" of the switch holds for the others only.
+static REGION_UNBUDGETED: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    /// Set while [`Known::check`] asks: a pointer is asked once per load there, so its asks are never budgeted (a
+    /// refusal would be kept for the load).
+    static OS_ASK_EXEMPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a budgeted ask may go to the OS now (pure): never asked, or the last ask [`OS_ASK_GAP`] or longer ago.
+fn os_ask_allowed(last_us: u64, now_us: u64) -> bool {
+    last_us == 0 || now_us.saturating_sub(last_us) >= OS_ASK_GAP.as_micros() as u64
+}
+
+/// Takes the budget's next ask (lock-free; of two threads at once only one wins).
+fn claim_os_ask(now: std::time::Instant) -> bool {
+    let epoch = *OS_EPOCH.get_or_init(std::time::Instant::now);
+    let now_us = u64::try_from(now.saturating_duration_since(epoch).as_micros()).unwrap_or(u64::MAX - 1) + 1;
+    let last = LAST_OS_ASK.load(Ordering::Relaxed);
+    os_ask_allowed(last, now_us) && LAST_OS_ASK.compare_exchange(last, now_us, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// One caller location's OS asks: (file, line, asks, microseconds, skips).
+type Asker = (&'static str, u32, u32, u64, u32);
+const ASKER_ROWS: usize = 16;
+struct Askers {
+    rows: Vec<Asker>,
+}
+static ASKERS: Mutex<Askers> = Mutex::new(Askers { rows: Vec::new() });
+
+/// Counts an ask (`Some(micros)`) or a skip (None) for its caller location (try_lock: a busy table drops the count).
+fn note_asker(at: &'static std::panic::Location<'static>, took: Option<u32>) {
+    let Ok(mut t) = ASKERS.try_lock() else { return };
+    let (file, line) = (at.file(), at.line());
+    let i = match t.rows.iter().position(|r| r.0 == file && r.1 == line) {
+        Some(i) => i,
+        None if t.rows.len() < ASKER_ROWS => {
+            t.rows.push((file, line, 0, 0, 0));
+            t.rows.len() - 1
+        }
+        None => return,
+    };
+    let row = &mut t.rows[i];
+    match took {
+        Some(us) => {
+            row.2 += 1;
+            row.3 += u64::from(us);
+        }
+        None => row.4 += 1,
+    }
+}
+
+/// The five callers that cost the most OS time (pure): "file:line N asks M ms (K skipped)", most first.
+fn askers_text(rows: &[Asker]) -> String {
+    let mut rows: Vec<&Asker> = rows.iter().collect();
+    rows.sort_by(|a, b| b.3.cmp(&a.3).then(b.4.cmp(&a.4)));
+    let parts: Vec<String> = rows
+        .iter()
+        .take(5)
+        .map(|(file, line, asks, us, skips)| {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            format!("{file}:{line} {asks} asks {} ms ({skips} skipped)", us / 1000)
+        })
+        .collect();
+    if parts.is_empty() { "none".to_string() } else { parts.join(", ") }
 }
 
 /// Whether `len` bytes at `addr` lie in a region the OS reported in the last second (never asks the OS; a hit counts as
@@ -371,14 +581,22 @@ impl<const N: usize> Known<N> {
         if ptr < 0x10000 {
             return false;
         }
-        let Some(link) = self.links.get_mut(i) else { return ask(ptr, len) };
+        let Some(link) = self.links.get_mut(i) else { return exempt_ask(ask, ptr, len) };
         if link.0 == ptr {
             return link.1;
         }
-        let ok = ask(ptr, len);
+        let ok = exempt_ask(ask, ptr, len);
         *link = (ptr, ok);
         ok
     }
+}
+
+/// A [`Known`] ask: outside the OS check budget (asked once per pointer per load; build 21 behaviour).
+fn exempt_ask(ask: impl FnOnce(usize, usize) -> bool, ptr: usize, len: usize) -> bool {
+    let was = OS_ASK_EXEMPT.with(|e| e.replace(true));
+    let ok = ask(ptr, len);
+    OS_ASK_EXEMPT.with(|e| e.set(was));
+    ok
 }
 
 /// What one line of a capped kind does (pure): write it, write the one cap line instead (the first line over the cap),
@@ -453,10 +671,55 @@ pub(crate) fn install_probe_retn(probe: &str, name: &str, site: usize, prologue:
     }
 }
 
-pub fn install(base: usize) {
+/// Install the probe. `door_watch_on`: the live switch `door_watch` at start (off: the region function is not hooked at
+/// all, the game's own region test runs untouched; the condition hook only forwards while the switch is off; switched on
+/// later, its lines say `unhooked` for the region until a restart).
+pub fn install(base: usize, door_watch_on: bool) {
     BASE.store(base, Ordering::Relaxed);
-    install_probe_retn("door_watch", "the action-button region", base + REGION_OFFSET, &REGION_PROLOGUE, region_hook);
+    install_region(base, door_watch_on);
     install_probe_retn("door_watch", "the action-button condition", base + TEST_OFFSET, &TEST_PROLOGUE, test_hook);
+}
+
+/// The bytes the region hook is installed on: its entry (the bytes the hook library moves), its two callers (they pass
+/// the seven arguments the hook forwards) and its two reads of the stack arguments.
+fn region_checks() -> [(usize, &'static [u8]); 5] {
+    [
+        (REGION_OFFSET, &REGION_PROLOGUE),
+        (REGION_CALL_A_OFFSET, &REGION_CALL_A_PROLOGUE),
+        (REGION_CALL_B_OFFSET, &REGION_CALL_B_PROLOGUE),
+        (REGION_READ_DUMMY_OFFSET, &REGION_READ_DUMMY_PROLOGUE),
+        (REGION_READ_MARGIN_OFFSET, &REGION_READ_MARGIN_PROLOGUE),
+    ]
+}
+
+fn install_region(base: usize, on: bool) {
+    // Off at start: no byte is read and nothing is hooked.
+    let differs = if on { region_checks().into_iter().find(|(offset, bytes)| !code_reads(base + offset, bytes)) } else { None };
+    match region_install(on, differs.is_none()) {
+        Install::Off => {
+            log::info!("door_watch: region hook off (door_watch off at start; the game's own region test runs untouched)");
+        }
+        Install::Differs => {
+            let rva = 0x1_4000_0000 + differs.map_or(0, |(offset, _)| offset);
+            log::warn!("door_watch: the region's callers or reads differ at {rva:#x} — not hooked (the game's own region test runs untouched)");
+        }
+        Install::Hook => {
+            let site = base + REGION_OFFSET;
+            // SAFETY: a byte-checked function entry whose moved bytes (the 16 checked ones) hold no relative instruction;
+            // its two callers and its stack reads were checked too; the body forwards every argument unchanged.
+            match unsafe { hook_closure_retn(site, region_hook, CallbackOption::None, HookFlags::empty()) } {
+                Ok(h) => {
+                    std::mem::forget(h);
+                    REGION_HOOKED.store(true, Ordering::Relaxed);
+                    log::info!(
+                        "door_watch: the action-button region hooked at {site:#x} ({} arguments forwarded)",
+                        4 + REGION_STACK_SLOTS
+                    );
+                }
+                Err(e) => log::warn!("door_watch: hooking the action-button region failed: {e:?}"),
+            }
+        }
+    }
 }
 
 fn call_original(r: &Registers, ori: usize) -> u64 {
@@ -468,13 +731,15 @@ fn call_original(r: &Registers, ori: usize) -> u64 {
 fn region_hook(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
-    // Five arguments: the fifth (the key) is at [rsp+0x28] at the entry.
-    let key = peek::<u64>(r.rsp as usize + 0x28);
-    // SAFETY: the trampoline of `0x140A67800(sys, player, target, abp id, key)`.
-    let f: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
-    let ret = f(r.rcx, r.rdx, r.r8, r.r9, key);
+    // Seven arguments `0x140A67800(sys, player, target, abp id, key, dummy-poly offset, margin)`: the last three on the
+    // stack at entry +0x28/+0x30/+0x38, forwarded raw (builds 13-21 forwarded the key only: the box fell back to the
+    // asset's origin and no 3[24] prompt was ever drawn). Slot 0 is the key.
+    let slots = crate::hook::stack_slots::<REGION_STACK_SLOTS>(r.rsp);
+    let ret = crate::hook::forward_with_stack(r, ori, &slots);
     if IN_TEST.load(Ordering::Relaxed) {
         REGION.store(if ret as u8 != 0 { 2 } else { 1 }, Ordering::Relaxed);
+        REGION_DUMMY.store(slots[1] as u32, Ordering::Relaxed);
+        REGION_MARGIN.store(slots[2] as u32, Ordering::Relaxed);
     }
     ret as usize
 }
@@ -485,6 +750,13 @@ fn test_hook(regs: *mut Registers, ori: usize) -> usize {
     if !crate::solo_rules::live_door_watch() {
         IN_TEST.store(false, Ordering::Relaxed);
         return call_original(r, ori) as usize;
+    }
+    // Switched on with the region function not hooked (off at start, or its bytes differed): said once; the lines then
+    // read `unhooked` for the region.
+    if !REGION_HOOKED.load(Ordering::Relaxed) && !UNHOOKED_SAID.swap(true, Ordering::Relaxed) {
+        log::info!(
+            "door_watch: on, but the action-button region function is not hooked (door_watch was off at start, or its bytes differ: see the start lines); region answers read 'unhooked' until a restart with door_watch on"
+        );
     }
     IN_TEST.store(true, Ordering::Relaxed);
     REGION.store(0, Ordering::Relaxed);
@@ -568,7 +840,17 @@ fn note(cond: usize, event: usize, region: u8) {
         if let Some((old, new)) = change.verdict
             && take_line(&VERDICT_LOGS, VERDICT_LOG_MAX, "door_watch: verdict changes")
         {
-            log::info!("door_watch: L{load} verdict {old}->{new}: {what} (region {region})");
+            log::info!("door_watch: L{load} verdict {old}->{new}: {what} (region {})", region_text(region, REGION_HOOKED.load(Ordering::Relaxed)));
+        }
+        // Once per key and load: the stack arguments the region system was asked with (both expected 0; PORT item 107).
+        if change.region == Some(RegionEdge::Entered)
+            && cap_open(&FIRST_IN_LOGS, FIRST_IN_LOG_MAX)
+            && FIRST_IN.try_lock().is_ok_and(|mut g| first_in_load(g.get_or_insert_with(FirstIn::default), load, key))
+            && take_line(&FIRST_IN_LOGS, FIRST_IN_LOG_MAX, "door_watch: first in-region lines")
+        {
+            let offset = REGION_DUMMY.load(Ordering::Relaxed) as i32;
+            let margin = f32::from_bits(REGION_MARGIN.load(Ordering::Relaxed));
+            log::info!("door_watch: L{load} first in-region for key {what}: dummy-poly offset {offset}, margin {margin}");
         }
     }
     if lines.new_key && id != 0 {
@@ -582,7 +864,7 @@ static SUMMARY_LOGS: AtomicU32 = AtomicU32::new(0);
 
 fn write_summary(epoch: u64, text: &str) {
     if take_line(&SUMMARY_LOGS, SUMMARY_LOG_MAX, "door_watch: summaries") {
-        log::info!("door_watch: L{} summary: {text}", epoch >> 32);
+        log::info!("door_watch: L{} summary: {}", epoch >> 32, summary_text(text, REGION_HOOKED.load(Ordering::Relaxed)));
     }
 }
 
@@ -640,16 +922,16 @@ const IDS_MAX: usize = 2048;
 /// The (bank, index) of every instruction of a running event (`CSEmkEventIns`), in order: the same reads as
 /// [`dump_event`] without the arguments. None when any part is unreadable (the caller then decides nothing).
 pub(crate) fn instruction_ids(event: usize) -> Option<Vec<(u32, u32)>> {
-    if !readable(event + 0xa0, 0x10) {
+    if !readable_always(event + 0xa0, 0x10) {
         return None;
     }
     let ctx = peek::<usize>(event + 0xa0);
     let header = peek::<usize>(event + 0xa8);
-    if !readable(ctx + 8, 8) || !readable(header, 0x18) {
+    if !readable_always(ctx + 8, 8) || !readable_always(header, 0x18) {
         return None;
     }
     let data = peek::<usize>(ctx + 8);
-    if !readable(data, 0x80) {
+    if !readable_always(data, 0x80) {
         return None;
     }
     let count = peek::<u64>(header + 8) as usize;
@@ -657,7 +939,7 @@ pub(crate) fn instruction_ids(event: usize) -> Option<Vec<(u32, u32)>> {
         return None;
     }
     let first = data + peek::<u64>(data + 0x28) as usize + peek::<u64>(header + 0x10) as usize;
-    if !readable(first, count * 0x20) {
+    if !readable_always(first, count * 0x20) {
         return None;
     }
     Some((0..count).map(|i| (peek::<u32>(first + i * 0x20), peek::<u32>(first + i * 0x20 + 4))).collect())
@@ -667,16 +949,16 @@ pub(crate) fn instruction_ids(event: usize) -> Option<Vec<(u32, u32)>> {
 /// `0x14056F3A7` / `0x14057021E`: r15 = r8 = the event, `[r8+0xD0]` the instruction, `[r8+0xD8]` its arguments).
 /// Reliable inside an instruction's own handler (the 1003 "now" tests); None when unreadable or out of range.
 pub(crate) fn current_index(event: usize) -> Option<usize> {
-    if !readable(event + 0xa0, 0x38) {
+    if !readable_always(event + 0xa0, 0x38) {
         return None;
     }
     let ctx = peek::<usize>(event + 0xa0);
     let header = peek::<usize>(event + 0xa8);
-    if !readable(ctx + 8, 8) || !readable(header, 0x18) {
+    if !readable_always(ctx + 8, 8) || !readable_always(header, 0x18) {
         return None;
     }
     let data = peek::<usize>(ctx + 8);
-    if !readable(data, 0x80) {
+    if !readable_always(data, 0x80) {
         return None;
     }
     let count = peek::<u64>(header + 8) as usize;
@@ -760,23 +1042,23 @@ pub(crate) fn dump_event(id: u32, event: usize) {
             CapStep::Quiet => return,
         }
     }
-    if !readable(event + 0xa0, 0x10) {
+    if !readable_always(event + 0xa0, 0x10) {
         return;
     }
     let ctx = peek::<usize>(event + 0xa0);
     let header = peek::<usize>(event + 0xa8);
-    if !readable(ctx + 8, 8) || !readable(header, 0x18) {
+    if !readable_always(ctx + 8, 8) || !readable_always(header, 0x18) {
         return;
     }
     let data = peek::<usize>(ctx + 8);
-    if !readable(data, 0x80) {
+    if !readable_always(data, 0x80) {
         return;
     }
     let total = peek::<u64>(header + 8) as usize;
     let count = total.min(limit);
     let first = data + peek::<u64>(data + 0x28) as usize + peek::<u64>(header + 0x10) as usize;
     let args = data + peek::<u64>(data + 0x78) as usize;
-    if !readable(first, count * 0x20) {
+    if !readable_always(first, count * 0x20) {
         return;
     }
     // Each instruction's (argument address, shown length); the arguments are checked as one range where they can be
@@ -789,7 +1071,7 @@ pub(crate) fn dump_event(id: u32, event: usize) {
             (off >= 0 && shown > 0).then(|| (args.wrapping_add(off as usize), shown))
         })
         .collect();
-    let all_readable = argument_span(&spans).is_some_and(|(low, high)| readable(low, high - low));
+    let all_readable = argument_span(&spans).is_some_and(|(low, high)| readable_always(low, high - low));
     let flag_tests = crate::solo_rules::live_script_watch() && cap_open(&FLAG_TEST_LOGS, FLAG_TEST_LOG_MAX);
     let mut world_tests = Vec::new();
     let mut lines = Vec::new();
@@ -799,7 +1081,7 @@ pub(crate) fn dump_event(id: u32, event: usize) {
         let (len, off) = (peek::<u64>(ins + 8) as usize, peek::<i64>(ins + 0x10));
         let at = args.wrapping_add(off as usize);
         let shown = len.min(16);
-        let args_readable = off >= 0 && shown > 0 && (all_readable || readable(at, shown));
+        let args_readable = off >= 0 && shown > 0 && (all_readable || readable_always(at, shown));
         let bytes = if args_readable {
             (0..shown).map(|k| format!("{:02x}", peek::<u8>(at + k))).collect::<Vec<_>>().join("")
         } else {
@@ -1071,11 +1353,94 @@ mod tests {
         assert_eq!(seen.epoch, epoch_of(4, 1));
     }
 
+    /// The region hook is installed only with `door_watch` on at start and every byte check passed; off at start nothing
+    /// is checked or hooked whatever the bytes say.
+    #[test]
+    fn the_region_hook_installs_only_with_the_switch_on() {
+        assert_eq!(region_install(true, true), Install::Hook);
+        assert_eq!(region_install(true, false), Install::Differs);
+        assert_eq!(region_install(false, true), Install::Off);
+        assert_eq!(region_install(false, false), Install::Off);
+        // The checks cover the entry the hook library moves, both callers and both stack reads, each at its own site.
+        let checks = region_checks();
+        assert_eq!(checks[0], (REGION_OFFSET, &REGION_PROLOGUE[..]));
+        let sites: HashSet<usize> = checks.iter().map(|(offset, _)| *offset).collect();
+        assert_eq!(sites.len(), checks.len());
+        // Each caller's run ends with its call of the region function (E8 rel32 to 0x140A67800).
+        for (offset, bytes) in &checks[1..3] {
+            let call = offset + bytes.len() - 5;
+            assert_eq!(bytes[bytes.len() - 5], 0xE8);
+            let rel = i32::from_le_bytes(bytes[bytes.len() - 4..].try_into().expect("4 bytes"));
+            assert_eq!((call + 5).wrapping_add_signed(rel as isize), REGION_OFFSET);
+        }
+        assert_eq!(REGION_STACK_SLOTS, 3, "key, dummy-poly offset, margin");
+    }
+
+    /// Without the region hook (off at start, or its bytes differed) the condition hook sees no region answer: the verdict
+    /// and summary lines say `unhooked` / "not measured" instead of reading as "not reached".
+    #[test]
+    fn an_unhooked_region_is_named_not_read_as_not_reached() {
+        assert_eq!(region_text(0, true), "0");
+        assert_eq!(region_text(2, true), "2");
+        assert_eq!(region_text(0, false), "unhooked");
+        let text = "1 keys asked; 9005800/10001850: asked 6 reached 0 in 0 v1 0";
+        assert_eq!(summary_text(text, true), text);
+        assert_eq!(
+            summary_text(text, false),
+            "1 keys asked; 9005800/10001850: asked 6 reached 0 in 0 v1 0 (region function not hooked: reached and in not measured)"
+        );
+    }
+
+    /// The first in-region line is written once per key and load; a new load writes it again.
+    #[test]
+    fn the_first_in_region_line_is_once_per_key_and_load() {
+        let mut seen = FirstIn::default();
+        let fog = (10000851, 0, 10000, 10001850);
+        let seal = (10000852, 1, 9000, 10001851);
+        assert!(first_in_load(&mut seen, 4, fog));
+        assert!(!first_in_load(&mut seen, 4, fog));
+        assert!(first_in_load(&mut seen, 4, seal));
+        assert!(first_in_load(&mut seen, 5, fog), "a new load");
+        assert!(!first_in_load(&mut seen, 5, fog));
+    }
+
+    /// docs/plans/2026-12-06/13-session-side-fixes.md item 2: one OS question per 0.5 s; an ask over the budget is
+    /// "not known now" (None), never "not readable".
+    #[test]
+    fn an_ask_over_budget_is_unknown_not_false() {
+        assert!(os_ask_allowed(0, 1), "never asked");
+        assert!(!os_ask_allowed(1_000_000, 1_200_000));
+        assert!(!os_ask_allowed(1_000_000, 1_499_999));
+        assert!(os_ask_allowed(1_000_000, 1_500_000));
+        assert!(!os_ask_allowed(2_000_000, 1_000_000), "a clock that went back asks nothing");
+        // Through the real check: a budgeted ask right after an ask is None, a cached or a low address still answers.
+        let block = vec![7u8; 4096];
+        let at = block.as_ptr() as usize;
+        let here = std::panic::Location::caller();
+        let _ = claim_os_ask(std::time::Instant::now());
+        assert_eq!(readable_with(0x7fff_fff0_0000, 8, true, here), None, "not cached, over the budget");
+        assert_eq!(readable_with(0x1000, 8, true, here), Some(false));
+        assert!(readable_always(at, 16));
+        assert_eq!(readable_with(at, 16, true, here), Some(true), "the kept region answers without the OS");
+        let text = askers_text(&[("src/a.rs", 3, 2, 12_000, 1), ("src\\b.rs", 9, 1, 30_000, 0)]);
+        assert_eq!(text, "b.rs:9 1 asks 30 ms (0 skipped), a.rs:3 2 asks 12 ms (1 skipped)");
+    }
+
+    /// A [`Known`] pointer is asked outside the budget (once per load), so a refusal it keeps is a real one.
+    #[test]
+    fn known_asks_are_never_budgeted() {
+        let mut known = Known::<1>::new();
+        assert!(known.check(0, 0x7000_0000, 8, 1, |_, _| OS_ASK_EXEMPT.with(std::cell::Cell::get)));
+        assert!(!OS_ASK_EXEMPT.with(std::cell::Cell::get), "the exemption ends with the ask");
+        assert!(known.check(5, 0x7000_0000, 8, 1, |_, _| OS_ASK_EXEMPT.with(std::cell::Cell::get)));
+    }
+
     #[test]
     fn the_real_check_answers_for_our_own_memory_and_refuses_a_wild_address() {
         let block = vec![7u8; 4096];
         let at = block.as_ptr() as usize;
-        assert!(readable(at, 16));
+        // Unbudgeted: another test's ask within 0.5 s must not make this one unknown.
+        assert!(readable_always(at, 16));
         // The second question about the same bytes is answered from the kept region.
         let before = REGION_HITS.load(Ordering::Relaxed);
         assert!(readable(at, 16));

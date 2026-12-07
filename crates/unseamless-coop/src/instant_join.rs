@@ -379,7 +379,7 @@ pub(crate) fn rest(base: usize, why: &str) {
         return;
     }
     // net_watch's settle clock starts again at every world reset (the fast network period waits 10 s after it).
-    crate::net_watch::world_reset_seen();
+    crate::net_watch::world_reset_seen(why);
     let budget = global(base, WCM_BUDGET_GLOBAL);
     // flag_sync samples its seen temp map flags around the reset (does the call itself clear them?).
     crate::flag_sync::before_world_reset();

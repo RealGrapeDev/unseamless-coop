@@ -24,8 +24,12 @@
 use eldenring::cs::{CSEventFlagMan, CSTaskGroupIndex, SoloParamRepository, SpEffectParam};
 use eldenring::param::SP_EFFECT_PARAM_ST;
 use fromsoftware_shared::Subclass;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use unseamless_core::death_debuffs::{
-    APPLY_DONT_SYNC, DeathDebounce, DeathDebuffs, DebuffTier, ITEM_DROP_STATE_INFO, PERMANENT_ENDURANCE, SpEffectRates,
+    APPLY_DONT_SYNC, DeathDebounce, DeathDebuffs, DebuffTier, ITEM_DROP_STATE_INFO, LossDeath, PERMANENT_ENDURANCE,
+    SpEffectRates, counts_as_death, scripted_loss_outcome,
 };
 use unseamless_core::util::{Edge, Transition};
 
@@ -74,6 +78,34 @@ fn rows_defined() -> bool {
     TIER_ROW_IDS.iter().any(|&id| id != 0)
 }
 
+/// Emaciation's row id (the regen probe in stamina_watch.rs looks for it on the player).
+pub(crate) const EMACIATION_ROW: i32 = TIER_ROW_IDS[0];
+
+/// The stack's intensity as f32 bits while at least Emaciation is on, else 0 (updated every frame; read by the regen
+/// probe's line, stamina_watch.rs).
+static EMACIATION_INTENSITY: AtomicU32 = AtomicU32::new(0);
+
+/// The stack's intensity while Emaciation is on (the model's view; whether the row is on the player is the probe's
+/// own read), else `None`.
+pub(crate) fn emaciation_intensity() -> Option<f32> {
+    let bits = EMACIATION_INTENSITY.load(Ordering::Relaxed);
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
+/// Emaciation's stamina size for the next row write (live switch `emaciation_tenth`; off: build 21's -30 / -300).
+fn fair_stamina() -> bool {
+    crate::solo_rules::live_emaciation_tenth()
+}
+
+/// A death debuff message: the overlay toast as in build 21 (the overlay is off on both PCs) and, with live switch
+/// `debuff_messages` (spec 05 review), the game's own message line (`coop_messages::show`), the only one a player sees.
+fn tell(text: &str) {
+    crate::notify::with_mut(|n| n.info(text));
+    if crate::solo_rules::live_debuff_messages() {
+        crate::coop_messages::show(text);
+    }
+}
+
 pub struct DeathDebuffsFeature {
     stack: DeathDebuffs,
     /// Debounced "the player really died" detector (HP≤0 sustained), so one death counts once — not
@@ -91,6 +123,12 @@ pub struct DeathDebuffsFeature {
     /// The load (`world_load::seq`) after which the self-heal last ran (re-applying rows the game dropped
     /// across that load).
     healed_load: u32,
+    /// `emaciation_tenth` as the active rows were last written (spec 05 review): a flip mid-session rewrites and
+    /// re-applies them at once, so the switch takes effect without waiting for the next death.
+    fair_written: Option<bool>,
+    /// Build 22 review (`debuff_skip_scripted_loss`): a death in a scripted loss's map (that map, since when) waiting for
+    /// the story's move; [`scripted_loss_outcome`] decides whether it counts.
+    loss_pending: Option<(u32, std::time::Instant)>,
     /// `debug_assertions` only: gate the one-time startup probe dump (the static rows+rates table).
     #[cfg(debug_assertions)]
     probe_announced: bool,
@@ -110,6 +148,8 @@ impl DeathDebuffsFeature {
             enabled_edge: Edge::new(),
             pending_disable_cleanup: false,
             healed_load: 0,
+            fair_written: None,
+            loss_pending: None,
             #[cfg(debug_assertions)]
             probe_announced: false,
             #[cfg(debug_assertions)]
@@ -136,6 +176,7 @@ impl Feature for DeathDebuffsFeature {
         // the edge is real.
         if self.enabled_edge.update(enabled) == Transition::Falling {
             self.stack.clear();
+            self.loss_pending = None;
             self.pending_disable_cleanup = true;
             log::debug!("death debuffs: disabled — cleanup pending");
         }
@@ -147,6 +188,7 @@ impl Feature for DeathDebuffsFeature {
             log::debug!("death debuffs: disabled — owned rows removed");
         }
         if !enabled {
+            EMACIATION_INTENSITY.store(0, Ordering::Relaxed);
             return;
         }
         self.stack.set_tuning(tuning);
@@ -169,11 +211,89 @@ impl Feature for DeathDebuffsFeature {
         // Death edge — debounced rising edge of HP≤0 on the active main player. Only fed when there's
         // a live player to read; a load/teardown gap leaves the debounce untouched (no false death).
         let mut died_this_frame = false;
-        if let Some(dead) = player_is_dead()
+        let dead_now = player_is_dead();
+        // Build 22 review: a death in a scripted loss's map is decided by what follows it. The story's move to the next
+        // map (the prologue's loss) does not count; back alive there, anywhere else, or no move in time counts (the
+        // Chapel's revisit: a real Grafted Scion, real falls).
+        if let Some((died_in, since)) = self.loss_pending
+            && dead_now.is_some()
+        {
+            let block = crate::boss_rules::own_block();
+            match scripted_loss_outcome(
+                &crate::boss_rules::SCRIPTED_LOSS_MOVES,
+                died_in,
+                block,
+                dead_now.map(|d| !d),
+                since.elapsed(),
+            ) {
+                LossDeath::Wait => {}
+                LossDeath::Scripted => {
+                    self.loss_pending = None;
+                    log::info!(
+                        "death debuffs: a scripted loss's death (map {died_in:#x}, the story moved this player to {:#x}) - not counted",
+                        block.unwrap_or(0)
+                    );
+                }
+                LossDeath::Counts => {
+                    self.loss_pending = None;
+                    log::info!(
+                        "death debuffs: a death in a scripted loss's map {died_in:#x} with no story move after it (now {:#x}, {:.0} s) - it counts",
+                        block.unwrap_or(0),
+                        since.elapsed().as_secs_f32()
+                    );
+                    self.on_death();
+                    died_this_frame = true;
+                }
+            }
+        }
+        if let Some(dead) = dead_now
             && self.death.update(dead)
         {
-            self.on_death();
-            died_this_frame = true;
+            // An earlier death still undecided: this one means it came back first, so it was a real one.
+            if self.loss_pending.take().is_some() {
+                log::info!("death debuffs: another death before the story moved this player on - the earlier one counts");
+                self.on_death();
+                died_this_frame = true;
+            }
+            // Spec 05 (debuff_skip_scripted_loss): a scripted loss's death (the Grafted Scion: the world owner is held
+            // at 1 HP there, a session guest really reaches 0 HP) is not a death for the debuffs, on either game.
+            if crate::solo_rules::live_debuff_skip_scripted_loss() {
+                let block = crate::boss_rules::own_block();
+                if let Some(map) = block
+                    && !counts_as_death(block, &crate::boss_rules::SCRIPTED_LOSS_BLOCKS)
+                {
+                    self.loss_pending = Some((map, std::time::Instant::now()));
+                    log::info!(
+                        "death debuffs: a death in a scripted loss's map {map:#x} - waits for the story's move (not counted if it follows)"
+                    );
+                } else {
+                    if block.is_none() {
+                        log::info!("death debuffs: this player's map block could not be read at this death - it counts");
+                    }
+                    self.on_death();
+                    died_this_frame = true;
+                }
+            } else {
+                self.on_death();
+                died_this_frame = true;
+            }
+        }
+
+        // Spec 05 review: `emaciation_tenth` flipped while tiers are on -> the active rows are rewritten at the new size
+        // (and the row's stamina fields neutral or back to the game's own) and re-applied now, once a player is there.
+        let fair = fair_stamina();
+        match restamp_on_flip(self.fair_written, fair, died_this_frame, self.stack.active_tier_count() > 0 && rows_defined()) {
+            Flip::Record => self.fair_written = Some(fair),
+            Flip::Restamp => {
+                if crate::sdk::with_active_main_player(|_| ()).is_some() {
+                    log::info!("death debuffs: emaciation_tenth is now {} - the active rows are written again", if fair { "on" } else { "off" });
+                    self.apply_active_tiers();
+                    self.fair_written = Some(fair);
+                    // apply_active_tiers re-applied every row: no self-heal this frame (as on a death frame).
+                    died_this_frame = true;
+                }
+            }
+            Flip::Nothing => {}
         }
 
         // Self-heal — throttled: re-apply any active tier's row the game stripped across a load
@@ -201,6 +321,8 @@ impl Feature for DeathDebuffsFeature {
                 self.on_grace();
             }
         }
+        let emaciated = self.stack.active_tier_count() > 0;
+        EMACIATION_INTENSITY.store(if emaciated { self.stack.intensity().to_bits() } else { 0 }, Ordering::Relaxed);
     }
 }
 
@@ -209,8 +331,10 @@ impl DeathDebuffsFeature {
         let before_intensity = self.stack.intensity();
         let new_tier = self.stack.on_death();
         let after_intensity = self.stack.intensity();
+        // Tier 1's hover text (the toast itself stays "Afflicted by Emaciation"; ER voice, no numbers).
+        let what = if new_tier == Some(DebuffTier::Emaciation) { " (slower stamina until you rest at a grace)" } else { "" };
         log::debug!(
-            "death debuffs: death #{} -> {} tier(s) active, intensity {after_intensity:.2}",
+            "death debuffs: death #{} -> {} tier(s) active, intensity {after_intensity:.2}{what}",
             self.stack.deaths(),
             self.stack.active_tier_count(),
         );
@@ -223,9 +347,9 @@ impl DeathDebuffsFeature {
         // intensify-off): nothing changed worth announcing.
         if rows_defined() {
             if let Some(tier) = new_tier {
-                crate::notify::with_mut(|n| n.info(format!("Afflicted by {}", tier.label())));
+                tell(&format!("Afflicted by {}", tier.label()));
             } else if after_intensity > before_intensity {
-                crate::notify::with_mut(|n| n.info("Your afflictions deepen"));
+                tell("Your afflictions deepen");
             }
         }
     }
@@ -240,7 +364,7 @@ impl DeathDebuffsFeature {
         if had {
             log::debug!("death debuffs: cured at grace");
             if rows_defined() {
-                crate::notify::with_mut(|n| n.info("Afflictions cleansed"));
+                tell("Afflictions cleansed");
             }
         }
     }
@@ -276,7 +400,7 @@ impl DeathDebuffsFeature {
     fn apply_active_tiers(&self) {
         let intensity = self.stack.intensity();
         for tier in self.stack.active_tiers() {
-            let rates = tier.rates(intensity);
+            let rates = tier.rates(intensity, fair_stamina());
             let id = TIER_ROW_IDS[usize::from(tier.level() - 1)];
             log::debug!("death debuffs: tier {} @intensity {intensity:.2} -> {rates:?} (row {id})", tier.label());
             if id == 0 {
@@ -322,7 +446,7 @@ impl DeathDebuffsFeature {
                 continue; // still on the player — leave it alone
             }
             log::debug!("death debuffs: self-heal re-applying {} (row {id}) — game dropped it across a load", tier.label());
-            if write_tier_row(id, &tier.rates(intensity)) {
+            if write_tier_row(id, &tier.rates(intensity, fair_stamina())) {
                 // Remove-then-apply (like apply_active_tiers): if this row was actually still present
                 // but not yet visible in entries() (e.g. the frame after a death, before the engine
                 // surfaces a just-applied SpEffect), a plain apply would stack a 2nd instance. The
@@ -349,7 +473,7 @@ impl DeathDebuffsFeature {
             rows_defined(),
         );
         for tier in DebuffTier::ALL {
-            let rates = tier.rates(intensity);
+            let rates = tier.rates(intensity, fair_stamina());
             let id = TIER_ROW_IDS[usize::from(tier.level() - 1)];
             let id_str = if id == 0 { "UNDEFINED".to_string() } else { id.to_string() };
             let state_info = if rates.affects_item_drop() { ITEM_DROP_STATE_INFO } else { 0 };
@@ -495,6 +619,88 @@ fn neutralize_side_effects(row: &mut SP_EFFECT_PARAM_ST) {
     row.set_behavior_id(-1);
 }
 
+/// What a flip of `emaciation_tenth` asks of the active rows (pure, [`restamp_on_flip`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flip {
+    /// Note the switch as written (first frame, a death frame that just wrote every row, or no active row).
+    Record,
+    /// The switch changed since the active rows were written: write and re-apply them.
+    Restamp,
+    /// Nothing changed.
+    Nothing,
+}
+
+/// `written`: the switch as the rows were last written; `now`: the switch this frame; `wrote_all`: this frame already
+/// wrote every active row (a death); `rows_on`: tiers are active and their row ids defined (pure).
+fn restamp_on_flip(written: Option<bool>, now: bool, wrote_all: bool, rows_on: bool) -> Flip {
+    match written {
+        Some(w) if w == now => Flip::Nothing,
+        Some(_) if !wrote_all && rows_on => Flip::Restamp,
+        _ => Flip::Record,
+    }
+}
+
+/// A debuff row's five stamina fields besides `stamina_recover_change_speed` (spec 05, `emaciation_tenth`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StaminaFields {
+    /// `change_stamina_rate`: % of max stamina taken (or given) per activation; paramdef default 0.
+    change_rate: f32,
+    /// `change_stamina_point`: points taken (or given) per activation; default 0.
+    change_point: i32,
+    /// `consume_stamina_rate`: multiplier on actions' stamina cost; default 1.
+    consume_rate: f32,
+    /// `guard_stamina_cut_rate`; default 1.
+    guard_cut: f32,
+    /// `guard_stamina_mult`.
+    guard_mult: f32,
+}
+
+impl StaminaFields {
+    fn read(row: &SP_EFFECT_PARAM_ST) -> Self {
+        Self {
+            change_rate: row.change_stamina_rate(),
+            change_point: row.change_stamina_point(),
+            consume_rate: row.consume_stamina_rate(),
+            guard_cut: row.guard_stamina_cut_rate(),
+            guard_mult: row.guard_stamina_mult(),
+        }
+    }
+
+    fn write(self, row: &mut SP_EFFECT_PARAM_ST) {
+        row.set_change_stamina_rate(self.change_rate);
+        row.set_change_stamina_point(self.change_point);
+        row.set_consume_stamina_rate(self.consume_rate);
+        row.set_guard_stamina_cut_rate(self.guard_cut);
+        row.set_guard_stamina_mult(self.guard_mult);
+    }
+}
+
+/// Each tier row's stamina fields as the game loaded them, saved at our first write of the row (spec 05 review), so
+/// `emaciation_tenth` off restores the game's own values: off is build 21's row again, also after an "on" write.
+static STAMINA_ORIGINALS: Mutex<Vec<(i32, StaminaFields)>> = Mutex::new(Vec::new());
+
+/// Row `id`'s stamina fields as first seen (pure on `store`): the saved ones, or `current`, saved now.
+fn first_seen(store: &mut Vec<(i32, StaminaFields)>, id: i32, current: StaminaFields) -> StaminaFields {
+    if let Some(&(_, saved)) = store.iter().find(|(i, _)| *i == id) {
+        return saved;
+    }
+    store.push((id, current));
+    current
+}
+
+/// The stamina fields a tier row gets (pure). `fair` (live switch `emaciation_tenth`): neutral, so only
+/// `stamina_recover_change_speed` changes stamina (the leftovers of rows 7210-7250 are unknown: the field-diff probe
+/// never ran in a logged session): change rate 0 (the paramdef default: no share of max stamina per activation; 1.0
+/// would take 1 % each time), change point 0, consume rate 1, and the guard stamina cut rate / multiplier copied from
+/// the clean row 6860 (`guard`; `None` when that row is gone: the game's own). Off: the game's own (`original`).
+fn stamina_fields(fair: bool, original: StaminaFields, guard: Option<(f32, f32)>) -> StaminaFields {
+    if !fair {
+        return original;
+    }
+    let (guard_cut, guard_mult) = guard.unwrap_or((original.guard_cut, original.guard_mult));
+    StaminaFields { change_rate: 0.0, change_point: 0, consume_rate: 1.0, guard_cut, guard_mult }
+}
+
 /// Build tier `id`'s `SpEffectParam` row in place: scrub the repurposed row's baggage
 /// ([`neutralize_side_effects`]), copy a themed buff-bar icon, then overlay our `rates` (scaled per
 /// intensity) + permanence, so a later `apply_speffect(id)` carries our magnitudes and nothing else.
@@ -514,15 +720,24 @@ fn write_tier_row(id: i32, rates: &SpEffectRates) -> bool {
     if id == 0 {
         return false;
     }
+    let fair = fair_stamina();
     crate::sdk::with_instance_mut::<SoloParamRepository, _>(|repo| {
         // Copy the buff-bar icon live from a themed vanilla row (immutable borrow ends before get_mut).
         let icon = repo.get::<SpEffectParam>(DEBUFF_ICON_SOURCE_ID).map_or(-1, |src| src.icon_id());
+        // The clean row's guard stamina fields, copied live like the icon (spec 05, emaciation_tenth).
+        let guard = repo
+            .get::<SpEffectParam>(DEBUFF_ICON_SOURCE_ID)
+            .map(|src| (src.guard_stamina_cut_rate(), src.guard_stamina_mult()));
         let Some(row) = repo.get_mut::<SpEffectParam>(id as u32) else {
             return false;
         };
         // Scrub the repurposed row's baggage in place (keeps its own working application flags/category,
         // which a clone of 6860 broke). This is what removes the status-buildup meters + leftover scaling.
         neutralize_side_effects(row);
+        // Spec 05 (emaciation_tenth): the other stamina fields neutral, or (off) as the game loaded them.
+        let current = StaminaFields::read(row);
+        let original = STAMINA_ORIGINALS.lock().map(|mut s| first_seen(&mut s, id, current)).unwrap_or(current);
+        stamina_fields(fair, original, guard).write(row);
         // Icon set AFTER neutralize (which leaves icon_id alone) so the debuff shows in the buff bar.
         row.set_icon_id(icon);
         row.set_effect_endurance(PERMANENT_ENDURANCE);
@@ -605,4 +820,50 @@ fn player_is_dead() -> Option<bool> {
         let data = &p.superclass().modules.data;
         data.max_hp > 0 && data.hp <= 0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOADED: StaminaFields =
+        StaminaFields { change_rate: 3.0, change_point: -7, consume_rate: 1.5, guard_cut: 0.5, guard_mult: 2.0 };
+
+    /// Spec 05 review: neutral means no stamina taken per activation (change rate 0, the paramdef default, not 1.0, which
+    /// is a 1 % loss each time), no points, the normal stamina cost, and row 6860's guard fields.
+    #[test]
+    fn a_fair_row_takes_no_stamina_per_activation() {
+        let f = stamina_fields(true, LOADED, Some((1.0, 1.0)));
+        assert_eq!(f, StaminaFields { change_rate: 0.0, change_point: 0, consume_rate: 1.0, guard_cut: 1.0, guard_mult: 1.0 });
+        // Row 6860 gone: the guard fields stay the game's own.
+        let g = stamina_fields(true, LOADED, None);
+        assert_eq!((g.change_rate, g.guard_cut, g.guard_mult), (0.0, 0.5, 2.0));
+    }
+
+    /// Spec 05 review: the switch off writes the game's own values back, also after an "on" write changed the row.
+    #[test]
+    fn emaciation_tenth_off_restores_the_rows_own_stamina_fields() {
+        let mut store = Vec::new();
+        assert_eq!(first_seen(&mut store, 7210, LOADED), LOADED);
+        let written = stamina_fields(true, LOADED, Some((1.0, 1.0)));
+        // The next write reads the neutral row, but the saved original wins.
+        let original = first_seen(&mut store, 7210, written);
+        assert_eq!(original, LOADED);
+        assert_eq!(stamina_fields(false, original, Some((1.0, 1.0))), LOADED);
+        // Another row is its own entry.
+        assert_eq!(first_seen(&mut store, 7220, written), written);
+        assert_eq!(store.len(), 2);
+    }
+
+    /// Spec 05 review: a flip of `emaciation_tenth` rewrites the active rows at once; a death frame (which wrote them
+    /// all) or no active row just records it.
+    #[test]
+    fn a_switch_flip_rewrites_the_active_rows() {
+        assert_eq!(restamp_on_flip(None, true, false, true), Flip::Record, "first frame");
+        assert_eq!(restamp_on_flip(Some(true), true, false, true), Flip::Nothing);
+        assert_eq!(restamp_on_flip(Some(true), false, false, true), Flip::Restamp);
+        assert_eq!(restamp_on_flip(Some(false), true, false, true), Flip::Restamp);
+        assert_eq!(restamp_on_flip(Some(true), false, true, true), Flip::Record, "a death frame wrote them");
+        assert_eq!(restamp_on_flip(Some(true), false, false, false), Flip::Record, "no active row");
+    }
 }

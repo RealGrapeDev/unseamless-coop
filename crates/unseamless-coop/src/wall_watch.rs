@@ -164,7 +164,7 @@ struct GameWalk<'a> {
 
 impl GameWalk<'_> {
     fn read(&self, addr: usize, len: usize) -> bool {
-        self.pages.borrow_mut().check(addr, len, crate::door_watch::readable_cached, crate::door_watch::readable)
+        self.pages.borrow_mut().check(addr, len, crate::door_watch::readable_cached, crate::door_watch::readable_always)
     }
 }
 

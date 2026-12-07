@@ -411,6 +411,9 @@ fn switch_home(base: usize) {
         peek::<i32>(player + 0x68)
     );
     discard_snapshots(base);
+    // The grace probe (docs/plans/2026-12-06/12-grace-after-leave-probe.md, live switch `leave_watch`, log only): armed
+    // here, before the world reset and the events' restart, for 90 s.
+    crate::leave_watch::arm(crate::leave_watch::Arm::Leave);
     // Straight after an instant join (no load in the host's world) the own world's events are still the own ones.
     let events = crate::instant_join::joined_at_loads() != Some(crate::join_speed::loads()) && live(Live::LeaveEvents);
     if let Ok(mut g) = STAGE.lock() {

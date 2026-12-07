@@ -29,13 +29,17 @@ pub mod game_state;
 #[cfg(debug_assertions)]
 pub mod guide;
 pub mod loader;
+pub mod melina;
 pub mod menu;
+pub mod motion;
 pub mod notifications;
+pub mod npc_look;
 pub mod pad;
 pub mod pad_glyphs;
 pub mod palette;
 pub mod peer;
 pub mod protocol;
+pub mod revive;
 pub mod roster;
 pub mod saves;
 pub mod scaling;

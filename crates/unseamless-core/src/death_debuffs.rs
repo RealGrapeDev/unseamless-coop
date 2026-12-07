@@ -16,6 +16,76 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Stamina points per second the game adds to the sum of the active SpEffects' `stamina_recover_change_speed` before
+/// it scales the result (2.7.2.0, static: `0x1406579B0` calls `0x1404F7EB0` on the player's SpEffect list `[chr+0x178]`,
+/// which walks the entries (next at +0x30), skips an entry whose flag word +0x60 has any of 0x800C0003 and sums each
+/// row's i32 at +0xB8 (`stamina_recover_change_speed` in the pinned SDK) as a float; the caller adds the float at
+/// `0x143B3AC20`, which reads 45.0, then scales by the animation's regen percent and the equip-load modifier).
+/// Docs: docs/plans/2026-12-06/05-stamina-death-debuff.md, PORT item 111.
+pub const BASE_STAMINA_RECOVERY: f32 = 45.0;
+
+/// Emaciation's stamina delta at intensity 1.0 with `emaciation_tenth` on: a tenth of [`BASE_STAMINA_RECOVERY`]
+/// (-4.5; the binding rounds it to -5, about a tenth of the regen).
+pub const FAIR_STAMINA_RECOVER_DELTA: f32 = -0.10 * BASE_STAMINA_RECOVERY;
+/// The floor of that delta at any intensity: regen never drops below about half (45 - 22 = 23/s before the game's own
+/// scaling). -22.0 exactly, so the binding's `.round()` cannot push it to -23.
+pub const FAIR_STAMINA_DELTA_FLOOR: f32 = -22.0;
+/// Build 21's Emaciation delta (a never-confirmed placeholder: 45 - 30 leaves a third of the regen), kept for the
+/// switch's off state.
+pub const OLD_STAMINA_RECOVER_DELTA: f32 = -30.0;
+/// Build 21's floor of that delta (it even allowed a negative regen).
+pub const OLD_STAMINA_DELTA_FLOOR: f32 = -300.0;
+
+/// Whether a confirmed death counts for the death debuffs: false only when this player's map block is known and is a
+/// scripted loss's (the Grafted Scion in the Chapel of Anticipation, where the world owner is held at 1 HP and a
+/// session guest really reaches 0 HP). An unreadable block counts (build 21's behaviour). Live switch
+/// `debuff_skip_scripted_loss`.
+pub fn counts_as_death(own_block: Option<u32>, scripted: &[u32]) -> bool {
+    !own_block.is_some_and(|b| scripted.contains(&b))
+}
+
+/// How long a death in a scripted loss's map waits for the story's move (build 22 review): longer than the death hold's
+/// 60 s wait there plus the loss cutscene. Past it the death counts.
+pub const SCRIPTED_LOSS_DECIDE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What a death in a scripted loss's map turned out to be (build 22 review of spec 05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LossDeath {
+    /// Not known yet: this player is still dead (or loading) in the map it died in.
+    Wait,
+    /// The story's move followed (the Chapel of Anticipation -> the Stranded Graveyard): the prologue's scripted loss,
+    /// not a death for the debuffs.
+    Scripted,
+    /// Anything else: back alive, somewhere other than the story's next map, or no move within
+    /// [`SCRIPTED_LOSS_DECIDE`]. A real death (the Chapel's revisit, where the Grafted Scion is a real boss and its
+    /// edges can be fallen off): it counts.
+    Counts,
+}
+
+/// Decides a death in a scripted loss's map from what followed it. `moves`: each scripted loss's map and the map its
+/// story moves the players to; `died_in`: this player's map at the death; `block_now` / `alive_now`: this frame's
+/// reads (None while loading); `waited`: since the death.
+pub fn scripted_loss_outcome(
+    moves: &[(u32, u32)],
+    died_in: u32,
+    block_now: Option<u32>,
+    alive_now: Option<bool>,
+    waited: std::time::Duration,
+) -> LossDeath {
+    if let Some(now) = block_now {
+        if moves.contains(&(died_in, now)) {
+            return LossDeath::Scripted;
+        }
+        if now != died_in {
+            return LossDeath::Counts;
+        }
+    }
+    if alive_now == Some(true) || waited >= SCRIPTED_LOSS_DECIDE {
+        return LossDeath::Counts;
+    }
+    LossDeath::Wait
+}
+
 /// The five named debuff tiers, in escalation order. The first death applies [`Emaciation`], later
 /// deaths add the next tier up to the configured cap; the discriminant is the **stack level**
 /// (1-based) at which each becomes active.
@@ -78,18 +148,26 @@ impl DebuffTier {
     /// choices. The *shape* — which fields, scaled how — is what's pinned and host-tested here.
     /// Penalty = `BASE * intensity`; both the multiplicative rates and the additive delta are floored
     /// so any input intensity (incl. non-finite) yields a bounded, non-inverting value.
-    pub fn rates(self, intensity: f32) -> SpEffectRates {
+    ///
+    /// `fair_stamina` (live switch `emaciation_tenth`): Emaciation's delta is a tenth of the base regen
+    /// ([`FAIR_STAMINA_RECOVER_DELTA`]) floored at [`FAIR_STAMINA_DELTA_FLOOR`] (never below about half the regen);
+    /// off: build 21's [`OLD_STAMINA_RECOVER_DELTA`] / [`OLD_STAMINA_DELTA_FLOOR`]. The other tiers do not use it.
+    pub fn rates(self, intensity: f32, fair_stamina: bool) -> SpEffectRates {
         // Per-tier base penalties at intensity 1.0 (edit-and-redeploy to tune). Multiplicative ones are
         // the fraction subtracted from 1.0; the stamina one is the game's additive recovery delta.
         const MAX_STAT_DROP: f32 = 0.10; // Hopelessness: -10% max HP/FP/stamina
-        const STAMINA_RECOVER_DELTA: f32 = -30.0; // Emaciation: slower stamina regen (units: rig-confirm)
+        // Emaciation: slower stamina regen, in stamina points per second (static, 2.7.2.0: see BASE_STAMINA_RECOVERY).
+        let (stamina_recover_delta, stamina_delta_floor) = if fair_stamina {
+            (FAIR_STAMINA_RECOVER_DELTA, FAIR_STAMINA_DELTA_FLOOR)
+        } else {
+            (OLD_STAMINA_RECOVER_DELTA, OLD_STAMINA_DELTA_FLOOR)
+        };
         const GAIN_DROP: f32 = 0.10; // Decay: -10% rune gain + item discovery
         const DEFENCE_DROP: f32 = 0.10; // Vulnerability: -10% defence (take more damage)
         const ATTACK_DROP: f32 = 0.10; // Despair: -10% outgoing damage
         // Floors keep every field bounded for any intensity (incl. inf): a multiplicative rate can't
         // drop to 0/negative (invert a stat), and the additive recovery delta can't run away.
         const RATE_FLOOR: f32 = 0.1;
-        const STAMINA_DELTA_FLOOR: f32 = -300.0;
 
         let i = intensity.max(0.0); // also kills NaN (f32::max returns the non-NaN operand)
         let down = |base: f32| (1.0 - base * i).max(RATE_FLOOR);
@@ -98,7 +176,7 @@ impl DebuffTier {
         match self {
             // additive delta (game field is i32 — the binding rounds); floored so a huge/inf intensity
             // can't produce a degenerate value.
-            Self::Emaciation => r.stamina_recover_change_speed = (STAMINA_RECOVER_DELTA * i).max(STAMINA_DELTA_FLOOR),
+            Self::Emaciation => r.stamina_recover_change_speed = (stamina_recover_delta * i).max(stamina_delta_floor),
             Self::Hopelessness => {
                 r.max_hp_rate = down(MAX_STAT_DROP);
                 r.max_fp_rate = down(MAX_STAT_DROP); // binding target: SDK `max_mp_rate` (FP == MP in FromSoft naming)
@@ -487,12 +565,15 @@ mod tests {
 
     #[test]
     fn each_tier_changes_exactly_its_own_fields() {
-        let only = |t: DebuffTier| changed_fields(&t.rates(1.0));
-        assert_eq!(only(DebuffTier::Emaciation), ["stamina_recover_change_speed"]);
-        assert_eq!(only(DebuffTier::Hopelessness), ["max_hp_rate", "max_fp_rate", "max_stamina_rate"]);
-        assert_eq!(only(DebuffTier::Decay), ["have_soul_rate", "item_drop_rate"]); // both, not just one
-        assert_eq!(only(DebuffTier::Vulnerability), ["defence_rate"]);
-        assert_eq!(only(DebuffTier::Despair), ["attack_rate"]);
+        // Both stamina sizes (emaciation_tenth on and off) touch the same single field.
+        for fair in [true, false] {
+            let only = |t: DebuffTier| changed_fields(&t.rates(1.0, fair));
+            assert_eq!(only(DebuffTier::Emaciation), ["stamina_recover_change_speed"]);
+            assert_eq!(only(DebuffTier::Hopelessness), ["max_hp_rate", "max_fp_rate", "max_stamina_rate"]);
+            assert_eq!(only(DebuffTier::Decay), ["have_soul_rate", "item_drop_rate"]); // both, not just one
+            assert_eq!(only(DebuffTier::Vulnerability), ["defence_rate"]);
+            assert_eq!(only(DebuffTier::Despair), ["attack_rate"]);
+        }
     }
 
     #[test]
@@ -500,7 +581,7 @@ mod tests {
         // Drives the cdylib's "set state_info=66 on this row" decision — exactly the Decay tier.
         for t in DebuffTier::ALL {
             assert_eq!(
-                t.rates(1.0).affects_item_drop(),
+                t.rates(1.0, true).affects_item_drop(),
                 t == DebuffTier::Decay,
                 "{t:?} affects_item_drop"
             );
@@ -562,30 +643,113 @@ mod tests {
         // The `intensity.max(0.0)` guard (and f32::max's non-NaN-operand rule) collapse all of these
         // to no-op. Load-bearing and subtle — pin it so a refactor to `if < 0` can't silently regress.
         for t in DebuffTier::ALL {
-            assert_eq!(t.rates(0.0), SpEffectRates::NEUTRAL, "{t:?} @ 0");
-            assert_eq!(t.rates(-5.0), SpEffectRates::NEUTRAL, "{t:?} @ negative");
-            assert_eq!(t.rates(f32::NAN), SpEffectRates::NEUTRAL, "{t:?} @ NaN");
+            for fair in [true, false] {
+                assert_eq!(t.rates(0.0, fair), SpEffectRates::NEUTRAL, "{t:?} @ 0");
+                assert_eq!(t.rates(-5.0, fair), SpEffectRates::NEUTRAL, "{t:?} @ negative");
+                assert_eq!(t.rates(f32::NAN, fair), SpEffectRates::NEUTRAL, "{t:?} @ NaN");
+            }
         }
     }
 
     #[test]
     fn intensity_deepens_then_floors_every_field_including_infinity() {
         // −10% HP at 1x deepens to −20% at 2x.
-        assert!((DebuffTier::Hopelessness.rates(1.0).max_hp_rate - 0.9).abs() < 1e-6);
-        assert!((DebuffTier::Hopelessness.rates(2.0).max_hp_rate - 0.8).abs() < 1e-6);
-        // Additive stamina penalty scales linearly and stays negative (don't over-pin the magnitude).
-        let e1 = DebuffTier::Emaciation.rates(1.0).stamina_recover_change_speed;
-        let e2 = DebuffTier::Emaciation.rates(2.0).stamina_recover_change_speed;
-        assert!(e1 < 0.0 && (e2 - 2.0 * e1).abs() < 1e-3);
-        // No intensity — including +inf — yields a degenerate value: every multiplicative rate floors
-        // at 0.1, the additive delta at its own floor.
-        for i in [100.0, f32::INFINITY] {
-            let r = DebuffTier::Hopelessness.rates(i);
-            assert_eq!([r.max_hp_rate, r.max_fp_rate, r.max_stamina_rate], [0.1, 0.1, 0.1]);
-            assert_eq!(DebuffTier::Despair.rates(i).attack_rate, 0.1);
-            assert_eq!(DebuffTier::Vulnerability.rates(i).defence_rate, 0.1);
-            assert_eq!(DebuffTier::Decay.rates(i).have_soul_rate, 0.1);
-            assert_eq!(DebuffTier::Emaciation.rates(i).stamina_recover_change_speed, -300.0);
+        assert!((DebuffTier::Hopelessness.rates(1.0, true).max_hp_rate - 0.9).abs() < 1e-6);
+        assert!((DebuffTier::Hopelessness.rates(2.0, true).max_hp_rate - 0.8).abs() < 1e-6);
+        // Additive stamina penalty scales linearly and stays negative, with either size (below its floor).
+        for fair in [true, false] {
+            let e1 = DebuffTier::Emaciation.rates(1.0, fair).stamina_recover_change_speed;
+            let e2 = DebuffTier::Emaciation.rates(2.0, fair).stamina_recover_change_speed;
+            assert!(e1 < 0.0 && (e2 - 2.0 * e1).abs() < 1e-3);
         }
+        // No intensity — including +inf — yields a degenerate value: every multiplicative rate floors
+        // at 0.1, the additive delta at its own floor (-22 with emaciation_tenth, build 21's -300 without).
+        for i in [100.0, f32::INFINITY] {
+            let r = DebuffTier::Hopelessness.rates(i, true);
+            assert_eq!([r.max_hp_rate, r.max_fp_rate, r.max_stamina_rate], [0.1, 0.1, 0.1]);
+            assert_eq!(DebuffTier::Despair.rates(i, true).attack_rate, 0.1);
+            assert_eq!(DebuffTier::Vulnerability.rates(i, true).defence_rate, 0.1);
+            assert_eq!(DebuffTier::Decay.rates(i, true).have_soul_rate, 0.1);
+            assert_eq!(DebuffTier::Emaciation.rates(i, true).stamina_recover_change_speed, -22.0);
+            assert_eq!(DebuffTier::Emaciation.rates(i, false).stamina_recover_change_speed, -300.0);
+        }
+    }
+
+    /// docs/plans/2026-12-06/05-stamina-death-debuff.md: Emaciation is a tenth of the base regen; the row's i32 gets -5.
+    #[test]
+    fn emaciation_is_a_tenth_of_base_regen() {
+        assert_eq!(BASE_STAMINA_RECOVERY, 45.0);
+        let d = DebuffTier::Emaciation.rates(1.0, true).stamina_recover_change_speed;
+        assert!((d - -4.5).abs() < 1e-6, "{d}");
+        assert_eq!(d.round() as i32, -5, "the binding's rounding");
+    }
+
+    /// At no intensity (deaths past the cap, a huge config cap, infinity, NaN) does the delta reach half the base regen,
+    /// also after the binding's rounding.
+    #[test]
+    fn emaciation_never_halves_regen() {
+        for i in [1.0, 1.5, 3.0, 10.0, 1e9, f32::INFINITY, f32::NAN] {
+            let d = DebuffTier::Emaciation.rates(i, true).stamina_recover_change_speed;
+            assert!(d >= FAIR_STAMINA_DELTA_FLOOR, "intensity {i}: {d}");
+            assert!(d <= 0.0, "intensity {i}: never a regen boost ({d})");
+            let written = d.round() as i32;
+            assert!(written >= -22, "intensity {i}: written {written}");
+            assert!(BASE_STAMINA_RECOVERY + written as f32 > BASE_STAMINA_RECOVERY / 2.0, "intensity {i}");
+        }
+        // The default tuning's deepest intensity (3.0) stays above the floor: -13.5, written -14.
+        assert_eq!(DebuffTier::Emaciation.rates(3.0, true).stamina_recover_change_speed.round() as i32, -14);
+    }
+
+    /// emaciation_tenth off: build 21's -30 with its -300 floor.
+    #[test]
+    fn emaciation_off_is_build_21() {
+        assert_eq!(DebuffTier::Emaciation.rates(1.0, false).stamina_recover_change_speed, -30.0);
+        assert_eq!(DebuffTier::Emaciation.rates(1.5, false).stamina_recover_change_speed, -45.0);
+        assert_eq!(DebuffTier::Emaciation.rates(f32::INFINITY, false).stamina_recover_change_speed, -300.0);
+        // The other tiers do not depend on the switch.
+        for t in [DebuffTier::Hopelessness, DebuffTier::Decay, DebuffTier::Vulnerability, DebuffTier::Despair] {
+            for i in [1.0, 2.5, f32::INFINITY] {
+                assert_eq!(t.rates(i, true), t.rates(i, false), "{t:?} @ {i}");
+            }
+        }
+    }
+
+    /// The Grafted Scion's map (m10_01_00_00) is a scripted loss: a death there does not count; anywhere else, and with
+    /// no readable block, it does.
+    #[test]
+    fn a_scripted_loss_death_does_not_count() {
+        let scripted = [0x0A01_0000u32];
+        assert!(!counts_as_death(Some(0x0A01_0000), &scripted));
+        assert!(counts_as_death(Some(0x0A00_0000), &scripted), "another map");
+        assert!(counts_as_death(Some(0x3C2A_2400), &scripted), "an open-world tile");
+        assert!(counts_as_death(None, &scripted), "an unreadable block counts (build 21)");
+        assert!(counts_as_death(Some(0x0A01_0000), &[]), "an empty list skips nothing");
+    }
+
+    /// Build 22 review: a death in the Chapel is the prologue's scripted loss only when the story's move to the Stranded
+    /// Graveyard follows (build 21's guest log: dead in 0x0A010000, still dead there 20 s, then 0x12000000 before the
+    /// quiet respawn). Back alive in the Chapel, a grace elsewhere, or no move in time: a real death (the revisit).
+    #[test]
+    fn a_chapel_death_counts_unless_the_storys_move_follows() {
+        use std::time::Duration;
+        let moves = [(0x0A01_0000u32, 0x1200_0000u32)];
+        let chapel = 0x0A01_0000;
+        let s = |n| Duration::from_secs(n);
+        // Still dead in the Chapel, or loading: wait.
+        assert_eq!(scripted_loss_outcome(&moves, chapel, Some(chapel), Some(false), s(20)), LossDeath::Wait);
+        assert_eq!(scripted_loss_outcome(&moves, chapel, None, None, s(25)), LossDeath::Wait);
+        // The prologue: moved to the Stranded Graveyard while dead, or as it comes back.
+        assert_eq!(scripted_loss_outcome(&moves, chapel, Some(0x1200_0000), Some(false), s(25)), LossDeath::Scripted);
+        assert_eq!(scripted_loss_outcome(&moves, chapel, Some(0x1200_0000), Some(true), s(27)), LossDeath::Scripted);
+        // The revisit: back alive in the Chapel (the host's place), or respawned at a grace elsewhere.
+        assert_eq!(scripted_loss_outcome(&moves, chapel, Some(chapel), Some(true), s(40)), LossDeath::Counts);
+        assert_eq!(scripted_loss_outcome(&moves, chapel, Some(0x3C2A_2400), Some(true), s(10)), LossDeath::Counts);
+        assert_eq!(scripted_loss_outcome(&moves, chapel, Some(0x3C2A_2400), None, s(10)), LossDeath::Counts);
+        // No move in time: it counts, dead or not.
+        assert_eq!(scripted_loss_outcome(&moves, chapel, Some(chapel), Some(false), SCRIPTED_LOSS_DECIDE), LossDeath::Counts);
+        assert_eq!(scripted_loss_outcome(&moves, chapel, None, None, SCRIPTED_LOSS_DECIDE), LossDeath::Counts);
+        // The Stranded Graveyard is the story's next map only from the Chapel.
+        assert_eq!(scripted_loss_outcome(&moves, 0x0A00_0000, Some(0x1200_0000), Some(false), s(5)), LossDeath::Counts);
+        assert_eq!(scripted_loss_outcome(&[], chapel, Some(0x1200_0000), Some(false), s(5)), LossDeath::Counts);
     }
 }

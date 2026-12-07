@@ -6,12 +6,24 @@
 //! choppy partner shows as few updates per second, long holds and large steps. Measurement only; no
 //! position is written. One PC runs both games slowly on the test rig, so judge the numbers with a
 //! second PC.
+//!
+//! 2026-12-06 (docs/plans/2026-12-06/04-smooth-partner-movement.md, live switches `smooth_partner` and
+//! `smooth_partner_more`): the game's chase of a remote character divides the error by the time since the last applied
+//! sample (the manipulator's +0x148), built for about 12 samples a second; at our 60 a second each missed frame is a stop
+//! and the next a double step, and on Torrent a double step snaps. A hook on the chase's per-frame apply
+//! (`0x1403D62B0`, called from `0x1403D6940`, return `0x1403D6A02`) floors that time at two (or three) frames of this
+//! game's frame time (`unseamless_core::motion::chase_time`); the game zeroes the field itself right after the apply.
+//! No position is written. Probes under `net_watch`: applies and the time base at each apply, floors, snaps (a log-only
+//! hook at `0x1403D6A02` reads the snap flag +0x120 the apply just set), and B3's event lines (HP drops and animation
+//! changes on the shared clock, [`crate::net_watch::shared_clock_ms`]).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use eldenring::cs::WorldChrMan;
+use eldenring::cs::{ChrIns, WorldChrMan};
 use fromsoftware_shared::Subclass;
+use unseamless_core::motion::{self, EventBudget, EventKind, EventStep};
 
 const WINDOW: f32 = 5.0;
 /// Steps below this (metres) count as "no change".
@@ -112,6 +124,71 @@ const SYNC_SEND_OFFSET: usize = 0x1_403d_99f0 - 0x1_4000_0000;
 const SYNC_SEND_PROLOGUE: [u8; 17] =
     [0x48, 0x89, 0x5C, 0x24, 0x10, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x81, 0xA8, 0x00, 0x00, 0x00];
 
+/// Live switches `smooth_partner` / `smooth_partner_more` (static analysis of 2.7.2.0, docs/PORT-2.7.2.0.md, the smooth
+/// partner item): the chase's per-frame apply. `0x1403D6940` drains a remote character's sample queue and, when it read
+/// one, calls `0x1403D62B0(manipulator)` once (return site `0x1403D6A02`; its other caller `0x1403D6E1C` is left alone).
+/// That function reads the time since the last applied sample (+0x148, frame time added after each frame's chase in
+/// `0x1403D5AA0`, set to 0 at `0x1403D6C7E` after the apply) twice: the position branch (jump to the target, flag +0x120,
+/// when the time is 0 or less, over 2 s, or the implied speed over 20 m/s; else velocity = error / (1.05 x time)) and
+/// the turn branch (turn rate +0x110 = turn delta / time; the turn applier `0x1403D6150` stops at its target, so the
+/// entry floor covers turning too). mov rax,rsp; mov [rax+10h],rbx; mov [rax+18h],rsi; push rbp; push rdi; push r14:
+/// the 15 bytes the hook moves, no relative operand.
+const CHASE_OFFSET: usize = 0x1_403d_62b0 - 0x1_4000_0000;
+const CHASE_PROLOGUE: [u8; 15] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x18, 0x55, 0x57, 0x41, 0x56];
+/// The per-frame apply's return address (rva).
+const CHASE_RETURN: usize = 0x3D_6A02;
+/// The apply's return site, log only (`net_watch`): mov rax,[rdi+0A8h]; mov rcx,[rax+190h], the 14 bytes the hook moves,
+/// no relative operand; no jump of the image lands inside them (whole-image scan, 2.7.2.0). rdi = the manipulator.
+const CHASE_DONE_OFFSET: usize = 0x1_403d_6a02 - 0x1_4000_0000;
+const CHASE_DONE_PROLOGUE: [u8; 14] = [0x48, 0x8B, 0x87, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x88, 0x90, 0x01, 0x00, 0x00];
+/// The manipulator's owner (ChrIns), its time since the last applied sample, and its jump-to-target flag.
+const MANIP_OWNER: usize = 0xA8;
+const MANIP_TIME: usize = 0x148;
+const MANIP_SNAP: usize = 0x120;
+/// The ChrIns' update-omission mode (+0xB4, the SDK's `omission_mode`): the chase's third branch divides the frame time by
+/// it when it is not 0, so the floor is written only for a character updated every frame (mode 0; `partner_full_update`
+/// keeps every remote player there).
+const CHR_OMISSION: usize = 0xB4;
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+/// This game's frame-time average (f32 bits; 0 = none yet, read as 1/60 s).
+static DT_EWMA: AtomicU32 = AtomicU32::new(0);
+/// This frame's other players' characters (ChrIns addresses, 0 = none), refreshed every tick.
+static REMOTES: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+/// In a session (lobby Host or Client) and in the world (protocol 6), as of the last tick.
+static SESSION_OK: AtomicBool = AtomicBool::new(false);
+/// The session's roster holds another player, as of the last tick (B3's budget is per session with another player).
+static ROSTER_OTHERS: AtomicBool = AtomicBool::new(false);
+/// In a session (lobby Host or Client), whatever the protocol, as of the last tick: a load inside the session (protocol
+/// 7 and on, lobby kept) does not end B3's session (build 22 review).
+static IN_LOBBY: AtomicBool = AtomicBool::new(false);
+/// Window counters (the 5 s line) of the other player the line follows ([`REMOTES`]`[0]`, the same pick as
+/// [`partner_position`]): applies, the time base at each apply in frames (1, 2, 3+), floors written, snaps. The floor
+/// itself is written for every other player.
+static APPLIES: AtomicU32 = AtomicU32::new(0);
+static AT_FRAMES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static FLOORS: AtomicU32 = AtomicU32::new(0);
+static SNAPS: AtomicU32 = AtomicU32::new(0);
+static LAST_TICK: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn peek<T: Copy + Default>(addr: usize) -> T {
+    if addr < 0x10000 {
+        return T::default();
+    }
+    // SAFETY: callers pass fields of live game objects (a manipulator the game is applying, its owner, the stack).
+    unsafe { (addr as *const T).read_volatile() }
+}
+
+/// Whether `chr` is one of this frame's other players.
+fn is_remote(chr: usize) -> bool {
+    chr >= 0x10000 && REMOTES.iter().any(|r| r.load(Ordering::Relaxed) == chr)
+}
+
+/// Whether an apply of `owner` counts in the window line, which follows the first other player `first` (pure).
+fn counted(owner: usize, first: usize) -> bool {
+    owner >= 0x10000 && owner == first
+}
+
 fn code_reads(site: usize, expected: &[u8]) -> bool {
     // SAFETY: reads of the mapped image's .text at charted function entries.
     (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
@@ -124,8 +201,10 @@ fn in_session() -> bool {
     .unwrap_or(false)
 }
 
-/// Hook the two moments (boot, with `gameplay.solo_rules`).
+/// Hook the two moments (boot, with `gameplay.solo_rules`), and the chase's apply and its return site.
 pub fn install(base: usize) {
+    BASE.store(base, Ordering::Relaxed);
+    install_chase(base);
     type Body = fn();
     let hooks: [(&str, usize, &[u8], Body); 2] = [
         ("update-rate decision", base + OMISSION_OFFSET, &OMISSION_PROLOGUE, before_omission),
@@ -154,6 +233,351 @@ pub fn install(base: usize) {
                 log::info!("partner_motion: {name} hooked at {site:#x}");
             }
             Err(e) => log::warn!("partner_motion: {name} hook failed: {e:?}"),
+        }
+    }
+}
+
+/// The chase's apply (its time base floor) and its return site (the snap count), byte-checked. Installed whatever the
+/// switches say (they are read at every apply, so the live file turns them on and off).
+fn install_chase(base: usize) {
+    let site = base + CHASE_OFFSET;
+    if !code_reads(site, &CHASE_PROLOGUE) {
+        log::warn!("partner_motion: the chase reads differently at {site:#x} — not hooked (movement as the game does it)");
+        return;
+    }
+    // SAFETY: a byte-checked function entry with no relative instruction in the 15 moved bytes; the callback reads the
+    // entry registers and the return address, and writes only the game's own time field of a remote player's
+    // manipulator, before the function reads it.
+    let hook = unsafe {
+        ilhook::x64::hook_closure_jmp_back(
+            site,
+            |regs: *mut ilhook::x64::Registers| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_chase(regs)));
+            },
+            ilhook::x64::CallbackOption::None,
+            ilhook::x64::HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            let on = if crate::solo_rules::live_smooth_partner() { "on" } else { "off" };
+            log::info!("partner_motion: the chase hooked at {site:#x} (two-frame time base: {on})");
+        }
+        Err(e) => {
+            log::warn!("partner_motion: the chase reads differently at {site:#x} — not hooked (movement as the game does it): {e:?}");
+            return;
+        }
+    }
+    let done = base + CHASE_DONE_OFFSET;
+    if !code_reads(done, &CHASE_DONE_PROLOGUE) {
+        log::warn!("partner_motion: the chase's return site reads differently at {done:#x} — snaps not counted");
+        return;
+    }
+    // SAFETY: two byte-checked rip-free movs that no jump lands inside; the callback only reads rdi's fields and counts.
+    let hook = unsafe {
+        ilhook::x64::hook_closure_jmp_back(
+            done,
+            |regs: *mut ilhook::x64::Registers| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_chase_done(regs)));
+            },
+            ilhook::x64::CallbackOption::None,
+            ilhook::x64::HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            log::info!("partner_motion: the chase's return site hooked at {done:#x} (snap count, net_watch)");
+        }
+        Err(e) => log::warn!("partner_motion: the chase's return site hook failed: {e:?} — snaps not counted"),
+    }
+}
+
+/// On entry to the chase's apply: for the per-frame apply of another player's character in a session, the time base is
+/// floored ([`motion::chase_time`]) and the window counters move. Cheap: atomics and four reads; one write at most.
+fn on_chase(regs: *mut ilhook::x64::Registers) {
+    // SAFETY: ilhook's saved registers of this call (read only).
+    let r = unsafe { &*regs };
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || r.rsp == 0 || !SESSION_OK.load(Ordering::Relaxed) || peek::<usize>(r.rsp as usize) != base + CHASE_RETURN {
+        return;
+    }
+    let manip = r.rcx as usize;
+    let owner = peek::<usize>(manip + MANIP_OWNER);
+    if !is_remote(owner) {
+        return;
+    }
+    let field = manip + MANIP_TIME;
+    let t = peek::<f32>(field);
+    let ewma = f32::from_bits(DT_EWMA.load(Ordering::Relaxed));
+    let count = counted(owner, REMOTES[0].load(Ordering::Relaxed));
+    if count {
+        APPLIES.fetch_add(1, Ordering::Relaxed);
+        AT_FRAMES[motion::frames_bucket(t, ewma) - 1].fetch_add(1, Ordering::Relaxed);
+    }
+    let frames = motion::floor_frames(crate::solo_rules::live_smooth_partner(), crate::solo_rules::live_smooth_partner_more());
+    if frames == 0 || peek::<i32>(owner + CHR_OMISSION) != 0 {
+        return;
+    }
+    let floored = motion::chase_time(t, ewma, frames);
+    if floored.to_bits() != t.to_bits() {
+        // SAFETY: the time field of the manipulator the game passed in, read just above; the function reads it next.
+        unsafe { (field as *mut f32).write_volatile(floored) };
+        if count {
+            FLOORS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// At the apply's return site (`net_watch`): the apply chose to jump to the target (flag +0x120) for the other player the
+/// window line follows.
+fn on_chase_done(regs: *mut ilhook::x64::Registers) {
+    if !crate::solo_rules::live_net_watch() || !SESSION_OK.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: ilhook's saved registers of this call (read only): rdi = the manipulator (callee-saved in 0x1403D6940).
+    let manip = unsafe { (*regs).rdi } as usize;
+    if counted(peek::<usize>(manip + MANIP_OWNER), REMOTES[0].load(Ordering::Relaxed)) && peek::<u8>(manip + MANIP_SNAP) != 0 {
+        SNAPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Every tick: this frame's other players and the session state for the hooks, and the frame-time average.
+fn refresh_chase_inputs() {
+    let now = Instant::now();
+    if let Ok(mut last) = LAST_TICK.try_lock()
+        && let Some(prev) = last.replace(now)
+    {
+        let prev_avg = f32::from_bits(DT_EWMA.load(Ordering::Relaxed));
+        DT_EWMA.store(motion::dt_ewma(prev_avg, (now - prev).as_secs_f32()).to_bits(), Ordering::Relaxed);
+    }
+    let (lobby, ok, others) = crate::sdk::with_instance::<eldenring::cs::CSSessionManager, _>(|s| {
+        let lobby = matches!(crate::session::read(s).lobby_state, eldenring::cs::LobbyState::Host | eldenring::cs::LobbyState::Client);
+        let ok = lobby && peek::<u32>(s as *const eldenring::cs::CSSessionManager as usize + 0x10) == 6;
+        (lobby, ok, ok && s.players.iter().any(|p| !p.is_local_player))
+    })
+    .unwrap_or((false, false, false));
+    IN_LOBBY.store(lobby, Ordering::Relaxed);
+    SESSION_OK.store(ok, Ordering::Relaxed);
+    ROSTER_OTHERS.store(others, Ordering::Relaxed);
+    let mut found = [0usize; 8];
+    if ok {
+        let _ = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+            let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize);
+            let set = &wcm.player_chr_set;
+            let mut n = 0;
+            for i in 0..set.capacity as usize {
+                if n == found.len() {
+                    break;
+                }
+                // SAFETY: an index inside the set's entry array.
+                let entry = unsafe { set.entries.as_ptr().add(i) };
+                // SAFETY: plain reads of the entry's pointer and status (raw byte).
+                let (chr, status) = unsafe {
+                    (
+                        std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)),
+                        std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status).cast::<u8>()),
+                    )
+                };
+                let Some(chr) = chr else { continue };
+                let addr = chr.as_ptr() as usize;
+                if Some(addr) == main || status != 4 {
+                    continue;
+                }
+                // SAFETY: an entry at the normal active status: its ChrIns is wired.
+                if unsafe { chr.as_ref() }.superclass().chr_flags1c8.is_active() {
+                    found[n] = addr;
+                    n += 1;
+                }
+            }
+        });
+    }
+    for (slot, addr) in REMOTES.iter().zip(found) {
+        slot.store(addr, Ordering::Relaxed);
+    }
+}
+
+/// The window line's chase part: applies a second, the time base at the applies, floors, the frame time, the switches,
+/// snaps; the counters start again.
+fn chase_text(secs: f32) -> String {
+    let applies = APPLIES.swap(0, Ordering::Relaxed);
+    let at: Vec<u32> = AT_FRAMES.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    let floors = FLOORS.swap(0, Ordering::Relaxed);
+    let snaps = SNAPS.swap(0, Ordering::Relaxed);
+    let ewma = f32::from_bits(DT_EWMA.load(Ordering::Relaxed));
+    let smooth = crate::solo_rules::live_smooth_partner();
+    let frames = if crate::solo_rules::live_smooth_partner_more() { 3 } else { 2 };
+    format!(
+        "; applies {:.0}/s, at 1/2/3+ frames {}/{}/{}, floors {floors}, dt {:.1} ms, smooth {} {frames}, snaps {snaps}",
+        applies as f32 / secs.max(0.001),
+        at[0],
+        at[1],
+        at[2],
+        ewma * 1000.0,
+        if smooth { "on" } else { "off" }
+    )
+}
+
+/// docs/plans/2026-12-06/04 B3 (`net_watch`, log only): HP drops and animation changes on the shared clock. One per
+/// session with another player in the roster: the budget and the values start again when it ends (a guest's leave and
+/// rejoin is a new session on both games: the host's roster empties in between). A load inside the session (a death
+/// respawn, a travel, a cutscene transfer: the lobby kept, protocol not 6) only pauses it: nothing logged, the budget
+/// kept, the values read again after it (build 22 review).
+struct Events {
+    budget: EventBudget,
+    own_hp: i32,
+    own_anim: i32,
+    partner: usize,
+    partner_hp: i32,
+    partner_anim: i32,
+    bosses: [(u64, i32); 3],
+    fight: bool,
+    /// The last HP drop of this player or the other player (monotonic ms): the combat window of the animation lines
+    /// outside boss fights.
+    last_hit: Option<u64>,
+    /// In such a session as of the last frame.
+    live: bool,
+}
+
+impl Events {
+    const fn new() -> Self {
+        Self {
+            budget: EventBudget::new(),
+            own_hp: -1,
+            own_anim: -1,
+            partner: 0,
+            partner_hp: -1,
+            partner_anim: -1,
+            bosses: [(u64::MAX, -1); 3],
+            fight: false,
+            last_hit: None,
+            live: false,
+        }
+    }
+
+    /// Whether this frame logs (pure). `ended`: out of the lobby, or in the world with no other player in the roster:
+    /// everything starts again (once). `live`: in the world with another player; not live but not ended (a load):
+    /// nothing logged, the budget and the fight kept, the values read again after it.
+    fn session(&mut self, ended: bool, live: bool) -> bool {
+        if ended {
+            if self.live {
+                *self = Self::new();
+            }
+            return false;
+        }
+        if !live {
+            if self.live {
+                let budget = std::mem::take(&mut self.budget);
+                *self = Self { budget, fight: self.fight, live: true, ..Self::new() };
+            }
+            return false;
+        }
+        self.live = true;
+        true
+    }
+}
+
+static EVENTS: Mutex<Events> = Mutex::new(Events::new());
+
+/// A character's HP and current animation (id, elapsed ms): the time-act module's queue entry at its read index (the
+/// SDK's `CSChrTimeActModule`: the last animation played or updated, its play time).
+fn chr_state(chr: &ChrIns) -> (i32, (i32, u32)) {
+    let hp = chr.modules.data.hp;
+    let ta = &chr.modules.time_act;
+    let slot = (ta.read_idx as usize) % ta.anim_queue.len();
+    let anim = &ta.anim_queue[slot];
+    let elapsed = if anim.play_time.is_finite() && anim.play_time >= 0.0 { (anim.play_time * 1000.0) as u32 } else { 0 };
+    (hp, (anim.anim_id, elapsed))
+}
+
+fn event_line(budget: &mut EventBudget, kind: EventKind, what: impl FnOnce() -> String) {
+    let (t, shared) = crate::net_watch::shared_clock_ms();
+    match budget.take(crate::net_watch::mono_ms(), kind) {
+        EventStep::Write => {
+            log::info!("net: event {t} ms ({}) — {}", if shared { "shared clock" } else { "own clock" }, what());
+        }
+        EventStep::Cap => {
+            log::info!("net: event lines: line cap reached ({} lines); nothing more of this kind is logged this session", motion::EVENTS_MAX)
+        }
+        EventStep::Quiet => {}
+    }
+}
+
+/// One frame of B3: this game's player and the first other player as read here (HP drops; animation changes in a boss
+/// fight, and outside one within [`motion::COMBAT_WINDOW_MS`] after an HP drop of either), and the fight's bosses
+/// (animation changes with their elapsed time).
+fn events_tick() {
+    let Ok(mut ev) = EVENTS.try_lock() else { return };
+    let ev = &mut *ev;
+    let (ok, others) = (SESSION_OK.load(Ordering::Relaxed), ROSTER_OTHERS.load(Ordering::Relaxed));
+    // The roster is trusted only in the world (protocol 6): a load neither logs nor ends the session.
+    let ended = !IN_LOBBY.load(Ordering::Relaxed) || (ok && !others);
+    if !ev.session(ended, ok && others) || !crate::solo_rules::live_net_watch() {
+        return;
+    }
+    let now = crate::net_watch::mono_ms();
+    let bosses = crate::boss_rules::fight_boss_handles();
+    let fight = bosses.is_some();
+    if fight && !ev.fight {
+        ev.budget.fight_started();
+    }
+    ev.fight = fight;
+    let own = crate::sdk::with_active_main_player(|p| chr_state(p.superclass()));
+    let partner = REMOTES[0].load(Ordering::Relaxed);
+    if partner != ev.partner {
+        ev.partner = partner;
+        ev.partner_hp = -1;
+        ev.partner_anim = -1;
+    }
+    // SAFETY: this frame's other player at the normal active status (refreshed this tick on the game thread).
+    let other = (partner >= 0x10000).then(|| chr_state(unsafe { &*(partner as *const ChrIns) }));
+    // The HP drops first: a hit opens the combat window for this frame's animation changes too.
+    if let Some((hp, _)) = own {
+        if let Some(n) = motion::hp_drop(ev.own_hp, hp) {
+            ev.last_hit = Some(now);
+            event_line(&mut ev.budget, EventKind::Plain, || format!("own hp -{n}"));
+        }
+        ev.own_hp = hp;
+    }
+    if let Some((hp, _)) = other {
+        if let Some(n) = motion::hp_drop(ev.partner_hp, hp) {
+            ev.last_hit = Some(now);
+            event_line(&mut ev.budget, EventKind::Plain, || format!("partner hp -{n}"));
+        }
+        ev.partner_hp = hp;
+    }
+    let anim = motion::anim_kind(fight, now, ev.last_hit);
+    if let Some((_, (id, elapsed))) = own
+        && id != ev.own_anim
+    {
+        ev.own_anim = id;
+        if let Some(kind) = anim {
+            event_line(&mut ev.budget, kind, || format!("own anim {id} (elapsed {elapsed} ms)"));
+        }
+    }
+    if let Some((_, (id, elapsed))) = other
+        && id != ev.partner_anim
+    {
+        ev.partner_anim = id;
+        if let Some(kind) = anim {
+            event_line(&mut ev.budget, kind, || format!("partner anim {id} (elapsed {elapsed} ms)"));
+        }
+    }
+    let handles = bosses.unwrap_or([u64::MAX; 3]);
+    for (slot, handle) in handles.into_iter().enumerate() {
+        if ev.bosses[slot].0 != handle {
+            ev.bosses[slot] = (handle, -1);
+        }
+        if handle as u32 == u32::MAX {
+            continue;
+        }
+        let Some(addr) = crate::horse_watch::chr_by_handle(handle) else { continue };
+        // SAFETY: a character the game's own lookup found this frame, on the game thread.
+        let (_, (id, elapsed)) = chr_state(unsafe { &*(addr as *const ChrIns) });
+        if id != ev.bosses[slot].1 {
+            ev.bosses[slot].1 = id;
+            event_line(&mut ev.budget, EventKind::FightAnim, || format!("boss anim {id} (elapsed {elapsed} ms)"));
         }
     }
 }
@@ -207,6 +631,8 @@ fn before_sync_send() {
 
 /// Call every frame on the game thread.
 pub fn tick() {
+    let _ = std::panic::catch_unwind(refresh_chase_inputs);
+    let _ = std::panic::catch_unwind(events_tick);
     let _ = std::panic::catch_unwind(|| {
         let Ok(mut guard) = METER.try_lock() else { return };
         let Some((pos, omission)) = partner_position() else {
@@ -245,7 +671,7 @@ pub fn tick() {
             let spread = (m.steps.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n).sqrt();
             log::info!(
                 "partner_motion: {:.0} frames/s, {:.0} position updates/s, {} holds (longest {} frames), \
-                 step mean {:.3} m spread {:.3} m max {:.2} m, moved {:.1} m in {:.1} s ({} origin shifts skipped);                  update modes {:?}, forced every frame {}",
+                 step mean {:.3} m spread {:.3} m max {:.2} m, moved {:.1} m in {:.1} s ({} origin shifts skipped);                  update modes {:?}, forced every frame {}{}",
                 m.frames as f32 / secs,
                 m.updates as f32 / secs,
                 m.holds,
@@ -257,11 +683,74 @@ pub fn tick() {
                 secs,
                 m.shifts,
                 m.omission,
-                crate::solo_rules::live_partner_full_update()
+                crate::solo_rules::live_partner_full_update(),
+                chase_text(secs)
             );
+        } else {
+            let _ = chase_text(secs);
         }
         let last = m.last_pos;
         *m = Meter::new();
         m.last_pos = last;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_line_counts_only_the_partner_it_follows() {
+        assert!(counted(0x7000_0000, 0x7000_0000));
+        assert!(!counted(0x7100_0000, 0x7000_0000), "a second other player's applies and snaps are not this line's");
+        assert!(!counted(0, 0));
+    }
+
+    #[test]
+    fn a_new_session_gets_a_new_event_budget() {
+        let mut ev = Events::new();
+        assert!(ev.session(false, true));
+        let mut steps = Vec::new();
+        for s in 0..400u64 {
+            for _ in 0..2 {
+                steps.push(ev.budget.take(s * 1000, EventKind::Plain));
+            }
+        }
+        assert_eq!(ev.budget.take(900_000, EventKind::Plain), EventStep::Quiet, "the first session's cap is used up");
+        ev.last_hit = Some(5);
+        // The session ends (the guest left: no other player in the roster), then another begins.
+        assert!(!ev.session(true, false));
+        assert!(!ev.session(true, false));
+        assert!(ev.session(false, true));
+        assert_eq!(ev.last_hit, None);
+        assert_eq!(ev.budget.take(901_000, EventKind::Plain), EventStep::Write);
+    }
+
+    /// Build 22 review: a load inside the session (lobby kept, protocol not 6) logs nothing and keeps the used budget;
+    /// the HP and animation values are read again after it.
+    #[test]
+    fn a_load_inside_the_session_keeps_the_event_budget() {
+        let mut ev = Events::new();
+        assert!(ev.session(false, true));
+        for s in 0..400u64 {
+            for _ in 0..2 {
+                ev.budget.take(s * 1000, EventKind::Plain);
+            }
+        }
+        assert_eq!(ev.budget.take(900_000, EventKind::Plain), EventStep::Quiet, "the cap is used up");
+        ev.own_hp = 455;
+        ev.last_hit = Some(5);
+        ev.fight = true;
+        // A death respawn's load: a few frames not live, not ended.
+        for _ in 0..30 {
+            assert!(!ev.session(false, false));
+        }
+        assert!(ev.session(false, true));
+        assert_eq!(ev.budget.take(901_000, EventKind::Plain), EventStep::Quiet, "still the same session's cap");
+        assert_eq!((ev.own_hp, ev.last_hit, ev.fight), (-1, None, true), "values read again, the fight kept");
+        // Not yet in a session with another player: a load before it changes nothing.
+        let mut fresh = Events::new();
+        assert!(!fresh.session(false, false));
+        assert!(!fresh.live);
+    }
 }

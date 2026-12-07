@@ -20,12 +20,35 @@
 //!   main-player summon for that rider, as the PlayerIns update does at `0x14066113F`:
 //!   `0x14065ED90(player, &pos, &rot, horse)` (where to place it; false = no summon) then
 //!   `0x14065ACB0(player, &pos, &rot, 0, 1)` (r9 = 0, the stack byte = 1).
+//! - live switch `horse_sync_nudge` (docs/plans/2026-12-06/10-torrent-ready-sooner.md): a horse this game summoned
+//!   stays inactive (not drawn, its rider floating) until the character handshake readies it. While it stays inactive
+//!   with its rider mounting, this game's character sync is made due again ([`crate::join_speed::sync_now`]) when the
+//!   horse's block changes and at [`NUDGE_AT`], for at most [`NUDGE_FOR`]; never a re-summon, never a forced readiness.
+//!   One line per summoned horse says when it became active.
+//!
+//! Live switch `horse_origin_probe` (log only; docs/plans/2026-12-06/03-horse-after-join-probe.md, PORT item after
+//! 108): build 21's bad mounts were all on copies the viewing game built while it was not loading (a join or rejoin
+//! seen from the host, the guest's instant join), with the horse and rider about 110 m up and tens of metres off. Each
+//! remote horse gets a `created` line at its first sight in each load (the creation context, and the block / origin
+//! fields, chunk position, physics position, +0x20 and the bytes +0x1C4/+0x1C5/+0x1C8/+0x1C9 of the horse, its rider,
+//! this game's own player and own horse), the same fields just before and after the summon and at each check (two early
+//! checks more), `far` when the horse stands over 30 m from the rider's place at the summon, the session's 3 s / 5 s
+//! character-sync timers, this player's menu gate and state word while the horse is inactive, one header dump of the
+//! first far and the first good horse, every block change of a remote horse and a remote horse going inactive again
+//! while its rider rides. Reads only; 300 lines a session. An active character's modules are read directly (as
+//! `chr_state` does); an inactive one's pointers are checked from the last second's OS answers, with at most two OS
+//! questions per load key (a load's start and end each start over). A copy not found in a frame (its rider gone) is
+//! forgotten, so a rebuilt copy at the same address gets a fresh created line; a line written while this game loads names
+//! the load in progress.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use eldenring::cs::{CSSessionManager, LobbyState, WorldChrMan};
+use eldenring::cs::{CSChrPhysicsModule, CSSessionManager, ChrIns, ChrInsModuleContainer, LobbyState, WorldChrMan};
+
+use crate::door_watch::{cap_open, take_line};
 
 const LOOKUP_OFFSET: usize = 0x1_4050_8cd0 - 0x1_4000_0000;
 const LOOKUP_PROLOGUE: [u8; 9] = [0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0xFF, 0xFF, 0xFF];
@@ -42,10 +65,671 @@ struct State {
     logged: HashMap<usize, String>,
     /// Last pending-ride value per remote player (address -> +0x84).
     pending: HashMap<usize, i32>,
-    /// Summons to look at again: (rider, horse handle, when summoned, checks done).
-    after: Vec<(usize, u64, std::time::Instant, u8)>,
+    /// Summons to look at again.
+    after: Vec<After>,
     /// Riders whose current pending mount was summoned for (cleared when the pending mount ends).
     summoned: std::collections::HashSet<usize>,
+    /// horse_origin_probe: each remote horse seen (horse address -> what is kept of it).
+    horses: HashMap<usize, Seen>,
+    /// horse_origin_probe: the last load number seen (`world_load::seq`) and when it changed while this module ran.
+    load_seen: Option<u32>,
+    load_at: Option<Instant>,
+    /// horse_origin_probe: when an instant join was last seen in progress (`instant_join::busy`).
+    join_at: Option<Instant>,
+    /// horse_origin_probe: pointers behind the fields of inactive characters, checked once per load key with a budget
+    /// of OS questions (each can cost 6 to 17 ms).
+    checked: Checked,
+    /// Summoned horses watched until they are active (spec 2026-12-06/10).
+    nudges: Vec<NudgeWatch>,
+}
+
+/// A summon to look at again.
+struct After {
+    rider: usize,
+    /// The horse's FieldInsHandle.
+    handle: u64,
+    at: Instant,
+    /// Checks done: an index into [`CHECK_AT`] (always the full list, whatever the switch says later).
+    done: u8,
+    /// The rider's physics position at the summon (horse_origin_probe's `far`).
+    rider_at: Option<[f32; 3]>,
+}
+
+/// The load a line names (pure): `world_load::seq` in the world; while this game loads (its main player not active)
+/// the load in progress, `seq + 1`, which is the number `world_load` gives it on the frame the player is active again
+/// (world_load::tick runs before this module each frame). A copy built during a load is then tagged with that load
+/// once, not with the one before it and again with this one.
+fn load_tag(seq: u32, loading: bool) -> u32 {
+    if loading { seq.wrapping_add(1) } else { seq }
+}
+
+/// The key the memory checks are kept under (pure): the load tag and whether this game is loading, so the answers start
+/// over when a load starts (the game deletes and rebuilds the remote copies) and again when it ends.
+fn check_key(seq: u32, loading: bool) -> (u32, bool) {
+    (load_tag(seq, loading), loading)
+}
+
+/// OS questions allowed per load key (each can cost 6 to 17 ms on the game thread). Past them a pointer outside the
+/// last second's answers reads `?`.
+const ASKS_PER_LOAD: u32 = 2;
+
+/// One memory check's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Yes,
+    No,
+    /// Not known and no OS question left under this key; `true` the first time under it.
+    OutOfAsks(bool),
+}
+
+/// horse_origin_probe's memory checks (pure apart from the two closures): an answer is kept per pointer under one load
+/// key, the last second's OS answers are used first (`cached`, never asks the OS), and the OS is asked (`ask`) at most
+/// [`ASKS_PER_LOAD`] times per key.
+#[derive(Default)]
+struct Checked {
+    key: Option<(u32, bool)>,
+    answers: HashMap<usize, bool>,
+    asks: u32,
+    said: bool,
+}
+
+impl Checked {
+    fn check(
+        &mut self,
+        ptr: usize,
+        len: usize,
+        key: (u32, bool),
+        cached: impl FnOnce(usize, usize) -> bool,
+        ask: impl FnOnce(usize, usize) -> bool,
+    ) -> Answer {
+        if self.key != Some(key) {
+            *self = Self { key: Some(key), ..Self::default() };
+        }
+        if ptr < 0x10000 {
+            return Answer::No;
+        }
+        if let Some(ok) = self.answers.get(&ptr) {
+            return if *ok { Answer::Yes } else { Answer::No };
+        }
+        let ok = if cached(ptr, len) {
+            true
+        } else if self.asks < ASKS_PER_LOAD {
+            self.asks += 1;
+            ask(ptr, len)
+        } else {
+            let first = !self.said;
+            self.said = true;
+            return Answer::OutOfAsks(first);
+        };
+        if self.answers.len() >= CHECKED_MAX {
+            self.answers.clear();
+        }
+        self.answers.insert(ptr, ok);
+        if ok { Answer::Yes } else { Answer::No }
+    }
+}
+
+/// horse_origin_probe: one remote horse as last seen.
+struct Seen {
+    /// The rider whose horse it was (a copy at the same address for another rider is a new copy).
+    rider: usize,
+    origin: CopyOrigin,
+    /// The load in which it was first seen ([`load_tag`]), and the load its created line was last written for.
+    first_load: u32,
+    logged_load: u32,
+    /// Its block_id (+0x30) and active flag last frame.
+    block: u32,
+    active: bool,
+}
+
+/// How a remote horse's copy came to be on this game, judged at its first sight (pure input to the created line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyOrigin {
+    /// This game was loading, or finished a load within [`ORIGIN_WINDOW`].
+    Load,
+    /// An instant join was in progress, or ended within [`ORIGIN_WINDOW`].
+    InstantJoin,
+    /// rebuild_players set a member's join_wait within [`ORIGIN_WINDOW`] (no load of this game near).
+    Rebuilt,
+    /// None of these: built while this game was in the world (another player's join or rejoin).
+    MidWorld,
+}
+
+/// How long after a load, an instant join or a rebuild a first-seen copy still counts as built by it.
+const ORIGIN_WINDOW: Duration = Duration::from_secs(5);
+
+/// The copy's origin (pure): an instant join first (it does not load), then this game's load, then a rebuild.
+fn copy_origin(loading: bool, since_load: Option<Duration>, since_join: Option<Duration>, since_rebuild: Option<Duration>) -> CopyOrigin {
+    let recent = |d: Option<Duration>| d.is_some_and(|d| d <= ORIGIN_WINDOW);
+    if recent(since_join) {
+        CopyOrigin::InstantJoin
+    } else if loading || recent(since_load) {
+        CopyOrigin::Load
+    } else if recent(since_rebuild) {
+        CopyOrigin::Rebuilt
+    } else {
+        CopyOrigin::MidWorld
+    }
+}
+
+fn copy_origin_text(origin: CopyOrigin) -> &'static str {
+    match origin {
+        CopyOrigin::Load => "at this game's load",
+        CopyOrigin::InstantJoin => "at an instant join",
+        CopyOrigin::Rebuilt => "mid-world (rebuild_players)",
+        CopyOrigin::MidWorld => "mid-world",
+    }
+}
+
+/// A horse further than this from its rider's place at the summon is `far`.
+const FAR_M: f32 = 30.0;
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// Whether the horse is `far` from the rider's place at the summon (pure; `None` when either is unknown).
+fn far_from_summon(rider_at: Option<[f32; 3]>, horse_at: Option<[f32; 3]>) -> Option<(bool, f32)> {
+    let d = distance(rider_at?, horse_at?);
+    Some((d > FAR_M, d))
+}
+
+fn far_text(far: Option<(bool, f32)>) -> String {
+    match far {
+        Some((true, d)) => format!("far {d:.0} m"),
+        Some((false, _)) => "near".to_string(),
+        None => "distance ?".to_string(),
+    }
+}
+
+/// A remote horse that was active and is not any more while its rider's mount is pending (5) or it rides (pure).
+fn went_inactive_again(was_active: bool, active: bool, rider_pending: i32, riding: Option<bool>) -> bool {
+    was_active && !active && (rider_pending == 5 || riding == Some(true))
+}
+
+/// This player's state from the door finder's inputs (objact_watch: `[CSMenuMan]+0x1C`, the state word), pure.
+fn player_state_text(inputs: Option<(Option<u32>, Option<i32>)>) -> String {
+    match inputs {
+        Some((Some(gate), _)) if gate != 0 => format!("menu (gate {gate:#x})"),
+        Some((_, Some(word))) if word != 0 => format!("busy (state word {word}: talk, grace or another action)"),
+        Some((Some(_), Some(_))) => "free".to_string(),
+        _ => "? (objact_watch off or not read yet)".to_string(),
+    }
+}
+
+/// Seconds as the check lines print them: one decimal, two where one would round (0.25).
+fn secs_text(s: f32) -> String {
+    if ((s * 10.0).round() - s * 10.0).abs() < 1e-4 { format!("{s:.1}") } else { format!("{s:.2}") }
+}
+
+/// Bytes as hex rows of 16, each led by its offset (pure).
+fn hex_rows(bytes: &[u8]) -> String {
+    bytes
+        .chunks(16)
+        .enumerate()
+        .map(|(i, row)| format!("+{:02x} {}", i * 16, row.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The fields of one character the probe lines show.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Fields {
+    block: u32,
+    block_override: u32,
+    origin_override: u32,
+    origin: u32,
+    chunk: [f32; 3],
+    /// Physics position (`None`: a pointer behind it could not be read).
+    at: Option<[f32; 3]>,
+    backread: u32,
+    b1c4: u8,
+    b1c5: u8,
+    b1c8: u8,
+    b1c9: u8,
+}
+
+fn pos_text(p: Option<[f32; 3]>) -> String {
+    p.map_or_else(|| "?".to_string(), |p| format!("({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]))
+}
+
+/// `block .. override .. origin-override .. origin .. chunk .. at .. +0x20 .. bytes ..`, or `none` (pure).
+fn fields_text(f: Option<&Fields>) -> String {
+    let Some(f) = f else { return "none".to_string() };
+    format!(
+        "block {:#x} override {:#x} origin-override {:#x} origin {:#x} chunk {} at {} +0x20 {:#x} bytes {:#x} {:#x} {:#x} {:#x}",
+        f.block,
+        f.block_override,
+        f.origin_override,
+        f.origin,
+        pos_text(Some(f.chunk)),
+        pos_text(f.at),
+        f.backread,
+        f.b1c4,
+        f.b1c5,
+        f.b1c8,
+        f.b1c9
+    )
+}
+
+/// The ChrSet whose entry array holds `entry` (pure): its name and the entry's index.
+fn which_set(entry: usize, sets: &[(String, usize, u32)]) -> Option<(String, usize)> {
+    sets.iter().find_map(|(name, first, capacity)| {
+        let end = first.checked_add(*capacity as usize * SET_ENTRY_SIZE)?;
+        (*first >= 0x10000 && entry >= *first && entry < end && (entry - first).is_multiple_of(SET_ENTRY_SIZE)).then(|| (name.clone(), (entry - first) / SET_ENTRY_SIZE))
+    })
+}
+
+/// ChrSetEntry's size (the SDK's: the character pointer, status, target / update type, flags, padding).
+const SET_ENTRY_SIZE: usize = 0x10;
+
+// ChrIns fields by their SDK names (offsets checked in the tests against the numbers the logs and the plan use).
+const CHR_SET_ENTRY: usize = std::mem::offset_of!(ChrIns, chr_set_entry);
+const BACKREAD: usize = std::mem::offset_of!(ChrIns, backread_state);
+const BLOCK_ID: usize = std::mem::offset_of!(ChrIns, block_id);
+const BLOCK_ID_OVERRIDE: usize = std::mem::offset_of!(ChrIns, block_id_override);
+const BLOCK_ORIGIN_OVERRIDE: usize = std::mem::offset_of!(ChrIns, block_origin_override);
+const BLOCK_ORIGIN: usize = std::mem::offset_of!(ChrIns, block_origin);
+const CHUNK_POSITION: usize = std::mem::offset_of!(ChrIns, chunk_position);
+const MODULES: usize = std::mem::offset_of!(ChrIns, modules);
+const FLAGS_1C4: usize = std::mem::offset_of!(ChrIns, chr_flags1c4);
+const FLAGS_1C5: usize = std::mem::offset_of!(ChrIns, chr_flags1c5);
+const FLAGS_1C8: usize = std::mem::offset_of!(ChrIns, chr_flags1c8);
+const SYNC_FLAGS_1C9: usize = std::mem::offset_of!(ChrIns, net_chr_sync_flags);
+const PHYSICS_MODULE: usize = std::mem::offset_of!(ChrInsModuleContainer, physics);
+const PHYSICS_POSITION: usize = std::mem::offset_of!(CSChrPhysicsModule, position);
+/// CSSessionManager's character-sync timers (f32 seconds; join_speed::sync_now sets them to their periods).
+const SYNC_TIMER_3S: usize = 0x1d4;
+const SYNC_TIMER_5S: usize = 0x1d8;
+
+/// horse_origin_probe's lines this session (one cap line), and the block-change lines among them.
+static PROBE_LINES: AtomicU32 = AtomicU32::new(0);
+const PROBE_LINES_MAX: u32 = 300;
+static BLOCK_LINES: AtomicU32 = AtomicU32::new(0);
+const BLOCK_LINES_MAX: u32 = 50;
+/// The two header dumps (first far horse, first good one), once a session each.
+static DUMPED_FAR: AtomicBool = AtomicBool::new(false);
+static DUMPED_GOOD: AtomicBool = AtomicBool::new(false);
+/// Pointers remembered per load key before the answers are started over (the OS budget is not).
+const CHECKED_MAX: usize = 256;
+/// The "out of OS questions" notes (one per load key at most, through the probe's own cap too).
+static ASK_NOTES: AtomicU32 = AtomicU32::new(0);
+const ASK_NOTES_MAX: u32 = 20;
+
+fn probe_line() -> bool {
+    take_line(&PROBE_LINES, PROBE_LINES_MAX, "horse_watch: horse_origin_probe")
+}
+
+/// Whether a character is active (+0x1C8 bit 0x10: its modules are wired, as [`chr_state`] reads them).
+fn is_active(chr: usize) -> bool {
+    chr >= 0x10000 && peek::<u8>(chr + FLAGS_1C8) & 0x10 != 0
+}
+
+impl State {
+    /// Whether `len` bytes at `ptr` can be read, through [`Checked`] (the last second's answers, then at most
+    /// [`ASKS_PER_LOAD`] OS questions per load key); `false` reads `?` in the lines.
+    ///
+    /// Cross review of build 22: the OS question is `door_watch::readable_always` (outside `os_check_budget`), as spec
+    /// 13 did for the other probes with their own budget (wall_watch's walk, objact_watch's node walk). Plain `readable`
+    /// read a question the shared budget refused as "no": [`Checked`] kept that for the load key and counted it against
+    /// its two questions, and the lines read `?` with no note saying why. The probe's own limit (2 a load key, so at most
+    /// 4 a load) is the bound.
+    fn can_read(&mut self, ptr: usize, len: usize, key: (u32, bool)) -> bool {
+        let ask = |p: usize, n: usize| crate::door_watch::readable_always(p, n);
+        match self.checked.check(ptr, len, key, crate::door_watch::readable_cached, ask) {
+            Answer::Yes => true,
+            Answer::No => false,
+            Answer::OutOfAsks(first) => {
+                if first && take_line(&ASK_NOTES, ASK_NOTES_MAX, "horse_watch: horse_origin_probe memory notes") && probe_line() {
+                    log::info!(
+                        "horse_watch: horse_origin_probe: {ASKS_PER_LOAD} OS memory checks used in L{}{}; an inactive character's position outside the last second's answers reads ? until the next load",
+                        key.0,
+                        if key.1 { " (loading)" } else { "" }
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// A character's physics position through its module container. An active character's modules are wired and read
+    /// directly (as [`chr_state`] does, no OS question); an inactive one's pointers go through [`State::can_read`].
+    fn physics_at(&mut self, chr: usize, key: (u32, bool)) -> Option<[f32; 3]> {
+        if chr < 0x10000 {
+            return None;
+        }
+        let active = is_active(chr);
+        let slot = peek::<usize>(chr + MODULES) + PHYSICS_MODULE;
+        if slot < 0x10000 || (!active && !self.can_read(slot, 8, key)) {
+            return None;
+        }
+        let module = peek::<usize>(slot);
+        let at = module + PHYSICS_POSITION;
+        if module < 0x10000 || (!active && !self.can_read(at, 12, key)) {
+            return None;
+        }
+        Some([peek::<f32>(at), peek::<f32>(at + 4), peek::<f32>(at + 8)])
+    }
+
+    /// Whether an active character rides: its ride node (`[[chr+0x190]+0xE8]+0x10`) in state 3, each pointer checked
+    /// (`None` for an inactive one or an unreadable pointer).
+    fn riding(&mut self, chr: usize, key: (u32, bool)) -> Option<bool> {
+        if !is_active(chr) {
+            return None;
+        }
+        let slot = peek::<usize>(chr + MODULES) + 0xe8;
+        if !self.can_read(slot, 8, key) {
+            return None;
+        }
+        let node_slot = peek::<usize>(slot) + 0x10;
+        if !self.can_read(node_slot, 8, key) {
+            return None;
+        }
+        let state_at = peek::<usize>(node_slot) + 0x50;
+        if !self.can_read(state_at, 4, key) {
+            return None;
+        }
+        Some(peek::<i32>(state_at) == 3)
+    }
+
+    /// The fields of a character (its own fields are read directly: the game's lookup or set returned it this frame;
+    /// callers pass 0 for a stored rider that is no longer in this frame's player set).
+    fn fields(&mut self, chr: usize, key: (u32, bool)) -> Option<Fields> {
+        if chr < 0x10000 {
+            return None;
+        }
+        Some(Fields {
+            block: peek::<u32>(chr + BLOCK_ID),
+            block_override: peek::<u32>(chr + BLOCK_ID_OVERRIDE),
+            origin_override: peek::<u32>(chr + BLOCK_ORIGIN_OVERRIDE),
+            origin: peek::<u32>(chr + BLOCK_ORIGIN),
+            chunk: [peek::<f32>(chr + CHUNK_POSITION), peek::<f32>(chr + CHUNK_POSITION + 4), peek::<f32>(chr + CHUNK_POSITION + 8)],
+            at: self.physics_at(chr, key),
+            backread: peek::<u32>(chr + BACKREAD),
+            b1c4: peek::<u8>(chr + FLAGS_1C4),
+            b1c5: peek::<u8>(chr + FLAGS_1C5),
+            b1c8: peek::<u8>(chr + FLAGS_1C8),
+            b1c9: peek::<u8>(chr + SYNC_FLAGS_1C9),
+        })
+    }
+}
+
+/// The session manager's 3 s and 5 s character-sync timers.
+fn sync_timers() -> String {
+    crate::sdk::with_instance::<CSSessionManager, _>(|s| {
+        let g = s as *const CSSessionManager as usize;
+        format!("timers {:.2} {:.2}", peek::<f32>(g + SYNC_TIMER_3S), peek::<f32>(g + SYNC_TIMER_5S))
+    })
+    .unwrap_or_else(|| "timers ? ?".to_string())
+}
+
+/// Which of WorldChrMan's sets holds a character, with its entry's status / target / flags bytes.
+fn set_text(chr: usize) -> String {
+    let entry = peek::<usize>(chr + CHR_SET_ENTRY);
+    let sets = crate::sdk::with_instance::<WorldChrMan, _>(|w| {
+        let mut sets: Vec<(String, usize, u32)> = vec![
+            ("player".to_string(), w.player_chr_set.entries.as_ptr() as usize, w.player_chr_set.capacity),
+            ("ghost".to_string(), w.ghost_chr_set.entries.as_ptr() as usize, w.ghost_chr_set.capacity),
+            ("summon_buddy".to_string(), w.summon_buddy_chr_set.entries.as_ptr() as usize, w.summon_buddy_chr_set.capacity),
+            ("debug".to_string(), w.debug_chr_set.entries.as_ptr() as usize, w.debug_chr_set.capacity),
+            ("open_field".to_string(), w.open_field_chr_set.base.entries.as_ptr() as usize, w.open_field_chr_set.base.capacity),
+        ];
+        for (i, set) in w.chr_sets.iter().enumerate() {
+            if let Some(set) = set.as_ref() {
+                sets.push((format!("chr_sets[{i}]"), set.entries.as_ptr() as usize, set.capacity));
+            }
+        }
+        sets
+    })
+    .unwrap_or_default();
+    match which_set(entry, &sets) {
+        Some((name, index)) => format!(
+            "set {name} #{index} entry {}/{} flags {:#x}",
+            peek::<u8>(entry + 8),
+            peek::<u8>(entry + 9),
+            peek::<u8>(entry + 0xa)
+        ),
+        None => format!("set ? (entry {entry:#x} in no set) entry ?/?"),
+    }
+}
+
+/// What the probe needs of this frame.
+struct Ctx {
+    base: usize,
+    wcm: usize,
+    main: usize,
+    own_handle: u64,
+    /// The load the lines name ([`load_tag`]) and the memory checks' key ([`check_key`]).
+    load: u32,
+    key: (u32, bool),
+    loading: bool,
+    now: Instant,
+}
+
+/// Whether a remote horse seen before is the same copy (pure): the same address for the same rider, and found in every
+/// frame since (a copy that was not found, or whose rider left the player set, is forgotten at that frame's end, see
+/// [`forget_unseen`]).
+fn same_copy(seen: Option<&Seen>, rider: usize) -> bool {
+    seen.is_some_and(|s| s.rider == rider)
+}
+
+/// Keeps only the horses found this frame for their rider (pure): a copy destroyed and rebuilt at the same address (a
+/// partner who leaves and rejoins while this game stays in its load) then gets a fresh first sight and origin.
+fn forget_unseen(horses: &mut HashMap<usize, Seen>, found: &[(usize, usize)]) {
+    horses.retain(|horse, seen| found.contains(&(*horse, seen.rider)));
+}
+
+/// horse_origin_probe, every frame for each remote horse the lookup found: its first sight (and first sight in each
+/// load), block changes, going inactive again while its rider rides. Two field reads a frame otherwise.
+fn watch_horse(state: &mut State, ctx: &Ctx, rider: usize, horse: usize, rider_pending: i32) {
+    let block = peek::<u32>(horse + BLOCK_ID);
+    let active = peek::<u8>(horse + FLAGS_1C8) & 0x10 != 0;
+    let lines_open = cap_open(&PROBE_LINES, PROBE_LINES_MAX);
+    if !same_copy(state.horses.get(&horse), rider) {
+        let since = |t: Option<Instant>| t.map(|t| ctx.now.saturating_duration_since(t));
+        let origin = copy_origin(ctx.loading, since(state.load_at), since(state.join_at), crate::rebuild_players::since_rebuild());
+        state.horses.insert(horse, Seen { rider, origin, first_load: ctx.load, logged_load: ctx.load, block, active });
+        if lines_open {
+            created_line(state, ctx, rider, horse);
+        }
+        return;
+    }
+    let Some(seen) = state.horses.get_mut(&horse) else { return };
+    let relog = seen.logged_load != ctx.load;
+    seen.logged_load = ctx.load;
+    let old_block = std::mem::replace(&mut seen.block, block);
+    let was_active = std::mem::replace(&mut seen.active, active);
+    if relog && lines_open {
+        created_line(state, ctx, rider, horse);
+    }
+    if old_block != block && cap_open(&BLOCK_LINES, BLOCK_LINES_MAX) && lines_open {
+        let at = state.physics_at(horse, ctx.key);
+        if take_line(&BLOCK_LINES, BLOCK_LINES_MAX, "horse_watch: remote horse block changes") && probe_line() {
+            log::info!(
+                "horse_watch: remote horse {horse:#x} moved block {old_block:#x} -> {block:#x} at {} ({})",
+                pos_text(at),
+                if active { "active" } else { "inactive" }
+            );
+        }
+    }
+    if was_active && !active && lines_open {
+        // The ride node is read only at this (rare) moment.
+        let riding = if rider_pending == 5 { None } else { state.riding(rider, ctx.key) };
+        if went_inactive_again(was_active, active, rider_pending, riding) && probe_line() {
+            let at = state.physics_at(horse, ctx.key);
+            log::info!(
+                "horse_watch: remote horse {horse:#x} went inactive again while its rider rides (block {block:#x}, at {}, rider pending {rider_pending}, riding {})",
+                pos_text(at),
+                riding.map_or_else(|| "?".to_string(), |r| r.to_string())
+            );
+        }
+    }
+}
+
+/// The created line of a remote horse (its first sight in this load).
+fn created_line(state: &mut State, ctx: &Ctx, rider: usize, horse: usize) {
+    let Some(seen) = state.horses.get(&horse) else { return };
+    let (origin, first_load) = (seen.origin, seen.first_load);
+    let own_horse = if ctx.own_handle != 0 { lookup_in(ctx.base, ctx.wcm, ctx.own_handle) } else { 0 };
+    let horse_f = state.fields(horse, ctx.key);
+    let rider_f = state.fields(rider, ctx.key);
+    let own_f = state.fields(ctx.main, ctx.key);
+    let own_horse_f = state.fields(own_horse, ctx.key);
+    if !probe_line() {
+        return;
+    }
+    let first = if first_load == ctx.load { String::new() } else { format!(", first seen in L{first_load}") };
+    log::info!(
+        "horse_watch: remote horse {horse:#x} created (L{}, this game {}, copy {}{first}) — horse {}; rider {}; own player {}; own horse {}; {}",
+        ctx.load,
+        if ctx.loading { "loading" } else { "in the world" },
+        copy_origin_text(origin),
+        fields_text(horse_f.as_ref()),
+        fields_text(rider_f.as_ref()),
+        fields_text(own_f.as_ref()),
+        fields_text(own_horse_f.as_ref()),
+        set_text(horse)
+    );
+}
+
+/// A fields line of a summoned horse (`before summon`, `after summon`, `at {t} s`), with the header dumps at the
+/// checks. `rider` is 0 (`rider none`) when the rider stored at the summon is no longer in this frame's player set.
+fn fields_line(state: &mut State, key: (u32, bool), horse: usize, rider: usize, when: &str, rider_at: Option<[f32; 3]>, check: bool) {
+    if !cap_open(&PROBE_LINES, PROBE_LINES_MAX) {
+        return;
+    }
+    let horse_f = state.fields(horse, key);
+    let rider_f = state.fields(rider, key);
+    let far = far_from_summon(rider_at, horse_f.and_then(|f| f.at));
+    let inactive = horse_f.is_some_and(|f| f.b1c8 & 0x10 == 0);
+    let tail = if inactive {
+        format!("; inactive, this player {}", player_state_text(crate::objact_watch::latest_gate_and_idle()))
+    } else {
+        String::new()
+    };
+    if probe_line() {
+        log::info!(
+            "horse_watch: remote horse {horse:#x} {when}: horse {}; rider {}; {}; {}{tail}",
+            fields_text(horse_f.as_ref()),
+            fields_text(rider_f.as_ref()),
+            far_text(far),
+            sync_timers()
+        );
+    }
+    if !check || horse < 0x10000 {
+        return;
+    }
+    let dump = match far {
+        Some((true, _)) if !DUMPED_FAR.load(Ordering::Relaxed) => Some((&DUMPED_FAR, "far")),
+        Some((false, _)) if !inactive && !DUMPED_GOOD.load(Ordering::Relaxed) => Some((&DUMPED_GOOD, "good")),
+        _ => None,
+    };
+    if let Some((flag, kind)) = dump
+        && probe_line()
+    {
+        flag.store(true, Ordering::Relaxed);
+        let bytes: Vec<u8> = (0..0x100).map(|i| peek::<u8>(horse + i)).collect();
+        log::info!("horse_watch: remote horse {horse:#x} header dump ({kind}): {}", hex_rows(&bytes));
+    }
+}
+
+/// A horse this game summoned for a remote rider, watched until it is active.
+struct NudgeWatch {
+    rider: usize,
+    handle: u64,
+    at: std::time::Instant,
+    /// The horse's block when last read (`None`: not read yet).
+    block: Option<i32>,
+    /// Handshake asks made for it, and the timed retries passed.
+    nudges: u32,
+    retries: usize,
+}
+
+/// When a still-inactive summoned horse gets its handshake asked again (seconds after the summon), and for how long it
+/// is watched at most.
+const NUDGE_AT: [f32; 2] = [0.5, 2.0];
+const NUDGE_FOR: f32 = 10.0;
+/// Line caps a session: the nudge lines, and the per-horse result lines.
+const NUDGE_LINES: u32 = 50;
+const RESULT_LINES: u32 = 100;
+static NUDGE_LOGS: AtomicU32 = AtomicU32::new(0);
+static RESULT_LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// One frame's look at a watched summoned horse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NudgeStep {
+    /// Nothing to do this frame.
+    Wait,
+    /// The horse is active: the watch ends.
+    Active,
+    /// The rider no longer mounts, or [`NUDGE_FOR`] has passed: the watch ends, no more asks.
+    Ended,
+    /// The horse's block changed while it is inactive: ask again now.
+    BlockChanged,
+    /// A timed retry of [`NUDGE_AT`] has come: ask again now.
+    Retry,
+}
+
+/// How many of [`NUDGE_AT`]'s retries have come `elapsed` seconds after the summon (pure).
+fn retries_due(elapsed: f32) -> usize {
+    NUDGE_AT.iter().filter(|t| elapsed >= **t).count()
+}
+
+/// The decision for a watched summoned horse (pure): `elapsed` seconds since the summon, whether the horse is active
+/// (+0x1C8 bit 0x10), whether its rider still mounts (pending 5 or riding), its block when last read and now (`None`:
+/// unknown), and the retries already passed.
+fn nudge_due(elapsed: f32, active: bool, mounting: bool, block_before: Option<i32>, block_now: Option<i32>, retries_done: usize) -> NudgeStep {
+    if active {
+        return NudgeStep::Active;
+    }
+    if !mounting || elapsed >= NUDGE_FOR {
+        return NudgeStep::Ended;
+    }
+    if let (Some(a), Some(b)) = (block_before, block_now)
+        && a != b
+    {
+        return NudgeStep::BlockChanged;
+    }
+    if retries_due(elapsed) > retries_done {
+        return NudgeStep::Retry;
+    }
+    NudgeStep::Wait
+}
+
+/// How a summoned horse's watch ended (its one result line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchEnd {
+    /// The horse became active.
+    Active,
+    /// Still inactive when the rider's mount ended.
+    MountEnded,
+    /// Still inactive after [`NUDGE_FOR`].
+    TimeOver,
+    /// Still inactive at the last look, then the rider left this game's player set (a trip reload, F10, the session's
+    /// end): nothing is read any more.
+    RiderLeft,
+}
+
+/// The result line of a summoned horse's watch (pure). The horse is named by the FieldInsHandle saved at the summon, as
+/// horse_watch's other lines name it; `horse` is this frame's ChrIns (0 = not found, or not read).
+fn result_line(handle: u64, ms: u128, nudges: u32, end: WatchEnd, horse: usize) -> String {
+    let why = match end {
+        WatchEnd::Active => return format!("horse_watch: summoned horse {handle:#x} active after {ms} ms ({nudges} nudges; ChrIns {horse:#x})"),
+        WatchEnd::MountEnded => "the rider's mount ended",
+        WatchEnd::TimeOver => "watch time over",
+        WatchEnd::RiderLeft => "the rider left this game",
+    };
+    let chr = if end == WatchEnd::RiderLeft { String::new() } else { format!("; ChrIns {horse:#x}") };
+    format!("horse_watch: summoned horse {handle:#x} still not active after {ms} ms ({why}; {nudges} nudges{chr}); no more asks")
+}
+
+/// A character's block id (ChrIns +0x30), or `None` for no character.
+fn block_of(addr: usize) -> Option<i32> {
+    if addr < 0x10000 {
+        return None;
+    }
+    // SAFETY: a ChrIns the game's own lookup returned this frame, on the game thread; one plain field read.
+    Some(unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*(addr as *const eldenring::cs::ChrIns)).block_id)).0 })
 }
 
 /// CSRideNode's mount send (vtable `0x142A3F458` slot +0x48): `0x140478BF0(horse node, rider node) -> sent`, builds
@@ -111,8 +795,19 @@ fn resend_mount(base: usize, main: usize) {
     log::info!("horse_watch: this player is riding — its mount sent again for a game that just loaded (sent {})", sent != 0);
 }
 
-/// When to look at a summoned horse again (seconds after the summon).
-const CHECK_AT: [f32; 3] = [0.5, 2.0, 5.0];
+/// When to look at a summoned horse again (seconds after the summon). Every summon walks this whole list, whatever the
+/// switch says later (review of 03: a list picked again each frame skipped or mislabelled checks when the switch
+/// flipped mid-way); with `horse_origin_probe` off only the times of [`CHECK_AT_PLAIN`] write a line. The two early
+/// checks time spec 10's faster activation.
+const CHECK_AT: [f32; 5] = [0.1, 0.25, 0.5, 2.0, 5.0];
+/// The checks that write a line with `horse_origin_probe` off (build 21's).
+const CHECK_AT_PLAIN: [f32; 3] = [0.5, 2.0, 5.0];
+
+/// Whether the check at `due` seconds writes build 21's check line (pure): always with the probe on, else only at
+/// build 21's times.
+fn check_writes(due: f32, probe: bool) -> bool {
+    probe || CHECK_AT_PLAIN.contains(&due)
+}
 
 /// A character's physics position and its active / draw flags, when it is active (modules wired).
 fn chr_state(addr: usize) -> String {
@@ -247,10 +942,35 @@ fn frame() {
     let state = guard.get_or_insert_with(State::default);
     state.logged.retain(|a, _| others.contains(a));
     state.pending.retain(|a, _| others.contains(a));
+    let probe = crate::solo_rules::live_horse_origin_probe();
+    let load = crate::world_load::seq();
+    let now = Instant::now();
+    if probe {
+        // The creation context of a copy first seen later: when this game last finished a load (seen changing here),
+        // and when an instant join was last in progress.
+        match state.load_seen {
+            Some(seen) if seen == load => {}
+            Some(_) => {
+                state.load_seen = Some(load);
+                state.load_at = Some(now);
+            }
+            None => state.load_seen = Some(load),
+        }
+        if crate::instant_join::busy() {
+            state.join_at = Some(now);
+        }
+    } else {
+        // Switched off: nothing kept, so switching it on again starts every copy with a fresh first sight.
+        state.horses.clear();
+    }
+    let loading = !is_active(main);
+    let ctx = Ctx { base, wcm, main, own_handle, load: load_tag(load, loading), key: check_key(load, loading), loading, now };
+    // The remote horses the lookup found this frame, with their riders (horse_origin_probe forgets the others).
+    let mut found: Vec<(usize, usize)> = Vec::new();
     // The byte-checked lookup (WorldChrMan, &FieldInsHandle) -> ChrIns* or null, on the game thread, on a copy of the
     // handle (chr_by_handle's own call; this frame keeps its own guards, without the main player's active test).
     let lookup = |wcm: usize, handle: u64| lookup_in(base, wcm, handle);
-    for rider in others {
+    for &rider in &others {
         let pgd = peek::<usize>(rider + 0x580);
         if pgd < 0x10000 {
             continue;
@@ -273,6 +993,10 @@ fn frame() {
                 peek::<u64>(handle_at as usize)
             )
         };
+        if probe && horse >= 0x10000 {
+            watch_horse(state, &ctx, rider, horse, rp);
+            found.push((horse, rider));
+        }
         if state.logged.get(&rider) != Some(&text) {
             log::info!("horse_watch: another player's horse — {text}");
             state.logged.insert(rider, text);
@@ -295,35 +1019,120 @@ fn frame() {
             && crate::solo_rules::live_remote_horse_summon()
         {
             state.summoned.insert(rider);
-            if summon(base, rider, horse) {
+            let rider_at = if probe { state.physics_at(rider, ctx.key) } else { None };
+            if probe {
+                fields_line(state, ctx.key, horse, rider, "before summon", rider_at, false);
+            }
+            let summoned = summon(base, rider, horse);
+            if probe {
+                fields_line(state, ctx.key, horse, rider, "after summon", rider_at, false);
+            }
+            if summoned {
                 // Run 39: the summoned horse stayed inactive 5.5 s, until this game's next wanted-characters
                 // list (packet 0x16, on the session's ~5 s timer) named it; send that list now.
                 crate::join_speed::sync_now();
                 log::info!("horse_watch: this game's character sync made due now (the horse joins its wanted list)");
+                state.nudges.retain(|w| w.rider != rider);
+                state.nudges.push(NudgeWatch {
+                    rider,
+                    handle: peek::<u64>(handle_at as usize),
+                    at: std::time::Instant::now(),
+                    block: block_of(horse),
+                    nudges: 0,
+                    retries: 0,
+                });
             }
-            state.after.push((rider, peek::<u64>(handle_at as usize), std::time::Instant::now(), 0));
+            state.after.push(After { rider, handle: peek::<u64>(handle_at as usize), at: Instant::now(), done: 0, rider_at });
         }
+    }
+    if probe {
+        forget_unseen(&mut state.horses, &found);
     }
     // A summoned horse, looked at again: where it is against its rider, and whether it is drawn.
     let mut keep = Vec::new();
-    for (rider, handle, at, done) in std::mem::take(&mut state.after) {
-        let Some(due) = CHECK_AT.get(done as usize) else { continue };
-        if at.elapsed().as_secs_f32() < *due {
-            keep.push((rider, handle, at, done));
+    for a in std::mem::take(&mut state.after) {
+        let Some(due) = CHECK_AT.get(a.done as usize) else { continue };
+        if a.at.elapsed().as_secs_f32() < *due {
+            keep.push(a);
             continue;
         }
-        let horse = lookup(wcm, handle);
-        log::info!(
-            "horse_watch: {:.1} s after the summon — horse {} (backread {}, +1C4 {:#x}); rider {}",
-            due,
-            chr_state(horse),
-            peek::<u8>(horse + 0x20),
-            peek::<u8>(horse + 0x1c4),
-            chr_state(rider)
-        );
-        keep.push((rider, handle, at, done + 1));
+        if check_writes(*due, probe) {
+            let horse = lookup(wcm, a.handle);
+            // The rider stored at the summon is read only while it is still in this frame's player set (a rider that
+            // left or was rebuilt within the 5 s would be a freed copy): else `none`.
+            let rider = if others.contains(&a.rider) { a.rider } else { 0 };
+            log::info!(
+                "horse_watch: {} s after the summon — horse {} (backread {}, +1C4 {:#x}); rider {}",
+                secs_text(*due),
+                chr_state(horse),
+                peek::<u8>(horse + 0x20),
+                peek::<u8>(horse + 0x1c4),
+                chr_state(rider)
+            );
+            if probe {
+                fields_line(state, ctx.key, horse, rider, &format!("at {} s", secs_text(*due)), a.rider_at, true);
+            }
+        }
+        keep.push(After { done: a.done + 1, ..a });
     }
     state.after = keep;
+    watch_summoned(state, &others, |handle| lookup(wcm, handle));
+}
+
+/// Each summoned horse still watched: its handshake asked again on a block change and at [`NUDGE_AT`] while it stays
+/// inactive and its rider mounts (live switch `horse_sync_nudge`), one line when it is active or the watch ends.
+fn watch_summoned(state: &mut State, others: &[usize], lookup: impl Fn(u64) -> usize) {
+    let nudge_on = crate::solo_rules::live_horse_sync_nudge();
+    let result = |w: &NudgeWatch, outcome: WatchEnd, horse: usize| {
+        if crate::door_watch::take_line(&RESULT_LOGS, RESULT_LINES, "horse_watch: summoned horse results") {
+            log::info!("{}", result_line(w.handle, w.at.elapsed().as_millis(), w.nudges, outcome, horse));
+        }
+    };
+    state.nudges.retain_mut(|w| {
+        // A rider gone from the player set: nothing of it (or its horse) is read again, but the watch still says how it
+        // ended (it was inactive at the last look, or the watch would have ended then).
+        if !others.contains(&w.rider) {
+            result(w, WatchEnd::RiderLeft, 0);
+            return false;
+        }
+        let horse = lookup(w.handle);
+        let elapsed = w.at.elapsed();
+        let active = horse >= 0x10000 && peek::<u8>(horse + 0x1c8) & 0x10 != 0;
+        let rp = peek::<i32>(peek::<usize>(w.rider + 0x18) + 0x84);
+        let riding = peek::<i32>(ride_node(w.rider) + 0x50) == 3;
+        let block_now = block_of(horse);
+        let step = nudge_due(elapsed.as_secs_f32(), active, rp == 5 || riding, w.block, block_now, w.retries);
+        match step {
+            NudgeStep::Wait => {}
+            NudgeStep::Active => {
+                result(w, WatchEnd::Active, horse);
+                return false;
+            }
+            NudgeStep::Ended => {
+                result(w, if rp == 5 || riding { WatchEnd::TimeOver } else { WatchEnd::MountEnded }, horse);
+                return false;
+            }
+            NudgeStep::BlockChanged | NudgeStep::Retry => {
+                if nudge_on {
+                    crate::join_speed::sync_now();
+                    w.nudges += 1;
+                    if crate::door_watch::take_line(&NUDGE_LOGS, NUDGE_LINES, "horse_watch: summoned horse nudges") {
+                        let why = match (step, w.block, block_now) {
+                            (NudgeStep::BlockChanged, Some(a), Some(b)) => format!("block change {a:#x} -> {b:#x}"),
+                            _ => format!("at {:.1} s", elapsed.as_secs_f32()),
+                        };
+                        log::info!("horse_watch: summoned horse {:#x} nudged ({why}; ChrIns {horse:#x})", w.handle);
+                    }
+                }
+            }
+        }
+        // Every retry already passed is used up by this ask (or by the switch being off), and the block is the new one.
+        w.retries = retries_due(elapsed.as_secs_f32());
+        if block_now.is_some() {
+            w.block = block_now;
+        }
+        true
+    });
 }
 
 /// The game's own main-player summon, for a remote rider whose mount is pending.
@@ -356,4 +1165,280 @@ fn summon(base: usize, rider: usize, horse: usize) -> bool {
         pos.0[0], pos.0[1], pos.0[2], pos.0[3], rot.0[0], rot.0[1], rot.0[2], rot.0[3], chr_state(rider), chr_state(horse)
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The field offsets the probe reads by the SDK's names are the ones the logs and the plan name (+0x30, +0x34,
+    /// +0x38, +0x3C, the chunk position at +0x80, +0x20, the bytes +0x1C4/+0x1C5/+0x1C8/+0x1C9, the modules at +0x190).
+    #[test]
+    fn the_sdk_field_offsets_are_the_planned_ones() {
+        assert_eq!(CHR_SET_ENTRY, 0x10);
+        assert_eq!(BACKREAD, 0x20);
+        assert_eq!((BLOCK_ID, BLOCK_ID_OVERRIDE, BLOCK_ORIGIN_OVERRIDE, BLOCK_ORIGIN), (0x30, 0x34, 0x38, 0x3c));
+        assert_eq!(CHUNK_POSITION, 0x80);
+        assert_eq!(MODULES, 0x190);
+        assert_eq!((FLAGS_1C4, FLAGS_1C5, FLAGS_1C8, SYNC_FLAGS_1C9), (0x1c4, 0x1c5, 0x1c8, 0x1c9));
+        assert_eq!(std::mem::size_of::<eldenring::cs::ChrSetEntry<ChrIns>>(), SET_ENTRY_SIZE);
+        // The set the creator's horse branch creates the horse in (WorldChrMan +0x10F90, `0x14050D8C0` ->
+        // `0x140493780`) is the SDK's summon_buddy_chr_set (spirit ashes and Torrent).
+        assert_eq!(std::mem::offset_of!(WorldChrMan, summon_buddy_chr_set), 0x10f90);
+    }
+
+    #[test]
+    fn far_is_over_30_m_from_the_summon() {
+        let rider = Some([0.3, -1.3, -6.9]);
+        // Build 21's host case: the horse 0.5 s after the summon.
+        let far = far_from_summon(rider, Some([43.3, 110.7, 91.1])).unwrap();
+        assert!(far.0 && far.1 > 100.0);
+        assert_eq!(far_text(Some(far)), format!("far {:.0} m", far.1));
+        // Beside the rider, and exactly 30 m away: near.
+        assert_eq!(far_from_summon(rider, Some([1.3, -1.3, -6.9])).map(|f| f.0), Some(false));
+        assert_eq!(far_from_summon(Some([0.0; 3]), Some([30.0, 0.0, 0.0])).map(|f| f.0), Some(false));
+        assert_eq!(far_from_summon(Some([0.0; 3]), Some([0.0, 30.1, 0.0])).map(|f| f.0), Some(true));
+        assert_eq!(far_text(far_from_summon(rider, Some([1.3, -1.3, -6.9]))), "near");
+        // Either place unknown: no verdict.
+        assert_eq!(far_from_summon(None, Some([0.0; 3])), None);
+        assert_eq!(far_from_summon(rider, None), None);
+        assert_eq!(far_text(None), "distance ?");
+    }
+
+    #[test]
+    fn check_times_are_in_order_and_cover_the_old_ones() {
+        assert_eq!(CHECK_AT, [0.1, 0.25, 0.5, 2.0, 5.0]);
+        assert!(CHECK_AT.windows(2).all(|w| w[0] < w[1]));
+        // Off: build 21's checks write; on: every check writes, build 21's among them.
+        assert_eq!(CHECK_AT_PLAIN, [0.5, 2.0, 5.0]);
+        assert!(CHECK_AT_PLAIN.iter().all(|t| CHECK_AT.contains(t)));
+        let written = |probe: bool| CHECK_AT.iter().copied().filter(|t| check_writes(*t, probe)).collect::<Vec<f32>>();
+        assert_eq!(written(false), CHECK_AT_PLAIN);
+        assert_eq!(written(true), CHECK_AT);
+        // The old lines keep their text ("0.5 s", "2.0 s", "5.0 s"); 0.25 is not rounded away.
+        let texts: Vec<String> = CHECK_AT.iter().map(|t| secs_text(*t)).collect();
+        assert_eq!(texts, ["0.1", "0.25", "0.5", "2.0", "5.0"]);
+    }
+
+    /// Review of 03: a switch flipped while a summon's checks are pending neither skips nor mislabels a check. The
+    /// summon walks the one list; each step writes by the switch's value at that moment.
+    #[test]
+    fn a_switch_flipped_mid_checks_keeps_build_21s_checks() {
+        // On for the 0.1 / 0.25 / 0.5 s checks, then off: the 2.0 and 5.0 s checks still write.
+        let steps: Vec<(f32, bool)> = CHECK_AT.iter().zip([true, true, true, false, false]).map(|(t, p)| (*t, check_writes(*t, p))).collect();
+        assert_eq!(steps, [(0.1, true), (0.25, true), (0.5, true), (2.0, true), (5.0, true)]);
+        // Off for the first three steps, then on: 0.5 s is written once with its own time, nothing is labelled 0.25 late.
+        let steps: Vec<(f32, bool)> = CHECK_AT.iter().zip([false, false, false, true, true]).map(|(t, p)| (*t, check_writes(*t, p))).collect();
+        assert_eq!(steps, [(0.1, false), (0.25, false), (0.5, true), (2.0, true), (5.0, true)]);
+    }
+
+    /// Review of 03: a copy built during this game's load is tagged with the load in progress, the number world_load
+    /// gives it when the player is active again, so it gets one created line, not one for the previous load and a
+    /// second "first seen in" line one frame later.
+    #[test]
+    fn a_copy_built_during_a_load_is_tagged_with_that_load() {
+        // In the world after load 3: L3. Loading (seq still 3): L4, which seq becomes at the load's end.
+        assert_eq!(load_tag(3, false), 3);
+        assert_eq!(load_tag(3, true), 4);
+        let seen_loading = load_tag(3, true);
+        let after_load = load_tag(4, false);
+        assert_eq!(seen_loading, after_load, "no second created line at the load's end");
+        // The memory checks start over when a load starts and again when it ends.
+        assert_ne!(check_key(3, false), check_key(3, true));
+        assert_ne!(check_key(3, true), check_key(4, false));
+        assert_eq!(check_key(4, false), check_key(4, false));
+    }
+
+    fn seen(rider: usize) -> Seen {
+        Seen { rider, origin: CopyOrigin::Load, first_load: 3, logged_load: 3, block: 0x3c2a_2500, active: false }
+    }
+
+    /// Review of 03: a copy destroyed and rebuilt at the same address while this game stays in its load (a partner who
+    /// leaves and rejoins) gets a fresh first sight: the old one is forgotten at the frame its rider left the player set
+    /// or its horse was not found, and a horse address now ridden by another rider is a new copy.
+    #[test]
+    fn a_rebuilt_copy_at_the_same_address_is_seen_anew() {
+        let (horse, rider) = (0x7ff4_ac63_0800usize, 0x7ff4_a000_0000usize);
+        let mut horses = HashMap::from([(horse, seen(rider))]);
+        assert!(same_copy(horses.get(&horse), rider));
+        // Found again for the same rider: kept.
+        forget_unseen(&mut horses, &[(horse, rider)]);
+        assert!(same_copy(horses.get(&horse), rider));
+        // The rider left (F10): no horse found for it this frame -> forgotten; the rebuilt copy at the same address is new.
+        forget_unseen(&mut horses, &[]);
+        assert!(!same_copy(horses.get(&horse), rider));
+        // Another rider's horse at that address: a new copy, and the old entry is not kept for it.
+        let mut horses = HashMap::from([(horse, seen(rider))]);
+        assert!(!same_copy(horses.get(&horse), rider + 0x1000));
+        forget_unseen(&mut horses, &[(horse, rider + 0x1000)]);
+        assert!(horses.is_empty());
+    }
+
+    /// Review of 03: the probe's memory checks never ask the OS more than ASKS_PER_LOAD times per load key; answers are
+    /// kept per pointer under the key, the last second's answers are used first, a new key starts over.
+    #[test]
+    fn memory_checks_ask_the_os_at_most_twice_per_load_key() {
+        use std::cell::Cell;
+        let asked = Cell::new(0u32);
+        let ask = |_: usize, _: usize| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let mut c = Checked::default();
+        let key = (4, false);
+        assert_eq!(c.check(0x8000, 8, key, |_, _| false, ask), Answer::No, "a null-ish pointer asks nobody");
+        assert_eq!(c.check(0x10_0000, 8, key, |_, _| true, ask), Answer::Yes, "the last second's answers ask nobody");
+        assert_eq!(asked.get(), 0);
+        assert_eq!(c.check(0x20_0000, 8, key, |_, _| false, ask), Answer::Yes);
+        assert_eq!(c.check(0x20_0000, 8, key, |_, _| false, ask), Answer::Yes, "kept: not asked again");
+        assert_eq!(asked.get(), 1);
+        assert_eq!(c.check(0x30_0000, 8, key, |_, _| false, ask), Answer::Yes);
+        assert_eq!(asked.get(), ASKS_PER_LOAD);
+        // Out of questions: `?`, said once.
+        assert_eq!(c.check(0x40_0000, 8, key, |_, _| false, ask), Answer::OutOfAsks(true));
+        assert_eq!(c.check(0x50_0000, 8, key, |_, _| false, ask), Answer::OutOfAsks(false));
+        assert_eq!(asked.get(), ASKS_PER_LOAD);
+        // A refused pointer stays refused under the key.
+        let mut c = Checked::default();
+        assert_eq!(c.check(0x60_0000, 8, key, |_, _| false, |_, _| false), Answer::No);
+        assert_eq!(c.check(0x60_0000, 8, key, |_, _| true, |_, _| true), Answer::No);
+        // A load starting (another key) starts over: answers and questions.
+        assert_eq!(c.check(0x60_0000, 8, (5, true), |_, _| false, ask), Answer::Yes);
+        assert_eq!(asked.get(), ASKS_PER_LOAD + 1);
+    }
+
+    #[test]
+    fn copy_origin_names_the_join_kind() {
+        let s = Duration::from_secs;
+        // Built while this game loads, or right after its load: at its load.
+        assert_eq!(copy_origin(true, None, None, None), CopyOrigin::Load);
+        assert_eq!(copy_origin(false, Some(s(2)), None, None), CopyOrigin::Load);
+        // An instant join does not load: it wins over a load seen at the same time.
+        assert_eq!(copy_origin(false, None, Some(s(0)), None), CopyOrigin::InstantJoin);
+        assert_eq!(copy_origin(true, Some(s(1)), Some(s(4)), None), CopyOrigin::InstantJoin);
+        // A rebuild with no load near: mid-world, by rebuild_players; after this game's load it is the load's.
+        assert_eq!(copy_origin(false, Some(s(60)), None, Some(s(1))), CopyOrigin::Rebuilt);
+        assert_eq!(copy_origin(false, Some(s(1)), None, Some(s(1))), CopyOrigin::Load);
+        // Build 21's host case: the guest rejoined 4 min after the host's last load.
+        assert_eq!(copy_origin(false, Some(s(237)), Some(s(600)), Some(s(30))), CopyOrigin::MidWorld);
+        assert_eq!(copy_origin(false, None, None, None), CopyOrigin::MidWorld);
+        let texts: Vec<&str> = [CopyOrigin::Load, CopyOrigin::InstantJoin, CopyOrigin::Rebuilt, CopyOrigin::MidWorld]
+            .into_iter()
+            .map(copy_origin_text)
+            .collect();
+        assert_eq!(texts, ["at this game's load", "at an instant join", "mid-world (rebuild_players)", "mid-world"]);
+    }
+
+    #[test]
+    fn a_horse_inactive_again_counts_only_while_its_rider_rides() {
+        assert!(went_inactive_again(true, false, 5, None));
+        assert!(went_inactive_again(true, false, 0, Some(true)));
+        assert!(!went_inactive_again(true, false, 0, Some(false)));
+        assert!(!went_inactive_again(true, false, 0, None));
+        // Not active before, or still active: nothing.
+        assert!(!went_inactive_again(false, false, 5, Some(true)));
+        assert!(!went_inactive_again(true, true, 5, Some(true)));
+    }
+
+    #[test]
+    fn this_players_state_comes_from_the_finders_inputs() {
+        assert_eq!(player_state_text(Some((Some(0), Some(0)))), "free");
+        assert_eq!(player_state_text(Some((Some(0x10), Some(0)))), "menu (gate 0x10)");
+        assert!(player_state_text(Some((Some(0), Some(3)))).starts_with("busy (state word 3"));
+        assert!(player_state_text(Some((None, None))).starts_with('?'));
+        assert!(player_state_text(None).starts_with('?'));
+    }
+
+    #[test]
+    fn fields_and_dumps_read_as_planned() {
+        let f = Fields {
+            block: 0x3c0a_0902,
+            block_override: u32::MAX,
+            origin_override: u32::MAX,
+            origin: 0x3c0a_0902,
+            chunk: [3.9, 112.4, 108.6],
+            at: None,
+            backread: 1,
+            b1c4: 2,
+            b1c5: 0x18,
+            b1c8: 0x10,
+            b1c9: 0,
+        };
+        assert_eq!(
+            fields_text(Some(&f)),
+            "block 0x3c0a0902 override 0xffffffff origin-override 0xffffffff origin 0x3c0a0902 chunk (3.9, 112.4, 108.6) at ? +0x20 0x1 bytes 0x2 0x18 0x10 0x0"
+        );
+        assert_eq!(fields_text(None), "none");
+        let bytes: Vec<u8> = (0..32).collect();
+        assert_eq!(hex_rows(&bytes), "+00 000102030405060708090a0b0c0d0e0f +10 101112131415161718191a1b1c1d1e1f");
+    }
+
+    #[test]
+    fn a_set_entry_is_found_by_its_array() {
+        let sets = vec![("player".to_string(), 0x10_0000, 4u32), ("summon_buddy".to_string(), 0x20_0000, 6u32)];
+        assert_eq!(which_set(0x20_0050, &sets), Some(("summon_buddy".to_string(), 5)));
+        assert_eq!(which_set(0x10_0000, &sets), Some(("player".to_string(), 0)));
+        // Past the end, between entries, or nowhere: no set.
+        assert_eq!(which_set(0x20_0060, &sets), None);
+        assert_eq!(which_set(0x20_0008, &sets), None);
+        assert_eq!(which_set(0x30_0000, &sets), None);
+    }
+
+    #[test]
+    fn a_summoned_horse_is_nudged_on_a_block_change_and_at_its_retries() {
+        let (a, b) = (Some(0x3c2a_2500), Some(0x3c0a_0902));
+        // Just summoned, inactive, the rider pending: nothing yet (the summon itself asked once).
+        assert_eq!(nudge_due(0.0, false, true, a, a, 0), NudgeStep::Wait);
+        assert_eq!(nudge_due(0.3, false, true, a, a, 0), NudgeStep::Wait);
+        // The block changes while inactive: asked at once.
+        assert_eq!(nudge_due(0.3, false, true, a, b, 0), NudgeStep::BlockChanged);
+        // An unknown block (the horse not found this frame) is no change.
+        assert_eq!(nudge_due(0.3, false, true, a, None, 0), NudgeStep::Wait);
+        assert_eq!(nudge_due(0.3, false, true, None, b, 0), NudgeStep::Wait);
+        // The retries at 0.5 s and 2.0 s, each once.
+        assert_eq!(nudge_due(0.5, false, true, a, a, 0), NudgeStep::Retry);
+        assert_eq!(nudge_due(0.6, false, true, a, a, retries_due(0.5)), NudgeStep::Wait);
+        assert_eq!(nudge_due(2.0, false, true, a, a, 1), NudgeStep::Retry);
+        assert_eq!(nudge_due(5.0, false, true, a, a, retries_due(2.0)), NudgeStep::Wait);
+        // A block change after both retries still asks (inside the 10 s).
+        assert_eq!(nudge_due(5.0, false, true, a, b, 2), NudgeStep::BlockChanged);
+        // A late first look (both retries passed at once) asks once, then never again.
+        assert_eq!(nudge_due(2.5, false, true, a, a, 0), NudgeStep::Retry);
+        assert_eq!(retries_due(2.5), 2);
+        assert_eq!(nudge_due(2.6, false, true, a, a, 2), NudgeStep::Wait);
+        // An active horse ends the watch, whatever else holds.
+        assert_eq!(nudge_due(0.2, true, true, a, b, 0), NudgeStep::Active);
+        assert_eq!(nudge_due(12.0, true, false, a, b, 0), NudgeStep::Active);
+        // An ended mount or 10 s end it with no more asks.
+        assert_eq!(nudge_due(0.5, false, false, a, b, 0), NudgeStep::Ended);
+        assert_eq!(nudge_due(NUDGE_FOR, false, true, a, b, 0), NudgeStep::Ended);
+        assert_eq!(nudge_due(30.0, false, true, a, a, 2), NudgeStep::Ended);
+    }
+
+    #[test]
+    fn every_watch_end_names_the_horse_by_its_handle() {
+        let h = 0x0123_4567_0000_0089u64;
+        let active = result_line(h, 240, 1, WatchEnd::Active, 0x7ff6_1234_5000);
+        assert_eq!(active, "horse_watch: summoned horse 0x123456700000089 active after 240 ms (1 nudges; ChrIns 0x7ff612345000)");
+        // A horse not found this frame still names its summon.
+        let over = result_line(h, 10016, 2, WatchEnd::TimeOver, 0);
+        assert!(over.contains("summoned horse 0x123456700000089 still not active after 10016 ms (watch time over; 2 nudges; ChrIns 0x0)"));
+        assert!(result_line(h, 900, 0, WatchEnd::MountEnded, 0x5000_0000).contains("(the rider's mount ended; 0 nudges; ChrIns 0x50000000)"));
+        // A rider gone from this game: a line all the same, with nothing read from the gone characters.
+        let left = result_line(h, 3500, 2, WatchEnd::RiderLeft, 0);
+        assert_eq!(left, "horse_watch: summoned horse 0x123456700000089 still not active after 3500 ms (the rider left this game; 2 nudges); no more asks");
+        assert!(!left.contains("ChrIns"));
+    }
+
+    #[test]
+    fn the_retries_come_in_order_inside_the_watch_time() {
+        assert!(NUDGE_AT.windows(2).all(|w| w[0] < w[1]));
+        assert!(NUDGE_AT.iter().all(|t| *t > 0.0 && *t < NUDGE_FOR));
+        assert_eq!(retries_due(0.0), 0);
+        assert_eq!(retries_due(0.49), 0);
+        assert_eq!(retries_due(0.5), 1);
+        assert_eq!(retries_due(1.99), 1);
+        assert_eq!(retries_due(2.0), 2);
+        assert_eq!(retries_due(9.0), NUDGE_AT.len());
+    }
 }

@@ -45,8 +45,12 @@ use unseamless_core::protocol::progress_kind;
 
 use crate::solo_rules::Live;
 
+mod grace_gift;
 mod handins;
+mod melina_share;
 mod npc_steps;
+
+pub(crate) use grace_gift::note_grace_talk_esd;
 
 const SET_FLAG_OFFSET: usize = 0x1_405d_3410 - 0x1_4000_0000;
 const SET_FLAG_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x30];
@@ -318,6 +322,8 @@ fn with_learned<R>(f: impl FnOnce(&mut Learned) -> R) -> Option<R> {
     if !l.loaded {
         l.loaded = true;
         l.transient.extend(TRANSIENT_SEED);
+        // The grace conversation's flags (live switch `melina_share`, chosen here once a run): never shared.
+        l.transient.extend(melina_share::seed_extra());
         if let Some(text) = transient_file().and_then(|p| std::fs::read_to_string(p).ok()) {
             l.transient.extend(text.lines().filter_map(|v| v.trim().parse::<u32>().ok()));
         }
@@ -627,12 +633,16 @@ pub fn install(base: usize) {
             GIVE_HOOKED.store(true, Ordering::Relaxed);
             log::info!("flag_sync: direct item give hooked at {site:#x}");
             handins::install(base);
+            grace_gift::install(base);
         }
         Err(e) => log::error!("flag_sync: hooking the direct item give failed: {e:?}"),
     }
 }
 
 static GIVE_HOOKED: AtomicBool = AtomicBool::new(false);
+/// The grace menu's give lines (item 1 of docs/plans/2026-12-06/13-session-side-fixes.md).
+const GRACE_GIVE_LOG_MAX: u32 = 200;
+static GRACE_GIVE_LOGS: AtomicU32 = AtomicU32::new(0);
 
 /// Build 21 (docs/plans/2026-12-05b/05-melina-torrent-probes.md, live switch `melina_watch`, log only): every direct
 /// give, with its caller, before the session check (so a solo give and this mod's own copies show too).
@@ -682,7 +692,12 @@ fn melina_line_due(last: Option<&([Option<bool>; 5], std::time::Instant)>, value
 /// read, the event's own cutscene instruction, the play request of one of its scenes): this game's Melina flags (live
 /// switch `melina_watch`), once per message ([`melina_line_due`]: the first hook that sees it writes the line).
 pub(crate) fn melina_flags_line(why: &str) {
-    if !crate::solo_rules::live_melina_watch() || !crate::door_watch::cap_open(&MELINA_FLAG_LOGS, MELINA_FLAG_LOG_MAX) {
+    if !crate::solo_rules::live_melina_watch() {
+        return;
+    }
+    // Melina is near (either game's event 950 message): the grace talk probe looks for a minute (talk_sync.rs).
+    crate::talk_sync::melina_news();
+    if !crate::door_watch::cap_open(&MELINA_FLAG_LOGS, MELINA_FLAG_LOG_MAX) {
         return;
     }
     let values = MELINA_FLAGS.map(flag_value);
@@ -717,8 +732,16 @@ fn gate_give_item(regs: *mut Registers, ori: usize) -> usize {
         if applying {
             return;
         }
+        // docs/plans/2026-12-06/13-session-side-fixes.md item 1 (live switch `no_grace_gift_copy`): the grace menu is a
+        // talk script and uses the same give (a Golden Seed: goods 10010 x-1, then 1001 x1, H:39391-39394); its gives
+        // and takes are neither copied nor learned as hand-ins. Off: build 21 (no talk known, no goods guard).
+        let grace_on = crate::solo_rules::live_no_grace_gift_copy();
+        let grace_talk = if grace_on && caller == RET_TALK_GIVE_DIRECT { grace_gift::grace_talk_now(base) } else { Some(false) };
+        let goods_id = if grace_on { grace_gift::goods_of(category, id) } else { -1 };
+        let grace_goods: &[(i32, i32)] = if grace_on { &grace_gift::GRACE_GOODS } else { &[] };
+        let copy = grace_gift::gift_copy(caller, qty, goods_id, grace_talk, grace_goods);
         // A hand-in (solo play too: its NPC is learned; in a session the others at this step hand theirs in).
-        if caller == RET_TALK_GIVE_DIRECT && qty < 0 {
+        if caller == RET_TALK_GIVE_DIRECT && qty < 0 && copy != grace_gift::Copy::NotGrace {
             handins::handed_in(category, id, -qty);
         }
         if !in_session() || !crate::solo_rules::live_flag_sync() {
@@ -726,7 +749,15 @@ fn gate_give_item(regs: *mut Registers, ori: usize) -> usize {
         }
         // Talk command 52 also TAKES items (a hand-in: quantity < 0, the same call); only a gift is copied (2026-12-03:
         // a hand-in was sent as a gift of 1, so the partner gained the item the host handed in).
-        if caller == RET_TALK_GIVE_DIRECT && qty <= 0 {
+        if copy == grace_gift::Copy::NotGrace {
+            if crate::door_watch::take_line(&GRACE_GIVE_LOGS, GRACE_GIVE_LOG_MAX, "flag_sync: grace menu gives") {
+                if qty > 0 {
+                    log::info!("flag_sync: the grace menu gave item {id} (x{qty}) — not copied (each player upgrades their own flasks)");
+                } else {
+                    log::info!("flag_sync: the grace menu took item {id} (x{}) — not a hand-in, not copied", -qty);
+                }
+            }
+        } else if caller == RET_TALK_GIVE_DIRECT && qty <= 0 {
             log::info!("flag_sync: an NPC's conversation took item {id} (category {category}, x{}) from this player (a hand-in; not copied)", -qty);
         } else if caller == RET_TALK_GIVE_DIRECT && crate::solo_rules::live_npc_item_gifts() {
             log::info!("flag_sync: an NPC's conversation gave item {id} (category {category}, x{qty}) — sending a copy");
@@ -737,6 +768,17 @@ fn gate_give_item(regs: *mut Registers, ori: usize) -> usize {
         }
     }));
     ret as usize
+}
+
+/// The id of the event script behind an event-script flag tag (kind 2: `+8` the event), read only when the region cache
+/// already holds it: the OS is never asked here, whatever `os_check_budget` says (a log-only read inside the game's
+/// flag write; net_watch counts the flags whose event was not read).
+fn event_flag_event(tag: usize) -> Option<u32> {
+    let ev = peek::<usize>(tag + 8);
+    if ev < 0x10000 {
+        return None;
+    }
+    if crate::door_watch::readable_cached(ev, 0x38) { crate::door_watch::event_of(ev).map(|(event, _)| event) } else { None }
 }
 
 /// Give this game's player an item directly (the game's own give, tagged as ours).
@@ -754,6 +796,14 @@ fn give_item(category: i32, id: i32, qty: i32) {
     APPLYING.store(false, Ordering::Relaxed);
 }
 
+/// The trampoline type [`call_original`] calls: rcx, rdx, r8, r9 and two stack arguments (the setter's; the other
+/// bodies' targets take fewer, PORT item 107).
+type OriginalFn = extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64;
+/// The arguments [`call_original`] forwards, for the rows of `hook::RETN_ARITY` (event flag setter, item lot award, direct
+/// item give, flag group rebuild, the inventory count).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const CALL_ORIGINAL_FORWARDS: usize = <OriginalFn as crate::hook::Arity>::ARGS;
+
 fn call_original(r: &Registers, ori: usize) -> u64 {
     // The setter takes two stack arguments ([rsp+0x28], [rsp+0x30] at entry): forward them too.
     let (a5, a6) = if r.rsp != 0 {
@@ -762,7 +812,7 @@ fn call_original(r: &Registers, ori: usize) -> u64 {
         (0, 0)
     };
     // SAFETY: `ori` is ilhook's trampoline; extra arguments are inert for shorter signatures.
-    let f: extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
+    let f: OriginalFn = unsafe { std::mem::transmute(ori) };
     f(r.rcx, r.rdx, r.r8, r.r9, a5, a6)
 }
 
@@ -821,6 +871,9 @@ fn classify(id: u32, kind: u8, ret: usize) -> Class {
 fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    // docs/plans/2026-12-06/09-summon-signs-probe.md: a watched sign flag's value before the set (one load when none is
+    // watched).
+    let sign_before = sign_flag_before(r);
     let armed = ARMED.load(Ordering::Relaxed) && !APPLYING.load(Ordering::Relaxed);
     let before = if armed {
         catch_unwind(|| {
@@ -843,6 +896,12 @@ fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
     let home = HOME_WRITING.load(Ordering::Relaxed);
     let _ = catch_unwind(|| temp_note(set_id, set_on, caller, applying, home));
     let _ = catch_unwind(AssertUnwindSafe(|| resend_line(r, before, set_on, caller)));
+    if let Some((id, old)) = sign_before
+        && !home
+    {
+        let from_other = RET_NET_RECEIVED.contains(&caller) || (applying && !PICKUP_WRITING.load(Ordering::Relaxed));
+        let _ = catch_unwind(AssertUnwindSafe(|| sign_flag_edge(id, old, set_on, from_other)));
+    }
     if let Some((id, Some(old))) = before {
         if r.r8 as u8 != 0 && !old {
             let _ = catch_unwind(AssertUnwindSafe(|| handins::flag_on(id, r.r9 as usize)));
@@ -911,6 +970,80 @@ fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
         }));
     }
     ret as usize
+}
+
+// ---- the summon signs' flags (docs/plans/2026-12-06/09-summon-signs-probe.md, live switch `sign_watch`) -------------
+//
+// sign_watch.rs fills a small set with the summon and dismiss flags of every NPC sign this game placed or summoned
+// from; the setter hook logs each edge of them, with the game that set it. Log only.
+
+/// Sign flags watched at most.
+const SIGN_FLAGS_MAX: usize = 32;
+static SIGN_FLAGS: [AtomicU32; SIGN_FLAGS_MAX] = [const { AtomicU32::new(0) }; SIGN_FLAGS_MAX];
+/// How many of [`SIGN_FLAGS`] are filled (written after the id, read before it).
+static SIGN_FLAGS_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Serialises [`watch_flag`]'s writers (never held by the setter hook).
+static SIGN_FLAGS_ADD: Mutex<()> = Mutex::new(());
+
+/// Whether `id` joins the watched sign flags (pure): not 0 or -1, not already there, room left.
+fn sign_flag_joins(watched: &[u32], id: u32) -> bool {
+    id != 0 && id != u32::MAX && watched.len() < SIGN_FLAGS_MAX && !watched.contains(&id)
+}
+
+/// Watch the edges of sign flag `id` from now on (sign_watch.rs; at most [`SIGN_FLAGS_MAX`] ids a run). Never waits: a
+/// busy writer lock skips this call (the next placement or summon of the same sign registers it again).
+pub(crate) fn watch_flag(id: u32) {
+    let Ok(_writer) = SIGN_FLAGS_ADD.try_lock() else { return };
+    let len = SIGN_FLAGS_LEN.load(Ordering::Acquire).min(SIGN_FLAGS_MAX);
+    let watched: Vec<u32> = SIGN_FLAGS[..len].iter().map(|f| f.load(Ordering::Relaxed)).collect();
+    if !sign_flag_joins(&watched, id) {
+        return;
+    }
+    SIGN_FLAGS[len].store(id, Ordering::Relaxed);
+    SIGN_FLAGS_LEN.store(len + 1, Ordering::Release);
+}
+
+fn sign_flag_watched(id: u32) -> bool {
+    let len = SIGN_FLAGS_LEN.load(Ordering::Acquire).min(SIGN_FLAGS_MAX);
+    id != 0 && SIGN_FLAGS[..len].iter().any(|f| f.load(Ordering::Relaxed) == id)
+}
+
+/// A watched sign flag's id and value before the setter runs; None (one load) when no sign flag is watched.
+fn sign_flag_before(r: &Registers) -> Option<(u32, Option<bool>)> {
+    if SIGN_FLAGS_LEN.load(Ordering::Relaxed) == 0 || !ARMED.load(Ordering::Relaxed) || !crate::solo_rules::live_sign_watch() {
+        return None;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let id = peek::<u32>(r.rdx as usize);
+        sign_flag_watched(id).then(|| (id, flag_value(id)))
+    }))
+    .ok()
+    .flatten()
+}
+
+/// Whether a sign flag's set is an edge (pure): the value after differs from the one before; an unread value falls back
+/// to what the set asked for.
+fn sign_flag_moved(old: Option<bool>, now: Option<bool>, set_on: bool) -> Option<bool> {
+    let now = now.unwrap_or(set_on);
+    match old {
+        Some(old) if old == now => None,
+        _ => Some(now),
+    }
+}
+
+/// `flag_sync: sign flag {id} {on|off} ({this game | from the other game})` (pure).
+fn sign_flag_line(id: u32, on: bool, from_other: bool, before_known: bool) -> String {
+    let state = if on { "on" } else { "off" };
+    let who = if from_other { "from the other game" } else { "this game" };
+    let unread = if before_known { "" } else { "; its value before could not be read" };
+    format!("flag_sync: sign flag {id} {state} ({who}{unread})")
+}
+
+fn sign_flag_edge(id: u32, old: Option<bool>, set_on: bool, from_other: bool) {
+    let Some(on) = sign_flag_moved(old, flag_value(id), set_on) else { return };
+    if crate::sign_watch::take_line() {
+        log::info!("{}", sign_flag_line(id, on, from_other, old.is_some()));
+    }
 }
 
 /// One of this module's own quiet writes is running ([`pickup_kept`]'s, [`temp_write`]'s): the setter hook's
@@ -989,6 +1122,12 @@ fn after_set(r: &Registers, id: u32, old: bool) {
         }
         return;
     }
+    // A guest's own acceptance of Melina's offer in another's world (live switch `melina_share`): its Talk flags stay
+    // its own; the award keeps the whole accepted state in its own save (melina_share.rs). The talk's own 4680 is also a
+    // trigger of the guest's acceptance (live switch `melina_share_guest_first`).
+    if melina_share::keeps_own(id, state, class == Class::Talk) {
+        return;
+    }
     if !state {
         // A grace the world owner's event script turns off (a world change done together, fix 2).
         if class == Class::Grace && kind == 2 && world_type() == 0 && settled_in_world() && crate::solo_rules::live_world_changes() {
@@ -1016,6 +1155,11 @@ fn after_set(r: &Registers, id: u32, old: bool) {
         return;
     }
     // A remembrance (its reward lot's flag, set when the lot is given): the other player gets their own.
+    // docs/plans/2026-12-06/13-session-side-fixes.md item 5 (live switch `net_watch`, log only): a map-block flag an event
+    // script turned on, with its event, for net_watch's unshared kill line.
+    if kind == 2 && id >= 1_000_000_000 && crate::solo_rules::live_net_watch() {
+        crate::net_watch::note_event_flag(id, event_flag_event(tag).unwrap_or(0));
+    }
     if crate::solo_rules::live_boss_rules() && let Some(lot) = with_tables(|t| t.remembrances.get(&id).copied()).flatten() {
         log::info!("flag_sync: this player got the remembrance of lot {lot} (flag {id}) — the other players get theirs");
         note_remembrance(id);
@@ -1093,6 +1237,11 @@ fn after_set(r: &Registers, id: u32, old: bool) {
 /// 2026-12-03 "do your fix"). The NPC quests' own choices (Ranni, Dung Eater, Volcano Manor: blocks 3100-4999) are
 /// held by the same-step rule. A guest that sets one in the host's world (a choice it made there) keeps it for its
 /// own world.
+///
+/// One owner-approved exception (2026-12-06, "the guest accepting melinas offer themselves, should accept it for the host
+/// as well"; live switch `melina_share_guest_first`): a guest's own acceptance of Melina's offer carries 951 / 953 to the
+/// host inside its Melina bundle (progress kind 35, melina_share.rs), for the bundle's listed ids only; as a story flag
+/// (kind 8 / 9) they still never reach the host ([`host_refuses_story`]).
 fn guest_story_choice(id: u32) -> bool {
     id < 1_000 && world_type() != 0 && crate::solo_rules::live_story_choices()
 }
@@ -1145,6 +1294,27 @@ fn gate_award_lot(regs: *mut Registers, ori: usize) -> usize {
         && crate::solo_rules::live_items_both()
         && catch_unwind(|| crate::items_both::award_is_double(lot)).unwrap_or(false)
     {
+        // A guest whose own save already has Melina's whistle: its talk's award is skipped here, before the share after
+        // the original, but it is still this guest's acceptance in another's world (live switch
+        // `melina_share_guest_first`, guest-first review). Only Melina's lot reads the caller.
+        if lot == unseamless_core::melina::MELINA_LOT {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
+                melina_share::award_skipped(lot, caller);
+            }));
+        }
+        return 0;
+    }
+    // The grace talk in this game's own world never gives Melina's whistle a second time once a bundle's take gave it
+    // one (live switch `melina_share_guest_first`; a guest in another's world has the guard above). The caller is the
+    // return address at entry.
+    if !APPLYING.load(Ordering::Relaxed)
+        && catch_unwind(|| {
+            let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
+            melina_share::talk_award_is_double(lot, caller)
+        })
+        .unwrap_or(false)
+    {
         return 0;
     }
     let bypass = catch_unwind(ghost_bypass).unwrap_or(None);
@@ -1160,6 +1330,11 @@ fn gate_award_lot(regs: *mut Registers, ori: usize) -> usize {
         let base = BASE.load(Ordering::Relaxed);
         let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(base) } else { 0 };
         if caller == RET_TALK_GIVE_ITEM {
+            // Melina's whistle (live switch `melina_share`): the host's acceptance goes whole as one bundle, and build 21's
+            // copy follows it; a guest's own acceptance sends nothing.
+            if melina_share::on_award(lot) {
+                return;
+            }
             log::info!("flag_sync: an NPC gave item lot {lot} — sending a copy to the other players");
             crate::progress::report(KIND_GIFT, lot, own_name());
         } else if caller == RET_EMEVD_AWARD {
@@ -1420,6 +1595,7 @@ pub fn tick() {
         era_tick();
         track_load();
         world_flags_tick();
+        melina_share::tick();
     }));
 }
 
@@ -1468,6 +1644,10 @@ fn world_flags_tick() {
 
 fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
     if !matches!(lobby, Some(LobbyState::Host | LobbyState::Client)) {
+        return;
+    }
+    // Melina's acceptance bundle, and the grace conversation flags (live switch `melina_share`, melina_share.rs).
+    if melina_share::on_event(e, lobby) {
         return;
     }
     if host_refuses_story(e.kind, e.id, lobby) {
@@ -1551,6 +1731,8 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
             }
             log::info!("flag_sync: applied {} flag {} from {}", kind_name(e.kind), e.id, e.who);
         }
+        // A copy of a lot this save already has is not given again (live switch `melina_share`).
+        KIND_GIFT if melina_share::gift_already_here(e.id, e.from) => {}
         KIND_GIFT => {
             award_lot(e.id);
             item_notice(format!("{} received an item from an NPC — you got a copy", e.who));
@@ -1626,6 +1808,10 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         }
         // Another game's load started (2026-12-05 spec 05 item 2): the network period keeps 33 ms until its word above.
         crate::net_watch::KIND_LOADING => crate::net_watch::partner_loading(e.from),
+        // The side-channel clock (docs/plans/2026-12-06/04-smooth-partner-movement.md B2): a ping is answered at once; a
+        // pong is used only by the game that pinged.
+        crate::net_watch::KIND_TIME_PING => crate::net_watch::on_time_ping(e.from, e.id, &e.who),
+        crate::net_watch::KIND_TIME_PONG => crate::net_watch::on_time_pong(e.from, e.id, &e.who),
         // The host's own cutscene ended (docs/plans/2026-12-05b/01-cutscene-end-black-screen.md): a guest's end wait
         // that holds only on the end-of-scene time/lighting is closed 1 s after it (R1).
         crate::cutscene_watch::KIND_SCENE_END => crate::cutscene_watch::on_host_scene_end(lobby),
@@ -1634,8 +1820,9 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         crate::grace_map::KIND_GRACE_MAP => crate::grace_map::on_host_group(e.id, &e.who),
         crate::items_both::KIND_TREASURE | crate::items_both::KIND_EVENT_LOT => crate::items_both::on_progress(e.kind, e.id, &e.who),
         crate::spectate_hud::KIND_VITALS => crate::spectate_hud::on_vitals(e.from, &e.who),
-        crate::spectate_hud::KIND_WATCHING => crate::spectate_hud::on_watching(),
+        crate::spectate_hud::KIND_WATCHING => crate::spectate_hud::on_watching(e.from),
         crate::spectate_items::KIND_ITEMS => crate::spectate_items::on_items(e.from, &e.who),
+        crate::spectate_items::KIND_SKILL => crate::spectate_items::on_skill(e.from, &e.who),
         crate::respawn_target::KIND_SPOT => crate::respawn_target::on_spot(e.from, &e.who),
         // Answering reads flags only and does not look at this game's switches; taking an answer needs the entry that
         // only a switched-on game creates.
@@ -3748,5 +3935,44 @@ mod melina_watch_tests {
         changed[2] = Some(false);
         assert!(melina_line_due(Some(&last), &changed, t + std::time::Duration::from_millis(40)), "9021 changed in between");
         assert!(melina_line_due(Some(&last), &v, t + MELINA_SAME_MESSAGE), "a later message");
+    }
+}
+
+#[cfg(test)]
+mod sign_flag_tests {
+    use super::*;
+
+    /// docs/plans/2026-12-06/09-summon-signs-probe.md: the watched set takes real ids once each, up to its size.
+    #[test]
+    fn a_sign_flag_joins_once_and_only_while_there_is_room() {
+        assert!(sign_flag_joins(&[], 10008600));
+        assert!(!sign_flag_joins(&[10008600], 10008600));
+        assert!(sign_flag_joins(&[10008600], 10008601));
+        assert!(!sign_flag_joins(&[], 0));
+        assert!(!sign_flag_joins(&[], u32::MAX));
+        let full: Vec<u32> = (1..=SIGN_FLAGS_MAX as u32).collect();
+        assert!(!sign_flag_joins(&full, 999));
+        assert!(sign_flag_joins(&full[..SIGN_FLAGS_MAX - 1], 999));
+    }
+
+    /// An edge is a value that changed; an unread value falls back to the set's own value.
+    #[test]
+    fn only_a_changed_sign_flag_is_an_edge() {
+        assert_eq!(sign_flag_moved(Some(false), Some(true), true), Some(true));
+        assert_eq!(sign_flag_moved(Some(true), Some(false), false), Some(false));
+        assert_eq!(sign_flag_moved(Some(true), Some(true), true), None);
+        assert_eq!(sign_flag_moved(Some(false), None, false), None);
+        assert_eq!(sign_flag_moved(Some(false), None, true), Some(true));
+        assert_eq!(sign_flag_moved(None, Some(true), true), Some(true));
+    }
+
+    #[test]
+    fn the_sign_flag_line_names_the_game_that_set_it() {
+        assert_eq!(sign_flag_line(10008600, true, false, true), "flag_sync: sign flag 10008600 on (this game)");
+        assert_eq!(sign_flag_line(10008601, false, true, true), "flag_sync: sign flag 10008601 off (from the other game)");
+        assert_eq!(
+            sign_flag_line(5, true, true, false),
+            "flag_sync: sign flag 5 on (from the other game; its value before could not be read)"
+        );
     }
 }

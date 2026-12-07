@@ -74,6 +74,14 @@ struct Watch {
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+/// When a member's join_wait was last set here (horse_watch's horse_origin_probe: a copy first seen soon after was built
+/// by a rebuild).
+static LAST_REBUILD: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long ago this module last set a member's join_wait, if it has.
+pub(crate) fn since_rebuild() -> Option<Duration> {
+    LAST_REBUILD.try_lock().ok().and_then(|t| t.map(|t| t.elapsed()))
+}
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if addr < 0x10000 {
@@ -233,6 +241,9 @@ fn watch() {
         }
         state.gone_since.remove(&m.steam_id);
         state.rebuilt.insert(m.steam_id, Instant::now());
+        if let Ok(mut last) = LAST_REBUILD.try_lock() {
+            *last = Some(Instant::now());
+        }
         state.show.insert(m.steam_id);
         log::info!(
             "rebuild_players: member cid {} (game data index {}) has no character here ({why}); setting its join_wait so the game builds it again",

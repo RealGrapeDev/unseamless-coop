@@ -659,6 +659,15 @@ pub(crate) fn fight_on() -> bool {
     FIGHT_ON.lock().ok().is_some_and(|t| fight_fresh(*t, Instant::now()))
 }
 
+/// docs/plans/2026-12-06/04-smooth-partner-movement.md (B3, `net_watch`, log only): while this player's boss fight is on,
+/// the handles of the fight's own boss bar slots ([`FIGHT_BOSSES`], `u64::MAX` for the others); `None` outside a fight.
+pub(crate) fn fight_boss_handles() -> Option<[u64; 3]> {
+    if !fight_on() {
+        return None;
+    }
+    FIGHT_BOSSES.try_lock().ok().map(|b| *b)
+}
+
 fn fight_recent() -> bool {
     LAST_FIGHT.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed() <= FIGHT_RECENT)
 }
@@ -696,6 +705,86 @@ fn partner_alive() -> Option<usize> {
         })
     })
     .flatten()
+}
+
+/// docs/plans/2026-12-06/07-boss-talk-and-echo.md (talk_sync's `boss_talk_local`, owner decision 3): how long after a
+/// boss bar last counted for this player's fight ([`LAST_FIGHT`]) the fight's own bosses ([`FIGHT_BOSSES`]) still make
+/// a talk the boss's. [`FIGHT_BOSSES`] is never cleared (only overwritten while a bar counts), so it needs this bound.
+pub(crate) const BOSS_TALK_WINDOW: Duration = Duration::from_secs(10);
+
+/// What decides whether a talk's owner is a boss (talk_sync, spec 2026-12-06/07): the three boss bar slots' handles
+/// now (CSFeMan +0x5BF0 + slot * 0x20 + 8, `u64::MAX` when unreadable), the fight's own bosses and how long ago a bar
+/// last counted (`None`: never, or the lock was busy).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BossView {
+    pub bars: [u64; 3],
+    pub fight: [u64; 3],
+    pub last_fight_ago: Option<Duration>,
+}
+
+/// The boss bar slots, the fight's bosses and the last fight's age now (plain reads; locks taken with `try_lock`, a
+/// busy one reads as nothing known). Called from talk_sync's talk script update hook and the talk question hook.
+pub(crate) fn boss_view() -> BossView {
+    let base = BASE.load(Ordering::Relaxed);
+    let fe = if base == 0 { 0 } else { peek::<usize>(base + FE_MAN_OFFSET) };
+    let mut bars = [u64::MAX; 3];
+    if fe >= 0x10000 {
+        for (slot, bar) in bars.iter_mut().enumerate() {
+            *bar = peek::<u64>(fe + BOSS_BARS + slot * 0x20 + 8);
+        }
+    }
+    let fight = FIGHT_BOSSES.try_lock().map(|b| *b).unwrap_or([u64::MAX; 3]);
+    let last_fight_ago = LAST_FIGHT.try_lock().ok().and_then(|t| *t).map(|t| t.elapsed());
+    BossView { bars, fight, last_fight_ago }
+}
+
+/// Whether `handle` (a talk instance's owner, +0x40) is a boss of this fight (pure): in a boss bar slot now, or one of
+/// the fight's own bosses while a bar counted within [`BOSS_TALK_WINDOW`]. An empty or unreadable handle (0, or its low
+/// half all ones as an empty bar slot reads) never is.
+pub(crate) fn fight_boss_in(handle: u64, view: &BossView) -> bool {
+    if handle == 0 || handle as u32 == u32::MAX {
+        return false;
+    }
+    view.bars.contains(&handle) || (view.last_fight_ago.is_some_and(|a| a <= BOSS_TALK_WINDOW) && view.fight.contains(&handle))
+}
+
+/// Whether `handle` is a boss of this fight now ([`fight_boss_in`] on [`boss_view`]).
+pub(crate) fn is_fight_boss(handle: u64) -> bool {
+    fight_boss_in(handle, &boss_view())
+}
+
+/// When this player's HP was first seen at 0 ([`DEAD_AT`]; `None` while alive, or when the lock is busy).
+pub(crate) fn dead_since() -> Option<Instant> {
+    DEAD_AT.try_lock().ok().and_then(|t| *t)
+}
+
+/// How many other players' characters in this game are in the world and alive ([`partner_alive`]'s test, counted;
+/// talk_sync's `boss_death_line_quiet` line).
+pub(crate) fn others_alive() -> u32 {
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize);
+        let set = &wcm.player_chr_set;
+        (0..set.capacity as usize)
+            .filter(|&i| {
+                // SAFETY: an index inside the set's entry array.
+                let entry = unsafe { set.entries.as_ptr().add(i) };
+                // SAFETY: plain reads of the entry's pointer and status (raw byte).
+                let (chr, status) = unsafe {
+                    (
+                        std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)),
+                        std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status).cast::<u8>()),
+                    )
+                };
+                let Some(chr) = chr else { return false };
+                if Some(chr.as_ptr() as usize) == main || status != 4 {
+                    return false;
+                }
+                // SAFETY: a remote player at the normal active status.
+                remote_alive(unsafe { chr.as_ref() })
+            })
+            .count() as u32
+    })
+    .unwrap_or(0)
 }
 
 /// Whether this game is in a session now (other modules).
@@ -1069,7 +1158,13 @@ fn death_hold_on() -> bool {
 
 /// Maps whose fight is a scripted loss: the world owner's death there moves the story on without a load (the Grafted
 /// Scion in the Chapel of Anticipation, m10_01_00_00 -> the Stranded Graveyard). Test 2's host log (2026-12-03).
-const SCRIPTED_LOSS_BLOCKS: [u32; 1] = [0x0A01_0000];
+/// Also the death debuffs' list of deaths that do not count (features/death_debuffs.rs, `debuff_skip_scripted_loss`).
+pub(crate) const SCRIPTED_LOSS_BLOCKS: [u32; 1] = [0x0A01_0000];
+/// Each scripted loss's map and the map its story moves the players to (build 21's logs: the host's fight-off "left the
+/// scripted loss's map 0xa010000 for 0x12000000"; the dead guest's own block went the same way 25 s after its death).
+/// The death debuffs count a death there unless this move follows (build 22 review: the Chapel's revisit through the
+/// Four Belfries waygate is the same map, with a real Grafted Scion).
+pub(crate) const SCRIPTED_LOSS_MOVES: [(u32, u32); 1] = [(0x0A01_0000, 0x1200_0000)];
 /// A held player there waits this long for the host's scripted move (its place) before "every other player is down".
 const SCRIPTED_LOSS_WAIT: Duration = Duration::from_secs(60);
 
@@ -1090,7 +1185,7 @@ fn same_map(a: u32, b: u32) -> bool {
 }
 
 /// This player's current map block (dead players included).
-fn own_block() -> Option<u32> {
+pub(crate) fn own_block() -> Option<u32> {
     crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
         wcm.main_player.as_ref().map(|p| i32::from(p.current_block_id) as u32)
     })
@@ -1508,6 +1603,10 @@ fn gate_add_runes(regs: *mut Registers, ori: usize) -> usize {
         if amount == 0 || !crate::solo_rules::live_net_watch() || !in_session() {
             return;
         }
+        // docs/plans/2026-12-06/13-session-side-fixes.md item 5: this game's kill runes, for net_watch's unshared kill line.
+        if amount > 0 && RET_KILL.contains(&ret) {
+            crate::net_watch::note_kill_runes();
+        }
         let logged = RUNE_LOGS.load(Ordering::Relaxed);
         let (print, count) = rune_log_step(amount, logged);
         if !print || RUNE_LOGS.compare_exchange(logged, count, Ordering::Relaxed, Ordering::Relaxed).is_err() {
@@ -1540,6 +1639,27 @@ fn rune_log_step(amount: i32, logged: u32) -> (bool, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-06/07: a talk's owner is the boss when a bar slot holds its handle now, or when it was one of the
+    /// fight's bosses and a bar counted within 10 s; empty or unreadable handles never are.
+    #[test]
+    fn a_talk_owner_is_the_boss_by_its_bar_or_the_recent_fight() {
+        let margit = 0x0a00_0000_1000_0018_u64;
+        let view = |bars: [u64; 3], fight: [u64; 3], ago: Option<u64>| BossView {
+            bars,
+            fight,
+            last_fight_ago: ago.map(Duration::from_secs),
+        };
+        let none = [u64::MAX; 3];
+        assert!(fight_boss_in(margit, &view([margit, u64::MAX, u64::MAX], none, None)), "in a bar slot now");
+        assert!(fight_boss_in(margit, &view(none, [u64::MAX, margit, u64::MAX], Some(10))), "the fight's boss, 10 s on");
+        assert!(!fight_boss_in(margit, &view(none, [margit, u64::MAX, u64::MAX], Some(11))), "the fight's boss, 11 s on");
+        assert!(!fight_boss_in(margit, &view(none, [margit, u64::MAX, u64::MAX], None)), "no fight known");
+        assert!(!fight_boss_in(0x0a00_0000_1000_0019, &view([margit, u64::MAX, u64::MAX], none, Some(0))), "another character");
+        assert!(!fight_boss_in(u64::MAX, &view(none, none, Some(0))), "an empty handle matches no empty slot");
+        assert!(!fight_boss_in(0x0a00_0000_ffff_ffff, &view([0x0a00_0000_ffff_ffff, u64::MAX, u64::MAX], none, Some(0))));
+        assert!(!fight_boss_in(0, &view([0, 0, 0], [0, 0, 0], Some(0))), "an unreadable owner");
+    }
 
     const SCION: u64 = 0x0A01_0000_1000_0042;
 

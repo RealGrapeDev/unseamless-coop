@@ -60,6 +60,8 @@ static RECEIVED: Mutex<Option<Received>> = Mutex::new(None);
 static LOGS: AtomicU32 = AtomicU32::new(0);
 static LAST_ASK_SENT: Mutex<Option<Instant>> = Mutex::new(None);
 static ASKED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Each other game's last ask, by sender (revive_players).
+static WATCHING_FROM: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
 static LAST_VALUES: Mutex<Option<[i32; 8]>> = Mutex::new(None);
 /// Another player watched this one at the last tick (a new watch sends everything once).
 static WAS_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -83,11 +85,21 @@ pub fn asked_recently() -> bool {
     ASKED_AT.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed() <= ASK_FRESH)
 }
 
-/// Another game's ask (flag_sync's progress dispatch).
-pub fn on_watching() {
+/// Another game's ask (flag_sync's progress dispatch): `from`'s player is dead.
+pub fn on_watching(from: u64) {
+    let now = Instant::now();
     if let Ok(mut t) = ASKED_AT.lock() {
-        *t = Some(Instant::now());
+        *t = Some(now);
     }
+    if let Ok(mut w) = WATCHING_FROM.lock() {
+        w.get_or_insert_with(HashMap::new).insert(from, now);
+    }
+}
+
+/// When `steam_id`'s game last asked (its player was dead then). docs/plans/2026-12-06/02-revive-remote-players.md: a
+/// fresh ask holds the revive of that player's copy.
+pub fn last_watching(steam_id: u64) -> Option<Instant> {
+    WATCHING_FROM.try_lock().ok().and_then(|w| w.as_ref().and_then(|m| m.get(&steam_id).copied()))
 }
 
 pub fn install(base: usize) {
@@ -266,6 +278,8 @@ pub fn tick() {
         }
         // Items: once when the watch begins, then only on a change.
         crate::spectate_items::send_due(started);
+        // The skill box (docs/plans/2026-12-06/11-spectate-skill-box.md): the same rule, at most 4 a second.
+        crate::spectate_items::send_skill_due(started);
         let since = LAST_SENT.lock().ok().and_then(|t| t.map(|t| t.elapsed()));
         let Some(own) = OWN.lock().ok().and_then(|o| *o) else { return };
         let changed = LAST_VALUES.lock().ok().is_none_or(|l| *l != Some(own));

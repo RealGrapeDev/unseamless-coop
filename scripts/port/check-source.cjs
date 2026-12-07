@@ -10,6 +10,8 @@
 //      (code / a named RTTI vtable / data), and the Steam import slots the code
 //      reads by offset must carry the expected import names;
 //   4. (with a verify map) no address of the old game version is left in code.
+//   5. every direct caller of a listed forwarding `Retn` hook target passes no more arguments than
+//      the hook forwards (hook.rs RETN_ARITY): `arity ok`, or `arity: {hook} forwards {n}, caller {rva} passes {m}`.
 // Prints verdicts and addresses only. Exit code 1 when a hard check fails.
 //
 // usage: node scripts/port/check-source.cjs EXE [VERIFY_JSON]
@@ -142,6 +144,113 @@ for (const { file, text } of sources) {
     }
   }
 }
+
+// ---- arity of the forwarding `Retn` hooks --------------------------------------------
+// A `Retn` hook calls the original itself: it must pass every argument the game passes (builds 13-21's region hook
+// passed 5 of 7 and every boss fog prompt died). For each target below: every direct E8 caller in the executable, the
+// outgoing stack slots it stores ([rsp+0x20] = argument 5, +0x28 = 6, ...) after the call before it (at most 0x60
+// bytes back); a caller passes 4 + the highest slot stored. Fails when a caller passes more than the hook forwards
+// (its row in hook.rs RETN_ARITY). The store scan reads bytes, not instructions (a store-looking run inside another
+// instruction can only make a caller fail, never pass); it was compared with a disassembly of every caller of the four
+// targets (PORT item 107). docs/plans/2026-12-06/01-boss-fog-prompts.md.
+const ARITY_TARGETS = [
+  { hook: 'door_watch: the action-button region', file: 'door_watch.rs', site: 'REGION_OFFSET' },
+  { hook: 'flag_sync: event flag setter', file: 'flag_sync.rs', site: 'SET_FLAG_OFFSET' },
+  { hook: 'coop_messages: co-op message queue (row)', file: 'coop_messages.rs', site: 'QUEUE_OFFSET' },
+  { hook: 'net_trace: the per-member read', file: 'net_trace.rs', site: 'READ_OFFSET' },
+  { hook: 'sign_watch: the NPC sign add', file: 'sign_watch.rs', site: 'SIGN_ADD_OFFSET' },
+];
+// The store to an outgoing stack slot [rsp+d] (d = 0x20..0x58) that starts at `at`: { slots (a 16-byte store covers
+// two), len }, or null. Encodings: mov r/m,r (88/89), mov r/m,imm (C6/C7 /0), movss/movsd (F3/F2 0F 11), movups/movaps
+// (0F 11/0F 29, 66-prefixed too), movq (66 0F D6), each with an optional REX, modrm mod=01 rm=100 and SIB 0x24 (base
+// rsp, no index), disp8.
+function stackStore(img, at) {
+  let i = at;
+  let prefix = null;
+  if (img[i] === 0x66 || img[i] === 0xf2 || img[i] === 0xf3) prefix = img[i++];
+  if ((img[i] & 0xf0) === 0x40) i++;
+  let wide = false;
+  let ok = false;
+  let imm = 0;
+  if (img[i] === 0x0f) {
+    const op = img[i + 1];
+    if ((prefix === 0xf3 || prefix === 0xf2) && op === 0x11) ok = true;
+    else if ((prefix === null || prefix === 0x66) && (op === 0x11 || op === 0x29)) ok = wide = true;
+    else if (prefix === 0x66 && op === 0xd6) ok = true;
+    i += 2;
+  } else if (prefix !== 0xf2 && prefix !== 0xf3) {
+    const op = img[i];
+    if (op === 0x88 || op === 0x89) ok = true;
+    else if (op === 0xc6) ok = !!(imm = 1);
+    else if (op === 0xc7) ok = !!(imm = prefix === 0x66 ? 2 : 4);
+    i += 1;
+  }
+  if (!ok) return null;
+  const modrm = img[i];
+  if ((modrm & 0xc7) !== 0x44 || (imm && (modrm & 0x38) !== 0) || img[i + 1] !== 0x24) return null;
+  const d = img[i + 2];
+  if (d < 0x20 || d > 0x58 || d % 8 !== 0) return null;
+  return { slots: wide ? [d, d + 8] : [d], len: i + 3 + imm - at };
+}
+// The arguments one direct caller passes (4 + the highest outgoing stack slot stored before the call). The window: at
+// most 0x60 bytes back, inside the caller's function, after its last stack allocation (48 83 EC / 48 81 EC: what is
+// stored before it is the caller's own home space) and after the last E8 call into code before this one.
+function callerArgs(callAt) {
+  const fn = pe.functionAt(callAt);
+  let from = Math.max(fn ? fn.begin : callAt - 0x60, callAt - 0x60);
+  for (let at = from; at + 5 <= callAt; at++) {
+    const img = pe.image;
+    if (img[at] === 0xe8 && pe.isCode(at + 5 + img.readInt32LE(at + 1))) from = Math.max(from, at + 5);
+    if (img[at] === 0x48 && (img[at + 1] === 0x83 || img[at + 1] === 0x81) && img[at + 2] === 0xec) from = Math.max(from, at + 3);
+  }
+  const slots = new Set();
+  for (let at = from; at < callAt; at++) {
+    const store = stackStore(pe.image, at);
+    if (!store) continue;
+    for (const d of store.slots) slots.add(d);
+    at += store.len - 1;
+  }
+  const top = slots.size ? Math.max(...slots) : -1;
+  return { args: top < 0 ? 4 : 4 + (top - 0x20) / 8 + 1, slots: [...slots].sort((a, b) => a - b) };
+}
+const hookText = (sources.find((s) => s.file.endsWith('/unseamless-coop/src/hook.rs')) || { text: '' }).text;
+const arityBlock = (hookText.match(/const RETN_ARITY: &\[\(&str, usize, usize\)\] = &\[([\s\S]*?)\n\];/) || [null, ''])[1];
+const arity = new Map([...arityBlock.matchAll(/\("([^"]+)", (\d+), (\d+)\)/g)].map((m) => [m[1], { forwarded: +m[2], passed: +m[3] }]));
+out.arity = [];
+const arityTargets = [];
+for (const t of ARITY_TARGETS) {
+  const row = arity.get(t.hook);
+  const src = sources.find((s) => s.file.endsWith('/' + t.file));
+  const m = src && src.text.match(new RegExp(`const ${t.site}: usize = (0x[0-9a-fA-F_]+) - 0x1_4000_0000;`));
+  if (!row || !m) {
+    const why = !row ? 'no row in hook.rs RETN_ARITY' : `no constant ${t.site} in ${t.file}`;
+    out.arity.push(`arity: ${t.hook}: ${why}`);
+    failures.push(`arity: ${t.hook}: ${why}`);
+    continue;
+  }
+  arityTargets.push({ ...t, ...row, target: norm(m[1]) - BASE, callers: [] });
+}
+// One pass over the code for every target's direct callers.
+const byTarget = new Map(arityTargets.map((t) => [t.target, t]));
+for (const s of execSections)
+  for (let at = s.rva; at + 5 <= s.rva + s.size; at++) {
+    if (pe.image[at] !== 0xe8) continue;
+    const t = byTarget.get(at + 5 + pe.image.readInt32LE(at + 1));
+    if (t) t.callers.push(at);
+  }
+for (const t of arityTargets) {
+  let most = 0;
+  for (const at of t.callers) {
+    const { args } = callerArgs(at);
+    most = Math.max(most, args);
+    if (args > t.forwarded) {
+      out.arity.push(`arity: ${t.hook} forwards ${t.forwarded}, caller ${hex(BASE + at)} passes ${args}`);
+      failures.push(`arity: ${t.hook} forwards ${t.forwarded}, caller ${hex(BASE + at)} passes ${args}`);
+    }
+  }
+  out.arity.push(`${t.hook} at ${hex(BASE + t.target)}: forwards ${t.forwarded}; ${t.callers.length} direct callers, the most passed ${t.callers.length ? most : 'n/a'}`);
+}
+if (!out.arity.some((l) => l.startsWith('arity:'))) out.arity.push('arity ok');
 
 // ---- retired landmarks (informational, never a failure) ------------------------------
 // A landmark that was removed from the sources because it never matched in a running game: this

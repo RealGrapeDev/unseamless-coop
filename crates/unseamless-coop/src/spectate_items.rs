@@ -35,6 +35,26 @@
 //!   readers).
 //!
 //! The pouch shows only while its button is held; it keeps this player's own items.
+//!
+//! The skill (Ash of War) box (docs/plans/2026-12-06/11-spectate-skill-box.md, PORT item 117; owner, build 21: "the Ash
+//! of War / Skill still shows at their own, and not the player they are spectating"). Live switch `spectate_skill` (on).
+//! Static analysis of 2.7.2.0 (read-only; listings not in the repo):
+//! - the HUD step fills the box in its own block (`0x1407749CD`..`0x140774D8B`) from the main player only (r12 =
+//!   WorldChrMan +0x1E508, read once): it picks a SwordArtsParam {id, row} pair at the step's rsp+0x60 / +0x68 from
+//!   this player's weapons (two-handed, one-handed left, or the "use right" row bit: three paths, the third copies a
+//!   pair into place), and every path reaches `0x140774BC5` with the chosen pair there, right after a call of the
+//!   pair's release `0x140D54190` (a bare `ret 0`). From `0x140774BC5` on the box is built from the row alone: +0xF20 =
+//!   1, +0xF28 = row present, the icon (+0xF30..) from the row's +0x1A, the name (+0x1030) from its +0xC; then +0x1068 =
+//!   greyed and +0x106A = "not enough FP" (FP below half the cost), both judged by this player's own state;
+//! - `0x140D541A0(&pair, id)` stores the id and looks the row up in SoloParamRepository (`[0x143D88F78]`, param 0x52);
+//!   an id with no row stores a null row (the game's own empty box);
+//! - no branch from anywhere in the image lands inside the hooked bytes (a whole-image scan for direct calls, jumps,
+//!   short and conditional branches, 32-bit image offsets and absolute addresses into `0x140774BC6`..`0x140774BD2`).
+//!
+//! The watched player's game reads its own box at that site and after the step (id, grey, short) and sends it when a
+//! watch begins and on a change, at most 4 a second ([`KIND_SKILL`]); the spectator hands that id to the game's own
+//! lookup on the same pair at the same site (or leaves a null row: no message yet, or a message with no row), so the
+//! game builds the icon and name itself, and writes the two bytes after the step. Nothing else in the step changes.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -44,6 +64,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+use unseamless_core::spectate::{ShownSkill, Skill, shown_skill};
 
 /// Progress kind: this player's bottom-left items (four "id count" pairs: right, left, spell, quick item).
 pub const KIND_ITEMS: u8 = 28;
@@ -62,6 +83,47 @@ const VIEW_OFFSET: usize = 0x1_407c_6f70 - 0x1_4000_0000;
 const VIEW_PROLOGUE: [u8; 13] = [0x48, 0x83, 0xEC, 0x38, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
 const SLOT_ITEM_OFFSET: usize = 0x1_407c_6530 - 0x1_4000_0000;
 const SLOT_ITEM_PROLOGUE: [u8; 11] = [0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x56, 0x57, 0x48, 0x8B, 0xEC];
+
+/// Progress kind: this player's skill box, "id grey short" (docs/plans/2026-12-06/11-spectate-skill-box.md). A build 21
+/// game sends neither this nor reads it: it logs `unknown progress kind 34` (uncapped, its own flag_sync) once per
+/// message, that is once when a watch begins and once per change of this player's skill box (a swap, two-handing, the
+/// grey or "not enough FP" mark), at most 4 a second, only while a player is dead or spectating; its game is unchanged.
+pub const KIND_SKILL: u8 = 34;
+
+/// The HUD step's skill block, where the chosen {id, row} pair is in place and the box is not built yet (see the module
+/// doc). The 14 stolen bytes are four whole instructions (`mov rax,[r12+0x190]`, `mov rcx,[rax]`, `mov eax,edi`,
+/// `cdq`): no relative instruction, no call; the site follows a call, so no volatile register is live there.
+const SKILL_SITE_OFFSET: usize = 0x1_4077_4bc5 - 0x1_4000_0000;
+const SKILL_SITE_PROLOGUE: [u8; 16] = [0x49, 0x8B, 0x84, 0x24, 0x90, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x08, 0x8B, 0xC7, 0x99, 0x2B, 0xC2];
+/// The game's pair lookup `(&pair, id)`; the bytes run up to its read of the param repository global
+/// ([`SKILL_PARAMS_OFFSET`], so the guard also pins which global that is).
+const SKILL_LOOKUP_OFFSET: usize = 0x1_40d5_41a0 - 0x1_4000_0000;
+const SKILL_LOOKUP_PROLOGUE: [u8; 42] = [
+    0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48, 0x89, 0x5C, 0x24, 0x50,
+    0x48, 0x89, 0x6C, 0x24, 0x58, 0x48, 0x89, 0x74, 0x24, 0x60, 0x48, 0x8B, 0xF1, 0x89, 0x11, 0x48, 0x8B, 0x0D, 0xAE, 0x4D,
+    0x03, 0x03,
+];
+/// The pair's release, called by the step after the site and at the block's end: `ret 0` (it owns nothing, so a row
+/// the lookup stored for us needs no release of its own).
+const SKILL_RELEASE_OFFSET: usize = 0x1_40d5_4190 - 0x1_4000_0000;
+const SKILL_RELEASE_PROLOGUE: [u8; 3] = [0xC2, 0x00, 0x00];
+/// The game's own "empty pair" (`xor eax,eax`; stores eax at [pair] and rax at [pair+8]; returns the pair): id 0 and a
+/// null row, which the swap stores before the lookup ([`SKILL_EMPTY_ID`]). Read-only guard: not hooked, not called.
+const SKILL_EMPTY_OFFSET: usize = 0x1_40d5_4180 - 0x1_4000_0000;
+const SKILL_EMPTY_PROLOGUE: [u8; 12] = [0x33, 0xC0, 0x89, 0x01, 0x48, 0x89, 0x41, 0x08, 0x48, 0x8B, 0xC1, 0xC3];
+/// The id the game's empty pair holds (see [`SKILL_EMPTY_PROLOGUE`]).
+const SKILL_EMPTY_ID: i32 = 0;
+/// SoloParamRepository's global; null: the lookup is not called (it would stop in the game's own error path).
+const SKILL_PARAMS_OFFSET: usize = 0x1_43d8_8f78 - 0x1_4000_0000;
+/// The pair on the step's stack at the site: i32 id at rsp+0x60, row pointer at rsp+0x68.
+const SKILL_PAIR: usize = 0x60;
+/// The box's greyed and "not enough FP" bytes in the HUD.
+const SKILL_GREY: usize = 0x1068;
+const SKILL_SHORT: usize = 0x106A;
+/// The watched game sends its skill at most this often (only on a change, and once when a watch begins).
+const SKILL_SEND_EVERY: Duration = Duration::from_millis(250);
+/// The skill lines of a session (one cap line after them).
+const SKILL_LINES: u32 = 50;
 
 /// The four HUD slots (offset in the HUD, name), in the order of [`Items::slots`].
 const SLOTS: [(usize, &str); 4] = [(0x4B0, "right weapon"), (0x600, "left weapon"), (0xD0, "spell"), (0x2C0, "quick item")];
@@ -99,8 +161,34 @@ static LAST_SENT: Mutex<Option<Items>> = Mutex::new(None);
 static WATCHED_FP: AtomicI64 = AtomicI64::new(NO_FP);
 static WATCHED_FP_CHR: AtomicUsize = AtomicUsize::new(0);
 static CAPTURE_LOGGED: AtomicU32 = AtomicU32::new(0);
+/// The skill box site is hooked (its own checks; independent of the item functions').
+static SKILL_HOOKED: AtomicU32 = AtomicU32::new(0);
+static SKILL_LOGS: AtomicU32 = AtomicU32::new(0);
+static SKILL_CAPTURE_LOGGED: AtomicU32 = AtomicU32::new(0);
+/// Each other game's latest skill box, by sender, and when it arrived (ms since [`START`]).
+static SKILL_RECEIVED: Mutex<Option<HashMap<u64, (Skill, u64)>>> = Mutex::new(None);
+/// When a HUD step last ran with this player alive (ms since [`START`], 0 = never): a skill message from before it is
+/// not this watch's (build 22 review).
+static ALIVE_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// A skill shown for a character: the skill and the game it came from.
+type ShownFrom = (Skill, u64);
+/// This player's skill box as its HUD step last filled it (changed only when it changes).
+static OWN_SKILL: Mutex<Option<Skill>> = Mutex::new(None);
+/// The skill last sent (forgotten when a watch begins) and when a skill was last sent.
+static SKILL_SENT: Mutex<(Option<Skill>, Option<Instant>)> = Mutex::new((None, None));
 
 thread_local! {
+    /// What the skill site does inside the current HUD step (set for the length of one step only).
+    static SKILL_STEP: Cell<Option<SkillStep>> = const { Cell::new(None) };
+    /// Capture: the id this step chose (-1 = no row); None = the step did not reach the box.
+    static SKILL_SEEN: Cell<Option<i32>> = const { Cell::new(None) };
+    /// Swap: whether the game's lookup found a row; None = the step did not reach the box.
+    static SKILL_FOUND: Cell<Option<bool>> = const { Cell::new(None) };
+    /// The watched character and the skill shown for it so far, with the game it came from (kept through a missing
+    /// message).
+    static SKILL_SHOWN: Cell<Option<(usize, Option<ShownFrom>)>> = const { Cell::new(None) };
+    /// The box last logged while spectating (a line per change).
+    static SKILL_LOGGED: Cell<Option<(ShownSkill, bool)>> = const { Cell::new(None) };
     /// Set on the game thread for the length of one HUD step only.
     static STEP: Cell<Option<Step>> = const { Cell::new(None) };
     /// The four slots' (id, count) as the HUD step formats them this frame (not spectating).
@@ -117,6 +205,15 @@ enum Step {
     Capture { hud: usize },
     /// Spectating: hand each slot the kept descriptor.
     Swap { hud: usize, room: usize, fp: i32 },
+}
+
+/// What the skill site does inside the current HUD step.
+#[derive(Clone, Copy)]
+enum SkillStep {
+    /// Not spectating: read this player's own skill.
+    Capture,
+    /// Spectating: hand the game's lookup the watched player's skill (or leave a null row).
+    Swap(ShownSkill),
 }
 
 /// A player's four bottom-left items, in [`SLOTS`] order: (item id as the HUD's descriptor holds it, count); id -1 = none.
@@ -179,6 +276,7 @@ fn code_reads(site: usize, expected: &[u8]) -> bool {
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     let _ = now_ms();
+    install_skill(base);
     let checks: [(usize, &[u8]); 6] = [
         (BUILD_OFFSET, &BUILD_PROLOGUE),
         (EMPTY_OFFSET, &EMPTY_PROLOGUE),
@@ -336,6 +434,259 @@ pub fn on_items(from: u64, text: &str) {
     RECEIVED_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The skill box site's hook (its own byte checks: a mismatch leaves the box this player's own, as in build 21).
+fn install_skill(base: usize) {
+    let checks: [(usize, &[u8]); 4] = [
+        (SKILL_SITE_OFFSET, &SKILL_SITE_PROLOGUE),
+        (SKILL_LOOKUP_OFFSET, &SKILL_LOOKUP_PROLOGUE),
+        (SKILL_RELEASE_OFFSET, &SKILL_RELEASE_PROLOGUE),
+        (SKILL_EMPTY_OFFSET, &SKILL_EMPTY_PROLOGUE),
+    ];
+    if let Some((off, _)) = checks.iter().find(|(off, bytes)| !code_reads(base + off, bytes)) {
+        log::warn!("spectate_items: the skill box reads differently at {off:#x} — not hooked (the box stays this player's own)");
+        return;
+    }
+    let site = base + SKILL_SITE_OFFSET;
+    // SAFETY: a byte-checked site inside the HUD step whose 14 stolen bytes are four whole, position-independent
+    // instructions with no call and no branch into them from anywhere in the image; the callback acts only inside a HUD
+    // step on the same thread (thread-local state), reads or changes only the step's own skill pair, and calls only the
+    // game's own lookup on it.
+    match unsafe { hook_closure_jmp_back(site, on_skill_site, CallbackOption::None, HookFlags::empty()) } {
+        Ok(h) => {
+            std::mem::forget(h);
+            SKILL_HOOKED.store(1, Ordering::Relaxed);
+            log::info!("spectate_items: skill box hooked at {site:#x}");
+        }
+        Err(e) => log::warn!("spectate_items: hooking the skill box failed: {e:?}; the box stays this player's own"),
+    }
+}
+
+/// What the watched game sends now: its skill when it differs from the last one sent (a new watch forgets that one, so
+/// the first skill always goes out) and the last skill message is [`SKILL_SEND_EVERY`] old; None without a skill read
+/// yet. Our side channel is reliable and ordered, so an unchanged skill is never re-sent.
+fn skill_to_send(started: bool, own: Option<Skill>, last: Option<Skill>, since: Option<Duration>) -> Option<Skill> {
+    let own = own?;
+    let last = if started { None } else { last };
+    (last != Some(own) && since.is_none_or(|e| e >= SKILL_SEND_EVERY)).then_some(own)
+}
+
+/// spectate_hud's tick, while another player watches this one (next to [`send_due`]): this player's skill box, once when
+/// the watch begins and then only on a change. Sent whatever `spectate_skill` says (the switch is the spectator's).
+pub fn send_skill_due(started: bool) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if SKILL_HOOKED.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let own = OWN_SKILL.try_lock().ok().and_then(|o| *o);
+        let Ok(mut sent) = SKILL_SENT.try_lock() else { return };
+        if started {
+            sent.0 = None;
+        }
+        let Some(skill) = skill_to_send(started, own, sent.0, sent.1.map(|t| t.elapsed())) else { return };
+        *sent = (Some(skill), Some(Instant::now()));
+        drop(sent);
+        crate::progress::report(KIND_SKILL, SEQ.fetch_add(1, Ordering::Relaxed), skill.encode());
+    }));
+}
+
+/// Another game's skill box (flag_sync's progress dispatch).
+pub fn on_skill(from: u64, text: &str) {
+    let Some(skill) = Skill::decode(text) else {
+        if crate::door_watch::take_line(&SKILL_LOGS, SKILL_LINES, "spectate_items: skill box") {
+            log::warn!("spectate_items: unreadable skill from another game: {text:?}");
+        }
+        return;
+    };
+    if let Ok(mut r) = SKILL_RECEIVED.lock() {
+        r.get_or_insert_with(HashMap::new).insert(from, (skill, now_ms()));
+    }
+}
+
+/// The skill messages the pick may use (pure). With an items pick (it names the watched game): every game's latest.
+/// Without one (the first step of a watch, or the items off): only those that arrived after this player was last seen
+/// alive (`alive_at_ms`, 0 = never), so the only-sender rule never picks an older message: a third player watched
+/// earlier, a player who left, or another session's partner (build 22 review). The watched game sends its skill when it
+/// learns of this death.
+fn skill_candidates(received: &[(u64, Skill, u64)], alive_at_ms: u64, items_pick: Option<u64>) -> Vec<(u64, Skill)> {
+    received
+        .iter()
+        .filter(|(_, _, at)| items_pick.is_some() || *at > alive_at_ms)
+        .map(|(s, k, _)| (*s, *k))
+        .collect()
+}
+
+/// The skill shown so far, kept only while it is the picked game's (pure): an items pick naming another game drops it
+/// (build 22 review: never keep another game's skill for this character).
+fn kept_skill(last: Option<ShownFrom>, items_pick: Option<u64>) -> Option<Skill> {
+    last.filter(|(_, from)| items_pick.is_none_or(|p| p == *from)).map(|(k, _)| k)
+}
+
+/// The game whose skill the box shows: the one the items picked for the watched character, when it sent a skill (else
+/// none: that game's skill is not known yet); with no items pick, the only game that sent one; else none (an empty box,
+/// never a guess between two games).
+fn pick_skill_sender(senders: &[u64], items_pick: Option<u64>) -> Option<u64> {
+    if let Some(p) = items_pick {
+        return senders.contains(&p).then_some(p);
+    }
+    match senders {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// What the skill site does in a step, decided by the spectate target and `spectate_skill` alone (not `spectate_hud`,
+/// whose items and gauges are their own feature): Some(None) = capture this player's own box (not spectating),
+/// Some(Some(chr)) = show the skill of the player `chr` is (spectating, switch on), None = leave the step alone
+/// (spectating, switch off: the box is this player's own, as in build 21).
+fn skill_mode(spectating: Option<usize>, skill_on: bool) -> Option<Option<usize>> {
+    match spectating {
+        None => Some(None),
+        Some(chr) => skill_on.then_some(Some(chr)),
+    }
+}
+
+/// Before a HUD step: what the skill site does in it. Spectating with `spectate_skill` on: the watched game's skill
+/// (the items' pick of the previous step names its game), else the one shown so far, else the empty box. Not
+/// spectating: read this player's own. Spectating with the switch off: nothing (the box is this player's own).
+fn skill_begin(spectating: Option<usize>) -> Option<SkillStep> {
+    if SKILL_HOOKED.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let step = match skill_mode(spectating, crate::solo_rules::live_spectate_skill())? {
+        None => {
+            SKILL_SHOWN.with(|s| s.set(None));
+            SKILL_LOGGED.with(|s| s.set(None));
+            if crate::solo_rules::player_alive() == Some(true) {
+                ALIVE_AT_MS.store(now_ms(), Ordering::Relaxed);
+            }
+            SkillStep::Capture
+        }
+        Some(chr) => {
+            let items_pick = CACHE.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().filter(|c| c.chr == chr).and_then(|c| c.sender)));
+            let last_shown = SKILL_SHOWN.with(Cell::get).filter(|(c, _)| *c == chr).and_then(|(_, s)| s);
+            let last = kept_skill(last_shown, items_pick);
+            // A busy lock: no message this step (the skill shown so far stays).
+            let all: Vec<(u64, Skill, u64)> = SKILL_RECEIVED
+                .try_lock()
+                .ok()
+                .and_then(|r| r.as_ref().map(|m| m.iter().map(|(s, (k, at))| (*s, *k, *at)).collect()))
+                .unwrap_or_default();
+            let received = skill_candidates(&all, ALIVE_AT_MS.load(Ordering::Relaxed), items_pick);
+            let senders: Vec<u64> = received.iter().map(|(s, _)| *s).collect();
+            let picked = pick_skill_sender(&senders, items_pick).and_then(|p| received.iter().find(|(s, _)| *s == p)).copied();
+            let shown = shown_skill(picked.map(|(_, k)| k), last);
+            let kept = match shown {
+                ShownSkill::Id(id, grey, short) => {
+                    let from = picked.map(|(s, _)| s).or(last_shown.map(|(_, s)| s)).unwrap_or(0);
+                    Some((Skill { id, grey, short }, from))
+                }
+                ShownSkill::Empty => None,
+            };
+            SKILL_SHOWN.with(|s| s.set(Some((chr, kept))));
+            SkillStep::Swap(shown)
+        }
+    };
+    SKILL_SEEN.with(|s| s.set(None));
+    SKILL_FOUND.with(|s| s.set(None));
+    SKILL_STEP.with(|s| s.set(Some(step)));
+    Some(step)
+}
+
+/// After a HUD step: a capture keeps this player's skill (id from the site, the two bytes as the step wrote them); a
+/// swap writes the watched game's two bytes (0 and 0 for the empty box) over the ones the step judged by this player's
+/// own state. Nothing when the step did not reach the box.
+fn skill_end(hud: usize, step: SkillStep) {
+    SKILL_STEP.with(|s| s.set(None));
+    match step {
+        SkillStep::Capture => {
+            let Some(id) = SKILL_SEEN.with(Cell::get) else { return };
+            let flag = |off: usize| u8::from(crate::patch::field::<u8>(hud, off) != 0);
+            let skill = Skill { id, grey: flag(SKILL_GREY), short: flag(SKILL_SHORT) };
+            let Ok(mut own) = OWN_SKILL.try_lock() else { return };
+            if *own == Some(skill) {
+                return;
+            }
+            *own = Some(skill);
+            drop(own);
+            if SKILL_CAPTURE_LOGGED.fetch_add(1, Ordering::Relaxed) == 0
+                && crate::door_watch::take_line(&SKILL_LOGS, SKILL_LINES, "spectate_items: skill box")
+            {
+                log::info!("spectate_items: skill read from its own HUD step (id {id})");
+            }
+        }
+        SkillStep::Swap(shown) => {
+            let Some(found) = SKILL_FOUND.with(Cell::get) else { return };
+            let (grey, short) = match shown {
+                ShownSkill::Id(_, grey, short) => (grey, short),
+                ShownSkill::Empty => (0, 0),
+            };
+            // SAFETY: the HUD's own skill box bytes, right after the HUD step wrote them, on the game thread; the HUD
+            // reads them later in the same frame.
+            unsafe {
+                ((hud + SKILL_GREY) as *mut u8).write_volatile(u8::from(grey != 0));
+                ((hud + SKILL_SHORT) as *mut u8).write_volatile(u8::from(short != 0));
+            }
+            if SKILL_LOGGED.with(Cell::get) == Some((shown, found)) {
+                return;
+            }
+            SKILL_LOGGED.with(|s| s.set(Some((shown, found))));
+            if crate::door_watch::take_line(&SKILL_LOGS, SKILL_LINES, "spectate_items: skill box") {
+                match shown {
+                    ShownSkill::Id(id, grey, short) => log::info!(
+                        "spectate_items: sword art {id} (row found {}), grey {grey}, FP mark {short}",
+                        if found { "yes" } else { "no" }
+                    ),
+                    ShownSkill::Empty => log::info!("spectate_items: no skill message yet - shown empty"),
+                }
+            }
+        }
+    }
+}
+
+/// The skill site, inside a HUD step on this thread (`Registers.rsp` is the site's rsp: ilhook's trampoline starts with
+/// push rsp). A capture reads the chosen pair; a swap first stores the game's empty pair (0, null row: what
+/// `0x140D54180` stores, [`SKILL_EMPTY_PROLOGUE`]), then, for a skill with an id, calls the game's lookup on the same pair (it stores the id and
+/// the row it finds, or a null row). Every other call of the site (no HUD step of ours running) is left as it is.
+fn on_skill_site(regs: *mut Registers) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(step) = SKILL_STEP.with(Cell::get) else { return };
+        // SAFETY: ilhook's registers at the site, read only.
+        let rsp = unsafe { (*regs).rsp } as usize;
+        if rsp < 0x10000 {
+            return;
+        }
+        let pair = rsp + SKILL_PAIR;
+        match step {
+            SkillStep::Capture => {
+                // SAFETY: the HUD step's own pair in its live stack frame (the step is running: it called us).
+                let (id, row) = unsafe { ((pair as *const i32).read_volatile(), ((pair + 8) as *const usize).read_volatile()) };
+                SKILL_SEEN.with(|s| s.set(Some(if row == 0 { -1 } else { id })));
+            }
+            SkillStep::Swap(shown) => {
+                // SAFETY: as above; the game's own empty pair, which the step's empty-box path already handles.
+                unsafe {
+                    (pair as *mut i32).write_volatile(SKILL_EMPTY_ID);
+                    ((pair + 8) as *mut usize).write_volatile(0);
+                }
+                let base = BASE.load(Ordering::Relaxed);
+                let mut found = false;
+                if let ShownSkill::Id(id, _, _) = shown
+                    && id >= 0
+                    && base != 0
+                    && crate::patch::field::<usize>(base + SKILL_PARAMS_OFFSET, 0) != 0
+                {
+                    // SAFETY: the byte-checked lookup with the shape the step itself uses on this same pair (pair
+                    // address, id), on the game thread inside the step; the parameter repository it reads is set.
+                    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, i32)>(base + SKILL_LOOKUP_OFFSET)(pair, id) };
+                    // SAFETY: as above.
+                    found = unsafe { ((pair + 8) as *const usize).read_volatile() } != 0;
+                }
+                SKILL_FOUND.with(|s| s.set(Some(found)));
+            }
+        }
+    }));
+}
+
 /// spectate_hud, each frame it shows a watched player's gauges: that player's FP (the spell slot's "not enough FP"
 /// look), used from the next frame on.
 pub fn set_watched_fp(chr: usize, fp: i32) {
@@ -485,12 +836,25 @@ fn prepare(base: usize, hud: usize, chr: usize) -> Option<(usize, i32)> {
 /// then the bytes with no counterpart for the watched player are cleared. Otherwise: the step runs as the game's, and
 /// this player's four items are read from its own calls.
 pub fn around_hud_step(hud: usize, step: impl FnOnce() -> u64) -> u64 {
+    let spectating = crate::boss_rules::spectating();
+    let watched = spectating.filter(|_| crate::solo_rules::live_spectate_hud());
+    // The skill box has its own hook, state and switch, so it depends neither on the items' functions and their
+    // preparation nor on `spectate_hud` (only on the spectate target and `spectate_skill`).
+    let skill = if hud < 0x10000 { None } else { catch_unwind(AssertUnwindSafe(|| skill_begin(spectating))).ok().flatten() };
+    let ret = items_around_hud_step(hud, watched, step);
+    if let Some(s) = skill {
+        let _ = catch_unwind(AssertUnwindSafe(|| skill_end(hud, s)));
+    }
+    ret
+}
+
+/// [`around_hud_step`] for the four item slots.
+fn items_around_hud_step(hud: usize, watched: Option<usize>, step: impl FnOnce() -> u64) -> u64 {
     let base = ready();
     if base == 0 || hud < 0x10000 || FORMAT_HOOKED.load(Ordering::Relaxed) == 0 || !crate::solo_rules::live_spectate_items() {
         let _ = catch_unwind(release_cache);
         return step();
     }
-    let watched = crate::boss_rules::spectating().filter(|_| crate::solo_rules::live_spectate_hud());
     let swap = watched.and_then(|chr| catch_unwind(AssertUnwindSafe(|| prepare(base, hud, chr))).ok().flatten());
     if swap.is_none() {
         let _ = catch_unwind(release_cache);
@@ -616,5 +980,124 @@ mod tests {
         // A failed read of this game's copy keeps the last items too.
         assert_eq!(resolve(None, Some(last), None), Some(last));
         assert_eq!(resolve(None, None, None), None);
+    }
+
+    #[test]
+    fn a_new_watch_resends_and_an_unchanged_skill_is_not_resent() {
+        let a = Skill { id: 2_400, grey: 0, short: 0 };
+        let b = Skill { id: 3_100, grey: 0, short: 1 };
+        let long = Some(Duration::from_secs(5));
+        // The first skill of a session goes out.
+        assert_eq!(skill_to_send(true, Some(a), None, None), Some(a));
+        // Unchanged: not re-sent, however long ago.
+        assert_eq!(skill_to_send(false, Some(a), Some(a), long), None);
+        // A new watch sends it again.
+        assert_eq!(skill_to_send(true, Some(a), Some(a), long), Some(a));
+        // A change: sent, but at most 4 a second.
+        assert_eq!(skill_to_send(false, Some(b), Some(a), Some(Duration::from_millis(100))), None);
+        assert_eq!(skill_to_send(false, Some(b), Some(a), Some(SKILL_SEND_EVERY)), Some(b));
+        // A new watch inside the 250 ms: held, and (the caller forgot the last one) sent on a later tick.
+        assert_eq!(skill_to_send(true, Some(a), Some(a), Some(Duration::from_millis(100))), None);
+        assert_eq!(skill_to_send(false, Some(a), None, Some(SKILL_SEND_EVERY)), Some(a));
+        // Nothing read yet: nothing sent.
+        assert_eq!(skill_to_send(true, None, None, None), None);
+    }
+
+    #[test]
+    fn the_skill_follows_the_items_pick_and_never_guesses() {
+        // The items picked game 1, which sent a skill: game 1.
+        assert_eq!(pick_skill_sender(&[1, 2], Some(1)), Some(1));
+        // The items picked game 3, which sent none yet: no skill (never another game's).
+        assert_eq!(pick_skill_sender(&[1, 2], Some(3)), None);
+        // No items pick: the only game that sent one, else none.
+        assert_eq!(pick_skill_sender(&[2], None), Some(2));
+        assert_eq!(pick_skill_sender(&[1, 2], None), None);
+        assert_eq!(pick_skill_sender(&[], None), None);
+    }
+
+    /// Build 22 review: a skill message from before this player's death (a third player watched earlier, a player who
+    /// left, another session's partner) is not this watch's, so the only-sender rule never picks it; and a skill shown
+    /// from one game is dropped once the items name another.
+    #[test]
+    fn an_old_skill_message_is_never_the_watched_players() {
+        let (a, b) = (Skill { id: 2_400, grey: 0, short: 0 }, Skill { id: 3_100, grey: 0, short: 1 });
+        // B's message came at 1000 ms (another player's watch), this player was last alive at 5000 ms, H's at 5200 ms.
+        let all = [(2, b, 1_000), (1, a, 5_200)];
+        assert_eq!(skill_candidates(&all, 5_000, None), vec![(1, a)]);
+        assert_eq!(skill_candidates(&all[..1], 5_000, None), vec![], "only B's old message: none (the box stays empty)");
+        let senders: Vec<u64> = skill_candidates(&all[..1], 5_000, None).iter().map(|(s, _)| *s).collect();
+        assert_eq!(pick_skill_sender(&senders, None), None);
+        // Never seen alive: every message counts.
+        assert_eq!(skill_candidates(&all, 0, None).len(), 2);
+        // An items pick names the game: its message counts whatever its age (H watched since another player's death).
+        let senders: Vec<u64> = skill_candidates(&all, 6_000, Some(1)).iter().map(|(s, _)| *s).collect();
+        assert_eq!(pick_skill_sender(&senders, Some(1)), Some(1));
+        // A shown skill from B is kept with no items pick or with B picked, dropped when the items pick H.
+        assert_eq!(kept_skill(Some((b, 2)), None), Some(b));
+        assert_eq!(kept_skill(Some((b, 2)), Some(2)), Some(b));
+        assert_eq!(kept_skill(Some((b, 2)), Some(1)), None);
+        assert_eq!(kept_skill(None, Some(1)), None);
+    }
+
+    #[test]
+    fn the_skill_progress_kind_is_free() {
+        let others = [
+            KIND_ITEMS,
+            crate::spectate_hud::KIND_VITALS,
+            crate::spectate_hud::KIND_WATCHING,
+            crate::show_players::KIND_LOADED,
+            crate::follow_host::KIND_MOVED,
+            crate::session_flow::KIND_SESSION,
+            crate::respawn_target::KIND_SPOT,
+            crate::net_watch::KIND_LOADING,
+            crate::cutscene_watch::KIND_SCENE_END,
+            crate::travel::KIND_TRAVEL,
+            crate::travel::KIND_TRAVEL_START,
+            crate::talk_sync::KIND_LINE,
+            crate::talk_sync::KIND_END,
+            crate::solo_rules::KIND_OWNERS_PLEASE,
+            crate::instant_join::KIND_REST,
+            crate::ending::KIND_ENDING,
+            crate::items_both::KIND_TREASURE,
+            crate::items_both::KIND_EVENT_LOT,
+            crate::grace_map::KIND_GRACE_MAP,
+            unseamless_core::protocol::progress_kind::GRACE,
+        ];
+        assert_eq!(KIND_SKILL, 34);
+        assert!(!others.contains(&KIND_SKILL));
+        // flag_sync's own kinds lie in 2..=31 and 40..=47.
+        assert!(!(2..=33).contains(&KIND_SKILL) && !(40..=47).contains(&KIND_SKILL));
+    }
+
+    #[test]
+    fn the_skill_site_guard_covers_the_stolen_bytes() {
+        // ilhook's jump is 14 bytes; the four instructions at the site are 8 + 3 + 2 + 1 = 14 bytes, all inside the
+        // guard, and the guard's bytes are those instructions (no relative ones).
+        assert!(SKILL_SITE_PROLOGUE.len() >= 14);
+        assert_eq!(&SKILL_SITE_PROLOGUE[..8], &[0x49, 0x8B, 0x84, 0x24, 0x90, 0x01, 0x00, 0x00]);
+        assert_eq!(&SKILL_SITE_PROLOGUE[8..14], &[0x48, 0x8B, 0x08, 0x8B, 0xC7, 0x99]);
+        // The lookup's guard ends with its rip-relative read of the repository global (0x140D541C3 + 7 + disp).
+        let disp = i32::from_le_bytes(SKILL_LOOKUP_PROLOGUE[38..42].try_into().unwrap());
+        assert_eq!(SKILL_LOOKUP_OFFSET + 0x23 + 7 + disp as usize, SKILL_PARAMS_OFFSET);
+        assert_eq!(SKILL_RELEASE_PROLOGUE, [0xC2, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn the_swap_stores_the_games_own_empty_pair() {
+        // 0x140D54180: `xor eax,eax` (33 C0), `mov [rcx],eax` (89 01), `mov [rcx+8],rax` (48 89 41 08): id 0, row null.
+        assert_eq!(&SKILL_EMPTY_PROLOGUE[..2], &[0x33, 0xC0]);
+        assert_eq!(&SKILL_EMPTY_PROLOGUE[2..4], &[0x89, 0x01]);
+        assert_eq!(&SKILL_EMPTY_PROLOGUE[4..8], &[0x48, 0x89, 0x41, 0x08]);
+        assert_eq!(SKILL_EMPTY_ID, 0);
+    }
+
+    #[test]
+    fn the_skill_box_follows_its_own_switch_not_the_hud_one() {
+        // Not spectating: capture this player's own box, whatever the switch.
+        assert_eq!(skill_mode(None, true), Some(None));
+        assert_eq!(skill_mode(None, false), Some(None));
+        // Spectating: the watched player's skill with `spectate_skill` on; the step left alone with it off.
+        assert_eq!(skill_mode(Some(0x1234_0000), true), Some(Some(0x1234_0000)));
+        assert_eq!(skill_mode(Some(0x1234_0000), false), None);
     }
 }

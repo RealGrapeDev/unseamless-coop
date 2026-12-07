@@ -36,11 +36,45 @@
 //! script and its ESD id, so the cause shows. Review: a second talk script of the same NPC (its own instance) does not
 //! start the talk at all while the first instance is seen playing it (its own updates), however long; the 0.5 s limit
 //! is for a restart on the same instance.
+//!
+//! Build 22 (docs/plans/2026-12-06/06-melina-shared-outcome.md Part A, live switch `melina_watch`, log only): Melina at
+//! a grace is a local character the grace talk spawns (talk command 128, `0x140E9F080`, on the talk instance's +0xA8
+//! controller) and her lines run on a talk object this module's update hook never sees (build 21: "active talk scripts:
+//! none" at every Melina flag). Static, 2.7.2.0: WorldTalkMan's update `0x140EB14D0` updates the object at its +0x9350
+//! through `0x140EA2140` (a jump into protected code; its creator is protected code too, so whether a game has one when
+//! not resting is not settled statically). So, on both games: a 4 Hz poll of that object while Melina is near (flag
+//! 9000 on here, or a Melina flag or cutscene message within the last minute), one line per change; log-only hooks on
+//! command 128 (spawn: its eight arguments), command 129 (dismiss) and the talk start `0x140E9CE20` (logged only for an
+//! instance whose script this module's update hook has not seen in this load). Every line capped; every read guarded.
+//!
+//! Build 22 (docs/plans/2026-12-06/07-boss-talk-and-echo.md). Test 7 (Margit): each game runs a boss's talk script
+//! itself, but the relay above forwarded his battle lines like a conversation: a report for a talk this game also
+//! played marked the entry ended and cleared the own record, so the talker path reported the line again (echo); a
+//! listener restarted a finished line every 6.5 s until an END came (replay); the expiry of the entry let the talker
+//! path report the replay as this game's own (leak); and the dying player's kill line was played on the other game.
+//! The update's decision is now the pure [`step`] (after [`receive`] and [`expire`]); `on_update` only reads the
+//! script and carries out its [`Actions`] with the byte-checked start / end calls. Static (2.7.2.0): `TalkScript::Update`
+//! loads the script's +0x28 (the talk instance) and calls `0x140E9BEB0` at `0x140EA2BDE`, a jump to `0x140E9CDB0`, which
+//! passes WorldChrMan (`0x143D6D018`) and the address of the instance's +0x40 to the handle lookup `0x140508CD0`: talk
+//! instance +0x40 is its owner's handle, the same kind of handle as a boss bar slot's (boss_rules, the same lookup).
+//! - `boss_talk_local` (A): a talk whose owner is a boss of this fight (boss_rules::is_fight_boss: a bar slot now, or
+//!   the fight's bosses within 10 s) is never reported, and a report for an NPC whose talk here is the boss's is not
+//!   played; classified once when a (script, base) starts.
+//! - `talk_no_echo` (B, C): entry phases none / both / started / seen_playing / done; a talk both games play (or this
+//!   game played within [`OWN_RECENT`], [`OWN_RECENT_FIRST`] for a report from line 0) is absorbed and the own record
+//!   is kept, so this game's own END always goes; a started talk is retried at most [`START_RETRIES`] times when it
+//!   never plays and never restarted after it played; an instance gone in a reload hands the entry to the script's new
+//!   instance ([`START_GONE`]); an expired entry whose replay still plays leaves a marker so it is not reported as this
+//!   game's own.
+//! - `boss_death_line_quiet` (D): while another player still fights, the first boss talk that starts as this player
+//!   dies is ended at once, and its restarts (at most [`QUIET_REENDS_MAX`] a death); other boss lines play; in a wipe
+//!   the last death keeps it.
+//! - `talk_watch`: the probe lines (reports, classification, boss scripts' questions, slow starts).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
@@ -67,6 +101,55 @@ const TI_LINE: usize = 0x08;
 const TI_ACTIVE: usize = 0x2D;
 const TI_ELAPSED: usize = 0x54;
 const TI_DURATION: usize = 0x58;
+/// Spec 2026-12-06/07: the talk instance's owner handle (static: `0x140E9CDB0` passes the address of +0x40 to the
+/// handle lookup `0x140508CD0`).
+const TI_OWNER: usize = 0x40;
+
+/// `talk_no_echo` (C): a start not seen playing is made again after this long, at most [`START_RETRIES`] times.
+const START_TAKE: Duration = Duration::from_secs(1);
+const START_RETRIES: u32 = 2;
+/// `talk_no_echo` (B): a report of a talk this game played itself within this long (since its own copy was last seen
+/// playing) is never started, when the report's first line is past line 0 (a late report of a copy that began with
+/// this game's own: build 21's late echo was line 1, just after the own copy ended).
+const OWN_RECENT: Duration = Duration::from_secs(20);
+/// The same for a report that began at line 0, which may be the other player's new conversation with the NPC (the same
+/// greeting talk id): only this soon after this game's own copy (review of spec 2026-12-06/07).
+const OWN_RECENT_FIRST: Duration = Duration::from_secs(2);
+/// (script, base) -> last time this game's own copy was seen playing it, at most this many.
+const OWN_PLAYED_MAX: usize = 64;
+/// Replay markers kept at most (one per talk script whose entry expired while its replay played).
+const REPLAYING_MAX: usize = 32;
+/// `talk_no_echo` (review of spec 2026-12-06/07): the instance a talk was started on counts as gone when its own update
+/// has not been seen for this long (every loaded talk script updates each frame; a reload rebuilds the scripts), or a
+/// load came between and it no longer plays the talk; another instance of the script then takes the entry over.
+const START_GONE: Duration = Duration::from_secs(1);
+/// `boss_death_line_quiet` (D): the first boss talk that starts from [`QUIET_EARLY`] before to [`QUIET_FIRST`] after
+/// this player's 0 HP is this player's death line (build 21 live: the partner started it about 0.1 s after this player's
+/// 0 HP, latency included); it is
+/// ended, and so are its restarts (the same script and talk id) up to [`QUIET_WINDOW`] after the 0 HP, at most
+/// [`QUIET_REENDS_MAX`] times a death. Any other boss talk plays (a phase or death line of the boss the partner
+/// triggers). Looked at for [`QUIET_EARLY`] after the talk began (this game's 0 HP mark may come a frame after the talk
+/// script's own reaction).
+const QUIET_WINDOW: Duration = Duration::from_secs(3);
+const QUIET_FIRST: Duration = Duration::from_secs(1);
+const QUIET_EARLY: Duration = Duration::from_millis(200);
+const QUIET_REENDS_MAX: u32 = 3;
+/// Line caps: the classification lines, the absorbed / not started / given up lines, the D lines (whole session), the
+/// probe lines per load, the slow start lines and the boss question lines (whole session).
+const CLASS_LINES_MAX: u32 = 100;
+static CLASS_LINES: AtomicU32 = AtomicU32::new(0);
+const ECHO_LINES_MAX: u32 = 200;
+static ECHO_LINES: AtomicU32 = AtomicU32::new(0);
+const QUIET_LINES_MAX: u32 = 50;
+static QUIET_LINES: AtomicU32 = AtomicU32::new(0);
+const WATCH_LOAD_MAX: u32 = 200;
+const SLOW_START: Duration = Duration::from_millis(20);
+const SLOW_LINES_MAX: u32 = 50;
+static SLOW_LINES: AtomicU32 = AtomicU32::new(0);
+const QUESTION_LINES_MAX: u32 = 100;
+static QUESTION_LINES: AtomicU32 = AtomicU32::new(0);
+/// The classification lines are written once per (script, base) among the last this many.
+const CLASS_LOGGED_MAX: usize = 64;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -82,16 +165,146 @@ struct Listened {
     started: bool,
     /// This game's talk instance for that NPC (an address to compare, never kept to read later).
     ti: usize,
+    /// `talk_no_echo`: where this entry is (spec 2026-12-06/07).
+    phase: Phase,
+    /// `both`: this game's own copy was seen playing the talk (its end then ends the entry).
+    both_here: bool,
+    /// The instance the talk was started on (an address to compare), when, and how many starts were made.
+    start_ti: usize,
+    start_at: Option<Instant>,
+    tries: u32,
+    /// The last update of `start_ti` and the load the start was made in ([`START_GONE`]).
+    start_seen: Instant,
+    start_load: u32,
+    /// The line of the first report of this base (0: it may be a new conversation; [`OWN_RECENT_FIRST`]).
+    first_line: i32,
+    /// `boss_talk_local`: this NPC's talk here is the boss's, classified once per reported base (`None`: not yet).
+    boss: Option<bool>,
+}
+
+impl Listened {
+    fn new(base: i32, line: i32, ended: bool, at: Instant) -> Listened {
+        Listened {
+            base,
+            line,
+            ended,
+            at,
+            started: false,
+            ti: 0,
+            phase: Phase::None,
+            both_here: false,
+            start_ti: 0,
+            start_at: None,
+            tries: 0,
+            start_seen: at,
+            start_load: 0,
+            first_line: line,
+            boss: None,
+        }
+    }
+
+    /// A report of another base (`line` its first line): a new talk for this entry.
+    fn new_talk(&mut self, line: i32) {
+        self.started = false;
+        self.phase = Phase::None;
+        self.both_here = false;
+        self.start_ti = 0;
+        self.start_at = None;
+        self.tries = 0;
+        self.first_line = line;
+        self.boss = None;
+    }
+
+    /// The entry's state for the probe lines (pure).
+    fn text(&self) -> String {
+        let boss = if self.boss == Some(true) { " (boss)" } else { "" };
+        let ended = if self.ended { ", ended" } else { "" };
+        format!("{} {}{boss}{ended}", self.phase.text(), self.base)
+    }
+}
+
+/// `talk_no_echo` (spec 2026-12-06/07): where a listened entry is. `None`: reported, nothing done yet; `Both`: both
+/// games play it (or this game played it lately), reports are absorbed; `Started`: this game started it, not yet seen
+/// playing; `SeenPlaying`: its instance was seen playing it; `Done`: it played (or was given up), never started again
+/// until a report of another base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    None,
+    Both,
+    Started,
+    SeenPlaying,
+    Done,
+}
+
+impl Phase {
+    fn text(self) -> &'static str {
+        match self {
+            Phase::None => "none",
+            Phase::Both => "both",
+            Phase::Started => "started",
+            Phase::SeenPlaying => "seen_playing",
+            Phase::Done => "done",
+        }
+    }
+}
+
+/// Whether the listened entry `l` is a conversation of the other player with the NPC whose instance is `ti` (pure):
+/// not ended, not a talk both games play now (`both` with this game's own copy playing it; one this game only played
+/// lately may be the other player's real conversation, so it stays busy), not a boss's talk kept in each game
+/// (`local`: `boss_talk_local`).
+fn entry_busy(l: &Listened, ti: usize, local: bool) -> bool {
+    l.ti == ti && !l.ended && !(l.phase == Phase::Both && l.both_here) && !(local && l.boss == Some(true))
+}
+
+/// This game's own talk on a script: the last (base, line) seen, and what was decided when the base began.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Own {
+    base: i32,
+    line: i32,
+    /// The talk's owner is a boss of this fight (classified when the base began).
+    boss: bool,
+    /// A line of it was reported (so its end is reported).
+    reported: bool,
+    /// `boss_death_line_quiet` ended it.
+    muted: bool,
+    /// When this base began, and whether the death line test is over for it.
+    since: Instant,
+    quiet_done: bool,
+}
+
+impl Own {
+    fn text(&self) -> String {
+        let boss = if self.boss { " (boss)" } else { "" };
+        let muted = if self.muted { " muted" } else { "" };
+        format!("playing {}/{}{boss}{muted}", self.base, self.line)
+    }
+}
+
+/// `boss_death_line_quiet`: this death (keyed by its 0 HP time), its death line (the first talk ended) and how many
+/// restarts of it were ended.
+#[derive(Default)]
+struct Quiet {
+    death: Option<Instant>,
+    line: Option<(Key, i32)>,
+    reends: u32,
 }
 
 #[derive(Default)]
 struct State {
     /// This game's own conversations: the last (base, line) reported per script.
-    own: HashMap<Key, (i32, i32)>,
+    own: HashMap<Key, Own>,
     /// The other player's conversations this game plays along.
     listened: HashMap<Key, Listened>,
     /// The last talk this game started for the other player, per NPC (talk ESD, block): spec 2026-12-05b/06 item 2.
     starts: HashMap<Key, LastStart>,
+    /// `talk_no_echo`: (script, base) -> the last time this game's own copy played it.
+    own_played: HashMap<(Key, i32), Instant>,
+    /// `talk_no_echo`: a talk this game started for the other player whose entry expired (script -> base).
+    replaying: HashMap<Key, i32>,
+    /// `boss_death_line_quiet`.
+    quiet: Quiet,
+    /// The (script, base)s whose classification line was written (the last [`CLASS_LOGGED_MAX`]).
+    class_logged: Vec<(Key, i32)>,
 }
 
 /// A talk line started for the other player: which, when, and by which talk script's update (an address to name in the
@@ -171,6 +384,8 @@ pub fn install(base: usize) {
     for (name, site, bytes) in sites {
         if !code_reads(site, bytes) {
             log::warn!("talk_sync: {name} at {site:#x} does not read as expected; dialogue sync off");
+            // The grace talk probes stand on their own byte checks.
+            install_grace_probes(base);
             return;
         }
     }
@@ -197,6 +412,8 @@ pub fn install(base: usize) {
         }
         Err(e) => log::warn!("talk_sync: talk script update hook failed: {e:?}"),
     }
+    // After the talk start's byte check above: its probe hook rewrites those bytes.
+    install_grace_probes(base);
 }
 
 /// From flag_sync's receiver (game thread): the other player's conversation moved.
@@ -221,7 +438,10 @@ pub fn busy_elsewhere(ti: usize) -> bool {
         && STATE
             .try_lock()
             .ok()
-            .and_then(|s| s.as_ref().map(|s| s.listened.values().any(|l| l.ti == ti && !l.ended)))
+            .and_then(|s| {
+                let local = crate::solo_rules::live_boss_talk_local();
+                s.as_ref().map(|s| s.listened.values().any(|l| entry_busy(l, ti, local)))
+            })
             .unwrap_or(false)
 }
 
@@ -347,6 +567,9 @@ fn remember(script: usize) {
     } else {
         (false, 0, 0)
     };
+    if ti >= 0x10000 {
+        note_seen_ti(ti);
+    }
     let seen = Seen {
         script,
         ti,
@@ -374,73 +597,293 @@ fn on_update(script: usize) {
         return;
     }
     let key: Key = (peek::<i32>(script + SCRIPT_ESD), peek::<u32>(script + SCRIPT_BLOCK));
-    let Ok(mut guard) = STATE.try_lock() else { return };
-    let state = guard.get_or_insert_with(State::default);
-    if let Ok(mut inbox) = INBOX.try_lock() {
-        for (k, base, line, ended) in inbox.drain(..) {
-            let entry =
-                state.listened.entry(k).or_insert(Listened { base, line, ended, at: Instant::now(), started: false, ti: 0 });
-            if entry.base != base {
-                entry.started = false;
-            }
-            entry.base = base;
-            entry.line = line;
-            entry.ended = ended;
-            entry.at = Instant::now();
+    let sw = Switches::now();
+    let now = Instant::now();
+    let u = Update {
+        key,
+        script,
+        ti,
+        active: peek::<u8>(ti + TI_ACTIVE) != 0,
+        base: peek::<i32>(ti + TI_BASE),
+        line: peek::<i32>(ti + TI_LINE),
+        // Spec 2026-12-06/07: the instance's owner handle (a field of the same live instance the reads above use).
+        owner: peek::<u64>(ti + TI_OWNER),
+        load: crate::world_load::seq(),
+    };
+    let mut out = Actions::default();
+    {
+        let Ok(mut guard) = STATE.try_lock() else { return };
+        let state = guard.get_or_insert_with(State::default);
+        if let Ok(mut inbox) = INBOX.try_lock()
+            && !inbox.is_empty()
+        {
+            let msgs = std::mem::take(&mut *inbox);
+            drop(inbox);
+            receive(state, &msgs, now, sw, &mut out);
+        }
+        expire(state, now, sw);
+        step(state, &u, sw, now, &mut GameEnv, &mut out);
+    }
+    apply(&u, out, sw);
+}
+
+/// The live switches the decision reads (one load each per update).
+#[derive(Clone, Copy, Debug)]
+struct Switches {
+    /// `talk_once` (build 21).
+    talk_once: bool,
+    /// `boss_talk_local` (A).
+    boss_local: bool,
+    /// `talk_no_echo` (B, C).
+    no_echo: bool,
+    /// `boss_death_line_quiet` (D).
+    quiet: bool,
+    /// `talk_watch` (probes).
+    watch: bool,
+}
+
+impl Switches {
+    fn now() -> Switches {
+        Switches {
+            talk_once: crate::solo_rules::live_talk_once(),
+            boss_local: crate::solo_rules::live_boss_talk_local(),
+            no_echo: crate::solo_rules::live_talk_no_echo(),
+            quiet: crate::solo_rules::live_boss_death_line_quiet(),
+            watch: crate::solo_rules::live_talk_watch(),
         }
     }
-    state.listened.retain(|_, l| l.at.elapsed() < REMOTE_STALE);
-    let active = peek::<u8>(ti + TI_ACTIVE) != 0;
-    let (base, line) = (peek::<i32>(ti + TI_BASE), peek::<i32>(ti + TI_LINE));
-    if let Some(l) = state.listened.get_mut(&key) {
-        l.ti = ti;
-        listen(ti, active, base, line, l, Starter { script, key, starts: &mut state.starts });
-        if l.ended {
-            state.listened.remove(&key);
+}
+
+/// One talk script's update: values read in it (addresses to compare, never read later).
+#[derive(Clone, Copy, Debug)]
+struct Update {
+    key: Key,
+    script: usize,
+    ti: usize,
+    active: bool,
+    base: i32,
+    line: i32,
+    /// The talk instance's owner handle (+0x40; 0 or an empty handle when it has none).
+    owner: u64,
+    /// The world load (`world_load::seq`) this update is in.
+    load: u32,
+}
+
+/// A talk's owner classified: a boss of this fight or not, and what was looked at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Class {
+    boss: bool,
+    view: crate::boss_rules::BossView,
+}
+
+/// This player's death: when its HP went to 0 (`None`: alive), and how many other players are alive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Down {
+    dead_at: Option<Instant>,
+    others: u32,
+}
+
+/// What the decision asks of the game, only when it needs it (a talk's start; a boss talk's first 0.5 s).
+trait Env {
+    fn classify(&mut self, owner: u64) -> Class;
+    fn down(&mut self) -> Down;
+}
+
+/// The game's answers (boss_rules' reads).
+struct GameEnv;
+
+impl Env for GameEnv {
+    fn classify(&mut self, owner: u64) -> Class {
+        let view = crate::boss_rules::boss_view();
+        Class { boss: crate::boss_rules::fight_boss_in(owner, &view), view }
+    }
+
+    fn down(&mut self) -> Down {
+        let dead_at = crate::boss_rules::dead_since();
+        // The other players are counted only while this one is dead (a boss talk's first 0.5 s at most).
+        let others = if dead_at.is_some() { crate::boss_rules::others_alive() } else { 0 };
+        Down { dead_at, others }
+    }
+}
+
+/// A line for the other game: a talk's line or its end.
+#[derive(Clone, Debug, PartialEq)]
+struct Report {
+    end: bool,
+    base: i32,
+    line: i32,
+    /// `talk_watch`'s "sent" line, written when the report goes out.
+    probe: Option<String>,
+}
+
+/// Which cap a log line counts against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    /// Build 21's start line (one per start, no cap).
+    Info,
+    /// Build 21's skipped repeat line ([`REPEAT_LINES_MAX`]).
+    Repeat,
+    /// The classification lines ([`CLASS_LINES_MAX`]).
+    Class,
+    /// Absorbed / not started / given up ([`ECHO_LINES_MAX`]).
+    Echo,
+    /// The D lines ([`QUIET_LINES_MAX`]).
+    Quiet,
+    /// `talk_watch`'s lines ([`WATCH_LOAD_MAX`] a load).
+    Watch,
+}
+
+/// What an update decided; `on_update` carries it out after the state's lock is let go.
+#[derive(Default, Debug)]
+struct Actions {
+    reports: Vec<Report>,
+    /// Start this talk (base) on the instance.
+    start: Option<i32>,
+    /// End the instance's talk.
+    end: bool,
+    /// Move the instance's line on (elapsed = duration).
+    skip_line: bool,
+    logs: Vec<(Line, String)>,
+    /// This script's talk was classified the boss's (its ESD id, for the boss question probe).
+    boss_esd: Option<i32>,
+}
+
+impl Actions {
+    fn log(&mut self, kind: Line, text: String) {
+        self.logs.push((kind, text));
+    }
+}
+
+/// Received lines / ends into the entries (pure). A report of another base is a new talk for its entry; under
+/// `talk_no_echo` a line report of a talk both games play is absorbed (nothing answers it).
+fn receive(state: &mut State, msgs: &[(Key, i32, i32, bool)], now: Instant, sw: Switches, out: &mut Actions) {
+    for &(k, base, line, ended) in msgs {
+        let entry = state.listened.entry(k).or_insert_with(|| Listened::new(base, line, ended, now));
+        if entry.base != base {
+            // Build 22 review: the old talk this game started may still play on its instance. A replay marker keeps the
+            // talker path from reporting it as this game's own once the new talk's END removes the entry (as `expire`).
+            if sw.no_echo && entry.started && entry.start_ti != 0 && matches!(entry.phase, Phase::Started | Phase::SeenPlaying) {
+                mark_replaying(&mut state.replaying, k, entry.base);
+            }
+            entry.new_talk(line);
         }
-        // What this game plays for the other player is not reported back.
-        state.own.remove(&key);
+        let absorbed = sw.no_echo && !ended && entry.phase == Phase::Both;
+        entry.base = base;
+        entry.line = line;
+        entry.ended = ended;
+        entry.at = now;
+        if absorbed {
+            out.log(Line::Echo, format!("talk_sync: a report of talk {base} line {line} absorbed (both games play it)"));
+        }
+        if sw.watch {
+            let own = state.own.get(&k).map_or_else(|| "none".to_string(), Own::text);
+            let what = if ended { "END" } else { "line" };
+            out.log(
+                Line::Watch,
+                format!(
+                    "talk_sync: received {what} talk {base} line {line} ESD {} block {:#x} — own {own}, entry {}",
+                    k.0,
+                    k.1,
+                    entry.text()
+                ),
+            );
+        }
+    }
+}
+
+/// Entries with no news for [`REMOTE_STALE`] go (pure). Under `talk_no_echo` one this game started that may still
+/// play leaves a replay marker, so the talker path does not report the replay as this game's own.
+fn expire(state: &mut State, now: Instant, sw: Switches) {
+    let replaying = &mut state.replaying;
+    state.listened.retain(|k, l| {
+        let keep = now.saturating_duration_since(l.at) < REMOTE_STALE;
+        if !keep && sw.no_echo && l.started && matches!(l.phase, Phase::Started | Phase::SeenPlaying) {
+            mark_replaying(replaying, *k, l.base);
+        }
+        keep
+    });
+}
+
+/// A talk this game started for the other player that may still play with no entry for it: the talker path keeps it
+/// quiet while that instance plays `base` (pure; at most [`REPLAYING_MAX`] markers).
+fn mark_replaying(replaying: &mut HashMap<Key, i32>, k: Key, base: i32) {
+    if replaying.len() >= REPLAYING_MAX && !replaying.contains_key(&k) {
+        replaying.clear();
+    }
+    replaying.insert(k, base);
+}
+
+/// What the listener part leaves for the rest of the update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Flow {
+    /// Drop the entry.
+    remove: bool,
+    /// Drop this game's own record of the script (what this game plays for the other player is not reported back).
+    own_remove: bool,
+    /// Go on to the talker path (this game's own copy).
+    talker: bool,
+}
+
+impl Flow {
+    const TALKER: Flow = Flow { remove: false, own_remove: false, talker: true };
+
+    fn wait(started: bool) -> Flow {
+        Flow { remove: false, own_remove: started, talker: false }
+    }
+}
+
+/// One talk script's update (pure but for `env`'s answers): the other player's entry for this script first, then this
+/// game's own talk (reports). Build 21's logic runs with `talk_no_echo` off; `boss_talk_local` and
+/// `boss_death_line_quiet` apply on top.
+fn step(state: &mut State, u: &Update, sw: Switches, now: Instant, env: &mut impl Env, out: &mut Actions) {
+    if let Some(flow) = listened_step(state, u, sw, now, env, out)
+        && !flow.talker
+    {
         return;
     }
-    // The talker side: report line changes and the end.
-    match (active, state.own.get(&key).copied()) {
-        (true, last) if last != Some((base, line)) => {
-            state.own.insert(key, (base, line));
-            if in_session() {
-                let who = format!("{}|{}|{}|{line}", crate::flag_sync::own_name(), key.0, key.1);
-                crate::progress::report(KIND_LINE, base as u32, who);
-            }
-        }
-        (false, Some((last_base, _))) => {
-            state.own.remove(&key);
-            if in_session() {
-                let who = format!("{}|{}|{}", crate::flag_sync::own_name(), key.0, key.1);
-                crate::progress::report(KIND_END, last_base as u32, who);
-            }
-        }
-        _ => {}
+    talker(state, u, sw, now, env, out);
+}
+
+/// The other player's entry for this script, if any.
+fn listened_step(state: &mut State, u: &Update, sw: Switches, now: Instant, env: &mut impl Env, out: &mut Actions) -> Option<Flow> {
+    let State { own, listened, starts, own_played, class_logged, .. } = state;
+    let l = listened.get_mut(&u.key)?;
+    l.ti = u.ti;
+    if sw.boss_local && l.boss.is_none() && !l.ended {
+        // A: the NPC's talk here is classified once per reported base, by this game's own instance's owner.
+        let c = env.classify(u.owner);
+        l.boss = Some(c.boss);
+        classified(u, l.base, &c, sw, class_logged, out);
     }
+    let flow = if sw.boss_local && l.boss == Some(true) && !l.ended {
+        // A: a boss's talk plays from each game's own copy; the report is kept only to absorb its repeats.
+        Flow::TALKER
+    } else if sw.no_echo {
+        listen_new(u, l, starts, own_played, sw, now, out)
+    } else {
+        listen_old(u, l, starts, sw, now, out);
+        // Build 21: a finished entry goes, and what this game plays for the other player is not reported back.
+        Flow { remove: l.ended, own_remove: true, talker: false }
+    };
+    if flow.remove {
+        listened.remove(&u.key);
+    }
+    if flow.own_remove {
+        own.remove(&u.key);
+    }
+    Some(flow)
 }
 
-/// Who is about to start a talk for the other player: the talk script whose update runs, its NPC, and the last starts.
-struct Starter<'a> {
-    script: usize,
-    key: Key,
-    starts: &'a mut HashMap<Key, LastStart>,
-}
-
-/// Play the other player's conversation on this game's instance `ti`.
-fn listen(ti: usize, active: bool, base: i32, line: i32, l: &mut Listened, who: Starter) {
-    let game = BASE.load(Ordering::Relaxed);
-    if active && let Some(s) = who.starts.get_mut(&who.key) {
+/// Build 21's listener (`talk_no_echo` off): play the other player's conversation on this game's instance.
+fn listen_old(u: &Update, l: &mut Listened, starts: &mut HashMap<Key, LastStart>, sw: Switches, now: Instant, out: &mut Actions) {
+    let (ti, active, base, line) = (u.ti, u.active, u.base, u.line);
+    if active && let Some(s) = starts.get_mut(&u.key) {
         // The instance a start was made on is seen playing it (values of this update, no read of another instance).
-        note_live(s, ti, active, base, Instant::now());
+        note_live(s, ti, active, base, now);
     }
     if l.ended {
         if l.started && active && base == l.base {
-            // SAFETY: the game's talk end (byte-checked at install) on this script's own instance, on the
-            // thread updating it.
-            unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(game + END_OFFSET)(ti) };
+            out.end = true;
         }
         return;
     }
@@ -455,64 +898,1146 @@ fn listen(ti: usize, active: bool, base: i32, line: i32, l: &mut Listened, who: 
             // This player is in its own conversation with the NPC: leave it alone.
             return;
         }
-        let now = Instant::now();
-        let start_key: StartKey = (who.key.0, who.key.1, l.base, l.line);
-        let last = who.starts.get(&who.key).copied();
-        if crate::solo_rules::live_talk_once() && !listen_due(last.as_ref(), start_key, ti, now) {
-            // Spec 2026-12-05b/06 item 2 and its review: the same line of the same NPC again within 0.5 s on the same
-            // instance (not yet active a frame after the start), or the same talk on another script's instance while
-            // the first one plays it: not started again.
-            l.started = true;
-            if let Some(prev) = last
-                && !prev.skip_logged
-                && crate::door_watch::take_line(&REPEAT_LINES, REPEAT_LINES_MAX, "talk_sync: skipped repeats")
-            {
-                if let Some(s) = who.starts.get_mut(&who.key) {
-                    s.skip_logged = true;
-                }
-                log::info!(
-                    "talk_sync: the other player's talk {} (line {}) of ESD {} block {:#x} was started {:.0} ms ago by talk script {:#x}; not started again for talk script {:#x}",
-                    l.base,
-                    l.line,
-                    who.key.0,
-                    who.key.1,
-                    now.saturating_duration_since(prev.at).as_secs_f32() * 1000.0,
-                    prev.script,
-                    who.script
-                );
-            }
-            return;
-        }
-        if who.starts.len() >= 64 {
-            who.starts.retain(|_, s| now.saturating_duration_since(s.at.max(s.live_at)) < Duration::from_secs(2));
-        }
-        who.starts
-            .insert(who.key, LastStart { key: start_key, at: now, script: who.script, ti, live_at: now, skip_logged: false });
-        log::info!(
-            "talk_sync: playing the other player's talk {} (line {}) here (talk script {:#x}, ESD {} block {:#x})",
-            l.base,
-            l.line,
-            who.script,
-            who.key.0,
-            who.key.1
-        );
-        // SAFETY: the game's talk start (byte-checked at install) on this script's own instance, on the
-        // thread updating it: talk id, a2 -1 (timed by the voice), flag -1, unskippable, style 0.
-        unsafe {
-            std::mem::transmute::<usize, extern "win64" fn(usize, i32, i32, i32, u8, u8)>(game + START_OFFSET)(
-                ti, l.base, -1, -1, 1, 0,
-            )
-        };
-        l.started = true;
+        start_or_skip(u, l, starts, sw, now, out);
         return;
     }
     if l.started && line < l.line {
         // The talker is further on (it advanced or skipped): end this line now; the game's own line driver
         // moves to the next one (one line per frame).
-        let duration = peek::<f32>(ti + TI_DURATION);
-        // SAFETY: the instance's own elapsed-time field, which its line driver reads and resets.
-        unsafe { ((ti + TI_ELAPSED) as *mut f32).write_volatile(duration) };
+        out.skip_line = true;
     }
+}
+
+/// Start the other player's talk on this instance, unless `talk_once` says it was just started (build 21's rule and
+/// its line); under `talk_no_echo` a skipped start is done (the other instance plays it), a made one is `started`.
+fn start_or_skip(u: &Update, l: &mut Listened, starts: &mut HashMap<Key, LastStart>, sw: Switches, now: Instant, out: &mut Actions) {
+    let start_key: StartKey = (u.key.0, u.key.1, l.base, l.line);
+    let last = starts.get(&u.key).copied();
+    if sw.talk_once && !listen_due(last.as_ref(), start_key, u.ti, now) {
+        // Spec 2026-12-05b/06 item 2 and its review: the same line of the same NPC again within 0.5 s on the same
+        // instance (not yet active a frame after the start), or the same talk on another script's instance while
+        // the first one plays it: not started again.
+        l.started = true;
+        if sw.no_echo {
+            l.phase = Phase::Done;
+        }
+        if let Some(prev) = last
+            && !prev.skip_logged
+        {
+            if let Some(s) = starts.get_mut(&u.key) {
+                s.skip_logged = true;
+            }
+            out.log(
+                Line::Repeat,
+                format!(
+                    "talk_sync: the other player's talk {} (line {}) of ESD {} block {:#x} was started {:.0} ms ago by talk script {:#x}; not started again for talk script {:#x}",
+                    l.base,
+                    l.line,
+                    u.key.0,
+                    u.key.1,
+                    now.saturating_duration_since(prev.at).as_secs_f32() * 1000.0,
+                    prev.script,
+                    u.script
+                ),
+            );
+        }
+        return;
+    }
+    if starts.len() >= 64 {
+        starts.retain(|_, s| now.saturating_duration_since(s.at.max(s.live_at)) < Duration::from_secs(2));
+    }
+    starts.insert(u.key, LastStart { key: start_key, at: now, script: u.script, ti: u.ti, live_at: now, skip_logged: false });
+    let retry = if l.tries > 0 { format!(" — retry {}", l.tries) } else { String::new() };
+    out.log(
+        Line::Info,
+        format!(
+            "talk_sync: playing the other player's talk {} (line {}) here (talk script {:#x}, ESD {} block {:#x}){retry}",
+            l.base, l.line, u.script, u.key.0, u.key.1
+        ),
+    );
+    out.start = Some(l.base);
+    l.started = true;
+    if sw.no_echo {
+        l.phase = Phase::Started;
+        l.start_ti = u.ti;
+        l.start_at = Some(now);
+        l.start_seen = now;
+        l.start_load = u.load;
+        l.tries += 1;
+    }
+}
+
+/// `talk_no_echo`'s listener (B, C): none -> both (this game plays it, or played it within [`OWN_RECENT`]) or started;
+/// started -> seen_playing (or retried, then given up); seen_playing -> done; done is never started again.
+fn listen_new(
+    u: &Update,
+    l: &mut Listened,
+    starts: &mut HashMap<Key, LastStart>,
+    own_played: &HashMap<(Key, i32), Instant>,
+    sw: Switches,
+    now: Instant,
+    out: &mut Actions,
+) -> Flow {
+    let playing_it = u.active && u.base == l.base;
+    if u.active && let Some(s) = starts.get_mut(&u.key) {
+        note_live(s, u.ti, u.active, u.base, now);
+    }
+    if start_gone(l, u, playing_it, now) {
+        // Review of spec 2026-12-06/07: the instance the talk was started on is gone (a reload rebuilt the NPC's talk
+        // script): this instance takes the entry over (it starts the talk again, or carries out the talker's END),
+        // as build 21's listener did; a talk that already played stays done.
+        out.log(
+            Line::Echo,
+            format!(
+                "talk_sync: talk {} line {}: the talk instance it was started on is gone — taken over by talk script {:#x}",
+                l.base, l.line, u.script
+            ),
+        );
+        l.started = false;
+        l.start_ti = 0;
+        l.start_at = None;
+        l.tries = 0;
+        if matches!(l.phase, Phase::Started | Phase::SeenPlaying) {
+            l.phase = Phase::None;
+        }
+    } else if l.start_ti == u.ti {
+        l.start_seen = now;
+    }
+    if l.ended {
+        if l.started && l.start_ti != 0 && l.start_ti != u.ti {
+            // The talker's END is carried out by the instance it was started on (its own update).
+            return Flow::wait(true);
+        }
+        if l.started && playing_it {
+            out.end = true;
+        }
+        // A talk this game did not start leaves the own record alone: its own END still goes.
+        return Flow { remove: true, own_remove: l.started, talker: !l.started };
+    }
+    match l.phase {
+        Phase::None => {
+            if playing_it {
+                // Both games play it: kept (absorbing the other's reports) until the talker's END, a new base or
+                // this game's own copy ending; the own record stays, so this game's own END is sent.
+                l.phase = Phase::Both;
+                l.both_here = true;
+                out.log(
+                    Line::Echo,
+                    format!("talk_sync: a report of talk {} line {} absorbed (both games play it)", l.base, l.line),
+                );
+                return Flow::TALKER;
+            }
+            if let Some(&t) = own_played.get(&(u.key, l.base))
+                && played_here(now.saturating_duration_since(t), l.first_line)
+            {
+                l.phase = Phase::Both;
+                out.log(
+                    Line::Echo,
+                    format!(
+                        "talk_sync: talk {} line {} from a report not started — this game played it {:.1} s ago",
+                        l.base,
+                        l.line,
+                        now.saturating_duration_since(t).as_secs_f32()
+                    ),
+                );
+                return Flow::TALKER;
+            }
+            if u.active {
+                // This player is in its own conversation with the NPC: leave it alone.
+                return Flow::wait(false);
+            }
+            start_or_skip(u, l, starts, sw, now, out);
+            Flow::wait(l.started)
+        }
+        Phase::Started => {
+            if l.start_ti != u.ti {
+                return Flow::wait(true);
+            }
+            if playing_it {
+                l.phase = Phase::SeenPlaying;
+                if u.line < l.line {
+                    out.skip_line = true;
+                }
+                return Flow::wait(true);
+            }
+            if l.start_at.is_some_and(|t| now.saturating_duration_since(t) >= START_TAKE) {
+                if l.tries > START_RETRIES {
+                    l.phase = Phase::Done;
+                    out.log(
+                        Line::Echo,
+                        format!(
+                            "talk_sync: talk {} line {} never started here after {START_RETRIES} retries — given up",
+                            l.base, l.line
+                        ),
+                    );
+                } else if !u.active {
+                    start_or_skip(u, l, starts, sw, now, out);
+                }
+            }
+            Flow::wait(true)
+        }
+        Phase::SeenPlaying => {
+            if l.start_ti != u.ti {
+                return Flow::wait(true);
+            }
+            if playing_it {
+                if u.line < l.line {
+                    // The talker is further on: end this line; the game's own line driver moves on.
+                    out.skip_line = true;
+                }
+                return Flow::wait(true);
+            }
+            // It played and stopped: never started again until a report of another base.
+            l.phase = Phase::Done;
+            Flow::wait(true)
+        }
+        Phase::Done => Flow::wait(l.started),
+        Phase::Both => {
+            if l.both_here && !playing_it {
+                // This game's own copy ended (its END goes from the talker path now).
+                return Flow { remove: true, own_remove: false, talker: true };
+            }
+            Flow::TALKER
+        }
+    }
+}
+
+/// Whether the instance `l`'s talk was started on is gone, seen from another update `u` of its script (pure): another
+/// instance, and the started one not updated for [`START_GONE`]; or the same address in a later load no longer playing
+/// the talk (a rebuilt script at the old address).
+fn start_gone(l: &Listened, u: &Update, playing_it: bool, now: Instant) -> bool {
+    if !l.started || l.start_ti == 0 {
+        return false;
+    }
+    if l.start_ti != u.ti {
+        return now.saturating_duration_since(l.start_seen) > START_GONE;
+    }
+    u.load != l.start_load && !playing_it
+}
+
+/// Whether a report whose first line was `first_line` is of a talk this game's own copy played `ago` (pure): a late
+/// report of the same play ([`OWN_RECENT`]), or, from line 0, only just after it ([`OWN_RECENT_FIRST`]): later, a
+/// line-0 report is the other player's new conversation (the same greeting talk id) and is played here.
+fn played_here(ago: Duration, first_line: i32) -> bool {
+    ago <= if first_line > 0 { OWN_RECENT } else { OWN_RECENT_FIRST }
+}
+
+/// This game's own talk on the script: report its line changes and its end (build 21), but never a boss's talk (A) nor
+/// a death line D ended; under `talk_no_echo` remember what it played and keep a replay quiet.
+fn talker(state: &mut State, u: &Update, sw: Switches, now: Instant, env: &mut impl Env, out: &mut Actions) {
+    if sw.no_echo {
+        if let Some(&b) = state.replaying.get(&u.key) {
+            if u.active && u.base == b {
+                // The other player's talk this game started, still playing after its entry expired.
+                return;
+            }
+            state.replaying.remove(&u.key);
+        }
+        if u.active {
+            own_played_put(&mut state.own_played, (u.key, u.base), now);
+        }
+    }
+    let last = state.own.get(&u.key).copied();
+    if !u.active {
+        if let Some(o) = last {
+            state.own.remove(&u.key);
+            if o.reported {
+                let probe = sw.watch.then(|| sent_text(u.key, true, o.base, o.line, "none", state.listened.get(&u.key)));
+                out.reports.push(Report { end: true, base: o.base, line: o.line, probe });
+            }
+        }
+        return;
+    }
+    let mut rec = match last {
+        Some(o) if o.base == u.base => Own { line: u.line, ..o },
+        _ => {
+            let boss = if sw.boss_local || sw.quiet || sw.watch {
+                let c = env.classify(u.owner);
+                classified(u, u.base, &c, sw, &mut state.class_logged, out);
+                c.boss
+            } else {
+                false
+            };
+            Own { base: u.base, line: u.line, boss, reported: false, muted: false, since: now, quiet_done: false }
+        }
+    };
+    if sw.quiet {
+        quiet_step(&mut rec, &mut state.quiet, u, now, env, sw, out);
+    }
+    let changed = last.map(|o| (o.base, o.line)) != Some((u.base, u.line));
+    if changed && !(rec.boss && sw.boss_local) && !rec.muted {
+        rec.reported = true;
+        let probe = sw.watch.then(|| sent_text(u.key, false, u.base, u.line, &rec.text(), state.listened.get(&u.key)));
+        out.reports.push(Report { end: false, base: u.base, line: u.line, probe });
+    }
+    if last != Some(rec) {
+        state.own.insert(u.key, rec);
+    }
+}
+
+/// `talk_watch` probe 1's "sent" line (pure).
+fn sent_text(key: Key, end: bool, base: i32, line: i32, own: &str, entry: Option<&Listened>) -> String {
+    let what = if end { "END" } else { "line" };
+    let entry = entry.map_or_else(|| "none".to_string(), Listened::text);
+    format!("talk_sync: sent {what} talk {base} line {line} ESD {} block {:#x} — own {own}, entry {entry}", key.0, key.1)
+}
+
+/// Remember that this game's own copy plays (script, base) now (pure), at most [`OWN_PLAYED_MAX`] entries (the oldest
+/// goes).
+fn own_played_put(map: &mut HashMap<(Key, i32), Instant>, key: (Key, i32), now: Instant) {
+    if map.len() >= OWN_PLAYED_MAX
+        && !map.contains_key(&key)
+        && let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k)
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key, now);
+}
+
+/// Whether a talk that began at `since` may be the death line of a death at `dead_at` (pure): it began no earlier than
+/// [`QUIET_EARLY`] before the 0 HP and no later than `after` after it ([`QUIET_FIRST`] for the death line itself,
+/// [`QUIET_WINDOW`] for its restarts).
+fn quiet_due(since: Instant, dead_at: Instant, after: Duration) -> bool {
+    since.checked_add(QUIET_EARLY).is_some_and(|t| t >= dead_at) && dead_at.checked_add(after).is_some_and(|t| since <= t)
+}
+
+/// D (`boss_death_line_quiet`): this player's death line, the first boss talk of this game's own that began as this
+/// player died, is ended at once while another player is alive, and so are its restarts (at most [`QUIET_REENDS_MAX`]
+/// a death); any other boss talk plays. Looked at during the talk's first [`QUIET_EARLY`].
+fn quiet_step(rec: &mut Own, quiet: &mut Quiet, u: &Update, now: Instant, env: &mut impl Env, sw: Switches, out: &mut Actions) {
+    if !rec.boss || rec.muted || rec.quiet_done {
+        return;
+    }
+    if now.saturating_duration_since(rec.since) > QUIET_EARLY {
+        rec.quiet_done = true;
+        return;
+    }
+    let d = env.down();
+    let Some(dead_at) = d.dead_at else { return };
+    rec.quiet_done = true;
+    if quiet.death != Some(dead_at) {
+        *quiet = Quiet { death: Some(dead_at), ..Quiet::default() };
+    }
+    let ms = now.saturating_duration_since(dead_at).as_millis();
+    let restart = match quiet.line {
+        None => false,
+        Some(line) if line == (u.key, rec.base) => true,
+        Some((_, first)) => {
+            // Not this death's line: a phase or death line of the boss (the partner's doing) plays.
+            if sw.watch && quiet_due(rec.since, dead_at, QUIET_WINDOW) {
+                out.log(
+                    Line::Watch,
+                    format!("talk_sync: boss line {} kept ({ms} ms after 0 HP; this death's line was {first})", rec.base),
+                );
+            }
+            return;
+        }
+    };
+    if !quiet_due(rec.since, dead_at, if restart { QUIET_WINDOW } else { QUIET_FIRST }) {
+        return;
+    }
+    if d.others == 0 {
+        if sw.watch {
+            out.log(Line::Watch, format!("talk_sync: this player's boss line {} kept (nobody else fights)", rec.base));
+        }
+        return;
+    }
+    if restart {
+        if quiet.reends >= QUIET_REENDS_MAX {
+            if sw.watch {
+                out.log(
+                    Line::Watch,
+                    format!(
+                        "talk_sync: this player's boss line {} not ended ({QUIET_REENDS_MAX} restarts ended this death already)",
+                        rec.base
+                    ),
+                );
+            }
+            return;
+        }
+        quiet.reends += 1;
+    } else {
+        quiet.line = Some((u.key, rec.base));
+    }
+    rec.muted = true;
+    out.end = true;
+    out.log(
+        Line::Quiet,
+        format!("talk_sync: this player's boss line {} ended ({ms} ms after 0 HP; {} other player(s) still fight)", rec.base, d.others),
+    );
+    if sw.watch {
+        out.log(
+            Line::Watch,
+            format!(
+                "talk_sync: boss line end {} of this death: talk {} ESD {} block {:#x}, {ms} ms after 0 HP, restarted {}",
+                1 + quiet.reends,
+                rec.base,
+                u.key.0,
+                u.key.1,
+                if restart { "yes" } else { "no" }
+            ),
+        );
+    }
+}
+
+/// A talk was classified: the line for a boss's (A, or `talk_watch`), and for another while a fight is near
+/// (`talk_watch`, probe 2), once per (script, base) among the last [`CLASS_LOGGED_MAX`].
+fn classified(u: &Update, base: i32, c: &Class, sw: Switches, logged: &mut Vec<(Key, i32)>, out: &mut Actions) {
+    if c.boss {
+        out.boss_esd = Some(u.key.0);
+    }
+    let fight_near = c.view.bars.iter().any(|h| *h as u32 != u32::MAX)
+        || c.view.last_fight_ago.is_some_and(|a| a <= crate::boss_rules::BOSS_TALK_WINDOW);
+    let worth = if c.boss { sw.boss_local || sw.watch } else { sw.watch && fight_near };
+    if !worth || logged.contains(&(u.key, base)) {
+        return;
+    }
+    if logged.len() >= CLASS_LOGGED_MAX {
+        logged.remove(0);
+    }
+    logged.push((u.key, base));
+    out.log(Line::Class, class_text(u.key, base, u.owner, c, sw.boss_local));
+}
+
+/// The classification line (pure).
+fn class_text(key: Key, base: i32, owner: u64, c: &Class, local: bool) -> String {
+    let v = &c.view;
+    let last = match v.last_fight_ago {
+        Some(a) => format!("last fight {:.1} s ago", a.as_secs_f32()),
+        None => "no fight seen".to_string(),
+    };
+    let (verdict, tail) = match (c.boss, local) {
+        (true, true) => ("is the boss's", "kept in this game"),
+        (true, false) => ("is the boss's", "shared (boss_talk_local off)"),
+        (false, _) => ("is not the boss's", "shared"),
+    };
+    format!(
+        "talk_sync: talk {base} of ESD {} block {:#x} {verdict} (owner {owner:#x}; bars {:#x} {:#x} {:#x}; fight bosses {:#x} {:#x} {:#x}, {last}) — {tail}",
+        key.0, key.1, v.bars[0], v.bars[1], v.bars[2], v.fight[0], v.fight[1], v.fight[2]
+    )
+}
+
+/// Carry out an update's decision on this script's own instance (the thread updating it), then the logs and reports.
+fn apply(u: &Update, out: Actions, sw: Switches) {
+    let game = BASE.load(Ordering::Relaxed);
+    for (kind, text) in &out.logs {
+        write_line(*kind, text);
+    }
+    if out.end && game != 0 {
+        // SAFETY: the game's talk end (byte-checked at install) on this script's own instance, on the thread
+        // updating it.
+        unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(game + END_OFFSET)(u.ti) };
+    }
+    if let Some(base) = out.start
+        && game != 0
+    {
+        let began = Instant::now();
+        // SAFETY: the game's talk start (byte-checked at install) on this script's own instance, on the
+        // thread updating it: talk id, a2 -1 (timed by the voice), flag -1, unskippable, style 0.
+        unsafe {
+            std::mem::transmute::<usize, extern "win64" fn(usize, i32, i32, i32, u8, u8)>(game + START_OFFSET)(
+                u.ti, base, -1, -1, 1, 0,
+            )
+        };
+        // Probe 5 (sweep point 9): the time the relayed start takes.
+        let took = began.elapsed();
+        if sw.watch && took > SLOW_START && crate::door_watch::take_line(&SLOW_LINES, SLOW_LINES_MAX, "talk_sync: slow talk starts") {
+            log::info!("talk_sync: talk start took {} ms (talk {base}, ESD {})", took.as_millis(), u.key.0);
+        }
+    }
+    if out.skip_line {
+        let duration = peek::<f32>(u.ti + TI_DURATION);
+        // SAFETY: the instance's own elapsed-time field, which its line driver reads and resets.
+        unsafe { ((u.ti + TI_ELAPSED) as *mut f32).write_volatile(duration) };
+    }
+    if !out.reports.is_empty() && in_session() {
+        let name = crate::flag_sync::own_name();
+        for r in out.reports {
+            let (kind, who) = if r.end {
+                (KIND_END, format!("{name}|{}|{}", u.key.0, u.key.1))
+            } else {
+                (KIND_LINE, format!("{name}|{}|{}|{}", u.key.0, u.key.1, r.line))
+            };
+            crate::progress::report(kind, r.base as u32, who);
+            if let Some(p) = r.probe {
+                write_line(Line::Watch, &p);
+            }
+        }
+    }
+    if let Some(esd) = out.boss_esd
+        && sw.watch
+        && let Ok(mut list) = BOSS_TIS.try_lock()
+    {
+        boss_put(&mut list, u.ti, crate::world_load::seq(), esd);
+    }
+}
+
+/// One log line under its cap.
+fn write_line(kind: Line, text: &str) {
+    let ok = match kind {
+        Line::Info => true,
+        Line::Repeat => crate::door_watch::take_line(&REPEAT_LINES, REPEAT_LINES_MAX, "talk_sync: skipped repeats"),
+        Line::Class => crate::door_watch::take_line(&CLASS_LINES, CLASS_LINES_MAX, "talk_sync: talk classification lines"),
+        Line::Echo => crate::door_watch::take_line(&ECHO_LINES, ECHO_LINES_MAX, "talk_sync: absorbed, not started and given-up talks"),
+        Line::Quiet => crate::door_watch::take_line(&QUIET_LINES, QUIET_LINES_MAX, "talk_sync: ended death lines"),
+        Line::Watch => watch_take(),
+    };
+    if ok {
+        log::info!("{text}");
+    }
+}
+
+/// `talk_watch`'s lines: at most [`WATCH_LOAD_MAX`] a load, with one cap line.
+static WATCH_CAP: Mutex<LoadCap> = Mutex::new(LoadCap::new());
+
+fn watch_take() -> bool {
+    let load = crate::world_load::seq();
+    let Ok(mut cap) = WATCH_CAP.try_lock() else { return false };
+    match cap.admit(load, WATCH_LOAD_MAX) {
+        Admit::Log => true,
+        Admit::Cap => {
+            log::info!("talk_sync: talk_watch lines: {WATCH_LOAD_MAX} in load L{load}; no more until the next load");
+            false
+        }
+        Admit::Skip => false,
+    }
+}
+
+/// A per-load line budget.
+struct LoadCap {
+    load: u32,
+    lines: u32,
+    cap_said: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admit {
+    Log,
+    Cap,
+    Skip,
+}
+
+impl LoadCap {
+    const fn new() -> LoadCap {
+        LoadCap { load: 0, lines: 0, cap_said: false }
+    }
+
+    /// Whether one more line goes in load `load` (pure): `max` a load, then the one cap line.
+    fn admit(&mut self, load: u32, max: u32) -> Admit {
+        if load != self.load {
+            *self = LoadCap { load, ..LoadCap::new() };
+        }
+        if self.lines < max {
+            self.lines += 1;
+            return Admit::Log;
+        }
+        if self.cap_said {
+            return Admit::Skip;
+        }
+        self.cap_said = true;
+        Admit::Cap
+    }
+}
+
+/// Talk instances classified the boss's (instance, load, talk ESD id), for the boss question probe's ESD.
+const BOSS_TIS_MAX: usize = 16;
+static BOSS_TIS: Mutex<Vec<(usize, u32, i32)>> = Mutex::new(Vec::new());
+/// A boss question: (talk instance, env, answer).
+type QuestionKey = (usize, u32, i32);
+/// Boss questions already written in a load: (load, questions).
+type QuestionsSeen = (u32, Vec<QuestionKey>);
+static QUESTIONS_SEEN: Mutex<QuestionsSeen> = Mutex::new((0, Vec::new()));
+const QUESTIONS_SEEN_MAX: usize = 256;
+
+/// Keep a boss talk instance for `load` (pure): other loads' entries go, at most [`BOSS_TIS_MAX`].
+fn boss_put(list: &mut Vec<(usize, u32, i32)>, ti: usize, load: u32, esd: i32) {
+    list.retain(|e| e.1 == load && e.0 != ti);
+    if list.len() >= BOSS_TIS_MAX {
+        list.remove(0);
+    }
+    list.push((ti, load, esd));
+}
+
+/// Whether a boss question is new in `load` (pure): once per (instance, env, answer) a load, at most
+/// [`QUESTIONS_SEEN_MAX`] remembered.
+fn question_new(seen: &mut QuestionsSeen, load: u32, key: QuestionKey) -> bool {
+    if seen.0 != load {
+        seen.0 = load;
+        seen.1.clear();
+    }
+    if seen.1.contains(&key) || seen.1.len() >= QUESTIONS_SEEN_MAX {
+        return false;
+    }
+    seen.1.push(key);
+    true
+}
+
+/// From solo_rules' talk question hook (live switch `talk_watch`, probe 3): a question a boss's talk script asked
+/// (`ti` its talk instance, `env+0x18`), once per (instance, env, answer) a load, at most [`QUESTION_LINES_MAX`] a
+/// session. Env 52 / 235 / 19 are answered "solo" globally by solo_rules; this shows whether boss scripts ask them.
+pub(crate) fn note_boss_question(ti: usize, id: u32, value: i32) {
+    if ti < 0x10000 || !crate::door_watch::cap_open(&QUESTION_LINES, QUESTION_LINES_MAX) {
+        return;
+    }
+    let owner = peek::<u64>(ti + TI_OWNER);
+    if owner == 0 || owner as u32 == u32::MAX || !crate::boss_rules::is_fight_boss(owner) {
+        return;
+    }
+    let load = crate::world_load::seq();
+    {
+        let Ok(mut seen) = QUESTIONS_SEEN.try_lock() else { return };
+        if !question_new(&mut seen, load, (ti, id, value)) {
+            return;
+        }
+    }
+    if !crate::door_watch::take_line(&QUESTION_LINES, QUESTION_LINES_MAX, "talk_sync: boss talk questions") {
+        return;
+    }
+    let esd = BOSS_TIS.try_lock().ok().and_then(|list| list.iter().find(|e| e.0 == ti && e.1 == load).map(|e| e.2));
+    match esd {
+        Some(esd) => log::info!("talk_sync: boss talk question env {id} -> {value} (ESD {esd})"),
+        None => log::info!(
+            "talk_sync: boss talk question env {id} -> {value} (ESD not seen yet: talk instance {ti:#x}, owner {owner:#x})"
+        ),
+    }
+}
+
+// ---- The grace talk probes (docs/plans/2026-12-06/06-melina-shared-outcome.md Part A; live switch `melina_watch`) ----
+
+/// WorldTalkMan's static slot (the Melina judge's reading; static, 2.7.2.0: 121 rip-relative references, stored only in
+/// `0x14061AEE0` and `0x14061FB00`).
+const WORLD_TALK_MAN_OFFSET: usize = 0x1_4459_2c28 - 0x1_4000_0000;
+/// The talk object WorldTalkMan's update `0x140EB14D0` updates at `0x140EB16A5` (constructor `0x140EAFE80` zeroes it,
+/// destructor `0x140EB0430` frees it).
+const WTM_GRACE_TALK: usize = 0x9350;
+/// The talk instance's controller of a spawned character (talk commands 128 / 129 call through `[ti+0xA8]`).
+const TI_CONTROLLER: usize = 0xA8;
+/// The controller: the spawned character (`0x140EA05F5` stores the creation's result), the spawn and dismiss requests
+/// (bytes set by commands 128 / 129), the four ids the spawn step passes on (command 128's first four arguments).
+const CTRL_SPAWNED: usize = 0xA8;
+const CTRL_SPAWN_ASKED: usize = 0xB0;
+const CTRL_DISMISS_ASKED: usize = 0xB1;
+const CTRL_REQUEST: usize = 0xB8;
+/// A character's NpcParam id.
+const CHR_NPC_PARAM: usize = 0x60;
+/// Talk command 128 (spawn a talk character: rcx the controller, then eight arguments; stored only while the
+/// controller's state is 0) and 129 (dismiss: rcx, edx, a float in xmm2; stored only in states 2-3). Each prologue
+/// covers the 15 bytes the hook library moves (whole instructions; no relative operand) and the next instruction.
+const MELINA_SPAWN_OFFSET: usize = 0x1_40e9_f080 - 0x1_4000_0000;
+const MELINA_SPAWN_PROLOGUE: [u8; 20] =
+    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20];
+const MELINA_DISMISS_OFFSET: usize = 0x1_40e9_f120 - 0x1_4000_0000;
+const MELINA_DISMISS_PROLOGUE: [u8; 20] =
+    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x01, 0x8B, 0xFA, 0x0F, 0x29, 0x74, 0x24, 0x20];
+/// The talk start (the same function as [`START_OFFSET`], which the listener calls): its first eight instructions.
+const TALK_START_HOOK_OFFSET: usize = 0x1_40e9_ce20 - 0x1_4000_0000;
+const TALK_START_HOOK_PROLOGUE: [u8; 24] = [
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x18, 0x57, 0x41, 0x54, 0x41, 0x56, 0x48,
+    0x83, 0xEC, 0x50,
+];
+/// Melina's flag that her grace talk runs (resting at a grace).
+const RESTING_FLAG: u32 = 9000;
+/// The poll's period, and how long a Melina flag or cutscene message keeps it on.
+const GRACE_POLL_EVERY: Duration = Duration::from_millis(250);
+const MELINA_NEAR: Duration = Duration::from_secs(60);
+/// Lines per session, at most (one cap line each).
+const GRACE_LINE_MAX: u32 = 200;
+const COMMAND_LINE_MAX: u32 = 50;
+const OUTSIDE_LINE_MAX: u32 = 100;
+static GRACE_LINES: AtomicU32 = AtomicU32::new(0);
+static SPAWN_LINES: AtomicU32 = AtomicU32::new(0);
+static DISMISS_LINES: AtomicU32 = AtomicU32::new(0);
+static OUTSIDE_LINES: AtomicU32 = AtomicU32::new(0);
+/// The talk start probe is installed (its body runs only then).
+static GRACE_HOOKED: AtomicBool = AtomicBool::new(false);
+/// When a Melina flag or cutscene message last came (either game).
+static MELINA_NEWS: Mutex<Option<Instant>> = Mutex::new(None);
+/// Talk instances the update hook saw in this load (any script, active or not), and the load.
+const SEEN_TIS_MAX: usize = 512;
+static SEEN_TIS: Mutex<Option<(u32, HashSet<usize>)>> = Mutex::new(None);
+
+/// What the poll read of the grace talk object (values only; compared for a change).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct GraceView {
+    exists: bool,
+    esd: i32,
+    block: u32,
+    ti: usize,
+    active: bool,
+    base: i32,
+    line: i32,
+    ctrl: usize,
+    spawn_asked: u8,
+    dismiss_asked: u8,
+    request: [i32; 4],
+    spawned: usize,
+    npc: i32,
+    /// The vtables' rvas (object, instance, controller; 0: not in the game image), to name the classes statically.
+    vtables: [usize; 3],
+}
+
+/// The poll's pointer checks (review fix: a budget of OS questions). Each link keeps its last pointer and answer in this
+/// load, as `door_watch::Known` does; a new pointer is answered from the regions the OS reported in the last second
+/// where it can be, and otherwise asks the OS only while the poll's budget lasts ([`GRACE_ASKS_PER_POLL`]): past it the
+/// chain is put off to the next poll (250 ms later), never recorded as refused. Each OS question costs 6 to 10 ms in
+/// this game (build 21's own logs), so after a load or a spawn the chain is read over a few polls, not in one frame.
+/// Cross review of build 22: the OS question goes through `door_watch::readable_now`, and a question the shared
+/// `os_check_budget` refused (another probe asked the OS within 0.5 s) is put off the same way, never kept as "no".
+struct GraceLinks<const N: usize> {
+    load: u32,
+    links: [(usize, bool); N],
+}
+
+impl<const N: usize> GraceLinks<N> {
+    const fn new() -> Self {
+        Self { load: u32::MAX, links: [(0, false); N] }
+    }
+
+    /// Whether `len` bytes at `ptr` (link `i`) can be read in `load`: `Some` answer, or `None` when the poll's budget is
+    /// spent or `ask` gave no answer (None: the shared OS check budget refused it); nothing is kept then (pure apart from
+    /// `cached` / `ask`).
+    fn check(
+        &mut self,
+        i: usize,
+        (ptr, len): (usize, usize),
+        load: u32,
+        budget: &mut u32,
+        cached: impl FnOnce(usize, usize) -> bool,
+        ask: impl FnOnce(usize, usize) -> Option<bool>,
+    ) -> Option<bool> {
+        if load != self.load {
+            self.load = load;
+            self.links = [(0, false); N];
+        }
+        if ptr < 0x10000 {
+            return Some(false);
+        }
+        let link = self.links.get_mut(i)?;
+        if link.0 == ptr {
+            return Some(link.1);
+        }
+        let ok = if cached(ptr, len) {
+            true
+        } else if *budget == 0 {
+            return None;
+        } else {
+            *budget -= 1;
+            // Refused by the shared budget: put off like a spent poll budget (the link keeps its old pointer).
+            ask(ptr, len)?
+        };
+        *link = (ptr, ok);
+        Some(ok)
+    }
+}
+
+/// OS questions one poll may ask (the rest of the chain waits for the next poll).
+const GRACE_ASKS_PER_POLL: u32 = 1;
+
+struct GracePoll {
+    at: Option<Instant>,
+    last: Option<GraceView>,
+    /// WorldTalkMan, the object, the instance, the controller, the character, its modules, its physics module.
+    links: GraceLinks<7>,
+}
+static GRACE_POLL: Mutex<GracePoll> = Mutex::new(GracePoll { at: None, last: None, links: GraceLinks::new() });
+
+/// The grace talk's instance and controller as the poll last read them, with the load and the time (review fix: the
+/// command lines use them only from this load and within [`GRACE_FRESH`]; the poll forgets them when it stops).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GraceSeen {
+    ti: usize,
+    ctrl: usize,
+    load: u32,
+    at: Instant,
+}
+static GRACE_SEEN: Mutex<Option<GraceSeen>> = Mutex::new(None);
+/// How long the poll's reading stands for the command lines (the poll reads every 250 ms while it runs).
+const GRACE_FRESH: Duration = Duration::from_secs(1);
+
+/// From flag_sync (game thread): a Melina flag from the other game, the Melina bundle, or an event 950 cutscene message
+/// on this game: the grace talk poll runs for the next minute.
+pub(crate) fn melina_news() {
+    if let Ok(mut n) = MELINA_NEWS.try_lock() {
+        *n = Some(Instant::now());
+    }
+}
+
+fn note_seen_ti(ti: usize) {
+    let load = crate::world_load::seq();
+    if let Ok(mut g) = SEEN_TIS.try_lock() {
+        seen_put(&mut g, ti, load);
+    }
+}
+
+/// Keep an instance the update hook saw in `load` (pure): another load's set starts over; a full set takes no more.
+fn seen_put(set: &mut Option<(u32, HashSet<usize>)>, ti: usize, load: u32) {
+    let (l, tis) = set.get_or_insert_with(|| (load, HashSet::new()));
+    if *l != load {
+        *l = load;
+        tis.clear();
+    }
+    if tis.len() < SEEN_TIS_MAX {
+        tis.insert(ti);
+    }
+}
+
+/// Whether the poll runs (pure): in a session, and Melina near (resting flag on here, or news within [`MELINA_NEAR`]).
+fn poll_wanted(in_session: bool, resting: bool, news_age: Option<Duration>) -> bool {
+    in_session && (resting || news_age.is_some_and(|d| d < MELINA_NEAR))
+}
+
+/// Whether a poll is due (pure): every [`GRACE_POLL_EVERY`].
+fn poll_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= GRACE_POLL_EVERY)
+}
+
+/// The vtable's rva of an object whose first word points into the game image (pure), else 0.
+fn vtable_rva(vtable: usize, base: usize, size: usize) -> usize {
+    if base != 0 && size != 0 && vtable >= base && vtable < base + size { vtable - base } else { 0 }
+}
+
+/// The poll line (pure).
+fn grace_text(v: &GraceView, pos: Option<(f32, f32, f32)>) -> String {
+    if !v.exists {
+        return "melina_watch: grace talk object none".to_string();
+    }
+    let spawned = if v.spawned == 0 {
+        "none".to_string()
+    } else {
+        let at = pos.map_or_else(|| "?".to_string(), |(x, y, z)| format!("({x:.1}, {y:.1}, {z:.1})"));
+        format!("NpcParam {} at {at}", v.npc)
+    };
+    format!(
+        "melina_watch: grace talk object exists — ESD {} block {:#x}, instance {:#x} active {} talk {} line {}, controller {:#x} state (spawn asked {}, dismiss asked {}, request {:?}), spawned {spawned}; vtable rvas {:#x} {:#x} {:#x}",
+        v.esd,
+        v.block,
+        v.ti,
+        u8::from(v.active),
+        v.base,
+        v.line,
+        v.ctrl,
+        v.spawn_asked,
+        v.dismiss_asked,
+        v.request,
+        v.vtables[0],
+        v.vtables[1],
+        v.vtables[2]
+    )
+}
+
+/// Where the command lines' grace talk pointers came from: read at the call (through already-known memory only), or the
+/// poll's fresh reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraceFrom {
+    Call,
+    Poll,
+}
+
+/// The grace talk's (instance, controller) for a command line (pure): the reading at the call when it read, else the
+/// poll's from this load and younger than [`GRACE_FRESH`], else none ("unknown").
+fn grace_for_line(at_call: Option<(usize, usize)>, seen: Option<GraceSeen>, load: u32, now: Instant) -> Option<(usize, usize, GraceFrom)> {
+    if let Some((ti, ctrl)) = at_call {
+        return Some((ti, ctrl, GraceFrom::Call));
+    }
+    let s = seen?;
+    (s.load == load && now.saturating_duration_since(s.at) < GRACE_FRESH).then_some((s.ti, s.ctrl, GraceFrom::Poll))
+}
+
+/// Whether `rcx` is the grace talk's controller (pure): "yes", "no", or "unknown" (no reading of this load); the poll's
+/// reading is named as such.
+fn controller_word(rcx: usize, grace: Option<(usize, usize, GraceFrom)>) -> &'static str {
+    match grace {
+        None | Some((_, 0, _)) => "unknown",
+        Some((_, c, GraceFrom::Call)) if c == rcx => "yes",
+        Some((_, _, GraceFrom::Call)) => "no",
+        Some((_, c, GraceFrom::Poll)) if c == rcx => "yes, as polled",
+        Some((_, _, GraceFrom::Poll)) => "no, as polled",
+    }
+}
+
+/// Command 128's line (pure): the eight arguments as the game passes them (the 6th a byte, the 7th and 8th floats).
+fn spawn_text(rcx: usize, regs: [u64; 3], stack: [u64; 5], grace: Option<(usize, usize, GraceFrom)>) -> String {
+    format!(
+        "melina_watch: talk command 128 (spawn) rcx {rcx:#x} rdx {} r8 {} r9 {} stack [{}, {}, {}, {:.3}, {:.3}] (controller of the grace talk: {})",
+        regs[0] as i32,
+        regs[1] as i32,
+        regs[2] as i32,
+        stack[0] as i32,
+        stack[1] as i32,
+        stack[2] as u8,
+        f32::from_bits(stack[3] as u32),
+        f32::from_bits(stack[4] as u32),
+        controller_word(rcx, grace)
+    )
+}
+
+/// Command 129's line (pure).
+fn dismiss_text(rcx: usize, rdx: u64, xmm2: f32, grace: Option<(usize, usize, GraceFrom)>) -> String {
+    format!(
+        "melina_watch: talk command 129 (dismiss) rcx {rcx:#x} rdx {} xmm2 {xmm2:.3} (controller of the grace talk: {})",
+        rdx as i32,
+        controller_word(rcx, grace)
+    )
+}
+
+/// The talk start's line (pure). `grace_ti`: the grace talk's instance of this load (0: not known).
+fn outside_text(ti: usize, talk: i32, line: i32, args: [u64; 2], grace_ti: usize) -> String {
+    let grace = if grace_ti != 0 && ti == grace_ti { ", the grace talk's instance" } else { "" };
+    format!(
+        "melina_watch: a talk started outside the update hook: instance {ti:#x} talk {talk} line {line} (a2 {}, flag {}{grace})",
+        args[0] as i32, args[1] as i32
+    )
+}
+
+/// Install the three log-only probes (talk_sync::install, after its own byte checks). Off in the switch file at start:
+/// none installed.
+fn install_grace_probes(base: usize) {
+    if crate::solo_rules::melina_watch_off_at_start() {
+        log::info!("melina_watch: grace talk hooks not installed (live switch melina_watch is off in the switch file at start)");
+        return;
+    }
+    type Body = fn(*mut Registers);
+    let probes: [(&str, usize, &[u8], Body); 3] = [
+        ("talk command 128 (spawn)", MELINA_SPAWN_OFFSET, &MELINA_SPAWN_PROLOGUE, on_spawn),
+        ("talk command 129 (dismiss)", MELINA_DISMISS_OFFSET, &MELINA_DISMISS_PROLOGUE, on_dismiss),
+        ("talk start", TALK_START_HOOK_OFFSET, &TALK_START_HOOK_PROLOGUE, on_talk_start),
+    ];
+    for (name, offset, prologue, body) in probes {
+        let site = base + offset;
+        if !code_reads(site, prologue) {
+            log::warn!("melina_watch: {name} not hooked (the code differs at {site:#x})");
+            continue;
+        }
+        // SAFETY: a byte-checked function entry whose moved bytes hold no relative instruction; the body only reads
+        // registers, its own state and (guarded) game fields, and returns to the original.
+        let hook = unsafe {
+            hook_closure_jmp_back(
+                site,
+                move |regs: *mut Registers| {
+                    let _ = catch_unwind(AssertUnwindSafe(|| body(regs)));
+                },
+                CallbackOption::None,
+                HookFlags::empty(),
+            )
+        };
+        match hook {
+            Ok(h) => {
+                std::mem::forget(h);
+                if offset == TALK_START_HOOK_OFFSET {
+                    GRACE_HOOKED.store(true, Ordering::Relaxed);
+                }
+                log::info!("melina_watch: {name} hooked at {site:#x}");
+            }
+            Err(e) => log::warn!("melina_watch: hooking {name} failed: {e:?}"),
+        }
+    }
+}
+
+/// The grace talk's (instance, controller) read at a hooked call (review fix: not only the poll's last reading), through
+/// memory the OS reported readable in the last second only: never an OS question inside the game's talk code. `None`
+/// when a link is not known that way (the poll's fresh reading is used then).
+fn grace_at_call() -> Option<(usize, usize)> {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    let cached = crate::door_watch::readable_cached;
+    let wtm = peek::<usize>(base + WORLD_TALK_MAN_OFFSET);
+    if !cached(wtm, WTM_GRACE_TALK + 8) {
+        return None;
+    }
+    let obj = peek::<usize>(wtm + WTM_GRACE_TALK);
+    if !cached(obj, SCRIPT_TI + 8) {
+        return None;
+    }
+    let ti = peek::<usize>(obj + SCRIPT_TI);
+    if !cached(ti, TI_CONTROLLER + 8) {
+        return None;
+    }
+    Some((ti, peek::<usize>(ti + TI_CONTROLLER)))
+}
+
+/// The grace talk for a command line now: read at the call, else the poll's of this load within [`GRACE_FRESH`].
+fn grace_now() -> Option<(usize, usize, GraceFrom)> {
+    let seen = GRACE_SEEN.try_lock().ok().and_then(|g| *g);
+    grace_for_line(grace_at_call(), seen, crate::world_load::seq(), Instant::now())
+}
+
+/// Command 128's entry: its arguments (registers and the five stack slots).
+/// `regs`: ilhook's saved register block of this call (read only).
+fn on_spawn(regs: *mut Registers) {
+    if !crate::solo_rules::live_melina_watch() || !crate::door_watch::cap_open(&SPAWN_LINES, COMMAND_LINE_MAX) {
+        return;
+    }
+    // SAFETY: ilhook's saved registers of this call (read only).
+    let r = unsafe { &*regs };
+    let stack = crate::hook::stack_slots::<5>(r.rsp);
+    let text = spawn_text(r.rcx as usize, [r.rdx, r.r8, r.r9], stack, grace_now());
+    if crate::door_watch::take_line(&SPAWN_LINES, COMMAND_LINE_MAX, "melina_watch: talk command 128 lines") {
+        log::info!("{text}");
+    }
+}
+
+/// Command 129's entry.
+/// `regs`: ilhook's saved register block of this call (read only).
+fn on_dismiss(regs: *mut Registers) {
+    if !crate::solo_rules::live_melina_watch() || !crate::door_watch::cap_open(&DISMISS_LINES, COMMAND_LINE_MAX) {
+        return;
+    }
+    // SAFETY: ilhook's saved registers of this call (read only).
+    let r = unsafe { &*regs };
+    let xmm2 = f32::from_bits(r.xmm2 as u32);
+    let text = dismiss_text(r.rcx as usize, r.rdx, xmm2, grace_now());
+    if crate::door_watch::take_line(&DISMISS_LINES, COMMAND_LINE_MAX, "melina_watch: talk command 129 lines") {
+        log::info!("{text}");
+    }
+}
+
+/// The talk start's entry: a start on an instance whose script the update hook has not seen in this load.
+/// `regs`: ilhook's saved register block of this call (read only).
+fn on_talk_start(regs: *mut Registers) {
+    if !GRACE_HOOKED.load(Ordering::Relaxed)
+        || !crate::solo_rules::live_melina_watch()
+        || !crate::door_watch::cap_open(&OUTSIDE_LINES, OUTSIDE_LINE_MAX)
+    {
+        return;
+    }
+    // SAFETY: ilhook's saved registers of this call (read only).
+    let r = unsafe { &*regs };
+    let ti = r.rcx as usize;
+    let load = crate::world_load::seq();
+    let seen = SEEN_TIS.try_lock().ok().is_some_and(|g| g.as_ref().is_some_and(|(l, tis)| *l == load && tis.contains(&ti)));
+    if seen {
+        return;
+    }
+    // The instance's line, only from memory already known readable (no OS question inside the game's talk code).
+    let line = if crate::door_watch::readable_cached(ti, TI_DURATION + 4) { peek::<i32>(ti + TI_LINE) } else { -1 };
+    let grace_ti = grace_now().map_or(0, |g| g.0);
+    let text = outside_text(ti, r.rdx as i32, line, [r.r8, r.r9], grace_ti);
+    if crate::door_watch::take_line(&OUTSIDE_LINES, OUTSIDE_LINE_MAX, "melina_watch: talk starts outside the update hook") {
+        log::info!("{text}");
+    }
+}
+
+/// Whether a reading of the grace talk is still of use: its own lines or a command line not yet at its cap (review fix:
+/// the poll goes on reading after its own line cap, so the command lines never compare against a frozen reading).
+fn grace_reading_used() -> bool {
+    let caps: [(&AtomicU32, u32); 4] = [
+        (&GRACE_LINES, GRACE_LINE_MAX),
+        (&SPAWN_LINES, COMMAND_LINE_MAX),
+        (&DISMISS_LINES, COMMAND_LINE_MAX),
+        (&OUTSIDE_LINES, OUTSIDE_LINE_MAX),
+    ];
+    caps.iter().any(|(c, m)| crate::door_watch::cap_open(c, *m))
+}
+
+/// The poll stopped (Melina no longer near, out of the world): its reading no longer stands for the command lines.
+fn forget_grace() {
+    if let Ok(mut s) = GRACE_SEEN.try_lock() {
+        *s = None;
+    }
+}
+
+/// Per frame on the game thread: the grace talk poll (4 Hz, while Melina is near, in a session).
+pub fn tick() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !crate::solo_rules::live_melina_watch() || !grace_reading_used() {
+            return;
+        }
+        let now = Instant::now();
+        let Ok(mut poll) = GRACE_POLL.try_lock() else { return };
+        if !poll_due(poll.at, now) {
+            return;
+        }
+        poll.at = Some(now);
+        let news = MELINA_NEWS.try_lock().ok().and_then(|n| n.map(|t| now.saturating_duration_since(t)));
+        let session = in_session();
+        let resting = session && crate::flag_sync::read_flag(RESTING_FLAG) == Some(true);
+        if !poll_wanted(session, resting, news) || !crate::runes::world_readable_for_logs() {
+            forget_grace();
+            return;
+        }
+        let load = crate::world_load::seq();
+        let mut budget = GRACE_ASKS_PER_POLL;
+        // Put off (this poll's OS question spent): the next poll goes on along the chain.
+        let Some((view, pos)) = read_grace(&mut poll.links, load, &mut budget) else { return };
+        if let Ok(mut s) = GRACE_SEEN.try_lock() {
+            *s = Some(GraceSeen { ti: view.ti, ctrl: view.ctrl, load, at: now });
+        }
+        if poll.last == Some(view) {
+            return;
+        }
+        poll.last = Some(view);
+        drop(poll);
+        if crate::door_watch::take_line(&GRACE_LINES, GRACE_LINE_MAX, "melina_watch: grace talk object lines") {
+            log::info!("{}", grace_text(&view, pos));
+        }
+    }));
+}
+
+/// Read the grace talk object, each pointer checked readable once per pointer and load ([`GraceLinks`], at most
+/// `budget` OS questions). `None`: put off (the budget is spent before the chain's end); the next poll goes on.
+/// What one poll read: the view, and the spawned character's position when it read.
+type GraceRead = (GraceView, Option<(f32, f32, f32)>);
+
+fn read_grace(links: &mut GraceLinks<7>, load: u32, budget: &mut u32) -> Option<GraceRead> {
+    use eldenring::cs::{CSChrPhysicsModule, ChrIns, ChrInsModuleContainer};
+    let mut v = GraceView::default();
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return Some((v, None));
+    }
+    let size = crate::net_watch::image_size(base);
+    let cached = crate::door_watch::readable_cached;
+    // Three answers (cross review of build 22): `os_check_budget` refusing the question puts the chain off, as the
+    // poll's own budget does; plain `readable` read that as "no" and GraceLinks kept it for the whole load.
+    let ask = |addr: usize, len: usize| crate::door_watch::readable_now(addr, len);
+    // A link that reads goes on; refused: the view so far; budget spent: put off.
+    macro_rules! link {
+        ($i:expr, $ptr:expr, $len:expr) => {
+            match links.check($i, ($ptr, $len), load, budget, cached, ask) {
+                None => return None,
+                Some(false) => return Some((v, None)),
+                Some(true) => {}
+            }
+        };
+    }
+    let wtm = peek::<usize>(base + WORLD_TALK_MAN_OFFSET);
+    link!(0, wtm, WTM_GRACE_TALK + 8);
+    let obj = peek::<usize>(wtm + WTM_GRACE_TALK);
+    link!(1, obj, SCRIPT_BLOCK + 4);
+    v.exists = true;
+    v.esd = peek::<i32>(obj + SCRIPT_ESD);
+    v.block = peek::<u32>(obj + SCRIPT_BLOCK);
+    v.vtables[0] = vtable_rva(peek::<usize>(obj), base, size);
+    let ti = peek::<usize>(obj + SCRIPT_TI);
+    link!(2, ti, TI_CONTROLLER + 8);
+    v.ti = ti;
+    v.active = peek::<u8>(ti + TI_ACTIVE) != 0;
+    v.base = peek::<i32>(ti + TI_BASE);
+    v.line = peek::<i32>(ti + TI_LINE);
+    v.vtables[1] = vtable_rva(peek::<usize>(ti), base, size);
+    let ctrl = peek::<usize>(ti + TI_CONTROLLER);
+    link!(3, ctrl, CTRL_REQUEST + 16);
+    v.ctrl = ctrl;
+    v.spawn_asked = peek::<u8>(ctrl + CTRL_SPAWN_ASKED);
+    v.dismiss_asked = peek::<u8>(ctrl + CTRL_DISMISS_ASKED);
+    v.request = std::array::from_fn(|i| peek::<i32>(ctrl + CTRL_REQUEST + i * 4));
+    v.vtables[2] = vtable_rva(peek::<usize>(ctrl), base, size);
+    let chr = peek::<usize>(ctrl + CTRL_SPAWNED);
+    link!(4, chr, std::mem::size_of::<ChrIns>());
+    // A character whose first word is no vtable of the game is not read further (a freed one).
+    if vtable_rva(peek::<usize>(chr), base, size) == 0 {
+        return Some((v, None));
+    }
+    v.spawned = chr;
+    v.npc = peek::<i32>(chr + CHR_NPC_PARAM);
+    let modules = peek::<usize>(chr + std::mem::offset_of!(ChrIns, modules));
+    link!(5, modules, std::mem::size_of::<ChrInsModuleContainer>());
+    let physics = peek::<usize>(modules + std::mem::offset_of!(ChrInsModuleContainer, physics));
+    link!(6, physics, std::mem::size_of::<CSChrPhysicsModule>());
+    let p = peek::<[f32; 4]>(physics + std::mem::offset_of!(CSChrPhysicsModule, position));
+    Some((v, Some((p[0], p[1], p[2]))))
 }
 
 #[cfg(test)]
@@ -652,5 +2177,841 @@ mod melina_watch_tests {
             grace_put(&mut list, 0x30_0000 + i * 0x100, 5);
         }
         assert_eq!(list.len(), GRACE_TIS_MAX);
+    }
+}
+
+#[cfg(test)]
+mod grace_probe_tests {
+    use super::*;
+
+    /// docs/plans/2026-12-06/06-melina-shared-outcome.md Part A: the poll runs in a session while resting or within a
+    /// minute of Melina news, every 250 ms.
+    #[test]
+    fn the_grace_poll_runs_only_while_melina_is_near() {
+        assert!(poll_wanted(true, true, None));
+        assert!(poll_wanted(true, false, Some(Duration::from_secs(59))));
+        assert!(!poll_wanted(true, false, Some(MELINA_NEAR)));
+        assert!(!poll_wanted(true, false, None));
+        assert!(!poll_wanted(false, true, Some(Duration::ZERO)), "out of a session");
+        let t = Instant::now();
+        assert!(poll_due(None, t));
+        assert!(!poll_due(Some(t), t + Duration::from_millis(249)));
+        assert!(poll_due(Some(t), t + GRACE_POLL_EVERY));
+    }
+
+    /// The poll line names the object, its instance, its controller and the spawned character; none: one word.
+    #[test]
+    fn the_grace_line_reads_as_specified() {
+        assert_eq!(grace_text(&GraceView::default(), None), "melina_watch: grace talk object none");
+        let v = GraceView {
+            exists: true,
+            esd: 1000,
+            block: 0x3C2A_2500,
+            ti: 0x10_0000,
+            active: true,
+            base: 7000,
+            line: 2,
+            ctrl: 0x20_0000,
+            spawn_asked: 0,
+            dismiss_asked: 0,
+            request: [1, 2, 3, 4],
+            spawned: 0x30_0000,
+            npc: 21_800_000,
+            vtables: [0x2c0_0000, 0, 0x2c0_0100],
+        };
+        assert_eq!(
+            grace_text(&v, Some((1.0, 2.25, -3.0))),
+            "melina_watch: grace talk object exists — ESD 1000 block 0x3c2a2500, instance 0x100000 active 1 talk 7000 line 2, controller 0x200000 state (spawn asked 0, dismiss asked 0, request [1, 2, 3, 4]), spawned NpcParam 21800000 at (1.0, 2.2, -3.0); vtable rvas 0x2c00000 0x0 0x2c00100"
+        );
+        let none = GraceView { spawned: 0, ..v };
+        assert!(grace_text(&none, None).contains("spawned none;"));
+        assert!(grace_text(&v, None).contains("at ?;"));
+    }
+
+    /// The command lines carry the arguments as the game passes them and say whether rcx is the grace talk's controller.
+    #[test]
+    fn the_command_lines_read_as_specified() {
+        let stack = [5, 6, 1, u64::from(2.5f32.to_bits()), u64::from(0.5f32.to_bits())];
+        let call = |c: usize| Some((0x10_0000, c, GraceFrom::Call));
+        assert_eq!(
+            spawn_text(0x20_0000, [21_800_000, 0xFFFF_FFFF, 3], stack, call(0x20_0000)),
+            "melina_watch: talk command 128 (spawn) rcx 0x200000 rdx 21800000 r8 -1 r9 3 stack [5, 6, 1, 2.500, 0.500] (controller of the grace talk: yes)"
+        );
+        assert!(spawn_text(0x20_0000, [0; 3], [0; 5], call(0x30_0000)).ends_with("(controller of the grace talk: no)"));
+        assert!(spawn_text(0x20_0000, [0; 3], [0; 5], None).ends_with("(controller of the grace talk: unknown)"));
+        assert!(spawn_text(0x20_0000, [0; 3], [0; 5], call(0)).ends_with("(controller of the grace talk: unknown)"));
+        let polled = Some((0x10_0000, 0x20_0000, GraceFrom::Poll));
+        assert!(spawn_text(0x20_0000, [0; 3], [0; 5], polled).ends_with("(controller of the grace talk: yes, as polled)"));
+        assert!(spawn_text(0x30_0000, [0; 3], [0; 5], polled).ends_with("(controller of the grace talk: no, as polled)"));
+        assert_eq!(
+            dismiss_text(0x20_0000, 7, 1.5, call(0x20_0000)),
+            "melina_watch: talk command 129 (dismiss) rcx 0x200000 rdx 7 xmm2 1.500 (controller of the grace talk: yes)"
+        );
+        assert_eq!(
+            outside_text(0x10_0000, 7000, 0, [0xFFFF_FFFF, 0xFFFF_FFFF], 0x10_0000),
+            "melina_watch: a talk started outside the update hook: instance 0x100000 talk 7000 line 0 (a2 -1, flag -1, the grace talk's instance)"
+        );
+        assert!(outside_text(0x10_0000, 1, 0, [0, 0], 0).ends_with("(a2 0, flag 0)"));
+    }
+
+    /// Review fix: a command line compares with the grace talk read at the call, else with the poll's reading only from
+    /// the same load and younger than a second; an older load's or a stale reading is "unknown", never a "no".
+    #[test]
+    fn a_command_line_never_uses_a_stale_reading() {
+        let t = Instant::now();
+        let seen = Some(GraceSeen { ti: 0x10_0000, ctrl: 0x20_0000, load: 4, at: t });
+        assert_eq!(grace_for_line(Some((1, 2)), seen, 4, t), Some((1, 2, GraceFrom::Call)), "the call's own reading first");
+        assert_eq!(grace_for_line(None, seen, 4, t + Duration::from_millis(900)), Some((0x10_0000, 0x20_0000, GraceFrom::Poll)));
+        assert_eq!(grace_for_line(None, seen, 4, t + GRACE_FRESH), None, "a stale reading");
+        assert_eq!(grace_for_line(None, seen, 5, t), None, "another load's");
+        assert_eq!(grace_for_line(None, None, 4, t), None, "the poll stopped (forgotten)");
+    }
+
+    /// Review fix: the poll asks the OS at most its budget a poll; past it the chain is put off (never recorded as
+    /// refused), a known pointer and a cached region cost nothing, and a new load or pointer is checked again.
+    #[test]
+    fn the_grace_poll_keeps_to_its_os_budget() {
+        let mut links = GraceLinks::<3>::new();
+        let no = |_: usize, _: usize| false;
+        let yes = |_: usize, _: usize| true;
+        let ask_yes = |_: usize, _: usize| Some(true);
+        let ask_no = |_: usize, _: usize| Some(false);
+        let mut budget = 1;
+        assert_eq!(links.check(0, (0x1000_0000, 8), 1, &mut budget, no, ask_yes), Some(true), "one OS question");
+        assert_eq!(budget, 0);
+        assert_eq!(links.check(1, (0x2000_0000, 8), 1, &mut budget, no, |_, _| panic!("over the budget")), None, "put off");
+        assert_eq!(links.check(0, (0x1000_0000, 8), 1, &mut budget, no, |_, _| panic!("known")), Some(true));
+        assert_eq!(links.check(1, (0x2000_0000, 8), 1, &mut budget, yes, |_, _| panic!("cached")), Some(true));
+        assert_eq!(links.check(2, (0x10, 8), 1, &mut budget, yes, ask_yes), Some(false), "a null pointer");
+        let mut budget = 1;
+        assert_eq!(links.check(2, (0x3000_0000, 8), 1, &mut budget, no, ask_no), Some(false), "refused");
+        assert_eq!(links.check(2, (0x3000_0000, 8), 1, &mut 1, no, |_, _| panic!("a refusal is kept")), Some(false));
+        // A put-off link was not recorded: it is asked when the budget allows.
+        let mut fresh = GraceLinks::<2>::new();
+        assert_eq!(fresh.check(0, (0x1000_0000, 8), 1, &mut 0, no, ask_yes), None);
+        assert_eq!(fresh.check(0, (0x1000_0000, 8), 1, &mut 1, no, ask_yes), Some(true));
+        // A new load forgets every answer.
+        assert_eq!(fresh.check(0, (0x1000_0000, 8), 2, &mut 0, no, ask_yes), None);
+        assert_eq!(GRACE_ASKS_PER_POLL, 1);
+    }
+
+    /// Cross review of build 22: a question the shared `os_check_budget` refused (`readable_now` None: another probe
+    /// asked the OS within 0.5 s) is put off like a spent poll budget; nothing is kept, the next poll asks again, and
+    /// only a real "no" from the OS is kept for the load.
+    #[test]
+    fn a_question_the_shared_budget_refused_is_asked_on_the_next_poll() {
+        let no = |_: usize, _: usize| false;
+        let mut links = GraceLinks::<2>::new();
+        assert_eq!(links.check(0, (0x1000_0000, 8), 1, &mut 1, no, |_, _| None), None, "refused by the shared budget");
+        assert_eq!(links.check(0, (0x1000_0000, 8), 1, &mut 1, no, |_, _| Some(true)), Some(true), "asked again");
+        assert_eq!(links.check(0, (0x1000_0000, 8), 1, &mut 1, no, |_, _| panic!("known")), Some(true));
+        assert_eq!(links.check(1, (0x2000_0000, 8), 1, &mut 1, no, |_, _| None), None);
+        assert_eq!(links.check(1, (0x2000_0000, 8), 1, &mut 1, no, |_, _| Some(false)), Some(false), "a real refusal");
+        assert_eq!(links.check(1, (0x2000_0000, 8), 1, &mut 1, no, |_, _| panic!("a refusal is kept")), Some(false));
+        // A refused question after a known pointer changed keeps nothing for the new pointer either.
+        assert_eq!(links.check(0, (0x3000_0000, 8), 1, &mut 1, no, |_, _| None), None);
+        assert_eq!(links.check(0, (0x3000_0000, 8), 1, &mut 1, no, |_, _| Some(true)), Some(true));
+    }
+
+    /// The seen-instance set belongs to its load and stops growing when full.
+    #[test]
+    fn seen_instances_belong_to_their_load() {
+        let mut set = None;
+        seen_put(&mut set, 0x10_0000, 4);
+        seen_put(&mut set, 0x10_0000, 4);
+        assert_eq!(set.as_ref().map(|(l, t)| (*l, t.len())), Some((4, 1)));
+        seen_put(&mut set, 0x20_0000, 5);
+        assert!(set.as_ref().is_some_and(|(l, t)| *l == 5 && t.len() == 1 && t.contains(&0x20_0000)));
+        for i in 0..SEEN_TIS_MAX + 10 {
+            seen_put(&mut set, 0x30_0000 + i * 0x100, 5);
+        }
+        assert_eq!(set.as_ref().map(|(_, t)| t.len()), Some(SEEN_TIS_MAX));
+    }
+
+    /// A vtable outside the game image reads 0 (a heap word, a freed object).
+    #[test]
+    fn a_vtable_is_named_only_inside_the_image() {
+        assert_eq!(vtable_rva(0x1_42c0_0000, 0x1_4000_0000, 0x600_0000), 0x2c0_0000);
+        assert_eq!(vtable_rva(0x7ff6_0000_0000, 0x1_4000_0000, 0x600_0000), 0);
+        assert_eq!(vtable_rva(0x1_42c0_0000, 0x1_4000_0000, 0), 0, "no image size");
+        // The three hooked entries sit at their own functions; the talk start is the listener's start.
+        assert_eq!(TALK_START_HOOK_OFFSET, START_OFFSET);
+        assert_eq!(TALK_START_HOOK_PROLOGUE[..START_PROLOGUE.len()], START_PROLOGUE);
+        assert!(MELINA_SPAWN_PROLOGUE.len() >= 15 && MELINA_DISMISS_PROLOGUE.len() >= 15 && TALK_START_HOOK_PROLOGUE.len() >= 15);
+    }
+}
+
+/// docs/plans/2026-12-06/07-boss-talk-and-echo.md: the decision [`step`] run frame by frame on one or two games, each
+/// with one talk script (Margit's ESD and block) whose instance the test plays like the game would.
+#[cfg(test)]
+mod echo_tests {
+    use super::*;
+    use crate::boss_rules::BossView;
+
+    const KEY: Key = (204101000, 0x0A00_0000);
+    const TI: usize = 0x7ff4_aa3e_6000;
+    const SCRIPT: usize = 0x7ff4_aa3e_5500;
+    /// Margit's bar handle in test 7 (the boss); another NPC's handle.
+    const MARGIT: u64 = 0x0a00_0000_1000_0018;
+    const NPC: u64 = 0x0a00_0000_1000_0099;
+    const PHASE_LINE: i32 = 20480000;
+    const KILL_LINE: i32 = 20480100;
+    const FRAME: Duration = Duration::from_millis(16);
+
+    const ON: Switches = Switches { talk_once: true, boss_local: true, no_echo: true, quiet: true, watch: true };
+    /// Build 21: `talk_once` on, the three behaviour switches and the probes off.
+    const BUILD_21: Switches = Switches { talk_once: true, boss_local: false, no_echo: false, quiet: false, watch: false };
+
+    struct Fake {
+        /// The boss in a bar slot.
+        boss: u64,
+        dead_at: Option<Instant>,
+        others: u32,
+    }
+
+    impl Env for Fake {
+        fn classify(&mut self, owner: u64) -> Class {
+            let view = BossView { bars: [self.boss, u64::MAX, u64::MAX], fight: [u64::MAX; 3], last_fight_ago: Some(Duration::ZERO) };
+            Class { boss: crate::boss_rules::fight_boss_in(owner, &view), view }
+        }
+
+        fn down(&mut self) -> Down {
+            Down { dead_at: self.dead_at, others: self.others }
+        }
+    }
+
+    /// One game: its decision state, the talk instance of its one talk script, what it did.
+    struct Game {
+        state: State,
+        env: Fake,
+        owner: u64,
+        /// The talk script's instance and the world load (a reload rebuilds the instance).
+        ti: usize,
+        load: u32,
+        active: bool,
+        base: i32,
+        line: i32,
+        ends_at: Option<Instant>,
+        /// How long a talk plays once started (by the game's own script or by a start action).
+        talk_len: Duration,
+        /// Whether a start action makes the instance play.
+        starts_take: bool,
+        inbox: Vec<(Key, i32, i32, bool)>,
+        lines: u32,
+        ends: u32,
+        starts: u32,
+        end_calls: u32,
+        logs: Vec<String>,
+    }
+
+    impl Game {
+        fn new(owner: u64) -> Game {
+            Game {
+                state: State::default(),
+                env: Fake { boss: MARGIT, dead_at: None, others: 1 },
+                owner,
+                ti: TI,
+                load: 1,
+                active: false,
+                base: 0,
+                line: 0,
+                ends_at: None,
+                talk_len: Duration::from_millis(6500),
+                starts_take: true,
+                inbox: Vec::new(),
+                lines: 0,
+                ends: 0,
+                starts: 0,
+                end_calls: 0,
+                logs: Vec::new(),
+            }
+        }
+
+        /// The instance starts playing `base` (the game's own talk script, or a start action).
+        fn play(&mut self, base: i32, now: Instant) {
+            self.active = true;
+            self.base = base;
+            self.line = 0;
+            self.ends_at = Some(now + self.talk_len);
+        }
+
+        /// One update of the talk script: the decision and its actions; the reports it sends.
+        fn frame(&mut self, now: Instant, sw: Switches) -> Vec<(Key, i32, i32, bool)> {
+            if self.active && self.ends_at.is_some_and(|t| now >= t) {
+                self.active = false;
+            }
+            let mut out = Actions::default();
+            let msgs = std::mem::take(&mut self.inbox);
+            receive(&mut self.state, &msgs, now, sw, &mut out);
+            expire(&mut self.state, now, sw);
+            let u = Update {
+                key: KEY,
+                script: SCRIPT,
+                ti: self.ti,
+                active: self.active,
+                base: self.base,
+                line: self.line,
+                owner: self.owner,
+                load: self.load,
+            };
+            step(&mut self.state, &u, sw, now, &mut self.env, &mut out);
+            if out.end {
+                self.end_calls += 1;
+                self.active = false;
+            }
+            if let Some(base) = out.start {
+                self.starts += 1;
+                if self.starts_take {
+                    self.play(base, now);
+                }
+            }
+            self.logs.extend(out.logs.into_iter().map(|(_, t)| t));
+            out.reports
+                .iter()
+                .map(|r| {
+                    if r.end {
+                        self.ends += 1;
+                    } else {
+                        self.lines += 1;
+                    }
+                    (KEY, r.base, r.line, r.end)
+                })
+                .collect()
+        }
+
+        fn logged(&self, part: &str) -> usize {
+            self.logs.iter().filter(|l| l.contains(part)).count()
+        }
+    }
+
+    /// Two games `frames` frames long, messages `latency` frames on the wire; `own` plays each game's own talk. Returns
+    /// the ENDs delivered to a and to b.
+    fn run(
+        a: &mut Game,
+        b: &mut Game,
+        frames: u32,
+        latency: u32,
+        sw: Switches,
+        mut own: impl FnMut(u32, Instant, &mut Game, &mut Game),
+    ) -> (u32, u32) {
+        let t0 = Instant::now();
+        // (delivery frame, to b, the message).
+        type Wire = (u32, bool, (Key, i32, i32, bool));
+        let mut wire: Vec<Wire> = Vec::new();
+        let (mut ends_to_a, mut ends_to_b) = (0, 0);
+        for f in 0..frames {
+            let now = t0 + FRAME * f;
+            own(f, now, a, b);
+            let (due, later): (Vec<_>, Vec<_>) = wire.into_iter().partition(|(at, _, _)| *at <= f);
+            wire = later;
+            for (_, to_b, m) in due {
+                if to_b {
+                    ends_to_b += u32::from(m.3);
+                    b.inbox.push(m);
+                } else {
+                    ends_to_a += u32::from(m.3);
+                    a.inbox.push(m);
+                }
+            }
+            wire.extend(a.frame(now, sw).into_iter().map(|m| (f + latency, true, m)));
+            wire.extend(b.frame(now, sw).into_iter().map(|m| (f + latency, false, m)));
+        }
+        (ends_to_a, ends_to_b)
+    }
+
+    /// One game alone, frames `from..to` after `t0`; `own` plays its talk and delivers reports.
+    fn solo(g: &mut Game, t0: Instant, frames: std::ops::Range<u32>, sw: Switches, mut own: impl FnMut(u32, Instant, &mut Game)) {
+        for f in frames {
+            let now = t0 + FRAME * f;
+            own(f, now, g);
+            g.frame(now, sw);
+        }
+    }
+
+    /// B: both games play a (non-boss) line themselves, 66 ms apart, 10 frames of latency: each reports it once and
+    /// sends its END once, nobody starts it, both ENDs arrive.
+    #[test]
+    fn a_line_both_games_play_is_reported_once_and_does_not_bounce() {
+        let (mut a, mut b) = (Game::new(NPC), Game::new(NPC));
+        let (to_a, to_b) = run(&mut a, &mut b, 1200, 10, ON, |f, now, a, b| {
+            if f == 0 {
+                a.play(PHASE_LINE, now);
+            }
+            if f == 4 {
+                b.play(PHASE_LINE, now);
+            }
+        });
+        assert_eq!((a.lines, b.lines), (1, 1), "one report each");
+        assert_eq!((a.ends, b.ends), (1, 1), "one END each");
+        assert_eq!((to_a, to_b), (1, 1), "both ENDs delivered");
+        assert_eq!((a.starts, b.starts), (0, 0), "nobody plays the other's copy");
+        assert!(a.logged("absorbed (both games play it)") >= 1 && b.logged("absorbed (both games play it)") >= 1);
+        assert!(a.state.listened.is_empty() && b.state.listened.is_empty(), "the entries went with the ENDs");
+    }
+
+    /// B: a report of a line this game played itself 3 s ago (a late echo) is not started.
+    #[test]
+    fn a_late_report_of_a_line_played_here_is_not_started() {
+        let t0 = Instant::now();
+        for (sw, never) in [(ON, true), (BUILD_21, false)] {
+            let mut g = Game::new(NPC);
+            g.talk_len = Duration::from_secs(2);
+            solo(&mut g, t0, 0..600, sw, |f, now, g| {
+                if f == 0 {
+                    g.play(PHASE_LINE, now);
+                }
+                if f == 300 {
+                    g.inbox.push((KEY, PHASE_LINE, 1, false));
+                }
+            });
+            assert_eq!((g.lines, g.ends), (1, 1), "its own copy reported once");
+            assert_eq!(g.starts == 0, never, "starts: {}", g.starts);
+            if never {
+                assert_eq!(g.logged("from a report not started — this game played it"), 1);
+            }
+        }
+    }
+
+    /// C: a listened line that played and stopped is not started again while no END comes (build 21: again every 6.5 s
+    /// until the entry expired).
+    #[test]
+    fn a_finished_listened_line_is_not_started_again() {
+        let t0 = Instant::now();
+        let mut g = Game::new(NPC);
+        solo(&mut g, t0, 0..1500, ON, |f, _, g| {
+            if f == 0 {
+                g.inbox.push((KEY, PHASE_LINE, 0, false));
+            }
+        });
+        assert_eq!(g.starts, 1);
+        assert_eq!(g.lines, 0, "what it plays for the other player is not reported back");
+        let mut old = Game::new(NPC);
+        solo(&mut old, t0, 0..1500, BUILD_21, |f, _, g| {
+            if f == 0 {
+                g.inbox.push((KEY, PHASE_LINE, 0, false));
+            }
+        });
+        assert!(old.starts >= 3, "build 21 restarted it: {}", old.starts);
+    }
+
+    /// C: a start the instance never plays is made again twice, 1 s apart, then given up with one line.
+    #[test]
+    fn a_start_that_never_plays_is_retried_twice() {
+        let t0 = Instant::now();
+        let mut g = Game::new(NPC);
+        g.starts_take = false;
+        solo(&mut g, t0, 0..1200, ON, |f, _, g| {
+            if f == 0 {
+                g.inbox.push((KEY, PHASE_LINE, 0, false));
+            }
+        });
+        assert_eq!(g.starts, 3, "the start and two retries");
+        assert_eq!(g.logged("never started here after 2 retries — given up"), 1);
+        assert_eq!(g.logged("— retry 1"), 1);
+        assert_eq!(g.logged("— retry 2"), 1);
+    }
+
+    /// B (review): a report from line 0 of a talk this game's own copy played 2.8 s ago is the other player's new
+    /// conversation with the NPC (the same greeting talk id): it is played here. One 1 s after the own copy is taken as
+    /// a late report of the same play and not started. Either way the entry blocks talking to the NPC.
+    #[test]
+    fn a_new_conversation_with_the_same_greeting_is_heard() {
+        let t0 = Instant::now();
+        for (at, started) in [(300, true), (185, false)] {
+            let mut g = Game::new(NPC);
+            g.talk_len = Duration::from_secs(2);
+            solo(&mut g, t0, 0..at + 2, ON, |f, now, g| {
+                if f == 0 {
+                    g.play(PHASE_LINE, now);
+                }
+                if f == at {
+                    g.inbox.push((KEY, PHASE_LINE, 0, false));
+                }
+            });
+            assert_eq!(g.starts, u32::from(started), "report at frame {at}");
+            assert!(entry_busy(&g.state.listened[&KEY], TI, true), "report at frame {at}: busy");
+        }
+    }
+
+    /// C (review): a reload rebuilds the NPC's talk script (a new instance) while the other player's conversation plays
+    /// here: the new instance takes the entry over and plays it again; the talker's END ends it there and the entry
+    /// goes, so this game's own talk with the NPC is reported again (the entry used to wait for the old instance).
+    #[test]
+    fn a_talk_whose_instance_went_in_a_reload_is_taken_over() {
+        let t0 = Instant::now();
+        let mut g = Game::new(NPC);
+        g.talk_len = Duration::from_secs(20);
+        solo(&mut g, t0, 0..100, ON, |f, _, g| {
+            if f == 0 {
+                g.inbox.push((KEY, PHASE_LINE, 0, false));
+            }
+        });
+        assert_eq!(g.starts, 1);
+        // The reload: 3 s without updates, then the script's new instance, idle.
+        g.ti = TI + 0x1000;
+        g.load += 1;
+        g.active = false;
+        solo(&mut g, t0, 300..400, ON, |_, _, _| {});
+        assert_eq!(g.starts, 2, "started again on the new instance");
+        assert_eq!(g.logged("taken over by talk script"), 1);
+        solo(&mut g, t0, 400..402, ON, |f, _, g| {
+            if f == 400 {
+                g.inbox.push((KEY, PHASE_LINE, 0, true));
+            }
+        });
+        assert_eq!(g.end_calls, 1, "the talker's END ends it on the new instance");
+        assert!(g.state.listened.is_empty());
+        solo(&mut g, t0, 402..420, ON, |f, now, g| {
+            if f == 405 {
+                g.play(KILL_LINE, now);
+            }
+        });
+        assert_eq!(g.lines, 1, "this game's own talk is reported");
+        // A rebuilt script at the same address in the next load, not playing the started talk: taken over as well.
+        let mut same = Game::new(NPC);
+        same.talk_len = Duration::from_secs(20);
+        solo(&mut same, t0, 0..100, ON, |f, _, g| {
+            if f == 0 {
+                g.inbox.push((KEY, PHASE_LINE, 0, false));
+            }
+        });
+        same.load += 1;
+        same.active = false;
+        solo(&mut same, t0, 300..310, ON, |_, _, _| {});
+        assert_eq!(same.starts, 2);
+    }
+
+    /// C: the entry of a started talk expires (no news for 30 s) while it still plays: the talker path does not report
+    /// it as this game's own (build 21 did: the guest then heard it from the host).
+    #[test]
+    fn a_replay_is_not_reported_after_its_entry_expires() {
+        let t0 = Instant::now();
+        for (sw, leaks) in [(ON, false), (BUILD_21, true)] {
+            let mut g = Game::new(NPC);
+            g.talk_len = Duration::from_secs(40);
+            solo(&mut g, t0, 0..2800, sw, |f, _, g| {
+                if f == 0 {
+                    g.inbox.push((KEY, PHASE_LINE, 0, false));
+                }
+            });
+            assert_eq!(g.starts, 1);
+            assert_eq!(g.lines > 0, leaks);
+            if !leaks {
+                assert_eq!(g.ends, 0);
+                assert!(g.state.replaying.is_empty(), "the marker went when the replay stopped");
+            }
+        }
+    }
+
+    /// Build 22 review: the talker skips talk A this game started for it and moves on to talk B, then leaves (END B)
+    /// while A's copy still plays here. The copy is not reported as this game's own (no echo of A back to the talker).
+    #[test]
+    fn a_started_talk_left_by_a_new_talks_end_is_not_reported() {
+        const OTHER: i32 = PHASE_LINE + 1000;
+        let t0 = Instant::now();
+        let mut g = Game::new(NPC);
+        g.talk_len = Duration::from_secs(6);
+        solo(&mut g, t0, 0..700, ON, |f, _, g| match f {
+            0 => g.inbox.push((KEY, PHASE_LINE, 0, false)),
+            30 => g.inbox.push((KEY, OTHER, 0, false)),
+            220 => g.inbox.push((KEY, OTHER, 0, true)),
+            _ => {}
+        });
+        assert_eq!(g.starts, 1, "only A was started");
+        assert_eq!((g.lines, g.ends), (0, 0), "nothing reported");
+        assert!(g.state.replaying.is_empty(), "the marker went when A's copy stopped");
+    }
+
+    /// A: a talk whose owner is the boss is never reported (nor its END), and a report of the boss's talk is not
+    /// played; with `boss_talk_local` off it is relayed like a conversation.
+    #[test]
+    fn boss_talk_is_neither_reported_nor_played_from_a_report() {
+        let t0 = Instant::now();
+        for (local, reported, started) in [(true, 0, 0), (false, 1, 1)] {
+            let sw = Switches { boss_local: local, ..ON };
+            let mut g = Game::new(MARGIT);
+            solo(&mut g, t0, 0..1500, sw, |f, now, g| {
+                if f == 0 {
+                    g.play(PHASE_LINE, now);
+                }
+                if f == 1000 {
+                    g.inbox.push((KEY, KILL_LINE, 0, false));
+                }
+            });
+            assert_eq!((g.lines, g.ends), (reported, reported));
+            assert_eq!(g.starts, started);
+            // One line per (script, base): its own phase line, and (A on) the reported kill line's NPC here.
+            assert_eq!(g.logged("is the boss's (owner 0xa00000010000018"), if local { 2 } else { 1 });
+            assert_eq!(g.logged("— kept in this game") > 0, local);
+        }
+    }
+
+    /// A: the host's player dies and its own Margit plays the kill line (kept here: nobody else alive in this test, so
+    /// D leaves it); the guest never hears it (build 21: the guest played it 0.1 s later).
+    #[test]
+    fn a_partners_death_line_is_not_heard() {
+        for (sw, heard) in [(ON, false), (BUILD_21, true)] {
+            let (mut host, mut guest) = (Game::new(MARGIT), Game::new(MARGIT));
+            host.env.others = 0;
+            run(&mut host, &mut guest, 900, 10, sw, |f, now, host, _| {
+                if f == 10 {
+                    host.env.dead_at = Some(now);
+                    host.play(KILL_LINE, now);
+                }
+            });
+            assert_eq!(host.end_calls, 0, "a wipe keeps the line here");
+            assert_eq!(guest.starts > 0, heard);
+            assert_eq!(host.lines > 0, heard);
+        }
+    }
+
+    /// D: this player's death line is ended at once while another player is alive, even when the 0 HP is seen a frame
+    /// after the talk began; its restarts are ended again, at most 3 times a death; a talk 5 s after the death is not.
+    #[test]
+    fn the_own_death_line_is_quiet_while_a_partner_fights() {
+        let t0 = Instant::now();
+        let mut g = Game::new(MARGIT);
+        g.env.others = 1;
+        g.talk_len = Duration::from_millis(300);
+        let starts = [10, 40, 70, 100, 130];
+        solo(&mut g, t0, 0..1000, ON, |f, now, g| {
+            if starts.contains(&f) {
+                g.play(KILL_LINE, now);
+            }
+            if f == 11 {
+                // The 0 HP mark comes one frame after the talk script's reaction.
+                g.env.dead_at = Some(t0 + FRAME * 10);
+            }
+            if f == 10 + 5000 / 16 {
+                g.play(PHASE_LINE, now);
+            }
+        });
+        assert_eq!(g.end_calls, 4, "the line and three restarts this death");
+        assert_eq!(g.logged("this player's boss line 20480100 ended ("), 4);
+        assert_eq!(g.logged("1 other player(s) still fight"), 4);
+        assert_eq!(g.logged("restarted yes"), 3);
+        assert_eq!(g.logged("not ended (3 restarts ended this death already)"), 1);
+        assert_eq!(g.lines + g.ends, 0, "a boss's talk is never reported");
+        // A new death counts again.
+        g.env.dead_at = Some(t0 + FRAME * 2000);
+        solo(&mut g, t0, 2000..2100, ON, |f, now, g| {
+            if f == 2001 {
+                g.play(KILL_LINE, now);
+            }
+        });
+        assert_eq!(g.end_calls, 5);
+        // With the switch off the line plays.
+        let mut off = Game::new(MARGIT);
+        off.env.dead_at = Some(t0);
+        solo(&mut off, t0, 0..100, Switches { quiet: false, ..ON }, |f, now, g| {
+            if f == 1 {
+                g.play(KILL_LINE, now);
+            }
+        });
+        assert_eq!(off.end_calls, 0);
+    }
+
+    /// D: when nobody else is alive (a wipe), the last death's line plays.
+    #[test]
+    fn a_wipe_keeps_the_last_death_line() {
+        let t0 = Instant::now();
+        let mut g = Game::new(MARGIT);
+        g.env.others = 0;
+        g.env.dead_at = Some(t0);
+        solo(&mut g, t0, 0..100, ON, |f, now, g| {
+            if f == 3 {
+                g.play(KILL_LINE, now);
+            }
+        });
+        assert_eq!(g.end_calls, 0);
+        assert_eq!(g.logged("kept (nobody else fights)"), 1);
+    }
+
+    /// The death line's window: from 0.2 s before the 0 HP to 1 s after it; its restarts' to 3 s after it.
+    #[test]
+    fn the_death_line_window() {
+        let t = Instant::now() + Duration::from_secs(10);
+        let ms = |n: i64| if n >= 0 { t + Duration::from_millis(n as u64) } else { t - Duration::from_millis((-n) as u64) };
+        assert!(quiet_due(ms(0), t, QUIET_FIRST));
+        assert!(quiet_due(ms(-200), t, QUIET_FIRST));
+        assert!(!quiet_due(ms(-201), t, QUIET_FIRST));
+        assert!(quiet_due(ms(1000), t, QUIET_FIRST));
+        assert!(!quiet_due(ms(1001), t, QUIET_FIRST));
+        assert!(quiet_due(ms(3000), t, QUIET_WINDOW));
+        assert!(!quiet_due(ms(3001), t, QUIET_WINDOW));
+    }
+
+    /// D (review): only this death's line and its restarts are ended; a boss line the partner causes in the window (the
+    /// boss's phase change 0.3 s before this player's 0 HP, its phase or death line after the death line) plays, and a
+    /// boss line 1.5 s after the 0 HP with no death line before it plays too.
+    #[test]
+    fn only_the_death_line_and_its_restarts_are_quiet() {
+        let t0 = Instant::now();
+        let mut g = Game::new(MARGIT);
+        g.talk_len = Duration::from_millis(300);
+        // 0 HP at frame 100 (1.6 s).
+        let dead = t0 + FRAME * 100;
+        solo(&mut g, t0, 0..400, ON, |f, now, g| {
+            if f == 82 {
+                // The phase line 0.29 s before the 0 HP (not yet dead: the 0 HP is marked at frame 100).
+                g.play(PHASE_LINE, now);
+            }
+            if f == 100 {
+                g.env.dead_at = Some(dead);
+            }
+            if f == 102 {
+                g.play(KILL_LINE, now);
+            }
+            if f == 160 {
+                // The partner kills the boss 0.96 s after this player's 0 HP: the boss's own line.
+                g.play(PHASE_LINE + 1, now);
+            }
+        });
+        assert_eq!(g.end_calls, 1, "only the death line");
+        assert_eq!(g.logged("this player's boss line 20480100 ended ("), 1);
+        assert_eq!(g.logged("boss line 20480001 kept ("), 1);
+        let mut late = Game::new(MARGIT);
+        late.talk_len = Duration::from_millis(300);
+        late.env.dead_at = Some(t0);
+        solo(&mut late, t0, 0..200, ON, |f, now, g| {
+            if f == 94 {
+                g.play(PHASE_LINE, now);
+            }
+        });
+        assert_eq!(late.end_calls, 0, "1.5 s after the 0 HP is not the death line");
+    }
+
+    /// With the three behaviour switches off the module is build 21: both copies' reports bounce, a late echo restarts
+    /// the finished line every 6.5 s, and the boss's lines (the kill line too) are relayed.
+    #[test]
+    fn live_switches_off_reproduce_build_21() {
+        let (mut a, mut b) = (Game::new(MARGIT), Game::new(MARGIT));
+        run(&mut a, &mut b, 1200, 10, BUILD_21, |f, now, a, b| {
+            if f == 0 {
+                a.play(PHASE_LINE, now);
+            }
+            if f == 4 {
+                b.play(PHASE_LINE, now);
+            }
+        });
+        assert!(a.lines > 5 && b.lines > 5, "reports bounce: {} / {}", a.lines, b.lines);
+        assert!(a.logs.iter().chain(&b.logs).all(|l| !l.contains("boss's") && !l.contains("absorbed")), "no new lines");
+        // Every new-switch decision off: nothing of A/B/C/D in the state.
+        assert!(a.state.own_played.is_empty() && a.state.replaying.is_empty() && a.state.class_logged.is_empty());
+        // The same run with the switches on: once each.
+        let (mut a, mut b) = (Game::new(MARGIT), Game::new(MARGIT));
+        run(&mut a, &mut b, 1200, 10, Switches { watch: false, ..ON }, |f, now, a, b| {
+            if f == 0 {
+                a.play(PHASE_LINE, now);
+            }
+            if f == 4 {
+                b.play(PHASE_LINE, now);
+            }
+        });
+        assert_eq!((a.lines, b.lines, a.starts, b.starts), (0, 0, 0, 0), "a boss's line stays in each game");
+    }
+
+    /// The other player's conversation blocks talking to the NPC; a talk both games play and a boss's do not.
+    #[test]
+    fn only_the_other_players_conversation_is_busy() {
+        let t = Instant::now();
+        let mut l = Listened::new(PHASE_LINE, 0, false, t);
+        l.ti = TI;
+        assert!(entry_busy(&l, TI, true));
+        assert!(!entry_busy(&l, TI + 0x100, true));
+        l.phase = Phase::Both;
+        assert!(entry_busy(&l, TI, true), "played here lately only: may be the other player's conversation");
+        l.both_here = true;
+        assert!(!entry_busy(&l, TI, true), "both games play it now");
+        l.phase = Phase::Done;
+        assert!(entry_busy(&l, TI, true), "the talker has not ended its conversation");
+        l.boss = Some(true);
+        assert!(!entry_busy(&l, TI, true));
+        assert!(entry_busy(&l, TI, false));
+        l.ended = true;
+        assert!(!entry_busy(&l, TI, false));
+    }
+
+    /// The probe lines: 200 a load, one cap line, again at the next load.
+    #[test]
+    fn the_watch_lines_have_a_budget_per_load() {
+        let mut cap = LoadCap::new();
+        for _ in 0..3 {
+            assert_eq!(cap.admit(4, 3), Admit::Log);
+        }
+        assert_eq!(cap.admit(4, 3), Admit::Cap);
+        assert_eq!(cap.admit(4, 3), Admit::Skip);
+        assert_eq!(cap.admit(5, 3), Admit::Log);
+    }
+
+    /// Boss questions: once per (instance, env, answer) a load; boss instances kept per load with their ESD.
+    #[test]
+    fn boss_questions_and_instances_are_kept_per_load() {
+        let mut seen = (0, Vec::new());
+        assert!(question_new(&mut seen, 3, (TI, 52, 1)));
+        assert!(!question_new(&mut seen, 3, (TI, 52, 1)));
+        assert!(question_new(&mut seen, 3, (TI, 52, 0)), "another answer");
+        assert!(question_new(&mut seen, 4, (TI, 52, 1)), "the next load");
+        let mut list = Vec::new();
+        boss_put(&mut list, TI, 3, 204101000);
+        boss_put(&mut list, TI, 3, 204101000);
+        assert_eq!(list, [(TI, 3, 204101000)]);
+        boss_put(&mut list, TI + 8, 4, 1);
+        assert_eq!(list, [(TI + 8, 4, 1)]);
+        for i in 0..BOSS_TIS_MAX + 2 {
+            boss_put(&mut list, TI + 0x100 * (i + 1), 4, 1);
+        }
+        assert_eq!(list.len(), BOSS_TIS_MAX);
+    }
+
+    /// The classification line names the owner, the bars, the fight's bosses and the last fight's age.
+    #[test]
+    fn the_classification_line_reads_as_specified() {
+        let view = BossView {
+            bars: [MARGIT, u64::MAX, u64::MAX],
+            fight: [MARGIT, u64::MAX, u64::MAX],
+            last_fight_ago: Some(Duration::from_millis(1500)),
+        };
+        let c = Class { boss: true, view };
+        assert_eq!(
+            class_text(KEY, PHASE_LINE, MARGIT, &c, true),
+            "talk_sync: talk 20480000 of ESD 204101000 block 0xa000000 is the boss's (owner 0xa00000010000018; bars 0xa00000010000018 0xffffffffffffffff 0xffffffffffffffff; fight bosses 0xa00000010000018 0xffffffffffffffff 0xffffffffffffffff, last fight 1.5 s ago) — kept in this game"
+        );
+        let c = Class { boss: false, view: BossView { last_fight_ago: None, ..view } };
+        assert!(class_text(KEY, PHASE_LINE, NPC, &c, true).ends_with("no fight seen) — shared"));
+    }
+
+    /// Probe 1's "sent" line names the own record's and the entry's state.
+    #[test]
+    fn the_sent_line_reads_as_specified() {
+        let t = Instant::now();
+        let own = Own { base: PHASE_LINE, line: 1, boss: false, reported: true, muted: false, since: t, quiet_done: true };
+        let mut l = Listened::new(PHASE_LINE, 0, false, t);
+        l.phase = Phase::Both;
+        assert_eq!(
+            sent_text(KEY, false, PHASE_LINE, 1, &own.text(), Some(&l)),
+            "talk_sync: sent line talk 20480000 line 1 ESD 204101000 block 0xa000000 — own playing 20480000/1, entry both 20480000"
+        );
+        l.boss = Some(true);
+        l.ended = true;
+        assert_eq!(
+            sent_text(KEY, true, PHASE_LINE, 1, "none", Some(&l)),
+            "talk_sync: sent END talk 20480000 line 1 ESD 204101000 block 0xa000000 — own none, entry both 20480000 (boss), ended"
+        );
+        assert!(sent_text(KEY, true, KILL_LINE, 0, "none", None).ends_with("— own none, entry none"));
+        let muted = Own { boss: true, muted: true, ..own };
+        assert_eq!(muted.text(), "playing 20480000/1 (boss) muted");
+    }
+
+    /// The own-played list keeps the newest 64.
+    #[test]
+    fn the_own_played_list_drops_the_oldest() {
+        let t = Instant::now();
+        let mut map = HashMap::new();
+        for i in 0..OWN_PLAYED_MAX as i32 + 5 {
+            own_played_put(&mut map, (KEY, i), t + Duration::from_millis(i as u64));
+        }
+        assert_eq!(map.len(), OWN_PLAYED_MAX);
+        assert!(!map.contains_key(&(KEY, 0)) && map.contains_key(&(KEY, OWN_PLAYED_MAX as i32 + 4)));
     }
 }

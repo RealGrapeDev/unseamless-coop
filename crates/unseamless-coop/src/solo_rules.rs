@@ -211,6 +211,7 @@ pub fn install(config: &unseamless_core::config::Config) {
         gate_multiplay_state,
     );
     install_retn("phantom look", base + PHANTOM_LOOK_OFFSET, &PHANTOM_LOOK_PROLOGUE, gate_phantom_look);
+    install_wander_ghost(base);
     install_speffect_log(base);
     install_retn("send all phantoms home", base + SEND_HOME_OFFSET, &SEND_HOME_PROLOGUE, gate_send_home);
     install_retn("co-op client count", base + COOP_COUNT_OFFSET, &COOP_COUNT_PROLOGUE, gate_coop_count);
@@ -238,6 +239,7 @@ pub fn install(config: &unseamless_core::config::Config) {
     crate::boss_rules::install(base);
     crate::spectate_hud::install(base);
     crate::spectate_items::install(base);
+    crate::revive_players::install(base);
     crate::grace_watch::install(base);
     crate::partner_motion::install(base);
     crate::join_speed::install(base);
@@ -245,6 +247,7 @@ pub fn install(config: &unseamless_core::config::Config) {
     crate::net_trace::install(base);
     crate::instant_join::install(base);
     crate::instant_leave::install(base);
+    crate::leave_watch::install(base);
     crate::spirit_share::install(base);
     crate::pseudo_multi::install(base);
     crate::ending::install(base);
@@ -254,11 +257,16 @@ pub fn install(config: &unseamless_core::config::Config) {
     crate::session_items::install(base);
     crate::flag_sync::install(base);
     crate::coop_messages::install(base);
-    crate::door_watch::install(base);
+    // The region hook only with `door_watch` on in the switch file at start (docs/plans/2026-12-06/01-boss-fog-prompts.md):
+    // off, the game's own region test runs untouched (no hook on 0x140A67800).
+    crate::door_watch::install(base, !door_watch_off_at_start() && live(Live::DoorWatch));
     // Log-only probes of the white walls and the door prompt (docs/plans/2026-12-05/02-wall-and-door-probes.md).
     crate::draw_watch::install(base);
     crate::objact_watch::install(base);
     crate::wall_watch::install(base);
+    // Log-only probe of the NPC summon signs (docs/plans/2026-12-06/09-summon-signs-probe.md): hooked only with
+    // `sign_watch` on in the switch file at start.
+    crate::sign_watch::install(base, !sign_watch_off_at_start() && live(Live::SignWatch));
     crate::solo_feel::install(base);
     MODULES_INSTALLED.store(true, Ordering::Relaxed);
     install_retn("talk question log", base + TALK_ENV_OFFSET, &TALK_ENV_PROLOGUE, log_talk_env);
@@ -304,15 +312,15 @@ const PLAYER_INS_VTABLE_OFFSET: usize = 0x1_42a8_1cb0 - 0x1_4000_0000;
 /// the choice is `0x140D4BC80(row, index)`: the character's param row (`0x1403F1440(chr, &out)`: NpcParam
 /// `[chr+0x20C]`, or `[chr+0x54C]`) holds four look ids (+0x4, +0x4C, +0x50, +0x54) and the index comes from
 /// the character's network state (vtable +0x168 -> `0x14025FB90` / `0x14025FB70`), so a map NPC on a
-/// session member's game can get another look than in single player. Live switch `npc_solo_look`: an
-/// ordinary map character (chr type Local) in a session gets its single-player look (index 0); players,
-/// NPC summons / invaders (other chr types) and the explicit looks are left alone.
+/// session member's game can get another look than in single player. Live switch `npc_solo_look` (build 22: log
+/// only): it gave a chr type 0 character its row look at index 0, but map NPCs are chr type 5, so it never fired;
+/// the guest's ghosts were chr type 4, made at creation (the wander-ghost test, [`gate_wander_ghost`]). The rewrite
+/// is gone; the switch now adds the NpcParam row's wander-ghost fields to [`log_npc_look`]'s line.
 const CHR_ROW_OFFSET: usize = 0x1_403f_1440 - 0x1_4000_0000;
 const CHR_ROW_PROLOGUE: [u8; 17] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30, 0xF6, 0x81, 0x39, 0x05, 0x00, 0x00, 0x20];
 const ROW_LOOK_OFFSET: usize = 0x1_40d4_bc80 - 0x1_4000_0000;
 const ROW_LOOK_HEAD: [u8; 7] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05];
 const ROW_LOOK_TAIL: [u8; 12] = [0x48, 0x33, 0xC4, 0x48, 0x89, 0x44, 0x24, 0x10, 0x4C, 0x8B, 0x41, 0x08];
-static NPC_LOOKS_LOGGED: AtomicU32 = AtomicU32::new(0);
 
 /// EMEVD 2009[11] SendAllPhantomsHome -> Lua event 4113 -> ReportHostLeaveArea `0x14059F290` (world risk register,
 /// static): on the host it sets member entry +0xEE = 1 on every member, and +0xEE is read only by the cutscene send
@@ -373,7 +381,9 @@ fn log_npc_look(base: usize, chr: usize, look: i32, code_ok: bool) {
     seen.insert((npc, entity), look);
     let row_looks = if code_ok {
         let mut out = [0u64; 2];
-        // SAFETY: as in npc_solo_look (byte-checked, the shapes of the look choice's own calls).
+        // SAFETY: `code_ok` ([`CHR_ROW_PROLOGUE`], [`ROW_LOOK_HEAD`] and [`ROW_LOOK_TAIL`] byte-checked in
+        // [`npc_look_log`]); the shapes of the look choice's own calls (`0x1403F0D29`, `0x1403F0D34`): the row of a
+        // live ChrIns into a 16-byte out struct, then its look at an index.
         unsafe {
             let row = std::mem::transmute::<usize, extern "win64" fn(usize, *mut [u64; 2]) -> usize>(base + CHR_ROW_OFFSET)(chr, &mut out);
             let f = std::mem::transmute::<usize, extern "win64" fn(usize, u32) -> i32>(base + ROW_LOOK_OFFSET);
@@ -381,6 +391,16 @@ fn log_npc_look(base: usize, chr: usize, look: i32, code_ok: bool) {
         }
     } else {
         "?".to_string()
+    };
+    // Live switch `npc_solo_look` (log only): the NpcParam row's wander-ghost fields (docs/plans/2026-12-06/
+    // 08-npc-ghost-look.md).
+    let wander = if live(Live::NpcSoloLook) {
+        match wander_fields(base, chr) {
+            Some((id, change, model)) => format!("; wander ghost {id} change {} ghost model {model}", u8::from(change)),
+            None => "; wander ghost ? change ? ghost model ?".to_string(),
+        }
+    } else {
+        String::new()
     };
     let mut effects = Vec::new();
     let list = peek::<usize>(chr + 0x178);
@@ -390,7 +410,7 @@ fn log_npc_look(base: usize, chr: usize, look: i32, code_ok: bool) {
         entry = peek::<usize>(entry + 0x30);
     }
     log::info!(
-        "solo_rules: look of a non-player character in a session — NpcParam {npc}, entity {entity}, chr type {}, team {}, look {look}; +0x540 {}, effects-module look {}, role override +0x20C {}, row looks (index 0-3) {row_looks}; SpEffects [{}]; alpha {:.2} {:.2} {:.2} {:.2}, fade {:#x}",
+        "solo_rules: look of a non-player character in a session — NpcParam {npc}, entity {entity}, chr type {}, team {}, look {look}; +0x540 {}, effects-module look {}, role override +0x20C {}, row looks (index 0-3) {row_looks}; SpEffects [{}]; alpha {:.2} {:.2} {:.2} {:.2}, fade {:#x}{wander}",
         peek::<i32>(chr + 0x68),
         peek::<u8>(chr + 0x6c),
         peek::<i32>(chr + 0x540),
@@ -413,6 +433,8 @@ const SET_SPEFFECT_HEAD: [u8; 20] = [
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0xFA, 0xC6, 0x44, 0x24, 0x50, 0x00, 0x48, 0x8B, 0xD9,
 ];
 static SPEFFECT_LOGS: AtomicU32 = AtomicU32::new(0);
+/// Build 21's silent cap of the event SpEffect log (all lines), kept for `stamina_watch` off.
+const SPEFFECT_LOGS_OLD_CAP: u32 = 600;
 
 fn install_speffect_log(base: usize) {
     let site = base + SET_SPEFFECT_OFFSET;
@@ -428,7 +450,12 @@ fn install_speffect_log(base: usize) {
             |regs: *mut Registers| {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
                     let r = &*regs;
-                    if !any_session() || SPEFFECT_LOGS.fetch_add(1, Ordering::Relaxed) >= 600 {
+                    // stamina_watch (spec 05): per (effect, entity) with count lines and a cap line, not a silent cap.
+                    let watch = live_stamina_watch();
+                    if watch && !crate::stamina_watch::effect_log_open() {
+                        return;
+                    }
+                    if !any_session() || (!watch && SPEFFECT_LOGS.fetch_add(1, Ordering::Relaxed) >= SPEFFECT_LOGS_OLD_CAP) {
                         return;
                     }
                     let base = IMAGE_BASE.load(Ordering::Relaxed);
@@ -438,11 +465,12 @@ fn install_speffect_log(base: usize) {
                         0xea_afe9 => "a talk script",
                         _ => "other",
                     };
-                    log::info!(
-                        "solo_rules: SpEffect {} applied to entity {} by {source} (caller rva {caller:#x})",
-                        r.rdx as i32,
-                        peek::<u32>(r.rcx as usize)
-                    );
+                    let (id, entity) = (r.rdx as i32, peek::<u32>(r.rcx as usize));
+                    if watch {
+                        crate::stamina_watch::log_effect_apply(id, entity, source, caller);
+                        return;
+                    }
+                    log::info!("solo_rules: SpEffect {id} applied to entity {entity} by {source} (caller rva {caller:#x})");
                 }));
             },
             CallbackOption::None,
@@ -458,46 +486,17 @@ fn install_speffect_log(base: usize) {
     }
 }
 
-/// The single-player look of an ordinary map character whose session look differs, if it is one.
-fn npc_solo_look(base: usize, chr: usize, session_look: i32) -> Option<i32> {
-    let vtable = peek::<usize>(chr);
-    let code_ok0 = (0..CHR_ROW_PROLOGUE.len()).all(|i| peek::<u8>(base + CHR_ROW_OFFSET + i) == CHR_ROW_PROLOGUE[i])
-        && (0..ROW_LOOK_HEAD.len()).all(|i| peek::<u8>(base + ROW_LOOK_OFFSET + i) == ROW_LOOK_HEAD[i])
-        && (0..ROW_LOOK_TAIL.len()).all(|i| peek::<u8>(base + ROW_LOOK_OFFSET + 11 + i) == ROW_LOOK_TAIL[i]);
-    if vtable != base + PLAYER_INS_VTABLE_OFFSET {
-        log_npc_look(base, chr, session_look, code_ok0);
-    }
-    if !live(Live::NpcSoloLook) || session_look == -1 {
-        return None;
+/// The look line of a non-player character in a session ([`log_npc_look`]). Build 22: log only. Its rewrite (an
+/// ordinary map character of chr type 0 got its row look at index 0, live switch `npc_solo_look`) never fired: map
+/// NPCs are chr type 5 (docs/plans/2026-12-06/08-npc-ghost-look.md).
+fn npc_look_log(base: usize, chr: usize, look: i32) {
+    if peek::<usize>(chr) == base + PLAYER_INS_VTABLE_OFFSET {
+        return;
     }
     let code_ok = (0..CHR_ROW_PROLOGUE.len()).all(|i| peek::<u8>(base + CHR_ROW_OFFSET + i) == CHR_ROW_PROLOGUE[i])
         && (0..ROW_LOOK_HEAD.len()).all(|i| peek::<u8>(base + ROW_LOOK_OFFSET + i) == ROW_LOOK_HEAD[i])
         && (0..ROW_LOOK_TAIL.len()).all(|i| peek::<u8>(base + ROW_LOOK_OFFSET + 11 + i) == ROW_LOOK_TAIL[i]);
-    if !code_ok {
-        return None;
-    }
-    // The explicit looks (the game returns them before the row's): left alone.
-    let chr_type = peek::<i32>(chr + std::mem::offset_of!(eldenring::cs::ChrIns, chr_type));
-    if chr_type != 0 || peek::<i32>(chr + 0x540) > -1 || peek::<i32>(peek::<usize>(peek::<usize>(chr + 0x190) + 0xb8) + 0x44) != -2 {
-        return None;
-    }
-    let mut out = [0u64; 2];
-    // SAFETY: byte-checked game functions with the shapes the look choice itself uses (`0x1403F0D29`,
-    // `0x1403F0D34`): the row of a live ChrIns into a 16-byte out struct, then its look at index 0.
-    let solo = unsafe {
-        let row = std::mem::transmute::<usize, extern "win64" fn(usize, *mut [u64; 2]) -> usize>(base + CHR_ROW_OFFSET)(chr, &mut out);
-        std::mem::transmute::<usize, extern "win64" fn(usize, u32) -> i32>(base + ROW_LOOK_OFFSET)(row, 0)
-    };
-    if solo == session_look {
-        return None;
-    }
-    if NPC_LOOKS_LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
-        log::info!(
-            "solo_rules: a map character (NpcParam {}) had the session look {session_look}; given its single-player look {solo}",
-            peek::<i32>(chr + 0x20c)
-        );
-    }
-    Some(solo)
+    log_npc_look(base, chr, look, code_ok);
 }
 
 static IMAGE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1309,12 +1308,30 @@ fn log_talk_env(regs: *mut Registers, ori: usize) -> usize {
             (result as *mut i32).write_volatile(0);
             ((result + 8) as *mut u32).write_volatile(2);
         }
+        // docs/plans/2026-12-06/12-grace-after-leave-probe.md (live switch `leave_watch`, log only): out of a session
+        // while leave_watch is armed, a grace script's button refused here is one of its lines.
+        if crate::leave_watch::armed() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let env = r.rcx as usize;
+                if !in_session() {
+                    crate::leave_watch::on_talk(env, TALK_START_ENV, 0, peek::<u8>(env + 0x21), peek::<u8>(env + 0x22), true);
+                }
+            }));
+        }
         return result;
     }
     let ret = call_original(r, ori);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let (script, result, question) = (r.rcx as usize, r.rdx as usize, r.r8 as usize);
-        if script < 0x10000 || result < 0x10000 || question < 0x10000 || !in_session() {
+        if script < 0x10000 || result < 0x10000 || question < 0x10000 {
+            return;
+        }
+        // Out of a session only while leave_watch is armed (spec 12): its own lines below, nothing else of this hook;
+        // and docs/plans/2026-12-06/13-session-side-fixes.md item 1 (review): outside a session the grace talk's ESD id
+        // is learned (below), so a Golden Seed used before this process's first session is told apart too.
+        let session = in_session();
+        let learn_grace = !session && live(Live::NoGraceGiftCopy);
+        if !session && !crate::leave_watch::armed() && !learn_grace {
             return;
         }
         let vtable = peek::<usize>(question);
@@ -1327,10 +1344,27 @@ fn log_talk_env(regs: *mut Registers, ori: usize) -> usize {
         }
         // SAFETY: the question's own id getter, which the dispatcher has just called on it.
         let id = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> u32>(getter)(question) };
+        // Spec 12 (live switch `leave_watch`): the grace questions (env 37, 38) and the button (env 56) with the script's
+        // env +0x21 (client) and +0x22 (the talker's button gate), out of a session after a leave or an own-world load.
+        if !session {
+            if crate::leave_watch::armed() {
+                let (env21, env22) = (peek::<u8>(script + 0x21), peek::<u8>(script + 0x22));
+                crate::leave_watch::on_talk(script, id, peek::<i32>(result), env21, env22, false);
+            }
+            if learn_grace && GRACE_TALK_ENVS.contains(&id) {
+                crate::flag_sync::note_grace_talk_esd(peek::<i32>(script + 0x10));
+            }
+            return;
+        }
         // Build 21 (live switch `melina_watch`, log only): a script that asks the grace questions (env 37 usable, env
         // 38 level) is the grace's talk; its talk instance (`env+0x18`) is remembered so talk_sync can name it.
         if GRACE_TALK_ENVS.contains(&id) && live(Live::MelinaWatch) {
             crate::talk_sync::note_grace_talk(peek::<usize>(script + 0x18));
+        }
+        // docs/plans/2026-12-06/13-session-side-fixes.md item 1: the talk ESD id of a script that asks a grace question
+        // (the env's +0x10, the TalkScript constructor's ESD id argument) is a grace's talk: its gives are not copied.
+        if GRACE_TALK_ENVS.contains(&id) {
+            crate::flag_sync::note_grace_talk_esd(peek::<i32>(script + 0x10));
         }
         // Env 19 ("is this player a client?", `[talkEnv+0x21]`): the flag is only ever set, so a script that
         // read it in the instant before the per-frame switch (tick) kept "client" until it was rebuilt. A
@@ -1349,6 +1383,11 @@ fn log_talk_env(regs: *mut Registers, ori: usize) -> usize {
         // conditions were never logged. Number answers are skipped; talk lines have their own budget.
         if kind == 1 {
             return;
+        }
+        // Spec 2026-12-06/07 probe 3 (live switch `talk_watch`, log only): a boss's talk script's questions (env 52 /
+        // 235 / 19 are answered "solo" globally), once per (instance, env, answer) a load, outside the question budget.
+        if live(Live::TalkWatch) {
+            crate::talk_sync::note_boss_question(peek::<usize>(script + 0x18), id, value);
         }
         if live(Live::ScriptWatch) {
             log_talk_line(script, id, value, kind);
@@ -1384,6 +1423,11 @@ fn gate_grace_check(regs: *mut Registers, ori: usize) -> usize {
     let ret = call_original(r, ori);
     if let Some((entity, flag, before)) = repair {
         let _ = catch_unwind(|| grace_repair_after(entity, flag, before));
+    }
+    // docs/plans/2026-12-06/12-grace-after-leave-probe.md (live switch `leave_watch`, log only, any lobby state): the
+    // grace is remembered; while leave_watch is armed (never in a session) the condition's fields are logged on change.
+    if live(Live::LeaveWatch) {
+        let _ = catch_unwind(|| crate::leave_watch::on_grace_check(r.rcx as usize));
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let this = r.rcx as usize;
@@ -1434,6 +1478,13 @@ const GRACE_LIST_LEVEL_PROLOGUE: [u8; 9] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 
 /// either is missing is an access violation, which `catch_unwind` does not catch: both are read first.
 const GRACE_MANAGER_OFFSET: usize = 0x1_43d6_1ee0 - 0x1_4000_0000;
 const GRACE_MANAGER_DATABASE: usize = 0x88;
+/// The bonfire database's lookup `0x1401CAAD0(database, &entity) -> item or null` (the three grace readers
+/// `0x1401C9B50` / `0x1401C9BC0` / `0x1401C9AC0` call it and read the item's +0x10 list level, +0x11 usable and +0x12 the
+/// level talk env 38 answers; read-only study 2026-12-06, docs/plans/2026-12-06/13-session-side-fixes.md item 4). The
+/// boot patch "grace lookup reads this save's list" rewrites its bytes 16-20 only; the guard covers bytes 0-15.
+const GRACE_DB_LOOKUP_OFFSET: usize = 0x1_401c_aad0 - 0x1_4000_0000;
+const GRACE_DB_LOOKUP_PROLOGUE: [u8; 16] =
+    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xD9];
 /// Bonfire entity -> its BonfireWarpParam `eventflagId` (built once the params are loaded).
 static GRACE_FLAGS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = std::sync::Mutex::new(None);
 /// (world_load sequence, entities repaired in it): each grace is repaired at most once per load.
@@ -1464,6 +1515,22 @@ fn grace_database_ready() -> bool {
     grace_pointers_ok(manager, peek::<usize>(manager + GRACE_MANAGER_DATABASE))
 }
 
+/// The bonfire database when [`grace_database_ready`] (leave_watch.rs walks this save's list in it, read only).
+pub(crate) fn grace_database() -> Option<usize> {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    let manager = peek::<usize>(base + GRACE_MANAGER_OFFSET);
+    let database = peek::<usize>(manager + GRACE_MANAGER_DATABASE);
+    grace_pointers_ok(manager, database).then_some(database)
+}
+
+/// A grace's own event flag (BonfireWarpParam `eventflagId`), for leave_watch.rs.
+pub(crate) fn grace_flag(entity: u32) -> Option<u32> {
+    grace_flag_of(entity)
+}
+
 /// [`grace_database_ready`] for the two values read (`peek` gives 0 for an address under 0x10000).
 fn grace_pointers_ok(manager: usize, database: usize) -> bool {
     manager >= 0x10000 && database >= 0x10000
@@ -1483,6 +1550,39 @@ fn grace_list_level(entity: u32) -> Option<u8> {
     // inside the game's own check, the world loaded) and the read-back in the solo_rules tick (`grace_readback`,
     // which calls only in a session while this game is not loading: `loading()` / `in_load()`).
     Some(unsafe { std::mem::transmute::<usize, extern "win64" fn(*const u32) -> u8>(site)(&id) })
+}
+
+/// This game's bonfire database item of a grace: None when the lookup moved or the manager or database is missing,
+/// Some(None) when the grace is not in this game's list, else its +0x10 (list level), +0x11 (usable) and +0x12 (the
+/// level talk env 38 answers). Called where [`grace_list_level`] is (the read-back in the tick, not loading).
+fn grace_db_item(entity: u32) -> Option<Option<[u8; 3]>> {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    let site = base + GRACE_DB_LOOKUP_OFFSET;
+    if base == 0 || !code_reads(site, &GRACE_DB_LOOKUP_PROLOGUE) || !grace_database_ready() {
+        return None;
+    }
+    let database = peek::<usize>(peek::<usize>(base + GRACE_MANAGER_OFFSET) + GRACE_MANAGER_DATABASE);
+    let id = entity;
+    // SAFETY: byte-checked entry, called as the game's own grace readers call it (the database, a pointer to the entity
+    // id) on the game thread, with the manager and database read as pointers just above ([`grace_database_ready`]).
+    let item = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, *const u32) -> usize>(site)(database, &id) };
+    if item < 0x10000 {
+        return Some(None);
+    }
+    Some(Some([peek::<u8>(item + 0x10), peek::<u8>(item + 0x11), peek::<u8>(item + 0x12)]))
+}
+
+/// The read-back's database part and verdict (pure): the item's three bytes or why there are none, then whether the
+/// repair took (the grace is in this game's list with a list level above 0, which the repair found at 0).
+fn repair_item_text(item: Option<Option<[u8; 3]>>) -> String {
+    match item {
+        Some(Some([list, usable, level])) => {
+            let verdict = if list > 0 { "repair took" } else { "repair did not take" };
+            format!("database item +0x10 {list} +0x11 {usable} +0x12 {} (in this game's list) — {verdict}", level as i8)
+        }
+        Some(None) => "not in this game's list — repair did not take".to_string(),
+        None => "database item ? (no grace list or the lookup does not read as expected) — repair ?".to_string(),
+    }
 }
 
 /// The read-back line's level text: the level, or why there is none.
@@ -1614,17 +1714,30 @@ fn grace_readback(in_session: bool) {
     for (entity, flag) in due {
         let ready = grace_database_ready();
         let level = readback_level_text(if ready { grace_list_level(entity) } else { None }, ready);
+        // docs/plans/2026-12-06/13-session-side-fixes.md item 4 (log only): the database item behind the level, and
+        // whether the repair took.
+        let item = repair_item_text(if ready { grace_db_item(entity) } else { None });
         if GRACE_REPAIR_LOGS.fetch_add(1, Ordering::Relaxed) < 200 {
-            log::info!("solo_rules: grace {flag} (entity {entity}) level {level} 3 s after the repair");
+            log::info!("solo_rules: grace {flag} (entity {entity}) level {level} 3 s after the repair — {item}");
         }
     }
 }
 
 fn log_grace(kind: &'static str, r: &Registers, ret: u64) {
-    log_condition(kind, 0, r.rdx ^ (r.rcx << 32), ret & 0xffff_ffff, || {
+    // Env 37 and env 38 take `rcx` = a pointer to the talk's entity id, a local of the talk dispatcher (`0x140EA4D64`,
+    // `0x140EA4E48`): the same address for every grace, so build 21's key (rcx, rdx) let two graces' answers hide each
+    // other (spec 12). The entity is part of the key now, always; r8 is not an argument of either function.
+    let entity = peek::<u32>(r.rcx as usize);
+    crate::leave_watch::on_grace_query(entity);
+    log_condition(kind, 0, grace_log_key(r.rcx, r.rdx, entity), ret & 0xffff_ffff, || {
         let gm = peek::<usize>(IMAGE_BASE.load(Ordering::Relaxed) + GAME_MAN_OFFSET);
-        format!("rcx {:#x} rdx {:#x} r8 {:#x} world type(+0xBCA) {}", r.rcx, r.rdx, r.r8, peek::<u8>(gm + 0xbca))
+        format!("entity {entity} rcx {:#x} rdx {:#x} r8 {:#x} world type(+0xBCA) {}", r.rcx, r.rdx, r.r8, peek::<u8>(gm + 0xbca))
     });
+}
+
+/// The grace query lines' change key (pure): build 21's (rcx, rdx) and the entity asked about.
+fn grace_log_key(rcx: u64, rdx: u64, entity: u32) -> u64 {
+    rdx ^ (rcx << 32) ^ u64::from(entity).rotate_left(16)
 }
 
 fn log_grace_usable(regs: *mut Registers, ori: usize) -> usize {
@@ -1665,19 +1778,235 @@ fn gate_phantom_look(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: the trampoline of a one-argument (rcx) function returning an i32 id in eax.
     let ori_fn: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
     let look = ori_fn(r.rcx, r.rdx, r.r8, r.r9);
-    let solo = catch_unwind(AssertUnwindSafe(|| {
+    // The look line only (build 22: no rewrite; docs/plans/2026-12-06/08-npc-ghost-look.md).
+    let _ = catch_unwind(AssertUnwindSafe(|| {
         let base = IMAGE_BASE.load(Ordering::Relaxed);
         if base == 0 || chr < 0x10000 || !any_session() {
-            return None;
+            return;
         }
-        npc_solo_look(base, chr, look as u32 as i32)
-    }))
-    .ok()
-    .flatten();
-    match solo {
-        Some(id) => id as u32 as usize,
-        None => look as usize,
+        npc_look_log(base, chr, look as u32 as i32)
+    }));
+    look as usize
+}
+
+/// The NpcParam row's wander-ghost fields of a character, for the look line: (wanderGhostPhantomId +0x240,
+/// isChangeWanderGhost +0x149 bit 7, ghostModelId +0x110). Read through the character's vtable +0x178 holder, the
+/// same call the look choice makes in this hook's context (landmark [`WANDER_LOOK_ROW_PROLOGUE`]). None when the
+/// landmark differed, the vtable or its slot is not in the game image, or the holder or row is null.
+fn wander_fields(base: usize, chr: usize) -> Option<(i32, bool, i16)> {
+    if !WANDER_ROW_OK.load(Ordering::Relaxed) || chr < 0x10000 {
+        return None;
     }
+    let size = crate::net_watch::image_size(base);
+    let in_image = |a: usize| size != 0 && a >= base && a < base + size;
+    let vtable = peek::<usize>(chr);
+    if !in_image(vtable) {
+        return None;
+    }
+    let get = peek::<usize>(vtable + 0x178);
+    if !in_image(get) {
+        return None;
+    }
+    // SAFETY: the character's own virtual at slot +0x178 (game code, checked in the image), called with the
+    // character as `0x1403F0C20` calls it (`0x1403F0C6F`): it returns the holder of the character's param row.
+    let holder = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> usize>(get)(chr) };
+    let row = peek::<usize>(holder);
+    if row < 0x10000 {
+        return None;
+    }
+    Some((peek::<i32>(row + 0x240), peek::<u8>(row + 0x149) & 0x80 != 0, peek::<i16>(row + 0x110)))
+}
+
+/// 5b. **Wander ghosts on a guest (build 22, docs/plans/2026-12-06/08-npc-ghost-look.md; owner: "Merchant Kale and
+///     Princess Ranni look like ghosts to the guest").** The creation-time visitor test `0x140509C30` (21 bytes: it
+///     calls `0x14067B5D0`, which returns `[GameMan]+0xD90` and ignores rcx, and jumps to `0x1409FA6D0`) is true when
+///     the session manager's lobby word +0xC reads 6 (this game is a Client), or the pseudo-multiplayer state's +0x178
+///     is not 0 (a ceremony made this game an NPC host), or `0x14067B2B0` (always false). Its two callers, the
+///     character constructor (`0x1404CF2E1` in `0x1404CEF50`) and a creation-data path (`0x140404DC3` in
+///     `0x140404CA0`), turn an NpcParam row with wanderGhostPhantomId (+0x240 > -1) or the change bit (+0x149 bit 7)
+///     into chr type 4 when it is true: the team code `0x1403F7840` gives type 4 the fixed team 5, and the look choice
+///     `0x1403F0C20` the row's +0x240 as its PhantomParam look (900). The host (lobby 3) makes the same NPCs type 5,
+///     team 26, no look. Live switch `npc_plain_look`: in a session (lobby word 6) with no ceremony (+0x178 == 0) a
+///     "yes" becomes "no"; everything else is the game's answer. Raw reads exactly as the original reads them
+///     (creation runs in load jobs too: no `sdk::with_instance`, no `any_session()`); a null pointer changes nothing.
+const WANDER_GHOST_TEST_OFFSET: usize = 0x1_4050_9c30 - 0x1_4000_0000;
+/// The whole function (its relative call and jump are among the bytes the hook library moves; the executable is
+/// hash-admitted and the bytes are compared exactly, as for `STORY_DISTANCE_TEST_PROLOGUE`).
+const WANDER_GHOST_TEST_PROLOGUE: [u8; 21] = [
+    0x48, 0x83, 0xEC, 0x28, 0xE8, 0x97, 0x19, 0x17, 0x00, 0x48, 0x8B, 0xC8, 0x48, 0x83, 0xC4, 0x28, 0xE9, 0x8B, 0x0A, 0x4F, 0x00,
+];
+/// Landmark: the constructor's call of the test, then `test al, al; je`.
+const WANDER_GHOST_CTOR_CALL_OFFSET: usize = 0x1_404c_f2e1 - 0x1_4000_0000;
+const WANDER_GHOST_CTOR_CALL_PROLOGUE: [u8; 9] = [0xE8, 0x4A, 0xA9, 0x03, 0x00, 0x84, 0xC0, 0x74, 0x57];
+/// Landmark: the creation-data path's call of the test, then `test al, al; je`.
+const WANDER_GHOST_DATA_CALL_OFFSET: usize = 0x1_4040_4dc3 - 0x1_4000_0000;
+const WANDER_GHOST_DATA_CALL_PROLOGUE: [u8; 9] = [0xE8, 0x68, 0x4E, 0x10, 0x00, 0x84, 0xC0, 0x74, 0x4E];
+/// Landmark: the shared test's third term, which always answers false.
+const WANDER_GHOST_FALSE_OFFSET: usize = 0x1_4067_b2b0 - 0x1_4000_0000;
+const WANDER_GHOST_FALSE_PROLOGUE: [u8; 3] = [0x32, 0xC0, 0xC3];
+/// Landmark: the getter the test calls, `[GameMan]+0xD90` (the GameMan pointer at `0x143D709A8`, rip-relative).
+const WANDER_GHOST_PMI_GET_OFFSET: usize = 0x1_4067_b5d0 - 0x1_4000_0000;
+const WANDER_GHOST_PMI_GET_PROLOGUE: [u8; 15] = [0x48, 0x8B, 0x05, 0xD1, 0x53, 0x6F, 0x03, 0x48, 0x8B, 0x80, 0x90, 0x0D, 0x00, 0x00, 0xC3];
+/// Landmark: the shared test's terms (`0x1409FA710`): the lobby word `[[0x143D81560]+0xC]`, the ceremony word
+/// `[pmi+0x178]`, the always-false call, then "6 -> true", "not 0 -> true", "the call -> true".
+const WANDER_GHOST_TERMS_OFFSET: usize = 0x1_409f_a710 - 0x1_4000_0000;
+const WANDER_GHOST_TERMS_PROLOGUE: [u8; 34] = [
+    0x48, 0x8B, 0x05, 0x49, 0x6E, 0x38, 0x03, 0x8B, 0x58, 0x0C, 0x8B, 0xBF, 0x78, 0x01, 0x00, 0x00, 0xE8, 0x8B, 0x0B, 0xC8,
+    0xFF, 0x83, 0xFB, 0x06, 0x74, 0x13, 0x85, 0xFF, 0x75, 0x0F, 0x84, 0xC0, 0x75, 0x0B,
+];
+/// Landmark for the look line's wander fields: the look choice's call of the character's vtable +0x178 (the param
+/// row's holder), the row pointer read from it, and its compare of the row's +0x240 for chr type 4 (`0x1403F0C5F`).
+const WANDER_LOOK_ROW_OFFSET: usize = 0x1_403f_0c5f - 0x1_4000_0000;
+const WANDER_LOOK_ROW_PROLOGUE: [u8; 72] = [
+    0x48, 0x8B, 0x07, 0x48, 0x8B, 0xCF, 0x48, 0x89, 0x6C, 0x24, 0x68, 0x48, 0x89, 0x74, 0x24, 0x70, 0xFF, 0x90, 0x78, 0x01,
+    0x00, 0x00, 0x48, 0x8B, 0xF0, 0x48, 0x85, 0xC0, 0x74, 0x31, 0x48, 0x8B, 0x28, 0x48, 0x85, 0xED, 0x74, 0x29, 0xBB, 0x01,
+    0x00, 0x00, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x60, 0x48, 0x8B, 0xCF, 0x89, 0x5C, 0x24, 0x20, 0xE8, 0xA5, 0xE1, 0xFF, 0xFF,
+    0x83, 0x38, 0x04, 0x75, 0x0E, 0x83, 0xBD, 0x40, 0x02, 0x00, 0x00, 0xFF,
+];
+/// Landmark for the masked-answer line (log only): the constructor looks the character's NpcParam row up by the
+/// creation data's +0x4C (r15) and keeps its holder at `[chr+0x598]` (rdi) (`0x1404CF014`).
+const WANDER_CTOR_ID_OFFSET: usize = 0x1_404c_f014 - 0x1_4000_0000;
+const WANDER_CTOR_ID_PROLOGUE: [u8; 34] = [
+    0x41, 0x8B, 0x57, 0x4C, 0x4C, 0x89, 0x30, 0x89, 0x70, 0x08, 0x44, 0x89, 0x70, 0x0C, 0x48, 0x8B, 0xC8, 0xE8, 0x16, 0x54,
+    0x87, 0x00, 0xEB, 0x03, 0x49, 0x8B, 0xDE, 0x48, 0x89, 0x9F, 0x98, 0x05, 0x00, 0x00,
+];
+/// Landmark for the masked-answer line (log only): after a true answer the constructor reads the row from
+/// `[[chr+0x598]]` and tests its +0x240 against -1 and its +0x149 against 0x80 (`0x1404CF2EA`).
+const WANDER_CTOR_ROW_OFFSET: usize = 0x1_404c_f2ea - 0x1_4000_0000;
+const WANDER_CTOR_ROW_PROLOGUE: [u8; 49] = [
+    0x4C, 0x8B, 0xB7, 0x98, 0x05, 0x00, 0x00, 0x49, 0x8B, 0x06, 0x48, 0x85, 0xC0, 0x74, 0x48, 0x83, 0xB8, 0x40, 0x02, 0x00,
+    0x00, 0xFF, 0x7E, 0x0D, 0x48, 0x8D, 0x4D, 0xA0, 0xE8, 0xE5, 0x56, 0xF3, 0xFF, 0x8B, 0x18, 0xEB, 0x32, 0x48, 0x85, 0xC0,
+    0x74, 0x2D, 0x80, 0xB8, 0x49, 0x01, 0x00, 0x00, 0x80,
+];
+/// Landmark for the masked-answer line (log only): after a true answer the creation-data path looks its row up
+/// (the constructor's lookup `0x140D44440`) by `[[r14+0x68]+0xC]` (`0x140404DCC`); the row itself comes only after.
+const WANDER_DATA_ID_OFFSET: usize = 0x1_4040_4dcc - 0x1_4000_0000;
+const WANDER_DATA_ID_PROLOGUE: [u8; 34] = [
+    0x49, 0x8B, 0x46, 0x68, 0x8B, 0x50, 0x0C, 0x48, 0x89, 0x5C, 0x24, 0x58, 0xC7, 0x44, 0x24, 0x60, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x89, 0x5C, 0x24, 0x64, 0x48, 0x8D, 0x4C, 0x24, 0x58, 0xE8, 0x52, 0xF6, 0x93, 0x00,
+];
+const WANDER_SESSION_MAN_OFFSET: usize = 0x1_43d8_1560 - 0x1_4000_0000;
+/// The look line's wander fields may be read ([`WANDER_LOOK_ROW_PROLOGUE`] matched at install).
+static WANDER_ROW_OK: AtomicBool = AtomicBool::new(false);
+/// The masked-answer line may read the callers' registers ([`WANDER_CTOR_ID_PROLOGUE`],
+/// [`WANDER_CTOR_ROW_PROLOGUE`] and [`WANDER_DATA_ID_PROLOGUE`] matched at install).
+static WANDER_CALLERS_OK: AtomicBool = AtomicBool::new(false);
+/// Masked answers so far (every thread: creation runs in load jobs too), every kind.
+static WANDER_MASKED: AtomicU32 = AtomicU32::new(0);
+/// Masked answers for a wander-ghost row (the ones that change a character), and for a row not read.
+static WANDER_SOLID: AtomicU32 = AtomicU32::new(0);
+static WANDER_UNREAD: AtomicU32 = AtomicU32::new(0);
+
+/// The masked answer's character, read where its caller holds it (log only): (NpcParam id, the row's (+0x240,
+/// +0x149)). The constructor (rdi = the character, r15 = its creation data) has the row before the test; the
+/// creation-data path (r14) has only the id it looks the row up by afterwards; any other caller: nothing.
+fn wander_caller_row(r: &Registers, caller: usize) -> (Option<i32>, Option<(i32, u8)>) {
+    use unseamless_core::npc_look::{CALLER_CONSTRUCTOR, CALLER_CREATION_DATA};
+    if !WANDER_CALLERS_OK.load(Ordering::Relaxed) {
+        return (None, None);
+    }
+    // The reads below are the ones the caller itself makes around this call (its landmarks above), so they hold
+    // whatever it holds; callee-saved rdi / r14 / r15 reach the hook unchanged.
+    match caller {
+        CALLER_CONSTRUCTOR => {
+            let data = r.r15 as usize;
+            let id = (data >= 0x10000).then(|| peek::<i32>(data + 0x4c));
+            let chr = r.rdi as usize;
+            let holder = if chr >= 0x10000 { peek::<usize>(chr + 0x598) } else { 0 };
+            let row = if holder >= 0x10000 { peek::<usize>(holder) } else { 0 };
+            (id, (row >= 0x10000).then(|| (peek::<i32>(row + 0x240), peek::<u8>(row + 0x149))))
+        }
+        CALLER_CREATION_DATA => {
+            let owner = r.r14 as usize;
+            let data = if owner >= 0x10000 { peek::<usize>(owner + 0x68) } else { 0 };
+            ((data >= 0x10000).then(|| peek::<i32>(data + 0xc)), None)
+        }
+        _ => (None, None),
+    }
+}
+
+/// Hook the wander-ghost test once its bytes and its landmarks read as expected; any difference: one warn line, no
+/// hook (NPCs as the game makes them).
+fn install_wander_ghost(base: usize) {
+    let reads = |off: usize, bytes: &[u8]| (0..bytes.len()).all(|i| peek::<u8>(base + off + i) == bytes[i]);
+    WANDER_ROW_OK.store(reads(WANDER_LOOK_ROW_OFFSET, &WANDER_LOOK_ROW_PROLOGUE), Ordering::Relaxed);
+    WANDER_CALLERS_OK.store(
+        reads(WANDER_CTOR_ID_OFFSET, &WANDER_CTOR_ID_PROLOGUE)
+            && reads(WANDER_CTOR_ROW_OFFSET, &WANDER_CTOR_ROW_PROLOGUE)
+            && reads(WANDER_DATA_ID_OFFSET, &WANDER_DATA_ID_PROLOGUE),
+        Ordering::Relaxed,
+    );
+    let checks: [(usize, &[u8]); 6] = [
+        (WANDER_GHOST_TEST_OFFSET, &WANDER_GHOST_TEST_PROLOGUE),
+        (WANDER_GHOST_CTOR_CALL_OFFSET, &WANDER_GHOST_CTOR_CALL_PROLOGUE),
+        (WANDER_GHOST_DATA_CALL_OFFSET, &WANDER_GHOST_DATA_CALL_PROLOGUE),
+        (WANDER_GHOST_FALSE_OFFSET, &WANDER_GHOST_FALSE_PROLOGUE),
+        (WANDER_GHOST_PMI_GET_OFFSET, &WANDER_GHOST_PMI_GET_PROLOGUE),
+        (WANDER_GHOST_TERMS_OFFSET, &WANDER_GHOST_TERMS_PROLOGUE),
+    ];
+    if let Some((off, _)) = checks.iter().find(|(off, bytes)| !reads(*off, bytes)) {
+        log::warn!("solo_rules: the wander-ghost test or its callers differ at {off:#x} \u{2014} not hooked (NPCs as the game makes them)");
+        return;
+    }
+    install_retn("wander-ghost test", base + WANDER_GHOST_TEST_OFFSET, &WANDER_GHOST_TEST_PROLOGUE, gate_wander_ghost);
+}
+
+/// The wander-ghost test (live switch `npc_plain_look`): the original always runs (it has no side effects); a true
+/// answer becomes false in a session with no NPC-host ceremony ([`unseamless_core::npc_look::wander_ghost_answer`]).
+fn gate_wander_ghost(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
+    let r = unsafe { &*regs };
+    let ret = call_original(r, ori);
+    if ret & 0xff == 0 {
+        return ret as usize;
+    }
+    let masked = catch_unwind(AssertUnwindSafe(|| {
+        let on = live(Live::NpcPlainLook);
+        let base = IMAGE_BASE.load(Ordering::Relaxed);
+        if !on || base == 0 {
+            return false;
+        }
+        // The words the original just read, read the same way: the session manager's lobby word, the
+        // pseudo-multiplayer state's NPC-host word. A null pointer on the way: None (the game's answer).
+        let sm = peek::<usize>(base + WANDER_SESSION_MAN_OFFSET);
+        let lobby = (sm >= 0x10000).then(|| peek::<u32>(sm + 0xC));
+        let gm = peek::<usize>(base + GAME_MAN_OFFSET);
+        let pmi = if gm >= 0x10000 { peek::<usize>(gm + 0xD90) } else { 0 };
+        let npc_host = (pmi >= 0x10000).then(|| peek::<u32>(pmi + 0x178));
+        if unseamless_core::npc_look::wander_ghost_answer(true, on, lobby, npc_host) {
+            return false;
+        }
+        use unseamless_core::npc_look::{LOG_FIRST, Masked, caller_name, log_masked, masked_kind};
+        let all = WANDER_MASKED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(base) } else { 0 };
+        let (id, row) = wander_caller_row(r, caller);
+        // The test runs for every character of the constructor's type 5 before its row is looked at: an ordinary
+        // row (enemies, most NPCs) is only counted, so the first lines name the characters the answer changes.
+        let kind = masked_kind(row);
+        let n = match kind {
+            Masked::Plain => return true,
+            Masked::Wander => WANDER_SOLID.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
+            Masked::Unread => WANDER_UNREAD.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
+        };
+        if log_masked(n) {
+            let more = if n == LOG_FIRST { "; further ones of this kind every 1000th" } else { "" };
+            let id = id.map_or_else(|| "?".to_string(), |v| v.to_string());
+            match row {
+                Some((phantom, change)) => log::info!(
+                    "solo_rules: an NPC created as a visitor's wander ghost is made solid here (#{n}, caller {caller:#x} {}, NpcParam {id}, wander ghost {phantom} change {}; {all} visitor answers dropped in all){more}",
+                    caller_name(caller),
+                    u8::from(change >= 0x80)
+                ),
+                None => log::info!(
+                    "solo_rules: a visitor answer is dropped for a character whose row is not read here (#{n}, caller {caller:#x} {}, NpcParam {id}: a wander ghost made solid only if its row has a ghost id; {all} visitor answers dropped in all){more}",
+                    caller_name(caller)
+                ),
+            }
+        }
+        true
+    }))
+    .unwrap_or(false);
+    if masked { 0 } else { ret as usize }
 }
 
 /// 6. **Per-session switches** ([`tick`], from the session-actions feature every frame, acting ~2x/s):
@@ -1758,6 +2087,8 @@ pub fn tick() {
     let _ = catch_unwind(crate::solo_feel::tick);
     // Event 950's verdict lines (live switch `melina_watch`): written here, outside the game's script tests.
     let _ = catch_unwind(story_rest_tick);
+    // The grace probe after an in-place leave or an own-world load (live switch `leave_watch`; only while armed).
+    let _ = catch_unwind(crate::leave_watch::tick);
     if !TICKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(30) {
         return;
     }
@@ -1835,7 +2166,7 @@ fn is_client() -> bool {
 }
 
 /// Whether this game is in a co-op session (lobby Host or Client).
-fn in_session() -> bool {
+pub(crate) fn in_session() -> bool {
     crate::sdk::with_instance::<CSSessionManager, _>(|s| {
         matches!(crate::session::read(s).lobby_state, LobbyState::Host | LobbyState::Client)
     })
@@ -2427,9 +2758,31 @@ pub(crate) enum Live {
     MelinaWatch,
     TalkOnce,
     ForwardPriority,
+    RevivePlayers,
+    HorseOriginProbe,
+    SmoothPartner,
+    SmoothPartnerMore,
+    DebuffSkipScriptedLoss,
+    EmaciationTenth,
+    StaminaWatch,
+    DebuffMessages,
+    MelinaShare,
+    BossTalkLocal,
+    TalkNoEcho,
+    BossDeathLineQuiet,
+    TalkWatch,
+    NpcPlainLook,
+    SignWatch,
+    QuickWantedReply,
+    HorseSyncNudge,
+    SpectateSkill,
+    LeaveWatch,
+    NoGraceGiftCopy,
+    OsCheckBudget,
+    MelinaShareGuestFirst,
 }
 
-const LIVE_NAMES: [(&str, &str); 123] = [
+const LIVE_NAMES: [(&str, &str); 145] = [
     ("near_bits", "each game works out 'near a player' itself in a session (patch 0x140400DC9)"),
     ("host_sync", "a guest skips the host-sync wait for host-synced characters (patch 0x1403F37AD)"),
     ("claim_blocks", "the host claims its owner map's blocks as its own (0x140C96BB0)"),
@@ -2467,7 +2820,7 @@ const LIVE_NAMES: [(&str, &str); 123] = [
     ("fast_block_claims", "a guest asks the host for every queued map block's state at once, not 4/s (patch 0x140C98057)"),
     ("remote_horse_summon", "another player's pending mount summons its parked horse here (horse_watch.rs)"),
     ("reentry_reads_arrivals", "a game reloading in a session reads another game's arrival messages 0x0d / 0x1f (table 0x140CB110C); OFF: the 15 s wait was 0x52, not these"),
-    ("npc_solo_look", "ordinary map NPCs keep their single-player look in a session (no ghost look)"),
+    ("npc_solo_look", "log only: adds the NpcParam row's wander-ghost fields to each NPC's look line (the line itself is written in a session either way) (solo_rules.rs)"),
     ("reentry_reads_all", "a trip's reload (protocol 7) reads every message type from its TexStabilizeWait on (join_speed.rs); OFF: not the 15 s wait's cause"),
     ("guest_instant_lighting", "a lighting change a guest takes during its own load is instant, as the load's own path makes it (join_speed.rs)"),
     ("instant_join", "a joining guest switches its loaded world to the host's in place (no load), then both rest (instant_join.rs)"),
@@ -2538,7 +2891,7 @@ const LIVE_NAMES: [(&str, &str); 123] = [
     ("spectate_camera_guard", "a living player that is not held as a spectator never keeps the spectate camera override; one left behind is cleared (door prompts follow the overridden character) (boss_rules.rs)"),
     ("draw_watch", "log only: every asset show/hide, asset effect, map part and ObjAct state the world's scripts run (bank 2005/2006/2012 handlers; draw_watch.rs)"),
     ("objact_watch", "log only: why an ObjAct door, lever or chest shows or refuses its prompt on this game, and whether the other game's door use arrived (finder 0x1405C1080, reach 0x1405B98B0, press 0x1405BBC20, uses 0x1405C04A0 / 0x1405C05D0; objact_watch.rs)"),
-    ("door_watch", "log only: the script door and lever prompts (action-button regions): region edges, verdict changes and a per-load summary (door_watch.rs)"),
+    ("door_watch", "log only: the script door and lever prompts (action-button regions): region edges, verdict changes and a per-load summary (door_watch.rs); with it off at start the region function is not hooked"),
     ("wall_watch", "log only: the multiplayer-only wall assets: the asset manager's multiplay mode, per loaded block, and this player's multiplayer-forbidden flag (wall_watch.rs)"),
     ("script_watch", "log only: world conditions keyed by map block, every map's start-up scripts dumped in full, map-owner / character-type / multiplayer-state askers dumped, talk questions with a per-load budget (solo_rules.rs, door_watch.rs)"),
     ("no_multiplay_walls", "no multiplayer-only walls: the asset manager stays in single-player mode in a session, except in Colosseum matches; it also skips the area-multiplay answer, so the game's own mode for a player alone needs this and solo_items_spells both off (0x1406D85DA; solo_feel.rs)"),
@@ -2550,12 +2903,34 @@ const LIVE_NAMES: [(&str, &str); 123] = [
     ("guest_objacts", "on the guest only, in memory only: the action-button rows the game hides in another player's world (invalid flag 201: doors, levers, lifts, other interactables) are opened; each goes back when the session ends, the role changes or this switch goes off (guest_objacts.rs)"),
     ("scripted_loss_ends_fight", "a living player's boss fight ends at once when it stands outside the area of a scripted loss's boss (the Grafted Scion's move); a held death's quiet release waits until this game's cutscene has been off 1 s (boss_rules.rs)"),
     ("spectate_at_death_end", "a held death spectates the living player as soon as the game ends the death animation (its first death step), not 4 s later (boss_rules.rs)"),
-    ("melina_watch", "log only: item gives with their caller (also out of a session), the cutscene event instruction's arguments and the guest's wait slot, event 950's verdicts at each restart and its flags at its cutscene, the talk script behind Melina's flags (flag_sync.rs, cutscene_watch.rs, door_watch.rs, talk_sync.rs, solo_rules.rs)"),
+    ("melina_watch", "log only: item gives with their caller (also out of a session), the cutscene event instruction's arguments and the guest's wait slot, event 950's verdicts at each restart and its flags at its cutscene, the talk script behind Melina's flags; the grace talk object, Melina's spawn and dismiss requests (flag_sync.rs, cutscene_watch.rs, door_watch.rs, talk_sync.rs, solo_rules.rs)"),
     ("talk_once", "a listener starts the same talk line of the same NPC at most once in 0.5 s (talk_sync.rs)"),
     ("forward_priority", "the guest's forwarded log leaves out probe and periodic network lines, sends boss, session, cutscene and door lines first, and carries the guest's time (forward.rs)"),
+    ("revive_players", "a player who died and came back in the session is drawn again on this game: its copy's death fade is undone in place once it has loaded (revive_players.rs)"),
+    ("horse_origin_probe", "log only: each remote horse's block and origin fields, its rider's and this game's own at creation, around the summon and at 0.1-5 s, block changes, a horse inactive again, the sync timers (horse_watch.rs)"),
+    ("smooth_partner", "the other player's character follows its updates smoothly: the game's chase uses at least two frames as its time base (partner_motion.rs)"),
+    ("smooth_partner_more", "with smooth_partner on: three frames instead of two (a little more lag, smoother on a jittery link); starts OFF (partner_motion.rs)"),
+    ("debuff_skip_scripted_loss", "a death in a scripted-loss fight (the Grafted Scion) gives no death debuff, on either game (features/death_debuffs.rs)"),
+    ("emaciation_tenth", "Emaciation slows stamina regen by a tenth (never below about half), not to a third; the debuff row's other stamina fields are cleared (death_debuffs.rs)"),
+    ("stamina_watch", "log only: every effect that changes stamina regen with its row values, the measured regen rate, the event-SpEffect log by effect instead of a 600-line cap (solo_rules.rs, diag.rs, stamina_watch.rs)"),
+    ("debuff_messages", "the death debuff messages (afflicted, deepen, cleansed) also go on the game's own message line, which a player sees with the overlay off (features/death_debuffs.rs)"),
+    ("melina_share", "the host's acceptance of Melina's offer reaches the guest's own save whole (meeting and acceptance flags, the whistle once); grace conversation flags are never shared; a gift copy is not doubled (flag_sync.rs)"),
+    ("boss_talk_local", "a boss's battle lines play only from each game's own copy of its talk; they are never reported to or played from the other game (talk_sync.rs)"),
+    ("talk_no_echo", "a shared talk line is played once: no report bounces back, a finished line is not started again, a line this game played itself is not started from a report (talk_sync.rs)"),
+    ("boss_death_line_quiet", "while another player still fights, the boss line that starts as this player dies is ended at once (talk_sync.rs)"),
+    ("talk_watch", "log only: every talk report sent or received with the entry's state, the boss classification, boss scripts' talk questions, the time a relayed talk start takes (talk_sync.rs, solo_rules.rs)"),
+    ("npc_plain_look", "in a session, NPCs the game makes wander ghosts for a visitor (Kale, Ranni) are created solid on the guest, as on the host; an NPC-host ceremony keeps its ghosts (solo_rules.rs)"),
+    ("sign_watch", "log only: each NPC summon sign placed (event, NPC, flags), each summon from a sign with its caller and party count, the sign flags' edges (sign_watch.rs, flag_sync.rs)"),
+    ("quick_wanted_reply", "this game answers the other game's wanted-characters list at once instead of on its 3 s timer, so characters it owns (the partner's summoned horse, enemies) are shown sooner there (join_speed.rs, net_trace.rs)"),
+    ("horse_sync_nudge", "a summoned remote horse still not shown has its character handshake asked again when its block changes and at 0.5 s and 2 s (horse_watch.rs)"),
+    ("spectate_skill", "while spectating, the skill box shows the watched player's Ash of War, greyed and FP-marked as theirs; empty before their first message, never your own (spectate_items.rs)"),
+    ("leave_watch", "log only: for 90 s after an in-place leave and after each own-world load, the grace talk questions and their answers, the graces' conditions and database entries, flags 200-202, the player's button gate (leave_watch.rs, solo_rules.rs)"),
+    ("no_grace_gift_copy", "an item the grace menu gives (a flask upgrade) is not copied to the other player as if an NPC gave it (flag_sync.rs)"),
+    ("os_check_budget", "this mod's log probes ask the OS about memory at most twice a second; a probe that would have to ask more skips its line or asks again later; the checks that behaviour depends on and the once-a-load or once-a-session checks are not limited (door_watch.rs)"),
+    ("melina_share_guest_first", "with melina_share: a guest's own acceptance of Melina's offer in another's world also reaches the host's own save whole (951, 953, 4680, 4681, the whistle once), taken once the host's own grace conversation is closed, and the host passes it on to its guests; the host's talk never gives a second whistle (flag_sync.rs)"),
 ];
 
-static LIVE_ON: [AtomicBool; 123] = [
+static LIVE_ON: [AtomicBool; 145] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -2661,6 +3036,28 @@ static LIVE_ON: [AtomicBool; 123] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(false) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -2682,7 +3079,7 @@ static LIVE_ON: [AtomicBool; 123] = [
 ];
 /// The defaults' stamp in the live switch file; bump it whenever a switch's default changes, so every install's file
 /// is rewritten from the new defaults (nobody edits it by hand on a friend's PC).
-const LIVE_FILE_STAMP: &str = "[defaults 2026-12-05j]";
+const LIVE_FILE_STAMP: &str = "[defaults 2026-12-06m]";
 static LIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 /// The co-op modules (travel ... coop_messages) were installed: their per-frame ticks may run. Without it (a config
 /// with `gameplay.solo_rules` off) their image base is 0 and a tick would read `0 + offset` (run 48: the second PC
@@ -3046,7 +3443,9 @@ pub fn live_spectate_at_death_end() -> bool {
 /// with its caller (flag_sync.rs), the cutscene event instruction's arguments and the guest's wait slot around each
 /// 0x68 read (cutscene_watch.rs), event 950's full script dump (door_watch.rs), its verdicts at each restart
 /// ([`STORY_REST_WATCH`]), this game's Melina flags at each of its cutscene messages (flag_sync.rs), and the talk
-/// scripts behind Melina's flags (talk_sync.rs). Off: none of those lines (build 20).
+/// scripts behind Melina's flags (talk_sync.rs); build 22 (docs/plans/2026-12-06/06-melina-shared-outcome.md Part A):
+/// the grace talk object (WorldTalkMan +0x9350) polled while Melina is near, and Melina's spawn (talk command 128),
+/// dismiss (129) and talk starts outside the update hook (talk_sync.rs). Off: none of those lines (build 20).
 pub fn live_melina_watch() -> bool {
     live(Live::MelinaWatch)
 }
@@ -3063,6 +3462,173 @@ pub fn live_talk_once() -> bool {
 /// (and every warning) first, and starts each line with the guest's UTC time. Off: build 20's forwarding.
 pub fn live_forward_priority() -> bool {
     live(Live::ForwardPriority)
+}
+
+/// Live switch `revive_players` (revive_players.rs, docs/plans/2026-12-06/02-revive-remote-players.md): another player
+/// who died and came back inside the session is drawn again on this game: once its game said it finished its load after
+/// the death, its copy's death fade (tint alphas, fade bit, death flag, the fade-out slot) is undone in place, in the
+/// game's own restore order. Off: no writes, only the "would revive" lines (build 21's picture: the copy stays
+/// invisible and frozen until this game reloads).
+pub fn live_revive_players() -> bool {
+    live(Live::RevivePlayers)
+}
+
+/// Live switch `horse_origin_probe` (horse_watch.rs, docs/plans/2026-12-06/03-horse-after-join-probe.md): log only;
+/// each remote horse's block and origin fields (with its rider's and this game's own player's and horse's) at its first
+/// sight in each load with the copy's creation context, the same fields around the summon and at 0.1 / 0.25 / 0.5 / 2 /
+/// 5 s, `far` against the rider's place at the summon, the sync timers, header dumps, block changes and a horse going
+/// inactive again while its rider rides. Off: none of these lines and the checks back at 0.5 / 2 / 5 s (build 21).
+pub fn live_horse_origin_probe() -> bool {
+    live(Live::HorseOriginProbe)
+}
+
+/// Live switch `smooth_partner` (partner_motion.rs, docs/plans/2026-12-06/04-smooth-partner-movement.md): the game's chase
+/// of another player's character uses at least two frames of this game's frame time as its time base at each applied
+/// update (the manipulator's +0x148, floored on entry to the apply `0x1403D62B0`), so updates at 60 a second no longer
+/// stop and double-step. Off: the game's own time base (build 21).
+pub fn live_smooth_partner() -> bool {
+    live(Live::SmoothPartner)
+}
+
+/// Live switch `smooth_partner_more` (partner_motion.rs): with `smooth_partner` on, three frames instead of two (a little
+/// more lag, smoother on a jittery link; in the chase model it also ends Torrent's snaps at 13 m/s). Off (the default):
+/// two frames.
+pub fn live_smooth_partner_more() -> bool {
+    live(Live::SmoothPartnerMore)
+}
+
+/// Live switch `debuff_skip_scripted_loss` (features/death_debuffs.rs, docs/plans/2026-12-06/05-stamina-death-debuff.md):
+/// a confirmed death in a scripted loss's map (boss_rules' `SCRIPTED_LOSS_BLOCKS`, the Grafted Scion) gives no death
+/// debuff, on either game (the world owner is held at 1 HP there; a guest really reaches 0 HP). Off: build 21 (it
+/// counts).
+pub fn live_debuff_skip_scripted_loss() -> bool {
+    live(Live::DebuffSkipScriptedLoss)
+}
+
+/// Live switch `emaciation_tenth` (features/death_debuffs.rs, spec 05): Emaciation's stamina delta is a tenth of the base
+/// regen (-5 of 45/s), floored at -22 at any intensity, and every debuff row's other stamina fields are neutral before
+/// the overlay (change rate 0, change point 0, consume rate 1, guard stamina fields copied from row 6860). Off: build
+/// 21's -30 / -300 and the row's other stamina fields as the game loaded them (saved at our first write). A flip while
+/// tiers are on rewrites and re-applies the active rows at once.
+pub fn live_emaciation_tenth() -> bool {
+    live(Live::EmaciationTenth)
+}
+
+/// Live switch `stamina_watch` (stamina_watch.rs, diag.rs, the event SpEffect log here; spec 05), log only: the local
+/// player's stamina-changing effects at each load end and in every periodic diag block, the measured regen rate (at
+/// most every 10 s), and the event SpEffect log per (effect, entity) with 60 s count lines (1000 lines at most, one cap
+/// line). Off: none of those; the event SpEffect log goes back to build 21's silent 600-line cap.
+pub fn live_stamina_watch() -> bool {
+    live(Live::StaminaWatch)
+}
+
+/// Live switch `debuff_messages` (features/death_debuffs.rs, spec 05 review): the death debuff messages ("Afflicted by
+/// ...", "Your afflictions deepen", "Afflictions cleansed") also go through `coop_messages::show`, the game's own
+/// message line (the overlay toast is off on both PCs). Off: the overlay toast only, as in build 21.
+pub fn live_debuff_messages() -> bool {
+    live(Live::DebuffMessages)
+}
+
+/// Live switch `melina_share` (flag_sync/melina_share.rs, docs/plans/2026-12-06/06-melina-shared-outcome.md): the host's
+/// acceptance of Melina's offer goes to the guests as one bundle (the meeting and acceptance flags 951, 953, 4680, 4681
+/// and the whistle), which a guest writes into its own save whole, the whistle first and once (kept in
+/// `pending-melina.txt` until done, also across a restart); a guest's own acceptance in another's world stays its own and
+/// is kept whole in its own save (with [`live_melina_share_guest_first`] also sent to the host); the grace conversation
+/// flags (4651-4656, 4698, 9000, 9001, 9020, 9021) are never shared (the transient seed, chosen when the learned list is
+/// first read); a gift copy of a lot whose flag this save already has is skipped. Off: build 21 (the whistle as a gift
+/// copy, no bundle, the old seed, no double guard).
+pub fn live_melina_share() -> bool {
+    live(Live::MelinaShare)
+}
+
+/// Live switch `boss_talk_local` (talk_sync.rs, docs/plans/2026-12-06/07-boss-talk-and-echo.md A): a talk whose owner
+/// (talk instance +0x40) is a boss of this fight is never reported to the other game, and a report of a talk whose NPC
+/// here is the boss's is not played. Off: build 21's relay of boss lines like a conversation.
+pub fn live_boss_talk_local() -> bool {
+    live(Live::BossTalkLocal)
+}
+
+/// Live switch `talk_no_echo` (talk_sync.rs, spec 2026-12-06/07 B and C): a report of a line this game plays (or played
+/// within 20 s) itself is absorbed, not answered; a listened line is started once (at most 2 retries when it never
+/// plays) and never again after it ended; a replay whose entry expired is not reported. Off: build 21's echo, restart
+/// and expiry behaviour.
+pub fn live_talk_no_echo() -> bool {
+    live(Live::TalkNoEcho)
+}
+
+/// Live switch `boss_death_line_quiet` (talk_sync.rs, spec 2026-12-06/07 D): a boss talk this game's player's death
+/// starts (within 3 s of its 0 HP) is ended at once while another player still fights; in a wipe the last death keeps
+/// it. Off: the dying player hears its own boss kill line.
+pub fn live_boss_death_line_quiet() -> bool {
+    live(Live::BossDeathLineQuiet)
+}
+
+/// Live switch `talk_watch` (talk_sync.rs, solo_rules.rs, spec 2026-12-06/07 probes), log only: each talk report sent
+/// or received with the own record's and the entry's state, the boss classification, boss scripts' talk questions, the
+/// time a relayed talk start takes.
+pub fn live_talk_watch() -> bool {
+    live(Live::TalkWatch)
+}
+
+/// Live switch `sign_watch` (sign_watch.rs, flag_sync.rs, docs/plans/2026-12-06/09-summon-signs-probe.md): log only.
+/// Each NPC summon sign this game's scripts place (2003[25]: event, NPC, region, flags, the sign count before and
+/// after), each summon from a sign (its caller: the touch or the add-time path, the sign type, NPC or not, the party
+/// count against the session limit, the outcome) and every edge of the signs' summon and dismiss flags (this game or
+/// the other). Off in the switch file at start: nothing is hooked; switched off later: no lines (build 21).
+pub fn live_sign_watch() -> bool {
+    live(Live::SignWatch)
+}
+
+/// Live switch `quick_wanted_reply` (join_speed.rs, net_trace.rs, docs/plans/2026-12-06/10-torrent-ready-sooner.md):
+/// when this game reads another game's wanted-characters list (0x16), its own reply (0x17, the character handshake for
+/// the characters this game owns) is made due at once (CSSessionManager +0x1D4 = 3.0, at most every 0.25 s) instead of
+/// on its 3 s timer. Off: build 21's reply on the game's own cadence.
+pub fn live_quick_wanted_reply() -> bool {
+    live(Live::QuickWantedReply)
+}
+
+/// Live switch `horse_sync_nudge` (horse_watch.rs, docs/plans/2026-12-06/10-torrent-ready-sooner.md): a remote horse
+/// this game summoned that is still not active while its rider mounts has this game's character sync made due again
+/// when its block changes and at 0.5 s and 2 s (for at most 10 s); never a re-summon, never a forced readiness. Off:
+/// build 21's single ask at the summon.
+pub fn live_horse_sync_nudge() -> bool {
+    live(Live::HorseSyncNudge)
+}
+
+/// Live switch `spectate_skill` (spectate_items.rs, docs/plans/2026-12-06/11-spectate-skill-box.md): while spectating,
+/// the skill (Ash of War) box shows the watched player's skill, greyed and FP-marked as on their screen: its game sends
+/// its own box (id and two bytes) and this game hands the id to the game's own lookup inside the HUD step; before its
+/// first message the box is empty, never this player's own. Off: the box shows this player's own skill (build 21); the
+/// message is still sent.
+pub fn live_spectate_skill() -> bool {
+    live(Live::SpectateSkill)
+}
+
+/// Live switch `no_grace_gift_copy` (flag_sync.rs, docs/plans/2026-12-06/13-session-side-fixes.md item 1): a give of the
+/// grace menu's talk script (a Golden Seed's or a Sacred Tear's flask item) is not copied to the other players as an NPC's
+/// gift, and its take is not a quest hand-in. Off: build 21 (the grace menu's gives are copied like an NPC's gift).
+pub fn live_no_grace_gift_copy() -> bool {
+    live(Live::NoGraceGiftCopy)
+}
+
+/// Live switch `os_check_budget` (door_watch.rs, docs/plans/2026-12-06/13-session-side-fixes.md item 2): the probes' memory
+/// checks ask the OS at most once per 0.5 s; a probe that would have to ask more skips its line (or asks again on a later
+/// frame). Not limited: `door_watch::readable_always` and `Known` asks. Off: build 21 (the OS is asked whenever the last
+/// second's answers do not hold the address).
+pub fn live_os_check_budget() -> bool {
+    live(Live::OsCheckBudget)
+}
+
+/// Live switch `melina_share_guest_first` (flag_sync/melina_share.rs, docs/plans/2026-12-06/06-melina-shared-outcome.md
+/// "Owner decision 2 reversed"; owner 2026-12-06: "the guest accepting melinas offer themselves, should accept it for
+/// the host as well"): with `melina_share` on, a guest's own acceptance of Melina's offer in another's world is kept whole
+/// in its own save as before AND sent to the host as one bundle (951, 953, 4680, 4681 and the whistle); the host takes it
+/// into its own save by the pending path (the whistle first, then the flags; it waits while its own grace conversation
+/// reads open, at most 180 s), its grace talk never gives a second whistle, and a take that gave it something is passed
+/// on to its guests (its bundle and gift copy, as its own acceptance). Off: build 22 (a guest-first acceptance stays the
+/// guest's own; a host ignores a guest's bundle).
+pub fn live_melina_share_guest_first() -> bool {
+    live(Live::MelinaShareGuestFirst)
 }
 
 pub(crate) fn live(which: Live) -> bool {
@@ -3126,6 +3692,31 @@ fn live_file_value(text: &str, name: &str) -> Option<bool> {
 pub(crate) fn melina_watch_off_at_start() -> bool {
     let Some(path) = live_file() else { return false };
     std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::MelinaWatch as usize].0) == Some(false))
+}
+
+/// Whether the switch file says `melina_share` is off (read once, when flag_sync first reads its learned transient list,
+/// as [`melina_watch_off_at_start`]): the grace conversation flags then stay out of the transient seed for the run (build
+/// 21's seed), whatever the switch says later. Any other answer (no file, older defaults, on) follows the switch.
+pub(crate) fn melina_share_off_at_start() -> bool {
+    let Some(path) = live_file() else { return false };
+    std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::MelinaShare as usize].0) == Some(false))
+}
+
+/// Whether the switch file says `door_watch` is off when the hooks are installed (read once, at install, as
+/// [`melina_watch_off_at_start`]): the action-button region function is then not hooked at all (the game's own region
+/// test runs untouched). Any other answer (no file, older defaults, on) installs the region hook, which forwards every
+/// argument; the switch still gates every line.
+pub(crate) fn door_watch_off_at_start() -> bool {
+    let Some(path) = live_file() else { return false };
+    std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::DoorWatch as usize].0) == Some(false))
+}
+
+/// Whether the switch file says `sign_watch` is off when the hooks are installed (read once, at install, as
+/// [`door_watch_off_at_start`]): the sign add and the summon are then not hooked at all. Any other answer (no file,
+/// older defaults, on) installs both log-only hooks; the switch still gates every line.
+pub(crate) fn sign_watch_off_at_start() -> bool {
+    let Some(path) = live_file() else { return false };
+    std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::SignWatch as usize].0) == Some(false))
 }
 
 /// Read the switch file (every ~4th tick) and apply changes; writes it when missing.
@@ -3225,6 +3816,7 @@ fn world_reset(base: usize, why: &str, followed: bool) -> bool {
         return false;
     }
     crate::flag_sync::world_reset_now();
+    crate::net_watch::note_world_reset();
     log::info!("solo_rules: world reset — {why}");
     crate::flag_sync::before_world_reset();
     // SAFETY: byte-checked entry of a no-argument function the game calls from its rest and warp steps on
@@ -3655,7 +4247,15 @@ mod live_default_tests {
         assert_eq!(off, says_off);
         assert_eq!(
             off,
-            ["force_players_active", "quick_tex_wait", "quick_lod_wait", "reentry_reads_arrivals", "reentry_reads_all", "quick_old_map_release"]
+            [
+                "force_players_active",
+                "quick_tex_wait",
+                "quick_lod_wait",
+                "reentry_reads_arrivals",
+                "reentry_reads_all",
+                "quick_old_map_release",
+                "smooth_partner_more"
+            ]
         );
     }
 
@@ -3850,18 +4450,237 @@ mod live_default_tests {
     #[test]
     fn the_session_side_switches_sit_at_their_own_names() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
-        assert_eq!(LIVE_NAMES.len(), 123);
+        assert!(LIVE_NAMES.len() > Live::ForwardPriority as usize);
         assert_eq!(LIVE_NAMES[Live::TalkOnce as usize].0, "talk_once");
         assert_eq!(LIVE_NAMES[Live::ForwardPriority as usize].0, "forward_priority");
         assert_eq!(Live::TalkOnce as usize, Live::MelinaWatch as usize + 1);
         assert_eq!(Live::ForwardPriority as usize, Live::TalkOnce as usize + 1);
-        assert_eq!(Live::ForwardPriority as usize, LIVE_NAMES.len() - 1);
         assert!(LIVE_ON[Live::TalkOnce as usize].load(Ordering::Relaxed));
         assert!(LIVE_ON[Live::ForwardPriority as usize].load(Ordering::Relaxed));
         assert!(live_talk_once() && live_forward_priority());
         assert!(LIVE_NAMES[Live::TalkOnce as usize].1.contains("talk_sync.rs"));
         assert!(LIVE_NAMES[Live::ForwardPriority as usize].1.contains("forward.rs"));
-        assert_eq!(LIVE_FILE_STAMP, "[defaults 2026-12-05j]");
+    }
+
+    /// docs/plans/2026-12-06/02-revive-remote-players.md: `revive_players` sits right after build 21's last switch, at index
+    /// 123, under its own name, and starts on (the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn revive_players_sits_after_forward_priority() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::RevivePlayers as usize, Live::ForwardPriority as usize + 1);
+        assert_eq!(Live::RevivePlayers as usize, 123);
+        assert_eq!(LIVE_NAMES[Live::RevivePlayers as usize].0, "revive_players");
+        assert!(LIVE_NAMES[Live::RevivePlayers as usize].1.contains("revive_players.rs"));
+        assert!(LIVE_ON[Live::RevivePlayers as usize].load(Ordering::Relaxed));
+        assert!(live_revive_players());
+        assert!(LIVE_NAMES.len() > Live::RevivePlayers as usize);
+    }
+
+    /// docs/plans/2026-12-06/03-horse-after-join-probe.md: `horse_origin_probe` sits right after `revive_players`, at
+    /// index 124, under its own name, and starts on (the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn horse_origin_probe_sits_after_revive_players() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::HorseOriginProbe as usize, Live::RevivePlayers as usize + 1);
+        assert_eq!(Live::HorseOriginProbe as usize, 124);
+        assert_eq!(LIVE_NAMES[Live::HorseOriginProbe as usize].0, "horse_origin_probe");
+        assert!(LIVE_NAMES[Live::HorseOriginProbe as usize].1.contains("horse_watch.rs"));
+        assert!(LIVE_ON[Live::HorseOriginProbe as usize].load(Ordering::Relaxed));
+        assert!(live_horse_origin_probe());
+    }
+
+    /// docs/plans/2026-12-06/04-smooth-partner-movement.md: `smooth_partner` (on) and `smooth_partner_more` (off) sit right
+    /// after spec 03's `horse_origin_probe`, under their own names (the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn the_smooth_partner_switches_sit_after_horse_origin_probe() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::SmoothPartner as usize, Live::HorseOriginProbe as usize + 1);
+        assert_eq!(Live::SmoothPartnerMore as usize, Live::SmoothPartner as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::SmoothPartner as usize].0, "smooth_partner");
+        assert_eq!(LIVE_NAMES[Live::SmoothPartnerMore as usize].0, "smooth_partner_more");
+        assert!(LIVE_NAMES[Live::SmoothPartner as usize].1.contains("partner_motion.rs"));
+        assert!(LIVE_NAMES[Live::SmoothPartnerMore as usize].1.contains("partner_motion.rs"));
+        assert!(LIVE_ON[Live::SmoothPartner as usize].load(Ordering::Relaxed));
+        assert!(!LIVE_ON[Live::SmoothPartnerMore as usize].load(Ordering::Relaxed));
+        assert!(live_smooth_partner() && !live_smooth_partner_more());
+    }
+
+    /// docs/plans/2026-12-06/05-stamina-death-debuff.md: `debuff_skip_scripted_loss`, `emaciation_tenth` and
+    /// `stamina_watch` sit right after spec 04's `smooth_partner_more`, in that order, under their own names, and start
+    /// on (`debuff_messages` follows them; the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn the_stamina_switches_sit_after_smooth_partner_more() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::DebuffSkipScriptedLoss as usize, Live::SmoothPartnerMore as usize + 1);
+        assert_eq!(Live::EmaciationTenth as usize, Live::DebuffSkipScriptedLoss as usize + 1);
+        assert_eq!(Live::StaminaWatch as usize, Live::EmaciationTenth as usize + 1);
+        for (which, name, file) in [
+            (Live::DebuffSkipScriptedLoss, "debuff_skip_scripted_loss", "death_debuffs.rs"),
+            (Live::EmaciationTenth, "emaciation_tenth", "death_debuffs.rs"),
+            (Live::StaminaWatch, "stamina_watch", "solo_rules.rs"),
+        ] {
+            assert_eq!(LIVE_NAMES[which as usize].0, name);
+            assert!(LIVE_NAMES[which as usize].1.contains(file), "{name}");
+            assert!(LIVE_ON[which as usize].load(Ordering::Relaxed), "{name} starts on");
+        }
+        assert!(live_debuff_skip_scripted_loss() && live_emaciation_tenth() && live_stamina_watch());
+    }
+
+    /// Spec 05 review: `debuff_messages` sits right after `stamina_watch` and starts on (the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn debuff_messages_sits_after_stamina_watch() {
+        assert_eq!(Live::DebuffMessages as usize, Live::StaminaWatch as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::DebuffMessages as usize].0, "debuff_messages");
+        assert!(LIVE_NAMES[Live::DebuffMessages as usize].1.contains("death_debuffs.rs"));
+        assert!(LIVE_ON[Live::DebuffMessages as usize].load(Ordering::Relaxed));
+        assert!(live_debuff_messages());
+    }
+
+    /// docs/plans/2026-12-06/06-melina-shared-outcome.md: `melina_share` sits right after spec 05's `debuff_messages`,
+    /// under its own name, and starts on (the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn melina_share_sits_after_debuff_messages() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::MelinaShare as usize, Live::DebuffMessages as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::MelinaShare as usize].0, "melina_share");
+        assert!(LIVE_NAMES[Live::MelinaShare as usize].1.contains("flag_sync.rs"));
+        assert!(LIVE_ON[Live::MelinaShare as usize].load(Ordering::Relaxed));
+        assert!(live_melina_share());
+        assert!(LIVE_NAMES[Live::MelinaWatch as usize].1.contains("the grace talk object"));
+    }
+
+    /// docs/plans/2026-12-06/07-boss-talk-and-echo.md: the four talk switches sit right after spec 06's `melina_share`,
+    /// in this order, under their own names, and start on (the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn the_boss_talk_switches_sit_after_melina_share() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::BossTalkLocal as usize, Live::MelinaShare as usize + 1);
+        assert_eq!(Live::TalkNoEcho as usize, Live::BossTalkLocal as usize + 1);
+        assert_eq!(Live::BossDeathLineQuiet as usize, Live::TalkNoEcho as usize + 1);
+        assert_eq!(Live::TalkWatch as usize, Live::BossDeathLineQuiet as usize + 1);
+        for (which, name) in [
+            (Live::BossTalkLocal, "boss_talk_local"),
+            (Live::TalkNoEcho, "talk_no_echo"),
+            (Live::BossDeathLineQuiet, "boss_death_line_quiet"),
+            (Live::TalkWatch, "talk_watch"),
+        ] {
+            assert_eq!(LIVE_NAMES[which as usize].0, name);
+            assert!(LIVE_NAMES[which as usize].1.contains("talk_sync.rs"));
+            assert!(LIVE_ON[which as usize].load(Ordering::Relaxed));
+        }
+        assert!(live_boss_talk_local() && live_talk_no_echo() && live_boss_death_line_quiet() && live_talk_watch());
+    }
+
+    /// docs/plans/2026-12-06/08-npc-ghost-look.md: `npc_plain_look` sits right after spec 07's `talk_watch`, under its
+    /// own name, and starts on (the table's end and the stamp are pinned by the newest switch's test). `npc_solo_look` keeps its place and says it only logs now.
+    #[test]
+    fn npc_plain_look_sits_after_talk_watch() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::NpcPlainLook as usize, Live::TalkWatch as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::NpcPlainLook as usize].0, "npc_plain_look");
+        assert!(LIVE_NAMES[Live::NpcPlainLook as usize].1.contains("solo_rules.rs"));
+        assert!(LIVE_ON[Live::NpcPlainLook as usize].load(Ordering::Relaxed));
+        assert!(live(Live::NpcPlainLook));
+        // The retired rewrite's switch: same index, same name, log only.
+        assert_eq!(Live::NpcSoloLook as usize, 37);
+        assert_eq!(LIVE_NAMES[Live::NpcSoloLook as usize].0, "npc_solo_look");
+        assert!(LIVE_NAMES[Live::NpcSoloLook as usize].1.starts_with("log only"));
+        assert!(LIVE_NAMES[Live::NpcSoloLook as usize].1.contains("wander-ghost fields to each NPC's look line"));
+    }
+
+    /// docs/plans/2026-12-06/09-summon-signs-probe.md: `sign_watch` comes right after spec 08's `npc_plain_look` under its
+    /// own name and starts on (the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn sign_watch_sits_after_npc_plain_look() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::SignWatch as usize, Live::NpcPlainLook as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::SignWatch as usize].0, "sign_watch");
+        assert!(LIVE_NAMES[Live::SignWatch as usize].1.contains("sign_watch.rs"));
+        assert!(LIVE_NAMES[Live::SignWatch as usize].1.contains("flag_sync.rs"));
+        assert!(LIVE_ON[Live::SignWatch as usize].load(Ordering::Relaxed));
+        assert!(live_sign_watch());
+        // Off in a current switch file means no hooks at start; an older file or no line means on.
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nsign_watch = off\n");
+        assert_eq!(live_file_value(&file, "sign_watch"), Some(false));
+        assert_eq!(live_file_value("# [defaults 2026-12-06a]\nsign_watch = off\n", "sign_watch"), None);
+    }
+
+    /// docs/plans/2026-12-06/10-torrent-ready-sooner.md: `quick_wanted_reply` and `horse_sync_nudge` sit right after
+    /// spec 09's `sign_watch`, in that order, under their own names, and start on (the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn the_torrent_switches_sit_after_sign_watch() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::QuickWantedReply as usize, Live::SignWatch as usize + 1);
+        assert_eq!(Live::HorseSyncNudge as usize, Live::QuickWantedReply as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::QuickWantedReply as usize].0, "quick_wanted_reply");
+        assert_eq!(LIVE_NAMES[Live::HorseSyncNudge as usize].0, "horse_sync_nudge");
+        assert!(LIVE_NAMES[Live::QuickWantedReply as usize].1.contains("join_speed.rs"));
+        assert!(LIVE_NAMES[Live::HorseSyncNudge as usize].1.contains("horse_watch.rs"));
+        assert!(LIVE_ON[Live::QuickWantedReply as usize].load(Ordering::Relaxed));
+        assert!(LIVE_ON[Live::HorseSyncNudge as usize].load(Ordering::Relaxed));
+        assert!(live_quick_wanted_reply() && live_horse_sync_nudge());
+    }
+
+    /// docs/plans/2026-12-06/11-spectate-skill-box.md: `spectate_skill` sits right after spec 10's `horse_sync_nudge`,
+    /// under its own name, and starts on (the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn spectate_skill_sits_after_horse_sync_nudge() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::SpectateSkill as usize, Live::HorseSyncNudge as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::SpectateSkill as usize].0, "spectate_skill");
+        assert!(LIVE_NAMES[Live::SpectateSkill as usize].1.contains("spectate_items.rs"));
+        assert!(LIVE_ON[Live::SpectateSkill as usize].load(Ordering::Relaxed));
+        assert!(live_spectate_skill());
+    }
+
+    /// docs/plans/2026-12-06/12-grace-after-leave-probe.md: `leave_watch` (a probe, on) comes right after spec 11's
+    /// `spectate_skill` (the table's end and the stamp are pinned by the newest switch's test).
+    #[test]
+    fn leave_watch_sits_after_spectate_skill() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::LeaveWatch as usize, Live::SpectateSkill as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::LeaveWatch as usize].0, "leave_watch");
+        assert!(LIVE_NAMES[Live::LeaveWatch as usize].1.starts_with("log only"));
+        assert!(LIVE_NAMES[Live::LeaveWatch as usize].1.contains("leave_watch.rs"));
+        assert!(LIVE_ON[Live::LeaveWatch as usize].load(Ordering::Relaxed));
+        assert!(live(Live::LeaveWatch));
+    }
+
+    /// docs/plans/2026-12-06/13-session-side-fixes.md: `no_grace_gift_copy` and `os_check_budget` sit right after spec
+    /// 12's `leave_watch`, in that order, under their own names, and start on (the table's end and the stamp are pinned by
+    /// the newest switch's test, `melina_share_guest_first_sits_after_os_check_budget`).
+    #[test]
+    fn grace_gift_and_os_budget_sit_after_leave_watch() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::NoGraceGiftCopy as usize, Live::LeaveWatch as usize + 1);
+        assert_eq!(Live::OsCheckBudget as usize, Live::NoGraceGiftCopy as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::NoGraceGiftCopy as usize].0, "no_grace_gift_copy");
+        assert_eq!(LIVE_NAMES[Live::OsCheckBudget as usize].0, "os_check_budget");
+        assert!(LIVE_NAMES[Live::NoGraceGiftCopy as usize].1.contains("flag_sync.rs"));
+        assert!(LIVE_NAMES[Live::OsCheckBudget as usize].1.contains("door_watch.rs"));
+        assert!(LIVE_ON[Live::NoGraceGiftCopy as usize].load(Ordering::Relaxed));
+        assert!(LIVE_ON[Live::OsCheckBudget as usize].load(Ordering::Relaxed));
+        assert!(live_no_grace_gift_copy() && live_os_check_budget());
+        assert_eq!(Live::OsCheckBudget as usize, 143);
+    }
+
+    /// docs/plans/2026-12-06/06-melina-shared-outcome.md, "Owner decision 2 reversed": `melina_share_guest_first` sits
+    /// right after spec 13's `os_check_budget` under its own name and starts on; the table ends with it under the stamp
+    /// `[defaults 2026-12-06m]` (the newest switch's test pins the table's end and the exact stamp: a later switch moves
+    /// both pins to its own test, so a default changed without a new stamp fails here).
+    #[test]
+    fn melina_share_guest_first_sits_after_os_check_budget() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::MelinaShareGuestFirst as usize, Live::OsCheckBudget as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::MelinaShareGuestFirst as usize].0, "melina_share_guest_first");
+        assert!(LIVE_NAMES[Live::MelinaShareGuestFirst as usize].1.contains("flag_sync.rs"));
+        assert!(LIVE_NAMES[Live::MelinaShareGuestFirst as usize].1.starts_with("with melina_share"));
+        assert!(LIVE_ON[Live::MelinaShareGuestFirst as usize].load(Ordering::Relaxed));
+        assert!(live_melina_share_guest_first() && live_melina_share());
+        assert_eq!(Live::MelinaShareGuestFirst as usize, 144);
+        assert_eq!(LIVE_NAMES.len(), 145);
+        assert_eq!(Live::MelinaShareGuestFirst as usize, LIVE_NAMES.len() - 1);
+        assert_eq!(LIVE_FILE_STAMP, "[defaults 2026-12-06m]");
     }
 
     /// Spec 06 item 7 and its review: the warp line's caller. Inside the game image an rva; outside it "this mod":
@@ -3935,6 +4754,18 @@ mod grace_readback_tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    /// Spec 12: env 37 / 38 get the same entity pointer (the dispatcher's local) for every grace; two graces' answers
+    /// must not share a change key.
+    #[test]
+    fn the_grace_log_key_differs_per_entity() {
+        let (rcx, rdx) = (0x0000_00a1_2345_6f58, 0x0000_00a1_2345_6f58);
+        assert_ne!(grace_log_key(rcx, rdx, 1_042_361_950), grace_log_key(rcx, rdx, 1_042_361_951));
+        assert_ne!(grace_log_key(rcx, rdx, 1_042_361_950), grace_log_key(rcx, rdx, 0));
+        assert_eq!(grace_log_key(rcx, rdx, 7), grace_log_key(rcx, rdx, 7));
+        // Distinct pointers still give distinct keys for the same entity.
+        assert_ne!(grace_log_key(rcx, rdx, 7), grace_log_key(rcx + 8, rdx, 7));
+    }
+
     #[test]
     fn the_level_is_read_only_with_the_grace_list_there() {
         assert!(grace_pointers_ok(0x7ff6_0000_1000, 0x7ff6_0000_2000));
@@ -3945,6 +4776,21 @@ mod grace_readback_tests {
         assert_eq!(readback_level_text(Some(1), true), "1");
         assert_eq!(readback_level_text(None, false), "? (no grace list in this game right now)");
         assert_eq!(readback_level_text(None, true), "? (the level function does not read as expected)");
+    }
+
+    /// docs/plans/2026-12-06/13-session-side-fixes.md item 4: the read-back says whether the repair took.
+    #[test]
+    fn the_repair_read_back_says_whether_it_took() {
+        assert_eq!(
+            repair_item_text(Some(Some([2, 1, 2]))),
+            "database item +0x10 2 +0x11 1 +0x12 2 (in this game's list) — repair took"
+        );
+        assert_eq!(
+            repair_item_text(Some(Some([0, 0, 0xff]))),
+            "database item +0x10 0 +0x11 0 +0x12 -1 (in this game's list) — repair did not take"
+        );
+        assert_eq!(repair_item_text(Some(None)), "not in this game's list — repair did not take");
+        assert!(repair_item_text(None).ends_with("repair ?"));
     }
 
     #[test]

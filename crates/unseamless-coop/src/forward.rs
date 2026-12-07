@@ -25,6 +25,15 @@
 //! first (the `Peer`'s rate limit takes the rest in order), a full queue drops its oldest ordinary line first, and each
 //! line starts with the guest's UTC time (`hh:mm:ss.mmm`) inside the message text (the record format is unchanged).
 //! Off: build 20's forwarding (every line in order, no time).
+//!
+//! Build 22 (docs/plans/2026-12-06/13-session-side-fixes.md item 3, same switch): the per-message `net: +` lines stay
+//! home too; the periodic diagnostic block is forwarded once per link (the first; later ones stay in the guest's log);
+//! an ordinary line whose text (numbers masked) comes again within [`FOLD_WINDOW`] is sent once, then one
+//! `(repeated N times) ...` line ([`Folder`]); and nothing is sent until the host has had a second to authenticate
+//! this game ([`hold_due`]): build 21's guest drained from the session's start, before the host had verified its proof,
+//! and the host drops log records of a peer it has not linked (`Peer::handle`, `Log`), so the first 32 records after
+//! the rejoin never reached it. While held, a full queue keeps its oldest lines (the first records) and drops new
+//! ones, whatever their rank. Flag and load lines are never folded ([`FOLD_EXEMPT_MODULES`]).
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -65,10 +74,125 @@ pub fn init() {
     let _ = QUEUE.set(Mutex::new(VecDeque::new()));
 }
 
-/// Turn forwarding on/off (the driver enables it for a forwarding client).
+/// Turn forwarding on/off (the driver enables it for a forwarding client). Turning it on starts a link: with
+/// `forward_priority` on the queue is held until [`release_hold`], and the next periodic diagnostic block is sent.
 pub fn set_enabled(on: bool) {
+    if on {
+        HOLD.store(crate::solo_rules::live_forward_priority(), Ordering::Relaxed);
+        DIAG_SENT.store(false, Ordering::Relaxed);
+    }
     ENABLED.store(on, Ordering::Relaxed);
 }
+
+/// Set while the queue waits for the host to authenticate this game (nothing is drained).
+static HOLD: AtomicBool = AtomicBool::new(false);
+/// Whether this link has forwarded its periodic diagnostic block.
+static DIAG_SENT: AtomicBool = AtomicBool::new(false);
+/// How long after this game has the host's proof the queue still waits (the host verifies this game's proof about
+/// one message trip later).
+pub const FORWARD_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the queue is held ([`set_enabled`]).
+pub fn holding() -> bool {
+    HOLD.load(Ordering::Relaxed)
+}
+
+/// Whether the hold ends now (pure): this game has had the host's proof for [`FORWARD_HOLD`] (`linked_for`; None: not
+/// yet).
+pub fn hold_due(linked_for: Option<std::time::Duration>) -> bool {
+    linked_for.is_some_and(|d| d >= FORWARD_HOLD)
+}
+
+/// Ends the hold: the held records go with the next drain.
+pub fn release_hold() {
+    HOLD.store(false, Ordering::Relaxed);
+}
+
+/// Whether a record is the periodic diagnostic block (pure; diag.rs `dump("periodic")`).
+fn periodic_block(text: &str) -> bool {
+    text.starts_with("\n==== unseamless-coop diagnostic: periodic")
+}
+
+/// How long a repeated ordinary line is folded.
+const FOLD_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+/// The most texts folded at once.
+const FOLD_MAX: usize = 64;
+
+/// A text with every run of digits (and the hex letters right after them) as `#` (pure): the key of a repeated line.
+fn masked(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_number = false;
+    for c in text.chars() {
+        let part = if in_number { c.is_ascii_hexdigit() || c == 'x' || c == 'X' } else { c.is_ascii_digit() };
+        if part {
+            if !in_number {
+                out.push('#');
+            }
+            in_number = true;
+        } else {
+            in_number = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// One folded text: when its window started, its first text, and how often it came again in the window.
+struct Fold {
+    since: std::time::Instant,
+    first: String,
+    again: u32,
+}
+
+/// The repeated-line folder (pure apart from its clock argument).
+#[derive(Default)]
+struct Folder {
+    texts: std::collections::HashMap<String, Fold>,
+    /// Count lines of windows that ended before [`Folder::due`] saw them (a new window of the same text began).
+    ended: Vec<String>,
+}
+
+impl Folder {
+    /// Whether an ordinary line is sent (true) or folded into its text's window (false).
+    fn admit(&mut self, text: &str, now: std::time::Instant) -> bool {
+        let key = masked(text);
+        if let Some(f) = self.texts.get_mut(&key)
+            && now.saturating_duration_since(f.since) < FOLD_WINDOW
+        {
+            f.again += 1;
+            return false;
+        }
+        if !self.texts.contains_key(&key) && self.texts.len() >= FOLD_MAX {
+            // Full: the line is sent and not remembered (its window ends at the next flush).
+            return true;
+        }
+        // A new window; an ended one's count goes out with the next [`Folder::due`].
+        if let Some(old) = self.texts.insert(key, Fold { since: now, first: text.to_string(), again: 0 })
+            && old.again > 0
+            && self.ended.len() < FOLD_MAX
+        {
+            self.ended.push(format!("(repeated {} times) {}", old.again, old.first));
+        }
+        true
+    }
+
+    /// The `(repeated N times) ...` lines of the windows that ended; ended windows are forgotten.
+    fn due(&mut self, now: std::time::Instant) -> Vec<String> {
+        let mut out = std::mem::take(&mut self.ended);
+        self.texts.retain(|_, f| {
+            if now.saturating_duration_since(f.since) < FOLD_WINDOW {
+                return true;
+            }
+            if f.again > 0 {
+                out.push(format!("(repeated {} times) {}", f.again, f.first));
+            }
+            false
+        });
+        out
+    }
+}
+
+static FOLDER: Mutex<Option<Folder>> = Mutex::new(None);
 
 /// Drain every queued record, handing each to `f` (the driver maps it through `Peer::forward_log`).
 /// Non-blocking: if a producer momentarily holds the lock, skip this tick and drain on the next.
@@ -84,6 +208,17 @@ pub fn set_enabled(on: bool) {
 /// placeholder at the very end of a message, it cannot bring anything back.)
 pub fn drain(mut f: impl FnMut(LogLevel, String)) {
     let Some(m) = QUEUE.get() else { return };
+    if HOLD.load(Ordering::Relaxed) {
+        return;
+    }
+    // The ended windows of repeated lines (queued as ordinary lines behind this drain's own).
+    let folded = FOLDER.try_lock().ok().and_then(|mut f| f.as_mut().map(|f| f.due(std::time::Instant::now()))).unwrap_or_default();
+    if !folded.is_empty() {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        for text in folded {
+            push(LogLevel::Info, format!("{} {text}", utc_clock_text(since)), false);
+        }
+    }
     let batch: Vec<(LogLevel, String, bool)> = {
         let mut q = match m.try_lock() {
             Ok(q) => q,
@@ -109,24 +244,32 @@ pub fn drain(mut f: impl FnMut(LogLevel, String)) {
 fn push(level: LogLevel, message: String, high: bool) {
     let Some(m) = QUEUE.get() else { return };
     let mut q = m.lock().unwrap_or_else(|p| p.into_inner());
-    if high || (q.len() >= CAP && q.iter().any(|(_, _, h)| *h)) {
+    let dropped = enqueue(&mut q, (level, message, high), HOLD.load(Ordering::Relaxed), CAP);
+    if dropped > 0 {
+        QUEUE_DROPS.fetch_add(dropped, Ordering::Relaxed);
+    }
+}
+
+/// Puts one record (level, text, high) in a queue of at most `cap` (pure apart from the queue); returns how many
+/// records were dropped (evicted ones, or the new one).
+fn enqueue<T>(q: &mut VecDeque<(T, String, bool)>, record: (T, String, bool), held: bool, cap: usize) -> u64 {
+    // Held for the host's authentication (item 3): the first records stay. A new record over the cap is dropped,
+    // whatever its rank: a high one would otherwise evict one of the held first records.
+    if held && q.len() >= cap {
+        return 1;
+    }
+    if record.2 || (q.len() >= cap && q.iter().any(|(_, _, h)| *h)) {
         // Priority: a full queue drops its oldest ordinary line first ([`evict_at`]).
         let mut evicted = 0u64;
-        while q.len() >= CAP {
+        while q.len() >= cap && !q.is_empty() {
             let at = evict_at(q.iter().map(|(_, _, h)| *h));
             q.remove(at);
             evicted += 1;
         }
-        q.push_back((level, message, high));
-        if evicted > 0 {
-            QUEUE_DROPS.fetch_add(evicted, Ordering::Relaxed);
-        }
-        return;
+        q.push_back(record);
+        return evicted;
     }
-    let evicted = push_capped(&mut q, (level, message, high), CAP);
-    if evicted > 0 {
-        QUEUE_DROPS.fetch_add(evicted as u64, Ordering::Relaxed);
-    }
+    push_capped(q, record, cap) as u64
 }
 
 /// Which queued record a full queue drops (pure): the oldest ordinary one, else the oldest.
@@ -159,11 +302,22 @@ const HIGH_MODULES: [&str; 10] = [
     "wall_watch",
 ];
 
-/// The probe lines and the periodic network lines that are not forwarded (by their text's start).
-const DROPPED_STARTS: [&str; 5] = ["presence-probe:", "session-probe:", "net: messages ", "net: side channel ", "net: peer-"];
+/// The modules whose ordinary lines are never folded (item 3): their lines differ by the ids the logs are aligned and
+/// judged by (flags, loads), so each one is forwarded as in build 21.
+const FOLD_EXEMPT_MODULES: [&str; 2] = ["flag_sync", "world_load"];
 
-/// Where a record goes in the forward (pure): warnings and errors always first; the probes and the periodic `net:`
-/// lines (`net: messages ...`, `net: side channel ...`, `net: {peer} — in ...`) not at all; the boss, session, cutscene,
+/// Whether a record's repeated lines may be folded (pure): not for the modules in [`FOLD_EXEMPT_MODULES`] (any part of
+/// the target, so their submodules too).
+fn folds(target: &str) -> bool {
+    !target.split("::").any(|part| FOLD_EXEMPT_MODULES.contains(&part))
+}
+
+/// The probe lines and the periodic network lines that are not forwarded (by their text's start).
+const DROPPED_STARTS: [&str; 6] = ["presence-probe:", "session-probe:", "net: messages ", "net: side channel ", "net: peer-", "net: +"];
+
+/// Where a record goes in the forward (pure): warnings and errors always first; the probes, the periodic `net:`
+/// lines (`net: messages ...`, `net: side channel ...`, `net: {peer} — in ...`) and the per-message traces (`net: +...`,
+/// build 22) not at all; the boss, session, cutscene,
 /// follow, respawn, door and wall modules first; everything else after them.
 pub(crate) fn forward_rank(level: log::Level, target: &str, text: &str) -> Rank {
     if level <= log::Level::Warn {
@@ -236,6 +390,17 @@ impl Log for ForwardLogger {
             Rank::Low => false,
             Rank::High => true,
         };
+        // Item 3: one periodic diagnostic block per link; repeated ordinary lines folded.
+        if periodic_block(&text) && DIAG_SENT.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if !high
+            && folds(target)
+            && let Ok(mut folder) = FOLDER.try_lock()
+            && !folder.get_or_insert_with(Folder::default).admit(&text, std::time::Instant::now())
+        {
+            return;
+        }
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         push(level, format!("{} {text}", utc_clock_text(since)), high);
     }
@@ -276,7 +441,9 @@ mod tests {
         assert_eq!(r(Level::Info, "unseamless_coop::net_watch", "net: peer-k1 — in 0.0 packets/s"), Rank::Drop);
         // Other net lines are ordinary (a long frame, a message trace).
         assert_eq!(r(Level::Info, "unseamless_coop::net_watch", "net: this game's frame took 1136 ms"), Rank::Low);
-        assert_eq!(r(Level::Info, "unseamless_coop::net_trace", "net: +16 ms side channel read tag 0x55"), Rank::Low);
+        // Build 22 (spec 13 item 3): the per-message traces stay home too.
+        assert_eq!(r(Level::Info, "unseamless_coop::net_trace", "net: +16 ms side channel read tag 0x55"), Rank::Drop);
+        assert_eq!(r(Level::Warn, "unseamless_coop::net_trace", "net: +16 ms late"), Rank::High);
         // The modules that go first.
         for module in HIGH_MODULES {
             assert_eq!(r(Level::Info, &format!("unseamless_coop::{module}"), "x"), Rank::High, "{module}");
@@ -287,6 +454,86 @@ mod tests {
         assert_eq!(r(Level::Info, "unseamless_coop::solo_rules", "solo_rules: condition"), Rank::Low);
         assert_eq!(r(Level::Info, "unseamless_coop::flag_sync", "flag_sync: x"), Rank::Low);
         assert_eq!(r(Level::Info, "unseamless_coop::boss_rules_extra", "x"), Rank::Low, "a whole module name only");
+    }
+
+    /// Spec 13 item 3: the periodic block is told apart (sent once per link by the logger); other dumps are not.
+    #[test]
+    fn the_periodic_block_is_told_apart() {
+        assert!(periodic_block("\n==== unseamless-coop diagnostic: periodic ====\nbuild 22"));
+        assert!(!periodic_block("\n==== unseamless-coop diagnostic: boot ====\n"));
+        assert!(!periodic_block("net: periodic"));
+    }
+
+    /// Spec 13 item 3: a repeated ordinary line (numbers masked) is sent once per 10 s, then one count line.
+    #[test]
+    fn a_repeated_line_is_sent_once_then_counted() {
+        assert_eq!(masked("SpEffect 11826 applied to entity 1041370340 (rva 0x5698c2)"), "SpEffect # applied to entity # (rva #)");
+        assert_eq!(masked("no numbers"), "no numbers");
+        let t = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let mut f = Folder::default();
+        assert!(f.admit("SpEffect 11826 applied to entity 1", t));
+        assert!(!f.admit("SpEffect 11826 applied to entity 2", t + s(1)));
+        assert!(!f.admit("SpEffect 11827 applied to entity 3", t + s(9)));
+        assert!(f.admit("another line 5", t + s(2)));
+        assert!(f.due(t + s(5)).is_empty(), "the window is still open");
+        assert_eq!(f.due(t + s(12)), vec!["(repeated 2 times) SpEffect 11826 applied to entity 1".to_string()]);
+        // A new window after the flush; a line that never came again leaves no count line.
+        assert!(f.admit("SpEffect 1 applied to entity 9", t + s(13)));
+        assert!(f.due(t + s(30)).is_empty());
+        // A window that ended while nothing was flushed (the drain held) keeps its count line.
+        assert!(f.admit("held 1", t + s(40)));
+        assert!(!f.admit("held 2", t + s(41)));
+        assert!(f.admit("held 3", t + s(55)));
+        assert_eq!(f.due(t + s(56)), vec!["(repeated 1 times) held 1".to_string()]);
+        // Full: a new text is sent and not folded.
+        let mut f = Folder::default();
+        for i in 0..FOLD_MAX {
+            assert!(f.admit(&format!("text {}", "x".repeat(i)), t));
+        }
+        assert!(f.admit("brand new", t));
+        assert!(f.admit("brand new", t), "not remembered while full");
+    }
+
+    /// Spec 13 item 3: nothing is drained until the host has had a second to verify this game's proof.
+    #[test]
+    fn the_queue_waits_for_the_hosts_link() {
+        assert!(!hold_due(None));
+        assert!(!hold_due(Some(std::time::Duration::from_millis(999))));
+        assert!(hold_due(Some(FORWARD_HOLD)));
+    }
+
+    /// Spec 13 item 3: while held, a full queue keeps its first records whatever the new record's rank; once the hold
+    /// is over, a high line evicts the oldest ordinary one again.
+    #[test]
+    fn a_held_queue_keeps_its_first_records() {
+        let rec = |t: &str, high: bool| ((), t.to_string(), high);
+        let mut q = VecDeque::new();
+        assert_eq!(enqueue(&mut q, rec("first", false), true, 3), 0);
+        assert_eq!(enqueue(&mut q, rec("second", true), true, 3), 0, "room left: a high line is queued while held");
+        assert_eq!(enqueue(&mut q, rec("third", false), true, 3), 0);
+        assert_eq!(enqueue(&mut q, rec("ordinary", false), true, 3), 1);
+        assert_eq!(enqueue(&mut q, rec("boss line", true), true, 3), 1, "a high line does not evict a held record");
+        let texts: Vec<&str> = q.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(texts, ["first", "second", "third"]);
+        // Not held: the high line takes the oldest ordinary record's place.
+        assert_eq!(enqueue(&mut q, rec("boss line", true), false, 3), 1);
+        let texts: Vec<&str> = q.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(texts, ["second", "third", "boss line"]);
+        // An ordinary line with a high one queued: the oldest ordinary goes.
+        assert_eq!(enqueue(&mut q, rec("late", false), false, 3), 1);
+        let texts: Vec<&str> = q.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(texts, ["second", "boss line", "late"]);
+    }
+
+    /// Spec 13 item 3: flag and load lines are never folded (the logs are aligned by their ids).
+    #[test]
+    fn flag_and_load_lines_are_not_folded() {
+        assert!(!folds("unseamless_coop::flag_sync"));
+        assert!(!folds("unseamless_coop::flag_sync::handins"));
+        assert!(!folds("unseamless_coop::world_load"));
+        assert!(folds("unseamless_coop::solo_rules"));
+        assert!(folds("unseamless_coop::flag_sync_extra"), "a whole module name only");
     }
 
     #[test]

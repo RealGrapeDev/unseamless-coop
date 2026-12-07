@@ -278,6 +278,15 @@ pub fn build_report(title: &str) -> DiagnosticReport {
             r.section("vitals").field("status", "no GameDataMan yet (pre-init / title screen)");
         }
     }
+
+    // Spec 05 (live switch `stamina_watch`, log only): the local player's effects that change stamina, with their row
+    // values, the sum the game adds to its base 45/s, the chr type and the recovery modifier (stamina_watch.rs).
+    if crate::solo_rules::live_stamina_watch() {
+        let sec = r.section("stamina");
+        for (k, v) in crate::stamina_watch::report_fields() {
+            sec.field(k, v);
+        }
+    }
     r
 }
 

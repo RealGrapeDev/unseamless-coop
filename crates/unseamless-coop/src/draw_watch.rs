@@ -146,23 +146,23 @@ fn handler_hook(regs: *mut Registers, ori: usize) -> usize {
     call_original(r, ori) as usize
 }
 
-/// Read the running instruction before the handler runs it, and log it once per generation.
-fn note(event: usize) {
-    use crate::door_watch::readable;
-    let Some((id, slot)) = crate::door_watch::event_of(event) else { return };
+/// The running instruction of an event (`CSEmkEventIns`): its address, bank and index; None when the event's block,
+/// data holder or instruction cannot be read (`readable`: the memory check, budgeted for this probe's own lines).
+fn current_instruction(event: usize, readable: impl Fn(usize, usize) -> bool) -> Option<(usize, u32, u32)> {
     if !readable(event + 0x7c, 4) || !readable(event + 0xc8, 0x18) {
-        return;
+        return None;
     }
     let ins = peek::<usize>(event + 0xd0);
     if !readable(ins, 0x18) {
-        return;
+        return None;
     }
-    let (bank, index) = (peek::<u32>(ins), peek::<u32>(ins + 4));
-    if !watched(bank, index) {
-        return;
-    }
+    Some((ins, peek::<u32>(ins), peek::<u32>(ins + 4)))
+}
+
+/// The running instruction's argument words (at most `max_words`), resolved as the handler resolves them
+/// ([`args_address`]); None when there is no argument address (`readable` as for [`current_instruction`]).
+fn instruction_args(event: usize, ins: usize, max_words: usize, readable: impl Fn(usize, usize) -> bool) -> Option<Vec<u32>> {
     let (length, offset) = (peek::<u64>(ins + 8), peek::<u64>(ins + 0x10));
-    let block = peek::<u32>(event + 0x7c);
     let d8 = peek::<usize>(event + 0xd8);
     let (data, data78) = if d8 == 0 {
         let holder = peek::<usize>(event + 0xc8);
@@ -172,10 +172,35 @@ fn note(event: usize) {
     } else {
         (0, 0)
     };
-    let Some(at) = args_address(d8, data, data78, offset) else { return };
-    let shown = (length as usize).min(ARG_WORDS * 4);
+    let at = args_address(d8, data, data78, offset)?;
+    let shown = (length as usize).min(max_words * 4);
     let bytes: Vec<u8> = if shown > 0 && readable(at, shown) { (0..shown).map(|k| peek::<u8>(at + k)).collect() } else { Vec::new() };
-    let list = words(&bytes);
+    Some(words(&bytes))
+}
+
+/// The event's running instruction (bank, index) and its first `max_words` argument words, through the same reader as
+/// this probe's lines (sign_watch.rs: the 2003[25] sign placement's arguments). `event` must be a checked event
+/// (`door_watch::event_of`). Cross review of build 22: its memory checks are `door_watch::readable_always` (outside
+/// `os_check_budget`): its one caller is sign_watch's placed line, written once per NPC and load after its slot is
+/// taken, so a refused check would lose the event's words for that load (spec 13 did the same for `dump_event`).
+pub(crate) fn script_args(event: usize, max_words: usize) -> Option<(u32, u32, Vec<u32>)> {
+    let readable = |addr: usize, len: usize| crate::door_watch::readable_always(addr, len);
+    let (ins, bank, index) = current_instruction(event, readable)?;
+    Some((bank, index, instruction_args(event, ins, max_words, readable)?))
+}
+
+/// Read the running instruction before the handler runs it, and log it once per generation.
+fn note(event: usize) {
+    let Some((id, slot)) = crate::door_watch::event_of(event) else { return };
+    // This probe's own lines stay under `os_check_budget`: a refused check skips the call (no key is kept), and the
+    // next call of the instruction tries again.
+    let readable = |addr: usize, len: usize| crate::door_watch::readable(addr, len);
+    let Some((ins, bank, index)) = current_instruction(event, readable) else { return };
+    if !watched(bank, index) {
+        return;
+    }
+    let block = peek::<u32>(event + 0x7c);
+    let Some(list) = instruction_args(event, ins, ARG_WORDS, readable) else { return };
     let mut arr = [0u32; ARG_WORDS];
     arr[..list.len()].copy_from_slice(&list);
     // A load since the last generation starts a new one.
@@ -197,7 +222,7 @@ fn note(event: usize) {
     }
     let base = BASE.load(Ordering::Relaxed);
     let game_man = peek::<usize>(base + DRAW_GAME_MAN_OFFSET);
-    let world_type = if readable(game_man + 0xbca, 1) { peek::<u8>(game_man + 0xbca).to_string() } else { "?".to_string() };
+    let world_type = if crate::door_watch::readable(game_man + 0xbca, 1) { peek::<u8>(game_man + 0xbca).to_string() } else { "?".to_string() };
     let lobby = crate::sdk::with_instance::<eldenring::cs::CSSessionManager, _>(|s| crate::session::read(s).lobby_state);
     let chr_type = crate::door_watch::own_chr_type().map_or_else(|| "?".to_string(), |t| t.to_string());
     log::info!(

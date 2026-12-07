@@ -129,10 +129,16 @@ fn drop_it(r: &Registers, ms: usize, which: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// The trampoline type [`call_original`] calls: rcx, rdx, r8, r9 and the queue's one stack argument.
+type OriginalFn = extern "win64" fn(u64, u64, u64, u64, u64) -> u64;
+/// The arguments [`call_original`] forwards, for both queue rows of `hook::RETN_ARITY` (PORT item 107).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const CALL_ORIGINAL_FORWARDS: usize = <OriginalFn as crate::hook::Arity>::ARGS;
+
 fn call_original(r: &Registers, ori: usize) -> u64 {
     let a5 = if r.rsp != 0 { peek::<u64>(r.rsp as usize + 0x28) } else { 0 };
     // SAFETY: `ori` is ilhook's trampoline; the fifth (stack) argument is forwarded.
-    let f: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
+    let f: OriginalFn = unsafe { std::mem::transmute(ori) };
     f(r.rcx, r.rdx, r.r8, r.r9, a5)
 }
 

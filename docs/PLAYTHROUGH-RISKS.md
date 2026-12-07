@@ -105,8 +105,8 @@ side by side; what happens while together counts in both; playing solo between s
 | B3 | Quest items given by event scripts reach only one player | Open — list them from the logs |
 | B4 | Shared chest/lever flags fire the partner's events (trap chests teleport the partner) | Open — watch the first trap chest |
 | B5 | In-map boss phase warps (Rennala phase 2): each game moves only its own player | Open — test Rennala early |
-| B6 | NPC summon signs summon on the guest's game only; spirit ashes likely blocked | Open |
-| B7 | Items with multiplayer bits (Pureblood Knight's Medal...) unusable in a session | **Built** (item 87): medal, lifts, Great Runes, drops, spells; NPC signs stay item 59 |
+| B6 | NPC summon signs (golden): the map scripts place them only in the player's own world, so a session guest sees and touches none, as a vanilla phantom (corrected 2026-12-06: not item 59's ceremony `0x1409FC780`); the host summons as in vanilla. Spirit ashes: handled (item 87) | Open — probe built (item 115, `sign_watch`); the guest seeing and touching the host's signs is planned for build 23 |
+| B7 | Items with multiplayer bits (Pureblood Knight's Medal...) unusable in a session | **Built** (item 87): medal, lifts, Great Runes, drops, spells; NPC signs are B6 / item 115 (corrected 2026-12-06: not item 59) |
 | P4 | Story flags shared both ways from mismatched states (Frenzied Flame, Ranni's ring, Dung Eater, Volcano Manor) | **Built** (item 85): main-story flags (0-999) go host -> guest only; NPC quest choices are held by the same-step rule |
 | P5 | Boss runes while spectating were lost (added to the previous bloodstain, which the death's drop then replaced) | **Built** (credited as usual; the drop takes them; guests drop runes too now, item 61) |
 | P7 | The catch-up files are per install, not per character; "off" states are never queued | Open |

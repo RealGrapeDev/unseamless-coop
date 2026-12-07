@@ -33,6 +33,9 @@ pub fn tick() {
     if active && !ACTIVE.swap(true, Ordering::Relaxed) {
         let n = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         log::info!("world_load: this game finished loading (#{n})");
+        // The grace probe's control (docs/plans/2026-12-06/12-grace-after-leave-probe.md): an own-world load end, out
+        // of a session only (live switch `leave_watch`, log only).
+        crate::leave_watch::arm(crate::leave_watch::Arm::Load);
     } else if !active {
         ACTIVE.store(false, Ordering::Relaxed);
     }

@@ -85,6 +85,8 @@ impl SessionActionsTick {
         timed("join_speed", crate::join_speed::tick);
         // Another player's character left hidden after a load is shown (once, at the right moment).
         timed("show_players", crate::show_players::tick);
+        // A player who died and came back in the session is drawn again (its copy's death fade undone in place).
+        timed("revive_players", crate::revive_players::tick);
         // Another player's Torrent (log; the summon behind a switch).
         timed("horse_watch", crate::horse_watch::tick);
         // The in-place join's blocks and rest (instant_join.rs).
@@ -94,6 +96,8 @@ impl SessionActionsTick {
         timed("wall_watch", crate::wall_watch::tick);
         timed("objact_watch", crate::objact_watch::tick);
         timed("door_watch", crate::door_watch::tick);
+        // Melina's grace talk object while she is near (log only, live switch `melina_watch`).
+        timed("talk_sync", crate::talk_sync::tick);
     }
 }
 
@@ -106,7 +110,7 @@ fn timed(module: &'static str, tick: fn()) {
     }
     let started = Instant::now();
     tick();
-    crate::net_watch::step_took(module, "the game thread", started);
+    crate::net_watch::game_step_took(module, started);
 }
 
 /// Whether this process owns the foreground window (two games run on one PC on the test rig, and

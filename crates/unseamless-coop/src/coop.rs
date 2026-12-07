@@ -1067,6 +1067,9 @@ fn run_session(
     let mut forwarded_sent = 0u64;
     let queue_drops_before = crate::forward::queue_drops();
     let mut forward_note_at = Instant::now();
+    // docs/plans/2026-12-06/13-session-side-fixes.md item 3: when this game first had the host's proof (the host
+    // verifies ours about one message trip later; until then it drops our log records).
+    let mut host_proof_at: Option<Instant> = None;
 
     loop {
         // Teardown: the user Left (or a new session superseded us). The caller then drops `discovery` (the
@@ -1089,6 +1092,15 @@ fn run_session(
         // Client: ship locally-produced debug logs the host asked us to forward, before the pump so
         // they go out this tick. The `Peer` rate-limits, so a burst can't flood the channel.
         if forward {
+            if crate::forward::holding() {
+                if host_proof_at.is_none() && session.peer().is_linked(peer_id) {
+                    host_proof_at = Some(Instant::now());
+                }
+                if crate::forward::hold_due(host_proof_at.map(|at| at.elapsed())) {
+                    crate::forward::release_hold();
+                    log::info!("coop: the host has had this game's proof for a second; forwarding the held log records");
+                }
+            }
             crate::forward::drain(|level, message| {
                 let out = session.peer_mut().forward_log(level, message);
                 if !out.is_empty() {

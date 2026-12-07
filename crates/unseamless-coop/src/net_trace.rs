@@ -91,6 +91,14 @@ fn is_cutscene_start(len: u32, kind: u32) -> bool {
     len != 0 && (kind & 0xff) as u8 == CUTSCENE_START
 }
 
+/// The game's wanted-characters list (another game asks for the characters this game owns; answered by 0x17).
+const WANTED_LIST: u8 = 0x16;
+
+/// Whether a message read by the per-member read is a wanted-characters list (pure).
+fn is_wanted_list(len: u32, kind: u32) -> bool {
+    len != 0 && (kind & 0xff) as u8 == WANTED_LIST
+}
+
 struct Detail {
     until: Instant,
     since: Instant,
@@ -231,6 +239,12 @@ pub fn on_side_frame(inbound: bool, peer: u64, bytes: &[u8]) {
     }
 }
 
+/// The per-member read's trampoline: manager, member, type, buffer, then on the stack the size and the in-world flag.
+type ReadFn = extern "win64" fn(usize, usize, u32, usize, u32, u8) -> u32;
+/// The arguments [`gate_read`] forwards, for its row of `hook::RETN_ARITY` (PORT item 107).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const READ_FORWARDS: usize = <ReadFn as crate::hook::Arity>::ARGS;
+
 /// The per-member read, wrapped: forwards every argument (two on the stack) and logs a message it returned.
 fn gate_read(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook's saved registers at the function's entry: rcx manager, rdx member, r8d type, r9 buffer,
@@ -240,9 +254,7 @@ fn gate_read(regs: *mut Registers, ori: usize) -> usize {
         (r.rcx as usize, r.rdx as usize, r.r8 as u32, r.r9 as usize, r.get_stack(5) as u32, r.get_stack(6) as u8)
     };
     // SAFETY: the byte-checked original, called with its own arguments.
-    let len = unsafe {
-        std::mem::transmute::<usize, extern "win64" fn(usize, usize, u32, usize, u32, u8) -> u32>(ori)(mgr, member, kind, buf, size, flag)
-    };
+    let len = unsafe { std::mem::transmute::<usize, ReadFn>(ori)(mgr, member, kind, buf, size, flag) };
     if is_cutscene_end(len, kind)
         && let Ok(mut g) = LAST_HOST_END.try_lock()
     {
@@ -252,6 +264,13 @@ fn gate_read(regs: *mut Registers, ori: usize) -> usize {
     // `melina_watch`, cutscene_watch.rs; docs/plans/2026-12-05b/05-melina-torrent-probes.md).
     if is_cutscene_start(len, kind) {
         let _ = catch_unwind(AssertUnwindSafe(|| crate::cutscene_watch::on_cutscene_read(buf, len.min(size))));
+    }
+    // A wanted-characters list read by this game: its own reply is made due on the game thread's next join_speed tick
+    // (live switch `quick_wanted_reply`; docs/plans/2026-12-06/10-torrent-ready-sooner.md). A flag and a time are set; no
+    // byte of the message is read (the member is passed as a key for the sender's cadence, never read). Outside the
+    // `net_watch` gate, like the cutscene messages.
+    if is_wanted_list(len, kind) {
+        let _ = catch_unwind(|| crate::join_speed::wanted_list_read(member));
     }
     if len != 0 {
         // The head is read from the handler's buffer: no further than that buffer goes.
@@ -383,6 +402,16 @@ mod tests {
         assert!(is_cutscene_start(16, 0x1_0068), "the type is the low byte");
         assert!(!is_cutscene_start(0, 0x68), "nothing read");
         assert!(!is_cutscene_start(4, 0x66), "the end");
+    }
+
+    #[test]
+    fn a_wanted_list_read_is_recognised() {
+        assert!(is_wanted_list(204, 0x16));
+        assert!(is_wanted_list(8, 0x1_0016), "the type is the low byte");
+        assert!(!is_wanted_list(0, 0x16), "nothing read");
+        assert!(!is_wanted_list(150, 0x17), "the reply itself");
+        assert!(!is_wanted_list(4, 0x03), "the block owner");
+        assert!(!is_wanted_list(4, 0x66) && !is_wanted_list(16, 0x68), "the cutscene messages");
     }
 
     #[test]

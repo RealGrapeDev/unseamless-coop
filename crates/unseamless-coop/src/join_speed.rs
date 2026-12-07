@@ -47,10 +47,18 @@
 //!   check patched at `0x14064B5A5`. A hook at its entry logs each call (id, time, caller) and, on a session's
 //!   Client with live switch `guest_instant_lighting` on, makes the blend 0.01 s (as the host and single player
 //!   switch), so a load no longer waits on it.
+//! - live switch `quick_wanted_reply` (docs/plans/2026-12-06/10-torrent-ready-sooner.md; build 21 live: the host's
+//!   summoned Torrent waited 1.6-2.4 s on the guest): the owner of a block answers another game's wanted-characters
+//!   list (0x16) with its reply 0x17 only when its 3 s timer CSSessionManager +0x1D4 is due (the getter `0x140CB1300`:
+//!   +0x1D4 at least 3.0 and the 67 ms tick +0x1CC due; the 0x17 sender `0x1404E1BA0` asks it). When net_trace's read
+//!   hook sees a 0x16 read, this module's frame tick writes +0x1D4 = 3.0 (never +0x1D8), at most every
+//!   [`REPLY_MIN_GAP`]; a read that comes inside the gap is kept and answered when the gap ends. Its line is written
+//!   for the first [`REPLY_FIRST_LINES`] and then for every list read off its sender's 5 s cadence ([`OFF_CADENCE`],
+//!   per sender), so a summon's reply is always in the log; routine replies only count in the 30 s line.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
 
@@ -762,6 +770,7 @@ pub fn tick() {
         lod_wait();
         world_sync_after_join();
         skip_arrival();
+        reply_due();
     });
 }
 
@@ -889,9 +898,227 @@ fn make_sync_due(g: usize) {
     }
 }
 
+/// The shortest time between two replies this module makes due (so at most 4 extra 0x17 a second).
+const REPLY_MIN_GAP: Duration = Duration::from_millis(250);
+/// A wanted list read less than this after the same sender's previous one is off that game's own 5 s timer
+/// (CSSessionManager +0x1D8, about 5.0-5.07 s apart): a `sync_now` there (a horse summon or nudge, a join, a load).
+const OFF_CADENCE: Duration = Duration::from_millis(4500);
+/// The "made due now" lines: every one of the first [`REPLY_FIRST_LINES`] of a session, after that only those answering
+/// an off-cadence list (the ones the one-run proof ties to a summon), all within [`REPLY_LINES`]; the 30 s count line
+/// counts every one. Routine lists come every 5 s per sender, so a flat cap of 30 ran out about 150 s into a session.
+const REPLY_FIRST_LINES: u32 = 10;
+const REPLY_LINES: u32 = 300;
+const REPLY_REPORT_EVERY: Duration = Duration::from_secs(30);
+/// Senders whose last wanted-list read time is kept (a session has at most 3 others; the oldest goes first).
+const READ_SENDERS: usize = 8;
+/// Set by net_trace's read hook when a wanted-characters list (0x16) was read; taken by [`reply_due`].
+static REPLY_DUE: AtomicBool = AtomicBool::new(false);
+/// The shortest off-cadence gap (ms) among the lists read since the last reply made due; `u32::MAX` = none.
+static OFF_CADENCE_GAP: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Per sender (the per-member read's member pointer, a key only, never read): when its last wanted list was read.
+/// Only the read hook takes it, with `try_lock` (a missed time only labels one line as routine).
+static READ_TIMES: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
+/// When this module last made the reply due, and since when a read has been waiting for it (the game thread's).
+static REPLY_STATE: Mutex<ReplyState> = Mutex::new(ReplyState { last: None, waiting_since: None });
+/// Replies made due this session, and the line counter.
+static REPLIES: AtomicU32 = AtomicU32::new(0);
+static REPLY_LOGS: AtomicU32 = AtomicU32::new(0);
+/// When the count line was last considered, and the count it last showed.
+static REPLY_REPORT: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+
+struct ReplyState {
+    last: Option<Instant>,
+    waiting_since: Option<Instant>,
+}
+
+/// From net_trace's per-member read hook: this game read a wanted-characters list (0x16) from `member` (used as a key,
+/// never read). Sets the flag; notes the time since that sender's previous list (a `try_lock` on a lock only the hook
+/// takes; no game read).
+pub fn wanted_list_read(member: usize) {
+    REPLY_DUE.store(true, Ordering::Relaxed);
+    let Ok(mut times) = READ_TIMES.try_lock() else { return };
+    if let Some(gap) = read_gap(&mut times, member, Instant::now())
+        && gap < OFF_CADENCE
+    {
+        OFF_CADENCE_GAP.fetch_min(gap.as_millis().min(u128::from(u32::MAX - 1)) as u32, Ordering::Relaxed);
+    }
+}
+
+/// The time since `member`'s previous wanted list (pure on its table): `None` for a sender's first list. Notes `now`
+/// as its latest; a new sender over [`READ_SENDERS`] replaces the one heard from longest ago.
+fn read_gap(times: &mut Vec<(usize, Instant)>, member: usize, now: Instant) -> Option<Duration> {
+    if let Some(e) = times.iter_mut().find(|e| e.0 == member) {
+        let gap = now.saturating_duration_since(e.1);
+        e.1 = now;
+        return Some(gap);
+    }
+    if times.len() >= READ_SENDERS
+        && let Some(i) = times.iter().enumerate().min_by_key(|(_, e)| e.1).map(|(i, _)| i)
+    {
+        times.swap_remove(i);
+    }
+    times.push((member, now));
+    None
+}
+
+/// Whether a reply made due gets its line (pure): the `n`th of the session, `off_gap` = the off-cadence gap of the list
+/// it answers (`None`: on its sender's cadence, or a sender's first list).
+fn reply_logged(n: u32, off_gap: Option<u32>) -> bool {
+    n <= REPLY_FIRST_LINES || off_gap.is_some()
+}
+
+/// One frame's decision for a read wanted list (pure): `due` = a list was read and not yet answered, `since_last` = the
+/// time since this module last made the reply due (`None`: never). Returns (write the timer now, keep the read for a
+/// later frame). A read inside [`REPLY_MIN_GAP`] is kept, never dropped.
+fn reply_step(due: bool, since_last: Option<Duration>) -> (bool, bool) {
+    match (due, since_last) {
+        (false, _) => (false, false),
+        (true, Some(gap)) if gap < REPLY_MIN_GAP => (false, true),
+        (true, _) => (true, false),
+    }
+}
+
+/// Every frame on the game thread: a read wanted list makes this game's own reply due (live switch
+/// `quick_wanted_reply`, in a session as Host or Client).
+fn reply_due() {
+    report_replies();
+    if !REPLY_DUE.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let session = crate::sdk::with_instance::<CSSessionManager, _>(|s| {
+        (s as *const CSSessionManager as usize, matches!(crate::session::read(s).lobby_state, LobbyState::Host | LobbyState::Client))
+    });
+    // Out of a session or with the switch off the read is dropped (a stale read never fires later).
+    let Some((g, true)) = session.filter(|_| crate::solo_rules::live_quick_wanted_reply()) else {
+        OFF_CADENCE_GAP.store(u32::MAX, Ordering::Relaxed);
+        if let Ok(mut st) = REPLY_STATE.lock() {
+            st.waiting_since = None;
+        }
+        return;
+    };
+    let Ok(mut st) = REPLY_STATE.lock() else {
+        REPLY_DUE.store(true, Ordering::Relaxed);
+        return;
+    };
+    let now = Instant::now();
+    let waiting = *st.waiting_since.get_or_insert(now);
+    let (write, keep) = reply_step(true, st.last.map(|t| now.duration_since(t)));
+    if keep {
+        REPLY_DUE.store(true, Ordering::Relaxed);
+    }
+    if !write {
+        return;
+    }
+    make_reply_due(g);
+    st.last = Some(now);
+    st.waiting_since = None;
+    let n = REPLIES.fetch_add(1, Ordering::Relaxed) + 1;
+    let off_gap = Some(OFF_CADENCE_GAP.swap(u32::MAX, Ordering::Relaxed)).filter(|ms| *ms != u32::MAX);
+    if reply_logged(n, off_gap) && crate::door_watch::take_line(&REPLY_LOGS, REPLY_LINES, "join_speed: wanted-list replies") {
+        let list = match off_gap {
+            Some(ms) => format!("off cadence: {ms} ms after that sender's previous list"),
+            None => "on its sender's cadence".to_string(),
+        };
+        log::info!(
+            "join_speed: a wanted-characters list was read — reply made due now (reply {n} this session; {list}; held {} ms by the gap)",
+            now.duration_since(waiting).as_millis()
+        );
+    }
+}
+
+/// Every [`REPLY_REPORT_EVERY`]: the session's count of early replies, when it changed.
+fn report_replies() {
+    let n = REPLIES.load(Ordering::Relaxed);
+    let Ok(mut g) = REPLY_REPORT.try_lock() else { return };
+    let now = Instant::now();
+    let (since, shown) = *g.get_or_insert((now, 0));
+    if now.duration_since(since) < REPLY_REPORT_EVERY {
+        return;
+    }
+    *g = Some((now, n));
+    if n != shown {
+        log::info!("join_speed: {n} wanted lists answered early this session");
+    }
+}
+
+/// This game's own wanted-characters reply (0x17) made due on the session's next 67 ms tick: CSSessionManager +0x1D4
+/// (the 3 s timer) only; +0x1D8 (the 5 s timer, among others this game's own wanted list) is left alone.
+fn make_reply_due(g: usize) {
+    // SAFETY: the live session manager's own 3 s timer (f32 seconds counted up by `0x140CB7EB0`, which zeroes it on a
+    // tick once it reached 3.0), on the game thread; set to its period, as make_sync_due does.
+    unsafe { ((g + 0x1d4) as *mut f32).write_volatile(3.0) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wanted_list_is_answered_at_once_but_not_more_than_every_quarter_second() {
+        // Nothing read: nothing to do, nothing kept.
+        assert_eq!(reply_step(false, None), (false, false));
+        assert_eq!(reply_step(false, Some(Duration::from_millis(10))), (false, false));
+        // The first read of the session, or one after the gap: written at once, nothing kept.
+        assert_eq!(reply_step(true, None), (true, false));
+        assert_eq!(reply_step(true, Some(REPLY_MIN_GAP)), (true, false));
+        assert_eq!(reply_step(true, Some(Duration::from_secs(5))), (true, false));
+        // A read inside the gap: not written, but kept (never dropped) ...
+        assert_eq!(reply_step(true, Some(Duration::from_millis(100))), (false, true));
+        assert_eq!(reply_step(true, Some(Duration::ZERO)), (false, true));
+        // ... and answered on the first frame once the gap has passed.
+        let mut due = true;
+        let mut writes = 0;
+        for ms in [0u64, 16, 33, 50, 100, 200, 249, 250, 266] {
+            let (write, keep) = reply_step(due, Some(Duration::from_millis(ms)));
+            if write {
+                writes += 1;
+                assert_eq!(ms, 250, "answered exactly when the gap ends");
+            }
+            due = keep;
+        }
+        assert_eq!(writes, 1);
+        assert!(!due);
+    }
+
+    #[test]
+    fn a_list_off_its_senders_cadence_is_told_apart_per_sender() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut times = Vec::new();
+        // A sender's first list: no gap.
+        assert_eq!(read_gap(&mut times, 0xa0, at(0)), None);
+        // Its 5 s timer: on cadence.
+        let routine = read_gap(&mut times, 0xa0, at(5030)).unwrap();
+        assert!(routine >= OFF_CADENCE, "a routine list");
+        // A second sender in between does not make the first one's next list look early.
+        assert_eq!(read_gap(&mut times, 0xb0, at(6000)), None);
+        assert_eq!(read_gap(&mut times, 0xb0, at(7000)), Some(Duration::from_millis(1000)));
+        // The first sender's sync_now (a horse summon) 1.2 s after its routine list: off cadence.
+        let early = read_gap(&mut times, 0xa0, at(6230)).unwrap();
+        assert_eq!(early, Duration::from_millis(1200));
+        assert!(early < OFF_CADENCE);
+        // The table stays small: a new sender over the limit replaces the one heard from longest ago.
+        for i in 0..READ_SENDERS as u64 {
+            read_gap(&mut times, 0x100 + i as usize, at(8000 + i));
+        }
+        assert_eq!(times.len(), READ_SENDERS);
+        assert_eq!(read_gap(&mut times, 0xa0, at(20_000)), None, "the oldest sender was dropped");
+    }
+
+    #[test]
+    fn every_off_cadence_reply_is_logged_after_the_first_ten() {
+        // The first ten of a session, whatever they answer.
+        assert!(reply_logged(1, None) && reply_logged(REPLY_FIRST_LINES, None));
+        // After that, routine replies (every 5 s per sender) only in the count line ...
+        assert!(!reply_logged(REPLY_FIRST_LINES + 1, None));
+        assert!(!reply_logged(500, None));
+        // ... and every reply to an off-cadence list (a whistle's) still gets its line.
+        assert!(reply_logged(REPLY_FIRST_LINES + 1, Some(1200)));
+        assert!(reply_logged(500, Some(0)));
+        // A 30-minute session of routine lists from one sender stays under the cap with room for the proof's lines.
+        let routine_lines = (1..=360).filter(|n| reply_logged(*n, None)).count() as u32;
+        assert!(routine_lines + 100 < REPLY_LINES);
+    }
 
     #[test]
     fn the_load_starts_when_the_world_step_ends() {

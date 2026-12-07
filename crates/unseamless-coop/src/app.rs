@@ -282,6 +282,9 @@ fn build_features(config: &unseamless_core::config::Config) -> Vec<Box<dyn Featu
         Box::new(PlayStateProbe::new()),
         // Stacking death penalty (reads HP after PostPhysics). Reads live config; no-op when off.
         Box::new(DeathDebuffsFeature::new()),
+        // Stamina probes, log only (live switch `stamina_watch`): the measured regen rate and the stamina section at
+        // each load end (spec 05). Same phase as the death debuffs.
+        Box::new(crate::stamina_watch::StaminaWatch::new()),
         // Clears crit-invuln so co-op partners can damage during crits (PostPhysics). No-op when off.
         Box::new(CritCoop::new()),
         // Holds the Spirit Ash summon gate open in co-op (reads live config; no-op when off). SCAFFOLD:

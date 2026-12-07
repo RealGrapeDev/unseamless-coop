@@ -194,6 +194,15 @@ fn array_known(kept: &mut Option<(ArrayKey, bool)>, states: &mut Vec<u32>, now: 
     }
 }
 
+/// Keeps the array check's answer for the rest of the load (pure): a real answer only. An ask over the OS check budget
+/// (None, docs/plans/2026-12-06/13-session-side-fixes.md item 2) keeps nothing, so the next walk asks again instead of
+/// leaving the sub-manager unwalked for the whole load.
+fn keep_array_answer(kept: &mut Option<(ArrayKey, bool)>, key: ArrayKey, answer: Option<bool>) {
+    if let Some(ok) = answer {
+        *kept = Some((key, ok));
+    }
+}
+
 /// What the finder decided, per sub-manager, compared every frame (a line only on a change).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FinderTuple {
@@ -334,6 +343,12 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static KNOWN: Mutex<Known<4>> = Mutex::new(Known::new());
 static SETTLE: Mutex<Settle<Inputs>> = Mutex::new(Settle::new());
 static LATEST: Mutex<Option<Inputs>> = Mutex::new(None);
+
+/// The finder's latest menu gate and state word as [`tick`] read them (horse_watch's lines for an inactive remote horse);
+/// `None` while objact_watch is off (its tick clears the value then, review of 03) or before its first read.
+pub(crate) fn latest_gate_and_idle() -> Option<(Option<u32>, Option<i32>)> {
+    LATEST.try_lock().ok().and_then(|l| l.map(|i| (i.menu_gate, i.idle_word)))
+}
 /// The button manager (link 0), the shown nodes checked in this load, and the shown prompt [`tick`] read last.
 static BUTTON_KNOWN: Mutex<Known<1>> = Mutex::new(Known::new());
 static NODES: Mutex<NodeSeen> = Mutex::new(NodeSeen::new());
@@ -631,12 +646,16 @@ fn walk_entries(man: usize, load: u32, summary: bool) {
     let readable = match known {
         Some(ok) => ok,
         None => {
-            let ok = crate::door_watch::readable(array, count * ENTRY_STRIDE);
+            let answer = crate::door_watch::readable_now(array, count * ENTRY_STRIDE);
             let Ok(mut guard) = STATE.try_lock() else { return };
             if let Some(m) = guard.as_mut().and_then(|s| s.managers.iter_mut().find(|m| m.man == man)) {
-                m.array = Some((key, ok));
+                keep_array_answer(&mut m.array, key, answer);
+                // Over the budget: this load's summary waits for the walk that reads the array.
+                if answer.is_none() && summary {
+                    m.summary_load = u32::MAX;
+                }
             }
-            ok
+            answer.unwrap_or(false)
         }
     };
     if !readable {
@@ -816,6 +835,10 @@ fn use_remote(r: &Registers) {
 /// tests since the last one.
 pub fn tick() {
     if !crate::solo_rules::live_objact_watch() {
+        // Switched off: the last value read is not current any more (horse_watch would show it as this frame's).
+        if let Ok(mut latest) = LATEST.try_lock() {
+            *latest = None;
+        }
         return;
     }
     let _ = catch_unwind(|| {
@@ -873,7 +896,7 @@ fn shown_frame() {
         } else {
             let answer = {
                 let Ok(mut nodes) = NODES.try_lock() else { return };
-                nodes.check(node, 0x24, load, crate::door_watch::readable_cached, crate::door_watch::readable)
+                nodes.check(node, 0x24, load, crate::door_watch::readable_cached, crate::door_watch::readable_always)
             };
             match answer {
                 NodeAnswer::Yes => Shown::Row(peek::<i32>(node + 0x8), peek::<u8>(node + 0x20)),
@@ -957,6 +980,22 @@ mod tests {
         kept = Some(((5, 0x5100_0000, 3), false));
         assert_eq!(array_known(&mut kept, &mut states, (5, 0x5100_0000, 3)), Some(false), "a refusal is kept, not asked again");
         assert_eq!(array_known(&mut kept, &mut states, (5, 0x5100_0000, 4)), None);
+    }
+
+    /// docs/plans/2026-12-06/13-session-side-fixes.md item 2: an ask over the OS check budget is not kept as "not
+    /// readable" for the load; the next walk asks again, and a real answer is kept.
+    #[test]
+    fn an_ask_over_the_budget_is_asked_again_on_the_next_walk() {
+        let key = (6, 0x5200_0000, 3);
+        let mut kept = None;
+        let mut states = Vec::new();
+        assert_eq!(array_known(&mut kept, &mut states, key), None);
+        keep_array_answer(&mut kept, key, None);
+        assert_eq!(array_known(&mut kept, &mut states, key), None, "unknown: asked again");
+        keep_array_answer(&mut kept, key, Some(true));
+        assert_eq!(array_known(&mut kept, &mut states, key), Some(true));
+        keep_array_answer(&mut kept, (6, 0x5300_0000, 3), Some(false));
+        assert_eq!(array_known(&mut kept, &mut states, (6, 0x5300_0000, 3)), Some(false), "a real refusal is kept");
     }
 
     #[test]

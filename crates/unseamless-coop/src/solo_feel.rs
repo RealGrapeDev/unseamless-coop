@@ -211,7 +211,9 @@ fn install_patches() {
 /// each change). Nothing is logged while the manager does not exist yet (the world is built after install).
 fn geom_mode_line() {
     let manager = peek::<usize>(BASE.load(Ordering::Relaxed) + GEOM_MAN_OFFSET);
-    if manager < 0x10000 || !crate::door_watch::readable(manager + GEOM_MODE_FIELD, 1) {
+    // Unbudgeted (docs/plans/2026-12-06/13-session-side-fixes.md item 2): one ask at install; a budget refusal would lose
+    // the line for the session.
+    if manager < 0x10000 || !crate::door_watch::readable_always(manager + GEOM_MODE_FIELD, 1) {
         return;
     }
     let mode = peek::<u8>(manager + GEOM_MODE_FIELD);

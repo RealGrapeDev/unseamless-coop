@@ -55,6 +55,8 @@ struct State {
     in_world: HashSet<u64>,
     /// Characters already shown (address -> Steam id), so each creation is handled once.
     shown: HashMap<usize, u64>,
+    /// Each player's last "finished loading" word: when it came and that game's load number (revive_players).
+    loaded: HashMap<u64, (std::time::Instant, u32)>,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -89,7 +91,26 @@ pub fn on_loaded(from: u64, load: u32) {
     });
     log::info!("show_players: another game finished loading; this player's ride node {:#x}, state {:?}", ride.map_or(0, |r| r.0), ride.map(|r| r.1));
     if let Ok(mut g) = STATE.lock() {
-        g.get_or_insert_with(State::default).in_world.insert(from);
+        let state = g.get_or_insert_with(State::default);
+        state.in_world.insert(from);
+        state.loaded.insert(from, (std::time::Instant::now(), load));
+    }
+}
+
+/// When `steam_id`'s game last said it finished a load in this session, and its load number (0 from an older build).
+/// docs/plans/2026-12-06/02-revive-remote-players.md: a dead player's copy is revived only after such a word.
+pub fn last_loaded(steam_id: u64) -> Option<(std::time::Instant, u32)> {
+    STATE.try_lock().ok().and_then(|g| g.as_ref().and_then(|s| s.loaded.get(&steam_id).copied()))
+}
+
+/// Forget that the character at `chr` was shown, so the next frame handles it again like a new creation (its draw flag
+/// and spawn invincibility, unless its player is mid in-area warp). revive_players calls it after it undid the copy's
+/// death fade (docs/plans/2026-12-06/02-revive-remote-players.md).
+pub fn forget(chr: usize) {
+    if let Ok(mut g) = STATE.lock()
+        && let Some(state) = g.as_mut()
+    {
+        state.shown.remove(&chr);
     }
 }
 
@@ -163,6 +184,7 @@ fn frame() {
     if !in_session {
         state.in_world.clear();
         state.shown.clear();
+        state.loaded.clear();
         return;
     }
     if !crate::solo_rules::live_show_players() {

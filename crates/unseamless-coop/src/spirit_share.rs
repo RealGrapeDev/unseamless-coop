@@ -164,7 +164,7 @@ pub fn install(base: usize) {
 fn create_sent(r: &Registers) {
     crate::solo_feel::spirit_log("create sent", r);
     let rec = r.rdx as usize;
-    if !crate::door_watch::readable(rec, RECORD_LEN) {
+    if !crate::door_watch::readable_always(rec, RECORD_LEN) {
         return;
     }
     let mut bytes = [0u8; RECORD_LEN];
@@ -193,7 +193,7 @@ fn create_read(regs: *mut Registers, ori: usize) -> usize {
 
 /// Whether the create must be dropped (its handle names a character that is not a spirit copy).
 fn guard_create(bm: usize, pkt: usize) -> bool {
-    if !on() || bm < 0x10000 || !crate::door_watch::readable(pkt, 0x18) {
+    if !on() || bm < 0x10000 || !crate::door_watch::readable_always(pkt, 0x18) {
         return false;
     }
     let handle = peek::<u64>(pkt + 8);

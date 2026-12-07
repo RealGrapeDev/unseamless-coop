@@ -158,3 +158,9 @@ back in your own world.").
     then quit through the menu.
 31. [ ] **Both:** close the games through their launcher windows, so the logs are sent. Each window says the game
     closed normally, not "CRASHED"; write it if one does.
+
+## Follow-ups (after the session)
+
+- **Kale and Ranni looked like ghosts on the guest** (owner, test 7): fixed in build 22 (spec
+  docs/plans/2026-12-06/08-npc-ghost-look.md, live switch `npc_plain_look`; built, not run in game), to retest in
+  test 8.

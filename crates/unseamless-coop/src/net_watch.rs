@@ -16,6 +16,19 @@
 //! active, connecting, error, relayed, bytes/packets queued; never the address). A gap over
 //! [`GAP_NOTE`] is logged when the next packet arrives. Frames over [`STALL`] are logged with what the
 //! game was doing. Live switch `net_watch`.
+//!
+//! 2026-12-06 (docs/plans/2026-12-06/04-smooth-partner-movement.md), also under `net_watch`:
+//! - B2, the side-channel clock: in a session every [`motion::clock::PING_EVERY_MS`] a ping (progress kind
+//!   [`KIND_TIME_PING`], this game's wall time in ms); every game answers at once ([`KIND_TIME_PONG`], the ping's time and
+//!   its own); the round trip with the smallest time of the last minute gives the offset between the two PCs' clocks, one
+//!   line a minute. [`shared_clock_ms`] is the host's clock (B3's event lines).
+//! - B4, frame attribution: this mod's own module ticks per frame on the game thread (the timed ticks of
+//!   session_actions, summed by [`game_step_took`]; the co-op thread's steps are not in it); the slow-frame line names
+//!   the frames where ours took over [`OURS_SLOW`] and the longest.
+//! - B6: around each world reset this mod runs (5 s before to 5 s after), the network thread's longest tick gap (a
+//!   log-only hook on its per-tick sleep entry, [`NET_TICK_ENTRY_OFFSET`]), the longest gap between game packets read or
+//!   sent, and the most packets Steam held queued, one line per reset. Gaps are kept as the longest per second of the
+//!   last [`GAP_SECONDS`] seconds, so the 33 ms ticks after a reset cannot push the hole out.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,6 +39,7 @@ use std::time::{Duration, Instant};
 use eldenring::cs::{CSSessionManager, LobbyState};
 use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
 use unseamless_core::diagnostics::peer_tag;
+use unseamless_core::motion;
 
 const WINDOW: Duration = Duration::from_secs(2);
 const GAP_NOTE: Duration = Duration::from_millis(1000);
@@ -78,6 +92,10 @@ struct Clock {
     /// Frames of [`SLOW_FRAME`] or more while this game's cutscene played (a 30 fps cutscene makes every frame one;
     /// spec 2026-12-05b/06 item 6): counted apart, named in the note only.
     slow_cut: u32,
+    /// B4: frames whose own module ticks took over [`OURS_SLOW`], how many of them were slow frames, the longest.
+    ours_over: u32,
+    ours_in_slow: u32,
+    ours_longest: Duration,
 }
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 
@@ -94,6 +112,415 @@ fn code_reads(site: usize, expected: &[u8]) -> bool {
     (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
 }
 
+/// This process's monotonic clock in ms (since its first use).
+static MONO_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+pub(crate) fn mono_ms() -> u64 {
+    MONO_START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// This PC's wall clock (UTC ms since 1970), the clock of the log lines' time stamps.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// `Progress` kinds of the side-channel clock (docs/plans/2026-12-06/04 B2): a ping (`id` = the pinging game's wall time
+/// in ms, low 32 bits; `who` = its nonce) and its pong (`id` = the ping's `id`; `who` = the answering game's wall time,
+/// the ping's nonce, whether the answering game hosts). Build 21 does not know them: it logs `unknown progress kind 36`
+/// once per ping, so while a player of the session has left 3 pings unanswered (never a ping or pong from it), a game
+/// pings only every 5 minutes.
+pub const KIND_TIME_PING: u8 = 36;
+pub const KIND_TIME_PONG: u8 = 37;
+/// Pings kept for their pongs.
+const PINGS_KEPT: usize = 8;
+
+struct TimeSync {
+    nonce: u32,
+    last_ping: Option<u64>,
+    /// The players a ping or pong came from this session, and the pings sent while each other player was in it.
+    heard: std::collections::HashSet<u64>,
+    tries: HashMap<u64, u32>,
+    /// When the session's roster was last read for the quiet rate (at most once a second).
+    members_read: Option<u64>,
+    silent: u32,
+    /// (id sent = wall ms low 32 bits, wall ms, monotonic ms) of the last pings.
+    sent: Vec<(u32, u64, u64)>,
+    peers: HashMap<u64, motion::clock::Best>,
+    host: Option<u64>,
+    last_line: Option<u64>,
+}
+
+static TIME_SYNC: Mutex<Option<TimeSync>> = Mutex::new(None);
+
+fn with_time_sync<R>(f: impl FnOnce(&mut TimeSync) -> R) -> Option<R> {
+    let mut g = TIME_SYNC.try_lock().ok()?;
+    let t = g.get_or_insert_with(|| TimeSync {
+        // A per-run number: the process id mixed with the start time (no randomness source is needed, only a value two
+        // games are unlikely to share).
+        nonce: std::process::id().wrapping_mul(2_654_435_761) ^ (wall_ms() as u32),
+        last_ping: None,
+        heard: std::collections::HashSet::new(),
+        tries: HashMap::new(),
+        members_read: None,
+        silent: 0,
+        sent: Vec::new(),
+        peers: HashMap::new(),
+        host: None,
+        last_line: None,
+    });
+    Some(f(t))
+}
+
+fn hosting() -> bool {
+    session().is_some_and(|(l, _)| l == LobbyState::Host)
+}
+
+/// The other game's clock minus this one's (ms) for the host's clock: `Some(0)` on the host; on a guest the host's best
+/// sample of the last minute; `None` before one.
+pub fn peer_clock_offset() -> Option<i64> {
+    if hosting() {
+        return Some(0);
+    }
+    with_time_sync(|t| t.host.and_then(|h| t.peers.get(&h)).and_then(|b| b.best(mono_ms())).map(|b| b.0)).flatten()
+}
+
+/// The shared clock (the host's wall clock, ms) and whether the offset is known (else this game's own clock).
+pub(crate) fn shared_clock_ms() -> (u64, bool) {
+    let now = wall_ms();
+    match peer_clock_offset() {
+        Some(offset) => (now.saturating_add_signed(offset), true),
+        None => (now, false),
+    }
+}
+
+/// From flag_sync: another game's ping. Answered at once, whatever this game's switches say.
+pub(crate) fn on_time_ping(from: u64, id: u32, who: &str) {
+    let Some(nonce) = motion::clock::parse_ping(who) else { return };
+    let host = hosting();
+    let _ = with_time_sync(|t| t.heard.insert(from));
+    crate::progress::report(KIND_TIME_PONG, id, motion::clock::pong_text(wall_ms(), nonce, host));
+}
+
+/// From flag_sync: a pong; used only for this game's own ping (its nonce and id).
+pub(crate) fn on_time_pong(from: u64, id: u32, who: &str) {
+    let Some((t2, nonce, host)) = motion::clock::parse_pong(who) else { return };
+    let now = mono_ms();
+    let _ = with_time_sync(|t| {
+        t.heard.insert(from);
+        if nonce != t.nonce {
+            return;
+        }
+        let Some(&(_, t1, at)) = t.sent.iter().find(|s| s.0 == id) else { return };
+        let rtt = now.saturating_sub(at);
+        if rtt > motion::clock::PONG_MAX_MS {
+            return;
+        }
+        t.peers.entry(from).or_default().add(now, motion::clock::offset_ms(t1, t2, rtt), rtt as u32);
+        if host {
+            t.host = Some(from);
+        }
+    });
+}
+
+/// Per frame (`net_watch`): a ping when due, the minute's clock line; outside a session everything starts again.
+fn clock_tick(in_session: bool) {
+    let now = mono_ms();
+    let lines = with_time_sync(|t| {
+        if !in_session {
+            t.last_ping = None;
+            t.heard.clear();
+            t.tries.clear();
+            t.members_read = None;
+            t.silent = 0;
+            t.sent.clear();
+            t.peers.clear();
+            t.host = None;
+            t.last_line = None;
+            return Vec::new();
+        }
+        // The quiet rate is per player: a build 21 player in the session (it logs every ping as an unknown kind) quiets
+        // the pings even when another player answers them. The roster is read at most once a second, and only once a
+        // ping could be due at the normal rate.
+        let mut members = Vec::new();
+        if t.last_ping.is_none_or(|l| now.saturating_sub(l) >= motion::clock::PING_EVERY_MS)
+            && t.members_read.is_none_or(|r| now.saturating_sub(r) >= 1_000)
+        {
+            t.members_read = Some(now);
+            members = other_members();
+            t.silent = motion::clock::silent_tries(&members, &t.heard, &t.tries);
+        }
+        if !members.is_empty() && motion::clock::ping_due(now, t.last_ping, t.silent) {
+            let wall = wall_ms();
+            t.last_ping = Some(now);
+            for m in members.iter().filter(|m| !t.heard.contains(m)) {
+                let n = t.tries.entry(*m).or_insert(0);
+                *n = n.saturating_add(1);
+            }
+            if t.sent.len() >= PINGS_KEPT {
+                t.sent.remove(0);
+            }
+            t.sent.push((wall as u32, wall, now));
+            crate::progress::report(KIND_TIME_PING, wall as u32, motion::clock::ping_text(t.nonce));
+        }
+        if t.last_line.is_some_and(|l| now.saturating_sub(l) < motion::clock::LINE_EVERY_MS) {
+            return Vec::new();
+        }
+        let lines: Vec<String> = t
+            .peers
+            .iter()
+            .filter_map(|(id, b)| {
+                let (offset, rtt, n) = b.best(now)?;
+                let host = if t.host == Some(*id) { ", the host" } else { "" };
+                Some(format!(
+                    "net: clock — the other game ({}{host}) reads {offset:+} ms from this one (round trip {rtt} ms, best of {n})",
+                    peer_tag(*id)
+                ))
+            })
+            .collect();
+        if !lines.is_empty() {
+            t.last_line = Some(now);
+        }
+        lines
+    })
+    .unwrap_or_default();
+    for line in lines {
+        log::info!("{line}");
+    }
+}
+
+/// A frame whose own module ticks took more than this counts in the slow-frame line (B4).
+const OURS_SLOW: Duration = Duration::from_millis(4);
+/// This mod's own module ticks on the game thread since the last frame (µs; session_actions' timed ticks, summed by
+/// [`game_step_took`]).
+static OURS_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The slow-frame line's own part (pure, B4): frames where this mod's ticks took over [`OURS_SLOW`], how many of them
+/// were slow frames, and the longest.
+fn ours_note(over: u32, in_slow: u32, longest: Duration) -> String {
+    format!("; ours over 4 ms in {over} frame(s) ({in_slow} of the slow ones), longest {:.1} ms", longest.as_secs_f32() * 1000.0)
+}
+
+/// Network-thread activity (B6): the last game packet read or sent (monotonic ms) and the gaps between them, kept as
+/// the longest per second ([`GapBuckets`]).
+struct Activity {
+    last: Option<u64>,
+    gaps: GapBuckets,
+}
+
+static ACTIVITY: Mutex<Activity> = Mutex::new(Activity { last: None, gaps: GapBuckets::new() });
+
+/// A game packet was read or sent (try_lock, never a line).
+fn network_activity() {
+    let now = mono_ms();
+    if let Ok(mut a) = ACTIVITY.try_lock()
+        && let Some(last) = a.last.replace(now)
+    {
+        a.gaps.note(now, now.saturating_sub(last));
+    }
+}
+
+/// The network thread's tick (B6, static analysis of 2.7.2.0, docs/PORT-2.7.2.0.md item 73): the `NWMTSocketManager`
+/// thread's tick `0x14263F180` sends the game thread's queued packets, then calls `0x14263C900` (the manager's vtable
+/// `0x14327C238` slot +0x80, its only reference in the image; whole-image scan: no jump, call, rva or absolute value lands
+/// in its first 15 bytes), which sleeps `[mgr+0x6C]` ms and then drains every socket's receive. Its entry runs once per
+/// tick: the gap between two entries is the tick's whole period. mov [rsp+8],rbx; mov [rsp+10h],rbp; mov [rsp+18h],rsi:
+/// the 15 bytes the hook moves, no relative operand. Log only (`net_watch`): one clock read and a try_lock.
+const NET_TICK_ENTRY_OFFSET: usize = 0x1_4263_c900 - 0x1_4000_0000;
+const NET_TICK_ENTRY_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18];
+
+/// Seconds of gap history (B6): the longest gap that ended in each second, a ring.
+const GAP_SECONDS: usize = 16;
+
+/// The longest gap that ended in each of the last [`GAP_SECONDS`] seconds of the monotonic clock (pure).
+#[derive(Clone, Copy)]
+struct GapBuckets {
+    /// (second, longest gap in ms that ended in it); `u64::MAX` = empty.
+    secs: [(u64, u32); GAP_SECONDS],
+}
+
+impl GapBuckets {
+    const fn new() -> Self {
+        Self { secs: [(u64::MAX, 0); GAP_SECONDS] }
+    }
+
+    /// A gap of `gap` ms ended at `end_ms`.
+    fn note(&mut self, end_ms: u64, gap: u64) {
+        let sec = end_ms / 1000;
+        let slot = &mut self.secs[(sec % GAP_SECONDS as u64) as usize];
+        if slot.0 != sec {
+            *slot = (sec, 0);
+        }
+        slot.1 = slot.1.max(gap.min(u64::from(u32::MAX)) as u32);
+    }
+
+    /// The longest gap that ended from `from_ms` to `to_ms` (whole seconds: a gap that ended in the second of `from_ms`
+    /// counts), 0 when none is kept.
+    fn longest(&self, from_ms: u64, to_ms: u64) -> u32 {
+        let (from, to) = (from_ms / 1000, to_ms / 1000);
+        self.secs.iter().filter(|(s, _)| *s != u64::MAX && *s >= from && *s <= to).map(|(_, g)| *g).max().unwrap_or(0)
+    }
+}
+
+/// The gap still open at `to_ms` since the last activity `last` (pure): 0 when there was none, or only after `to_ms`.
+fn open_gap(last: Option<u64>, to_ms: u64) -> u32 {
+    last.filter(|l| *l <= to_ms).map_or(0, |l| to_ms.saturating_sub(l).min(u64::from(u32::MAX)) as u32)
+}
+
+/// The network thread's ticks (B6): the last entry per manager (`rcx`; a second manager's ticks never shorten the
+/// first one's gaps), and their gaps.
+struct Ticks {
+    last: [(usize, u64); 4],
+    gaps: GapBuckets,
+    hooked: bool,
+}
+
+impl Ticks {
+    /// A tick of manager `mgr` at `now_ms`: its gap since that manager's last tick is noted.
+    fn note(&mut self, mgr: usize, now_ms: u64) {
+        if mgr == 0 {
+            return;
+        }
+        if let Some(slot) = self.last.iter_mut().find(|s| s.0 == mgr) {
+            self.gaps.note(now_ms, now_ms.saturating_sub(slot.1));
+            slot.1 = now_ms;
+            return;
+        }
+        // A manager not seen before takes the slot ticked longest ago.
+        if let Some(slot) = self.last.iter_mut().min_by_key(|s| s.1) {
+            *slot = (mgr, now_ms);
+        }
+    }
+
+    /// The latest tick of any manager.
+    fn latest(&self) -> Option<u64> {
+        self.last.iter().filter(|s| s.0 != 0).map(|s| s.1).max()
+    }
+
+    fn forget(&mut self) {
+        self.last = [(0, 0); 4];
+    }
+}
+
+static TICKS: Mutex<Ticks> = Mutex::new(Ticks { last: [(0, 0); 4], gaps: GapBuckets::new(), hooked: false });
+
+/// On entry to the network thread's sleep (the network thread; `net_watch`): one tick.
+fn network_tick(mgr: usize) {
+    let now = mono_ms();
+    if let Ok(mut t) = TICKS.try_lock() {
+        t.note(mgr, now);
+    }
+}
+
+fn install_net_tick(base: usize) {
+    let site = base + NET_TICK_ENTRY_OFFSET;
+    if !code_reads(site, &NET_TICK_ENTRY_PROLOGUE) {
+        log::warn!("net_watch: the network thread's tick at {site:#x} does not read as expected; its gaps are not measured");
+        return;
+    }
+    // SAFETY: a byte-checked function entry with no relative instruction in the 15 moved bytes; the callback reads rcx
+    // as a number and the clock, and keeps them in this module's own state.
+    let hook = unsafe {
+        hook_closure_jmp_back(
+            site,
+            |regs: *mut Registers| {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    if crate::solo_rules::live_net_watch() {
+                        // ilhook's saved registers of this call (inside the install's unsafe).
+                        network_tick((*regs).rcx as usize);
+                    }
+                }));
+            },
+            CallbackOption::None,
+            HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            if let Ok(mut t) = TICKS.lock() {
+                t.hooked = true;
+            }
+            log::info!("net_watch: the network thread's tick hooked at {site:#x} (its gaps around world resets)");
+        }
+        Err(e) => log::warn!("net_watch: the network thread's tick hook failed: {e:?}"),
+    }
+}
+
+/// `net_watch` was switched off: the clocks of the gaps start again when it is on (a gap across the off time is not
+/// the game's), and this mod's tick time of the off frames is dropped.
+static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn watch_off() {
+    if !WATCHING.load(Ordering::Relaxed) {
+        return;
+    }
+    OURS_MICROS.store(0, Ordering::Relaxed);
+    // try_lock on the game thread: a lock the network thread holds this instant is cleared on the next frame.
+    let (Ok(mut a), Ok(mut t)) = (ACTIVITY.try_lock(), TICKS.try_lock()) else { return };
+    a.last = None;
+    t.forget();
+    WATCHING.store(false, Ordering::Relaxed);
+}
+
+/// A world reset (B6): its reason, when (monotonic ms), the most packets Steam held queued so far, the last sample time.
+struct ResetWatch {
+    why: String,
+    at: u64,
+    queued: i32,
+    sampled: Option<u64>,
+}
+
+static RESETS: Mutex<Vec<ResetWatch>> = Mutex::new(Vec::new());
+const RESET_AROUND_MS: u64 = 5_000;
+const RESET_LINES_MAX: u32 = 60;
+static RESET_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// Per frame (`net_watch`, in a session): Steam's queue once a second for each reset being watched, and its line 5 s
+/// after it.
+fn reset_tick() {
+    let now = mono_ms();
+    let Ok(mut resets) = RESETS.try_lock() else { return };
+    if resets.is_empty() {
+        return;
+    }
+    let peers: Vec<u64> = PEERS.try_lock().ok().and_then(|g| g.as_ref().map(|m| m.keys().copied().collect())).unwrap_or_default();
+    for r in resets.iter_mut() {
+        if r.sampled.is_none_or(|s| now.saturating_sub(s) >= 1000) {
+            r.sampled = Some(now);
+            for id in &peers {
+                if let Some(st) = p2p_raw(*id) {
+                    r.queued = r.queued.max(st.packets_queued);
+                }
+            }
+        }
+    }
+    let (due, keep): (Vec<ResetWatch>, Vec<ResetWatch>) =
+        std::mem::take(&mut *resets).into_iter().partition(|r| now.saturating_sub(r.at) >= RESET_AROUND_MS);
+    *resets = keep;
+    drop(resets);
+    for r in due {
+        // From 5 s before the reset to now (5 s after it, within a frame): the gaps that ended in it, and the one still
+        // open now.
+        let from = r.at.saturating_sub(RESET_AROUND_MS);
+        let packets = ACTIVITY.try_lock().ok().map(|a| a.gaps.longest(from, now).max(open_gap(a.last, now)));
+        let ticks = TICKS
+            .try_lock()
+            .ok()
+            .filter(|t| t.hooked)
+            .map(|t| t.gaps.longest(from, now).max(open_gap(t.latest(), now)));
+        if crate::door_watch::take_line(&RESET_LINES, RESET_LINES_MAX, "net: around world resets") {
+            let ms = |g: Option<u32>| g.map_or("?".to_string(), |g| g.to_string());
+            log::info!(
+                "net: around world reset {}: longest network tick gap {} ms, longest packet gap {} ms, queued sends {}",
+                r.why,
+                ms(ticks),
+                ms(packets),
+                r.queued
+            );
+        }
+    }
+}
+
 fn with_peer(id: u64, f: impl FnOnce(&mut Peer)) {
     if id == 0 {
         return;
@@ -106,6 +533,7 @@ fn with_peer(id: u64, f: impl FnOnce(&mut Peer)) {
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     install_pool_close(base);
+    install_net_tick(base);
     let site = base + RECV_OFFSET;
     if !code_reads(site, &RECV_PROLOGUE) {
         log::warn!("net_watch: the packet receive at {site:#x} does not read as expected; not hooked");
@@ -123,6 +551,7 @@ pub fn install(base: usize) {
                     if !crate::solo_rules::live_net_watch() {
                         return;
                     }
+                    network_activity();
                     let from = peek::<u64>(conn + RECV_SENDER);
                     let mut gap = None;
                     with_peer(from, |p| gap = p.inbound.note(len));
@@ -230,6 +659,7 @@ pub fn on_send(to: u64, len: u32) {
     if !crate::solo_rules::live_net_watch() {
         return;
     }
+    network_activity();
     let mut gap = None;
     with_peer(to, |p| gap = p.outbound.note(len));
     if let Some(g) = gap
@@ -239,20 +669,37 @@ pub fn on_send(to: u64, len: u32) {
     }
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct P2PSessionState {
+    active: u8,
+    connecting: u8,
+    error: u8,
+    relay: u8,
+    bytes_queued: i32,
+    packets_queued: i32,
+    _remote_ip: u32,
+    _remote_port: u16,
+}
+
 /// Steam's view of the game's P2P link to `peer` (flat API `SteamAPI_ISteamNetworking_GetP2PSessionState`).
 fn p2p_state(peer: u64) -> Option<String> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct P2PSessionState {
-        active: u8,
-        connecting: u8,
-        error: u8,
-        relay: u8,
-        bytes_queued: i32,
-        packets_queued: i32,
-        _remote_ip: u32,
-        _remote_port: u16,
+    match p2p_session(peer)? {
+        None => Some("no P2P session".to_string()),
+        Some(st) => Some(format!(
+            "p2p active {} connecting {} error {} relay {} queued {} B / {} packets",
+            st.active, st.connecting, st.error, st.relay, st.bytes_queued, st.packets_queued
+        )),
     }
+}
+
+/// Steam's state of the link to `peer`, when it has one.
+fn p2p_raw(peer: u64) -> Option<P2PSessionState> {
+    p2p_session(peer).flatten()
+}
+
+/// `None`: the Steam API is not reachable; `Some(None)`: no P2P session with `peer`.
+fn p2p_session(peer: u64) -> Option<Option<P2PSessionState>> {
     type Accessor = unsafe extern "C" fn() -> *mut std::ffi::c_void;
     type GetState = unsafe extern "C" fn(*mut std::ffi::c_void, u64, *mut P2PSessionState) -> bool;
     use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -270,12 +717,9 @@ fn p2p_state(peer: u64) -> Option<String> {
         }
         let mut st = P2PSessionState::default();
         if !std::mem::transmute::<Proc, GetState>(get)(iface, peer, &mut st) {
-            return Some("no P2P session".to_string());
+            return Some(None);
         }
-        Some(format!(
-            "p2p active {} connecting {} error {} relay {} queued {} B / {} packets",
-            st.active, st.connecting, st.error, st.relay, st.bytes_queued, st.packets_queued
-        ))
+        Some(Some(st))
     }
 }
 
@@ -308,6 +752,7 @@ pub fn log_links_now(why: &str) {
 pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(quick_net_tick));
     let _ = catch_unwind(AssertUnwindSafe(frame));
+    let _ = catch_unwind(AssertUnwindSafe(kill_watch_tick));
 }
 
 /// The game's network thread period (docs/PORT-2.7.2.0.md items 73 and 90). Static analysis of 2.7.2.0: the
@@ -366,9 +811,15 @@ static NET_TICK_CODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// A world reset ran on this game (instant_join::rest): the settle clock starts again.
 static NET_RESET_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// From instant_join::rest. Sets NET_RESET_SEEN, nothing else.
-pub(crate) fn world_reset_seen() {
+/// From instant_join::rest. Sets NET_RESET_SEEN; with `net_watch` on, B6 watches the 5 s after it (`why` names it).
+pub(crate) fn world_reset_seen(why: &str) {
     NET_RESET_SEEN.store(true, Ordering::Relaxed);
+    if crate::solo_rules::live_net_watch()
+        && let Ok(mut resets) = RESETS.try_lock()
+        && resets.len() < 8
+    {
+        resets.push(ResetWatch { why: why.to_string(), at: mono_ms(), queued: 0, sampled: None });
+    }
 }
 
 /// `Progress` kind: "this game's load has started" (`id` = its `world_load::seq`, `who` empty), sent by join_speed's
@@ -925,8 +1376,10 @@ fn log_timeouts() {
 
 fn frame() {
     if !crate::solo_rules::live_net_watch() {
+        watch_off();
         return;
     }
+    WATCHING.store(true, Ordering::Relaxed);
     log_timeouts();
     let Ok(mut clock) = CLOCK.lock() else { return };
     let c = clock.get_or_insert_with(|| Clock {
@@ -935,11 +1388,29 @@ fn frame() {
         slow: 0,
         longest: Duration::ZERO,
         slow_cut: 0,
+        ours_over: 0,
+        ours_in_slow: 0,
+        ours_longest: Duration::ZERO,
     });
     let now = Instant::now();
     let sess = session();
     let in_session = sess.is_some_and(|(l, _)| matches!(l, LobbyState::Host | LobbyState::Client));
     let frame_time = c.last_frame.map(|last| now - last);
+    // B4: this mod's module ticks since the last frame (the same interval as `frame_time`).
+    let ours = Duration::from_micros(OURS_MICROS.swap(0, Ordering::Relaxed));
+    if in_session && let Some(ft) = frame_time && !crate::cutscene_watch::playing_cached() {
+        c.ours_longest = c.ours_longest.max(ours);
+        if ours > OURS_SLOW {
+            c.ours_over += 1;
+            if ft >= SLOW_FRAME {
+                c.ours_in_slow += 1;
+            }
+        }
+    }
+    clock_tick(in_session);
+    if in_session {
+        reset_tick();
+    }
     if in_session && let Some(ft) = frame_time {
         // Frames of 25 ms or more (a dropped frame at 60 fps) and the longest, per window: stutter on this game. A frame
         // while this game's cutscene plays (as cutscene_watch's tick read it this frame) is counted apart.
@@ -971,8 +1442,10 @@ fn frame() {
     let secs = (now - c.window_start).as_secs_f32().max(0.001);
     c.window_start = now;
     let (slow, longest, slow_cut) = (std::mem::take(&mut c.slow), std::mem::take(&mut c.longest), std::mem::take(&mut c.slow_cut));
+    let (ours_over, ours_in_slow, ours_longest) =
+        (std::mem::take(&mut c.ours_over), std::mem::take(&mut c.ours_in_slow), std::mem::take(&mut c.ours_longest));
     if in_session && let Some(note) = slow_note(slow, longest, slow_cut, secs) {
-        log::info!("{note}");
+        log::info!("{note}{}", ours_note(ours_over, ours_in_slow, ours_longest));
     }
     let peers: Vec<(u64, Peer)> = PEERS
         .lock()
@@ -1034,7 +1507,10 @@ fn step_is_slow(took: Duration) -> bool {
 /// over [`STEP_SLOW`] logs `net: {step} took {ms} ms on {thread}`, at most [`STEP_LINES_MAX`] lines a game (live switch
 /// `net_watch`; log only). Costs one clock read; nothing else under the limit.
 pub(crate) fn step_took(step: &str, thread: &str, started: Instant) {
-    let took = started.elapsed();
+    step_note(step, thread, started.elapsed());
+}
+
+fn step_note(step: &str, thread: &str, took: Duration) {
     if step_is_slow(took)
         && crate::solo_rules::live_net_watch()
         && crate::door_watch::take_line(&STEP_LINES, STEP_LINES_MAX, "net: slow steps")
@@ -1043,9 +1519,301 @@ pub(crate) fn step_took(step: &str, thread: &str, started: Instant) {
     }
 }
 
+/// One of this mod's module ticks on the game thread (session_actions' timed ticks, with `net_watch` on): its time
+/// counts in this frame's own time (B4), then as [`step_took`]. The co-op thread's steps call [`step_took`] only: they
+/// run beside the game thread and cost it no frame time.
+pub(crate) fn game_step_took(step: &str, started: Instant) {
+    let took = started.elapsed();
+    OURS_MICROS.fetch_add(took.as_micros().min(u128::from(u32::MAX)) as u64, Ordering::Relaxed);
+    step_note(step, "the game thread", took);
+}
+
+// ---- docs/plans/2026-12-06/13-session-side-fixes.md item 5 (live switch `net_watch`, log only) ----------------------
+//
+// Live (build 21, test 7): the guest's kill gave it +1039 runes; the host's own event script set the enemy's flag
+// 1041370340 at the same moment (event 90005300, the common enemy death event, ran just then) but the host gained no
+// runes; the host had rested 1.2 s before. Here: an enemy's death flag that comes on in this game with no kill runes on
+// this game within [`KILL_PAIR`] (the other player's kill) gets one line with the flag, its event and the age of this
+// game's last world reset. Nothing is sent: the other game's runes are not known here.
+
+/// Event scripts that set an enemy's death flag: 90005300 (inferred from the live dump above: the common enemy death
+/// event); more are learned from flags an event sets within [`KILL_LEARN`] after this game's own kill.
+const KILL_EVENTS_SEED: [u32; 1] = [90_005_300];
+const KILL_EVENTS_MAX: usize = 32;
+/// A kill's runes and its death flag closer than this belong together.
+const KILL_PAIR: Duration = Duration::from_secs(1);
+/// A map-block flag an event sets this soon after this game's kill names an enemy death event.
+const KILL_LEARN: Duration = Duration::from_millis(200);
+/// Pending flags and remembered kills (each a small ring).
+const KILL_RING: usize = 32;
+const KILL_LINES_MAX: u32 = 50;
+static KILL_LINES: AtomicU32 = AtomicU32::new(0);
+const KILL_LEARN_LINES_MAX: u32 = 20;
+static KILL_LEARN_LINES: AtomicU32 = AtomicU32::new(0);
+/// Flags whose event could not be read (not in the memory-check cache) are counted and said at most once per this
+/// long, so a quiet log tells "no unshared kill" from "not judged".
+const KILL_UNREAD_EVERY: Duration = Duration::from_secs(60);
+const KILL_UNREAD_LINES_MAX: u32 = 30;
+static KILL_UNREAD_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// This game's kills and the enemy death flags waiting for them (pure state; [`kill_watch`] holds it).
+struct KillWatch {
+    /// When this game gained runes from an enemy's death.
+    kills: std::collections::VecDeque<Instant>,
+    /// Enemy death flags that came on here: (flag, event, when), judged [`KILL_PAIR`] later.
+    flags: std::collections::VecDeque<(u32, u32, Instant)>,
+    /// The enemy death events (seed and learned).
+    events: Vec<u32>,
+    /// This game's last world reset.
+    last_reset: Option<Instant>,
+    /// Flags whose event was not read (event 0) since the last count line, and when that line was written.
+    unread: u32,
+    unread_said: Option<Instant>,
+}
+
+/// An enemy's death flag with no kill runes on this game (pure result of [`KillWatch::due`]).
+#[derive(Debug, PartialEq)]
+struct Unshared {
+    flag: u32,
+    event: u32,
+    /// How long before the flag this game's last world reset ran (None: none this session).
+    reset_before: Option<Duration>,
+}
+
+impl KillWatch {
+    fn new() -> Self {
+        Self {
+            kills: std::collections::VecDeque::new(),
+            flags: std::collections::VecDeque::new(),
+            events: KILL_EVENTS_SEED.to_vec(),
+            last_reset: None,
+            unread: 0,
+            unread_said: None,
+        }
+    }
+
+    /// The count of flags not judged for want of their event, when its line is due (at most once per
+    /// [`KILL_UNREAD_EVERY`]); the count starts over.
+    fn unread_due(&mut self, now: Instant) -> Option<u32> {
+        if self.unread == 0 || self.unread_said.is_some_and(|t| now.saturating_duration_since(t) < KILL_UNREAD_EVERY) {
+            return None;
+        }
+        self.unread_said = Some(now);
+        Some(std::mem::take(&mut self.unread))
+    }
+
+    fn kill(&mut self, at: Instant) {
+        if self.kills.len() >= KILL_RING {
+            self.kills.pop_front();
+        }
+        self.kills.push_back(at);
+    }
+
+    fn reset(&mut self, at: Instant) {
+        self.last_reset = Some(at);
+    }
+
+    /// A map-block flag an event script turned on: kept when its event sets enemy death flags; an unknown event right
+    /// after this game's kill is learned (returned).
+    fn flag(&mut self, flag: u32, event: u32, at: Instant) -> Option<u32> {
+        if event == 0 {
+            // Not judged: the event was not in the memory-check cache (counted for [`KillWatch::unread_due`]).
+            self.unread = self.unread.saturating_add(1);
+            return None;
+        }
+        if self.events.contains(&event) {
+            if self.flags.len() >= KILL_RING {
+                self.flags.pop_front();
+            }
+            self.flags.push_back((flag, event, at));
+            return None;
+        }
+        let after_kill = self.kills.iter().any(|k| at >= *k && at.saturating_duration_since(*k) <= KILL_LEARN);
+        if event != 0 && after_kill && self.events.len() < KILL_EVENTS_MAX {
+            self.events.push(event);
+            return Some(event);
+        }
+        None
+    }
+
+    /// The flags whose pairing time is over and that no kill of this game matched.
+    fn due(&mut self, now: Instant) -> Vec<Unshared> {
+        let mut out = Vec::new();
+        while let Some(&(flag, event, at)) = self.flags.front() {
+            if now.saturating_duration_since(at) < KILL_PAIR {
+                break;
+            }
+            self.flags.pop_front();
+            let paired = self.kills.iter().any(|k| {
+                let gap = if *k >= at { k.saturating_duration_since(at) } else { at.saturating_duration_since(*k) };
+                gap <= KILL_PAIR
+            });
+            if !paired {
+                let reset_before = self.last_reset.filter(|r| *r <= at).map(|r| at.saturating_duration_since(r));
+                out.push(Unshared { flag, event, reset_before });
+            }
+        }
+        out
+    }
+}
+
+/// The line of one unshared kill (pure).
+fn unshared_text(u: &Unshared) -> String {
+    let reset = match u.reset_before {
+        Some(d) => format!("this game's last world reset ran {:.1} s before", d.as_secs_f32()),
+        None => "no world reset on this game before it".to_string(),
+    };
+    format!(
+        "net: enemy flag {} came on here (event {}) with no kill runes on this game within 1 s — the other player's kill; \
+         the other game's runes are not reported to this game; {reset}",
+        u.flag, u.event
+    )
+}
+
+static KILL_WATCH: Mutex<Option<KillWatch>> = Mutex::new(None);
+
+fn kill_watch(f: impl FnOnce(&mut KillWatch)) {
+    if let Ok(mut w) = KILL_WATCH.try_lock() {
+        f(w.get_or_insert_with(KillWatch::new));
+    }
+}
+
+fn kill_watch_on() -> bool {
+    crate::solo_rules::live_net_watch() && matches!(session(), Some((LobbyState::Host | LobbyState::Client, _)))
+}
+
+/// This game ran a world reset (solo_rules::world_reset).
+pub(crate) fn note_world_reset() {
+    if crate::solo_rules::live_net_watch() {
+        kill_watch(|w| w.reset(Instant::now()));
+    }
+}
+
+/// This game's player gained runes from an enemy's death (boss_rules' rune hook, in a session).
+pub(crate) fn note_kill_runes() {
+    if crate::solo_rules::live_net_watch() {
+        kill_watch(|w| w.kill(Instant::now()));
+    }
+}
+
+/// A map-block flag (10 digits) an event script turned on here (flag_sync's setter hook); `event` is the script's id
+/// (0 when it could not be read).
+pub(crate) fn note_event_flag(flag: u32, event: u32) {
+    if !kill_watch_on() {
+        return;
+    }
+    let mut learned = None;
+    kill_watch(|w| learned = w.flag(flag, event, Instant::now()));
+    if let Some(event) = learned
+        && crate::door_watch::take_line(&KILL_LEARN_LINES, KILL_LEARN_LINES_MAX, "net: enemy death events")
+    {
+        log::info!("net: event {event} set flag {flag} right after this game's kill — taken as an enemy death event");
+    }
+}
+
+/// Every frame: the enemy death flags whose second is over.
+fn kill_watch_tick() {
+    if !crate::solo_rules::live_net_watch() {
+        return;
+    }
+    let mut due = Vec::new();
+    let mut unread = None;
+    kill_watch(|w| {
+        let now = Instant::now();
+        if !w.flags.is_empty() {
+            due = w.due(now);
+        }
+        unread = w.unread_due(now);
+    });
+    for u in &due {
+        if crate::door_watch::take_line(&KILL_LINES, KILL_LINES_MAX, "net: unshared kills") {
+            log::info!("{}", unshared_text(u));
+        }
+    }
+    if let Some(n) = unread
+        && crate::door_watch::take_line(&KILL_UNREAD_LINES, KILL_UNREAD_LINES_MAX, "net: unjudged map-block flags")
+    {
+        log::info!(
+            "net: {n} map-block flag(s) an event script turned on here had their event outside the memory-check cache — not judged for unshared kills"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_slow_frame_line_names_our_own_frames() {
+        assert_eq!(
+            ours_note(2, 1, Duration::from_micros(6_400)),
+            "; ours over 4 ms in 2 frame(s) (1 of the slow ones), longest 6.4 ms"
+        );
+        assert_eq!(ours_note(0, 0, Duration::ZERO), "; ours over 4 ms in 0 frame(s) (0 of the slow ones), longest 0.0 ms");
+    }
+
+    #[test]
+    fn the_gaps_around_a_reset_keep_the_hole_through_the_slow_ticks_after_it() {
+        // A 220 ms hole just after a reset at 10 s, then 5 s of 33 ms ticks (the settle time after a reset): kept.
+        let mut b = GapBuckets::new();
+        b.note(10_200, 220);
+        for i in 0..150u64 {
+            b.note(10_233 + i * 33, 33);
+        }
+        assert_eq!(b.longest(5_000, 15_200), 220);
+        // A gap that ended in the second of the window's start counts; one a second before it does not.
+        b.note(4_100, 300);
+        assert_eq!(b.longest(4_900, 15_200), 300);
+        assert_eq!(b.longest(5_000, 15_200), 220);
+        // The ring holds 16 s: second 20 takes second 4's slot, and second 4 is never read as second 20.
+        b.note(20_500, 40);
+        assert_eq!(b.longest(4_000, 4_999), 0);
+        assert_eq!(b.longest(16_000, 20_999), 40);
+        assert_eq!(GapBuckets::new().longest(0, 100_000), 0);
+        // The gap still open at the line's time.
+        assert_eq!(open_gap(Some(9_500), 15_000), 5_500);
+        assert_eq!(open_gap(Some(20_000), 15_000), 0);
+        assert_eq!(open_gap(None, 15_000), 0);
+    }
+
+    #[test]
+    fn each_network_manager_has_its_own_tick_gaps() {
+        let mut t = Ticks { last: [(0, 0); 4], gaps: GapBuckets::new(), hooked: true };
+        // Two managers ticking 33 ms apart each, interleaved: their gaps stay 33 ms.
+        for i in 0..10u64 {
+            t.note(0xA000, 1_000 + i * 33);
+            t.note(0xB000, 1_010 + i * 33);
+        }
+        assert_eq!(t.gaps.longest(0, 2_000), 33);
+        // One stalls 250 ms: seen, although the other kept ticking.
+        t.note(0xB000, 1_010 + 9 * 33 + 250);
+        assert_eq!(t.gaps.longest(0, 2_000), 250);
+        assert_eq!(t.latest(), Some(1_010 + 9 * 33 + 250));
+        // A null manager is ignored; after forget, the first tick has no gap.
+        t.note(0, 5_000);
+        t.forget();
+        t.note(0xA000, 9_000);
+        assert_eq!(t.gaps.longest(5_000, 9_999), 0);
+    }
+
+    #[test]
+    fn only_the_game_threads_module_ticks_count_as_ours() {
+        // The co-op thread's step (a Steam lobby call) is not this frame's time; a game-thread module tick is.
+        let started = Instant::now().checked_sub(Duration::from_millis(10)).unwrap_or_else(Instant::now);
+        let before = OURS_MICROS.load(Ordering::Relaxed);
+        step_took("the game lobby exchange", "the co-op thread", started);
+        assert_eq!(OURS_MICROS.load(Ordering::Relaxed), before);
+        game_step_took("door_watch", started);
+        assert!(OURS_MICROS.load(Ordering::Relaxed) >= before + 10_000);
+    }
+
+    #[test]
+    fn the_clock_kinds_are_new() {
+        assert_eq!((KIND_TIME_PING, KIND_TIME_PONG), (36, 37));
+        for used in [KIND_LOADING, crate::cutscene_watch::KIND_SCENE_END, crate::session_flow::KIND_SESSION] {
+            assert!(used != KIND_TIME_PING && used != KIND_TIME_PONG);
+        }
+    }
 
     #[test]
     fn slow_frames_of_a_cutscene_are_counted_apart() {
@@ -1303,5 +2071,70 @@ mod tests {
         assert!(loads.take(start + NET_LOG_WINDOW) > NET_TICK_LOG_MAX);
         assert_eq!(loads.take(start + Duration::from_secs(1) + NET_LOG_WINDOW), 1);
         assert_eq!(loads.take(start + Duration::from_secs(2) + NET_LOG_WINDOW), 2);
+    }
+
+    #[test]
+    fn a_kill_elsewhere_is_named_with_the_reset_age() {
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        let mut w = KillWatch::new();
+        w.reset(t);
+        // The other player's kill: the flag comes on, no runes here.
+        assert_eq!(w.flag(1_041_370_340, 90_005_300, t + ms(1200)), None);
+        assert!(w.due(t + ms(1500)).is_empty(), "not judged before its second is over");
+        let due = w.due(t + ms(2300));
+        assert_eq!(due, vec![Unshared { flag: 1_041_370_340, event: 90_005_300, reset_before: Some(ms(1200)) }]);
+        assert!(unshared_text(&due[0]).contains("ran 1.2 s before"));
+        assert!(w.due(t + ms(5000)).is_empty(), "said once");
+        // This game's own kill: runes just after the flag pair with it.
+        w.flag(1_041_370_341, 90_005_300, t + ms(6000));
+        w.kill(t + ms(6400));
+        assert!(w.due(t + ms(7100)).is_empty());
+        // Runes just before the flag pair too.
+        w.kill(t + ms(8000));
+        w.flag(1_041_370_342, 90_005_300, t + ms(8300));
+        assert!(w.due(t + ms(9400)).is_empty());
+    }
+
+    #[test]
+    fn an_event_setting_a_flag_right_after_a_kill_is_learned() {
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        let mut w = KillWatch::new();
+        // Another event's flag with no kill near: not kept, not learned.
+        assert_eq!(w.flag(1_040_000_001, 12_345, t), None);
+        assert!(w.due(t + ms(3000)).is_empty());
+        w.kill(t + ms(4000));
+        assert_eq!(w.flag(1_040_000_002, 12_345, t + ms(4100)), Some(12_345));
+        assert_eq!(w.flag(1_040_000_003, 12_345, t + ms(4150)), None, "learned once, then kept");
+        // An unknown event (0) is never learned, only counted.
+        assert_eq!(w.flag(1_040_000_004, 0, t + ms(4100)), None);
+        assert_eq!(w.unread, 1);
+        // No reset seen: said so.
+        let due = w.due(t + ms(9000));
+        assert_eq!(due.len(), 0, "the kill at 4.0 s pairs with the flag at 4.15 s");
+        w.flag(1_040_000_005, 12_345, t + ms(20_000));
+        let due = w.due(t + ms(22_000));
+        assert_eq!(due.len(), 1);
+        assert!(unshared_text(&due[0]).contains("no world reset"));
+    }
+
+    /// Spec 13 item 5 (review): a flag whose event could not be read is neither kept nor lost silently: it is counted,
+    /// and the count is said at most once a minute.
+    #[test]
+    fn a_flag_whose_event_was_not_read_is_counted() {
+        let s = Duration::from_secs;
+        let t = Instant::now();
+        let mut w = KillWatch::new();
+        assert_eq!(w.unread_due(t), None, "nothing to say");
+        w.flag(1_041_370_340, 0, t);
+        w.flag(1_041_370_341, 0, t);
+        assert!(w.flags.is_empty(), "not kept: its event is not known");
+        assert!(w.due(t + s(2)).is_empty());
+        assert_eq!(w.unread_due(t + s(1)), Some(2));
+        w.flag(1_041_370_342, 0, t + s(2));
+        assert_eq!(w.unread_due(t + s(30)), None, "once a minute at most");
+        assert_eq!(w.unread_due(t + s(61)), Some(1));
+        assert_eq!(w.unread_due(t + s(200)), None, "the count started over");
     }
 }
