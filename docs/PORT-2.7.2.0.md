@@ -5086,3 +5086,687 @@ below).
       grace talk poll -> `readable_now` (put off, nothing kept), the sign placed line -> `readable_always` and
       `readable_now` for its entity and region (put off). Details: docs/plans/2026-12-06/13-session-side-fixes.md,
       "Cross review of the merged build".
+120. **Leaving and rejoining without a restart: research and log-only probes (2026-12-07, built, NOT run in game;
+    spec docs/plans/2026-12-07b/01-rejoin-without-restart.md; the fix follows in the next plan).**
+    - **What test 8 showed (live).** Guest runs 2 and 3: about 119.5 s after the world load, with no join running, the
+      game called the container's veto method `0x1423F82E0` itself; the veto hook took it for this mod's join, landed
+      its holder on that container and latched `VETO_FIELD_READ`, and the next F9 found `[G+0x60]+0x708` null and
+      blocked every join until a restart (CANNOT_JOIN). Both sides: after a partner quit, the survivor kept sending, which
+      reopened a Steam session to the player who left; it timed out into state 5 and every send of the next link
+      returned EResult 35 for the whole handshake window ("Couldn't reach your friend").
+    - **Research 1 (static): what calls the veto method.** It is `ManagerImplSteam@DLNR3D`'s vtable slot +0x8; the
+      image holds no direct call to it, so the caller cannot be named statically. The session readiness `0x142401750`
+      (`SessionSteam` slot +0x8) is not on the path: the foreign call wrote no create-gate4 line (the spec's "vtable
+      caller of the readiness method" is dropped). More than one container exists: the container constructor
+      `0x1423F5E30` is called only by the factory `0x140CAD070`, which has three callers (`0x140C91ED0`, `0x140CABD50`,
+      `0x140CAE8B0`); the destroy `0x1423F57A0` is reached from `0x140CAD0B0`. Whether the call runs only because the
+      mod holds the online-availability or host-validity gate open is not settled statically. The foreign-call line
+      answers both from the live call: its return address, four return-address candidates from the stack, and whether
+      `rcx` is `[G+0x60]`.
+    - **Research 2 (static): the container cleanup `0x1423F6EE0`.** With `[C+0x41]` set it drops one reference of the
+      holder at `[C+0x708]` and writes `[C+0x708]` = 0; with `+0x41` clear it touches neither. Callers: the container
+      shutdown `0x1423F6480` (from the destroy `0x1423F57A0` and the network facade's `0x1423F66E0`), the facade's
+      `0x1423F6560`, and the establish handler `0x1423F67D0`'s own bail. The foreign veto path does not call it
+      statically; the cleanup line tells whether it ran between the foreign landing and the null.
+    - **Research 3 (static): the holder's life.** Releasing the last reference destroys the holder, and the holder's
+      destructor destroys the socket-manager wrapper it wraps: the mod's `STANDUP_CONNECTION` when the holder is the
+      mod's. A re-land after a release therefore needs a fresh standup (planned fix A2).
+    - **Research 4 (static): the entry prologues.** `CONTAINER_CLEANUP_PROLOGUE` (`0x1423F6EE0`, 15 bytes: mov rax,rsp;
+      push rbp; lea rbp,[rax-68h]; sub rsp,160h), `ESTABLISH_HANDLER_PROLOGUE` (`0x1423F67D0`, 18 bytes: mov rax,rsp;
+      push rbp; push rdi; push r14; lea rbp,[rax-5Fh]; sub rsp,0B0h), `SESSION_ESTABLISHED_PROLOGUE` (`0x1423F8820`,
+      `ManagerImplSteam` slot +0x68, 18 bytes: the same shape with lea rbp,[rax-28h]; sub rsp,110h). Whole
+      instructions, no relative operand, and no branch in the image lands inside them (a byte scan's one hit inside the
+      cleanup's bytes, `0x1423F6E64`, is the displacement of a call that starts at `0x1423F6E63`, not an instruction).
+      `check-source.cjs` pairs them with their `*_OFFSET` by name: all three read "matches" on the installed exe.
+    - **Research 5 (static): `SteamNetConnectionInfo_t`.** 696 bytes, 8-byte packing (`steamnetworkingtypes.h`):
+      `m_eState` at 176, `m_eEndReason` at 180, `m_szEndDebug` (128) at 184, `m_szConnectionDescription` at 312,
+      `m_nFlags` at 440. `steam::ConnInfo` with a const size and offset assert.
+    - **Change (live switch `rejoin_watch`, index 145, on, stamp `[defaults 2026-12-07a]`, 146 entries; read at start
+      for the hooks).** Log only: no lever, no latch, no Steam call that changes a session; no new message kind (mixed
+      build 22 / 23 pairs are unaffected).
+      `session_probe`: `JOIN_IN_FLIGHT` (set by `call_join` around the join wrapper call only, cleared by a guard on
+      every way out; a label, nothing decides on it) and `CREATE_IN_FLIGHT` (the same around the create wrapper call
+      in `call_create`). `log_veto_field` calls `note_veto_call` first, before the `VETO_FIELD_READ` early return;
+      pure `foreign_veto(in_join, in_create, container, g60)` and `veto_verdict` (`[G+0x60]` read only with a join or
+      create in flight); the line reads `[rsp]` and scans 0x200 stack bytes for the first 4 values inside the game
+      image (the hook's own stack, read as `caller_of` does); `G`'s fields (`+0x60`, `+0x0c`) through
+      `door_watch::readable_always` (G lives for the process), the container's through the budgeted
+      `door_watch::readable`. Three jmp-back entry hooks (installed only when the switch file does not say
+      `rejoin_watch = off` at install, `solo_rules::rejoin_watch_off_at_start`, and the prologue matches, else one
+      line each) keep an entry note (8 at most; notes dropped over that are counted and reported in one line);
+      `rejoin_tick` (each frame after `world_load::tick`) reads the "after" values on a later frame and writes the
+      line. `drive_p2p` writes one line when its ping goes after the side channel's link ended. `game_p2p_state` reads
+      the legacy `GetP2PSessionState` (slot +0x30) through the interface the standup resolved.
+      `steam`: `LinkStatus::describe_full` (state, end reason, end debug text cut at the first NUL, 127 bytes at most,
+      scrubbed by `privacy::text`, then `describe`'s fields; `describe` unchanged); `Networking::send_code` returns the
+      EResult (it replaces `send_to`; the transport counts a report only on OK, as before).
+      `coop`: `LinkStatus` is resolved before `AcceptSessionWithUser`, so "before the first send" sees Steam's state
+      before this link touches it; pure `SendWatch` (first failure, failures counted with up to 8 codes, sends after a
+      goodbye until the link ends or 10 s pass); goodbyes are seen through `take_progress` (session kind from the
+      partner); the give-up line carries the failure count and codes in place of a separate summary line; "link kept"
+      adds the time since that player's last goodbye.
+      `logsend` (launcher): the one-line summary gains `Flags: ...` from the staged mod log only (`veto outside our
+      join`, `EResult 35 on first send` when under 0.05 s after the link start, `joins blocked`), each once, words only.
+    - **Lines.** `session-probe: veto call outside our join — {caller}, stack {rvas}; container {c} ([G+0x60] {g}, same
+      {yes|no}), +0x708 {h}, +0x7c0 {f}; {s} s after the load; lobby {l}; first lever {done|not yet}; in our join
+      {yes|no}; in our create {yes|no}` (caller `caller rva 0x..`, `caller: this mod (0x.., outside the game image)`
+      or `caller unknown`; once a minute, 20 a session);
+      `session-probe: container cleanup ({caller}) on {c}: +0x41 {x}, +0x708 {a} -> {b}, holder refs {n}`;
+      `session-probe: establish handler {connection-establish 0x1423f67d0|session-established 0x1423f8820}
+      ({caller}) on {c}: +0x708 {a} -> {b}, +0x7c0
+      {x} -> {y}`; `session-probe: game-p2p ping to {peer} {s} s after the side channel's link ended (last state ..)`;
+      `coop: before the first send to {peer}: {describe_full}; game p2p {state}`; `coop: first failed send to {peer}
+      (EResult {e}) {s} s after the link start, {since the last goodbye}: {describe_full}`; `coop: sends after the
+      goodbye from {peer}: {n} over {s} s; {describe_full}`; `coop: {n} failed sends to {peer} this link (EResult
+      {codes}); {describe_full}`; `coop: the handshake with {peer} never completed: {n} failed sends (EResult {codes})
+      ({since the last goodbye}); {describe_full}`; `session-probe: {n} container entry note(s) dropped (8 were already
+      waiting for a frame): those calls ran, their lines are missing`; `session-probe: rejoin entry hooks not installed
+      (live switch rejoin_watch is off at start)`. Each kind 20 a session (`door_watch::take_line`, which writes the
+      kind's "line cap reached" line at its 21st call; the entry hooks keep taking notes until that line is written).
+    - **Review fixes (static, 2026-12-07).** (1) The entry hooks' "off at start" read `LIVE_ON`, which still holds the
+      built-in default when session_probe installs (before the first `live_poll`): a switch file saying `rejoin_watch
+      = off` placed the hooks anyway. Now `solo_rules::rejoin_watch_off_at_start` reads the file at install, as
+      `door_watch_off_at_start` does. (2) The create wrapper calls the veto method too (build 22 host run 1: a
+      veto-field line inside its drive-create call), so every host create would have written the foreign-call line and
+      raised the launcher's `veto outside our join` flag: `CREATE_IN_FLIGHT` marks the mod's own create. (3) `[G+0x60]`
+      went through the OS-budgeted check on every veto call: a refused ask made this mod's own join read as foreign and
+      took the minute's slot; now it is read only with a join or create in flight, without the budget (G lives for the
+      process). (4) The entry hooks stopped at 20 notes, so `take_line`'s cap line was never written; they now stop
+      after it (`entry_open` = `door_watch::cap_open`), and notes dropped over 8 waiting are reported.
+    - **Tests.** `session_probe::tests` (join_in_flight_is_cleared_on_every_return, a_foreign_veto_call_is_named with
+      the host's create, the_veto_verdict_reads_g60_only_for_our_own_calls, an_entry_kind_reaches_its_cap_line,
+      the_foreign_line_is_capped, rejoin_callers_are_named_by_rva); `steam::tests` (conn_info_size_matches_the_sdk,
+      end_debug_text_stops_at_nul_and_is_scrubbed); `coop::tests` (sends_after_a_goodbye_are_counted_until_the_link_ends,
+      the_first_failed_send_is_logged_once_per_link); `logsend::tests::the_summary_flags_come_from_the_staged_log`;
+      `solo_rules::live_default_tests::rejoin_watch_sits_after_melina_share_guest_first` (index 145, the table's end,
+      146 entries, the exact stamp, and `rejoin_watch = off` read from a current switch file; the melina test keeps
+      its index 144 and gave up its end and stamp pins).
+    - **Next run (SEAMLESS-TEST-9, first part).** The guest idles 3 minutes after loading in, then F9: the foreign-call
+      line at about +119.5 s names the caller and whether `[G+0x60]` matched; a cleanup line if the game ran it. Both
+      fresh, the guest joins within 2 minutes, quits and relaunches (then the host does the same): `sends after the
+      goodbye`, `before the first send` on both, and any `first failed send ... EResult 35` with Steam's end reason
+      (close-before-accept vs AutoRestart as the main cure). Stopgap on the sheet: F9 within 2 minutes of loading in.
+    - **Merged (2026-12-07, static, NOT run in game).** Final index: `rejoin_watch` 145; stamp letter `a` (the file
+      carries the batch's last stamp `[defaults 2026-12-07d]`, 152 entries). Switch test:
+      `rejoin_watch_sits_after_melina_share_guest_first` keeps the adjacency and index 145; the table's end and the
+      stamp are pinned by spec 04's `hook_timing_sits_after_death_move_follows`. Combination fix: the logsend flags
+      test builds a `Staged` with spec 04's new `names_known` field (0). Shared files: coop.rs, logsend.rs and
+      session_actions.rs with spec 04 (no conflict but the upload's note lines: both kept, names first).
+    - **Cross review of the merged batch (2026-12-07, static, NOT run in game): two parts of the planned fix built now.**
+      The review found both faults of test 8 still in the build (the probes only described them). (1) Planned fix A1,
+      live switch `veto_levers_own_calls` (index 152, on): `log_veto_field` runs its levers (the session-established
+      handler, `land_socket_holder`, bit 2, the establish experiment) and sets `VETO_FIELD_READ` only when
+      `levers_skip` says the call is this mod's own: its join or create in flight (`JOIN_IN_FLIGHT` /
+      `CREATE_IN_FLIGHT`) on `OWN_CONTAINER`, the `[G+0x60]` that `call_join` / `call_create` read right before their
+      wrapper call (`note_own_container`; unread = never ours). Any other call returns to the game untouched and latches
+      nothing (`session-probe: veto call outside our own join or create on {c} — left to the game (no lever, no latch;
+      veto_levers_own_calls)`, 20 a session, only while the latch is not set). Why that is safe (static, 2.7.2.0): the
+      veto method `0x1423F82E0` tests `[rcx+0x7C0]` bit 2 first and returns false when it is clear (test 8's foreign
+      calls read `+0x7c0` 0), and it never reads `+0x708` (the gate4 helper on the create and join paths does). Why the
+      container test keeps our own calls (live): G1's join OR-ed bit 2 into `[G+0x60]` and its veto came on that
+      container; every host create (host runs 1 and 2 and three older host runs) wrote `[G+0x60]+0x720` and its leg B
+      and veto calls came on `[G+0x60]+0x710` and `[G+0x60]`. Effect: test 8's G2/G3 call at +119.5 s no longer takes
+      the levers for the process, so the next F9 lands the holder inside its own join (the G1 path) and the guest is not
+      told to restart. Not built (next plan): A2-A4 (a fresh standup when the game released the holder after our own
+      landing, no permanent block), B, D. (2) Planned fix C4, live switch `send_auto_restart` (index 153, on): every
+      side-channel send carries `k_nSteamNetworkingSend_AutoRestartBrokenSession` (32) with reliable (8)
+      (`steam::send_flags`); steamnetworkingtypes.h / isteamnetworkingmessages.h: without it a send on a session that
+      failed or was closed is refused until CloseSessionWithUser, with it the session is restarted. Test 8's state-5
+      session to a player who had quit (opened by the sends after its goodbye) refused every send of the next link
+      (EResult 35); now the next link's first send restarts it. Not built (next plan): C1-C3, C5 (the goodbye ends the
+      link at once, the old ping stops, CloseSessionWithUser bound and called). Mixed builds: no wire change; a build 22
+      peer keeps build 22's behaviour on its side. Off: build 22 for each. Stamp `[defaults 2026-12-07e]`, 154 entries.
+      Tests: `session_probe::tests::only_our_own_join_or_create_runs_the_levers`,
+      `steam::tests::sends_restart_a_broken_session`, `solo_rules::live_default_tests::send_auto_restart_ends_the_table`
+      (the table's end and stamp pins moved there from `hook_timing_sits_after_death_move_follows`). Next run: the guest
+      idles 3 minutes, then F9: the foreign-call line still names the caller (`first lever not yet`), the "left to the
+      game" line follows it, and the join works with no restart text; after either side quits and relaunches the next
+      link links with no "Couldn't reach your friend" (the `first failed send` line, if any, comes once and the
+      handshake completes). Disproven by: the restart text after a foreign call, or EResult 35 for a whole handshake.
+121. **A boss clear keeps the session: the guest's return home does not run and its departure stays on its own game,
+    every game drops a member's departure event, an unread guard (2026-12-07, built, NOT run in game; spec
+    docs/plans/2026-12-07b/02-boss-clear-keeps-session.md).**
+    - **Live (build 22, SEAMLESS-TEST-9).** After a boss kill the guest (a white phantom) ran the original game's phantom
+      boss-clear chain: 0x0e broadcasts at K+0.5, K+7 and K+11, the phantom reward at K+5, the return at K+15 (GameMan
+      +0xB28 = 1, its go-home skipped by solo_rules, a leave suppressed by stay_connected). Right after the guest's third
+      0x0e the host hid the guest's copy and stopped reading its 0x01 and 0x18 while its packets kept arriving; the
+      receive pool (2048 chunks of 152 B) ran dry and the link closed about 34 s later.
+    - **R1 (static, read-only).** Each chain step is a Lua event function registered by name (a CSLuaEventMsgExec_Func;
+      the dispatcher `0x140597950` calls it with `(state, event context in rdx, params)` and ignores what it returns: its
+      vtable's first slot answers 1 whatever happened). `BlockClear2` (`0x140598260`) schedules `BlockClear2_1` at +5 s,
+      `GetBlockClearBonus`, and on a phantom's game `BlockClear_LeaveAction1` at +11 s; on the host's game (lobby Host)
+      it sends event 0xFD6. `BlockClear2_1` (`0x140598910`, the reward) sets PartyMemberInfo+0x1A1 first and schedules
+      `BlockClear2_2` at +2 s. `BlockClear2_2` (`0x140598AA0`) sends 0xFDF (argument: its own id) on a guest and
+      schedules `BlockClear2_3` and `BlockClear2_3Leave` at +8 s (K+15). `BlockClearAnim` / `BlockClearAnim_1` send
+      0xFD4 / 0xFD5. Every event is family 0x36, sent through `0x140592E90` -> `0x140595510`: queued on this game and,
+      with the context's network flag, sent as message 0x0e (16 bytes: family, id, two arguments) to every member. The
+      return `BlockClear2_3` (`0x140598B70`, context in rbx = rdx) on a guest: GameDataMan+0x8C = 1 (`0x140595760`), the
+      respawn-target step `0x140595F30(ctx, 0)`, the respawn `0x140595BF0`, the go-home through `0x140596450` ->
+      `0x1405F8E70`; every path ends with `and [ctx+0x88], ~3`. With nothing to do it returns nothing anyone reads. The
+      chain on the guest is started by its own game's boss kill (its event script; inferred from the live order); whether
+      the host's K+0 0x0e start anything on the guest is not charted (the new 0x0e lines name every id both ways).
+    - **R2 (static).** The departure is `BlockClear_LeaveAction1` (`0x140598E70`, a 19-byte thunk with no function-table
+      entry): it loads 0xFD3 and tail-jumps to the event sender, so the sender's return address is the dispatcher's, not
+      this chain's. The function 0xFD3 runs on the receiving game, `BlockClear_LeaveAction2` (`0x140598E90`), reads it as
+      a network event, looks up the SENDER's character and fades it out (`0x1403EE360`: alpha +0x240 towards 0 at 0.5 a
+      second, the speed at +0x244, +0x1C7 bit 7), clears `[ChrIns+0x58]+0xE8` bit 5 (`0x1403EE260`) and starts a slot of
+      the list at ChrIns+0x308 (`0x1403F5750`); on the guest's own game it fades its entity 10001. The departure list is
+      that one id: `DEPARTURE_IDS = [(0x36, 0xFD3)]`. 0xFDF is watched, not dropped (nothing on the host followed it
+      live). The read stop: the host's last 0x01 window shrank right after the third 0x0e (0xFD3); the type-1 reader of
+      `0x140CB7820` is still not charted, so the cause of the stop is inferred (the hide's ChrCtrl bit is the lead). The
+      0x0e message is read by `0x140C9B5A0` through `0x140CB1F70` (any member), which calls `0x140CB7820` per member and
+      moves on when it answers 0: the drop at that read is enough.
+    - **R3 (static).** The host's own branch between K+0 and K+15: its `BlockClear2` sends 0xFD6 and its
+      `BlockClear2_3Leave` leaves through the Lua thunk `0x140594120` -> `0x1405F2740` -> the leave helper `0x1409F9F10`
+      (stay_connected suppresses it); no host-side "phantom leaving" mark was found; no hook added for it.
+    - **R4 (not charted).** The item-get dialog, its confirm path and any input hold: not found statically. The guest's
+      samples log the popup menu's dialog state (travel.rs's dialog read), the pad buttons held (input.rs's XInput
+      import capture, installed once for this on a guest's first window when the overlay has not: `install_xinput_once`;
+      it never blanks the pad without the overlay), the confirm keys (E, Enter, Space, left mouse; GetAsyncKeyState
+      while in front), and whether the dialog closed after a confirm.
+    - **R5 (not cleared).** `0x140CB7820` reads the network library's queue through virtual calls (`0x1420427F0`); that
+      one call outside the handler's poll consumes exactly one message, frees its chunk and has no other effect was not
+      shown. No discard is built (`DISCARD_CLEARED` false); the guard warns and re-arms only.
+    - **Change, guest (live switch `boss_clear_stays`, on).** `boss_clear.rs` (new): Retn hooks on the return
+      (`BOSS_RETURN_PROLOGUE`, 14 bytes) and the departure thunk (`BOSS_LEAVE_ACTION_PROLOGUE`, 14 bytes; the hook moves
+      the four register loads and returns to the tail jump). `chain_gate` (core) gates both on a session guest in
+      another's world: the return clears its context's bits 0-1 (its own last write) and returns. For the departure, the
+      sender `0x140595510` (context in rcx = the thunk's rdx) queues the event on its own game (`[ctx+0x30]`) and sends
+      it as 0x0e only when `[ctx+0x73]` is set, so the hook clears that byte for the one call and puts it back: no 0xFD3
+      goes out, and the guest's own copy (`BlockClear_LeaveAction2`'s local branch, entity 10001) runs as in build 22.
+      Landmarks `BOSS_LEAVE_JUMP` (the tail jump to `0x140592E90`), `BOSS_SEND_CALL` (its call of `0x140595510`),
+      `BOSS_SEND_CONTEXT` (`mov rdi, rcx`) and `BOSS_SEND_NET_FLAG` (`cmp byte [rdi+0x73], 0; je`). If any differs, the
+      departure runs whole and the others drop it at the read. The reward handler is not hooked (its first bytes hold
+      a relative call): it runs; its done-mark is sampled and never put back (no reader of PIM+0x1A1 was found). Off:
+      both forward and write `would skip`. solo_rules' go-home skip at `0x598bdd` stays as a fallback.
+    - **Change, every game.** `net_trace::gate_read`: a 0x0e message from a session member, in a session, whose (family,
+      id) is on `DEPARTURE_IDS` is answered as length 0 after the game's read took it (`boss_clear::drop_read`; an older
+      guest cannot hide itself); off: `would drop`. The read hook also keeps per member and type the last read's time,
+      caller rva and rate (`read_age`, `read_notes`), and writes the 0x0e lines (first 20 per id each way, then a count
+      per id each 2 s). stay_connected's suppressed-leave line names the caller's rva, the leave helper's own caller and
+      a reason (`leave_reason`: "boss clear (Lua)", "Lua", "go-home", "other").
+    - **The unread guard (live switch `unread_guard`, on).** net_watch runs a pass every 500 ms in a session. It
+      watches a member's per-frame character sync (`GUARDED_KINDS` = 0x01) once this game has read it steadily in this
+      session: 3 windows of 2 s in a row at 20 a second or more, with no 1 s gap (`ReadNote::steady`). Other types come
+      in bursts (0x02, 0x0e, 0x18, 0x24, 0x26, 0x31, 0x46), and a sender can stop any of them. A read that closes an
+      unsteady window ends the watch. The guard steps only when all of these hold:
+      - the type is unread for 3 s while the member's packets keep arriving: above 10 a second, in a net_watch window
+        that began after the last read, the last packet under 1 s old (so only with `net_watch` on);
+      - the member is not loading and its last "finished loading" word is over 10 s old;
+      - protocol 6;
+      - this game has had no load or cutscene in the last 10 s.
+
+      Its steps: a warning with the packets-in rate (once per episode, 20 a session), then one re-arm of the copy
+      (`show_players::rearm`), at most 3 a member a session. The re-arm keeps show_players' rules (its switch, the
+      player's "finished loading" word): it forgets the copy and sets its draw flag when the copy is hidden and not mid
+      in-area warp. It reports `Faded` for a drawn copy at alpha 0, and it does NOT undo a `LeaveAction2` fade. Off:
+      `would re-arm`. With `recv_pool_watch`, an estimated pool-use line every 2 s while a type is unread (the rate
+      before the stop x unread time / 2048 chunks; the free count is not read). The read notes and the 0x0e lines start
+      over when this game enters or leaves a session.
+    - **Probe (live switch `boss_clear_watch`, on).** For 30 s after each boss defeat (`boss_rules::BOSS_DEFEATS`; a
+      change within 5 s of the open window's start is the partner's count of the same kill), at most 3 windows a
+      session, one line a second: host, each copy's draw bit, alphas +0x238/+0x240/+0x248, fade speed
+      +0x244, fade bit, ChrCtrl+0xE8 bit 5, set entry status and update type, warp fade entry, the 0x01 and 0x18 read
+      ages with the reader's rva; guest, PIM+0x1A1/+0x1A2, GameMan+0xB28, GameDataMan+0x8C, the dialog, the confirm.
+    - **Switches.** `boss_clear_stays` 145, `unread_guard` 146, `boss_clear_watch` 147 in this copy (148 entries, stamp
+      `[defaults 2026-12-07a]`); the spec's 146-148 and stamp `[defaults 2026-12-07b]` apply after the merge.
+    - **Tests.** `unseamless_core::boss_clear::tests` (only_a_session_guest_skips_the_return_and_the_departure,
+      the_reward_always_runs, a_departure_is_dropped_only_from_a_member_in_a_session, other_0x0e_ids_pass,
+      a_lua_event_head_reads_family_then_id, unread_watch_warns_at_3_s_then_rearms_once,
+      no_guard_during_a_load_a_cutscene_or_with_no_packets, discard_only_when_cleared_and_the_pool_is_a_quarter_used,
+      a_read_resets_the_episode, the_pool_use_is_estimated_from_the_backlog, a_suppressed_leave_names_its_path,
+      only_the_steady_per_frame_sync_is_watched);
+      `boss_clear::tests` (a_boss_is_recent_for_30_s, a_window_opens_on_a_new_defeat_three_times_a_session,
+      the_partners_count_of_the_same_kill_keeps_the_window, a_confirm_is_seen_from_the_pad_or_a_key,
+      a_confirm_reached_the_dialog_only_when_it_closed, the_hooked_functions_are_the_chains_return_and_departure);
+      `net_trace::tests` (a_dropped_departure_reads_as_nothing, read_ages_are_kept_per_member_and_type,
+      a_read_window_is_steady_only_without_a_hole, a_session_change_is_told_apart,
+      lua_event_lines_are_capped_per_id_then_counted); `net_watch::tests` (the_guard_warns_then_rearms_a_watched_type_once,
+      the_guard_rests_without_packets_in_a_load_or_a_cutscene, a_burst_then_silence_is_never_watched,
+      a_trickle_ends_the_watch, an_older_sessions_read_is_not_watched, a_loading_member_is_not_guarded,
+      re_arms_are_capped_per_member); `show_players::tests` (a_rearm_shows_only_a_hidden_copy_that_is_not_warping,
+      a_rearm_keeps_show_players_rules_and_names_a_fade); `solo_rules::live_default_tests::
+      boss_clear_switches_sit_after_melina_share_guest_first`. hook.rs RETN_ARITY rows for both hooks (4 forwarded, 3
+      passed). check-source: both prologues and the four send-path landmarks match.
+    - **Review (2026-12-07).** Nine findings on the first implementation, all real. Fixed:
+      - the confirm press was never seen with the overlay off (the pad capture is now installed for the probe, and the
+        keys are read);
+      - the guest's departure skip removed its own game's copy (now only the network copy is held back);
+      - each kill opened two windows (same-kill rule);
+      - read notes and 0x0e lines lived across sessions (now reset), and a 256-id cap dropped counts;
+      - the warning had no packets-in rate;
+      - the guard watched any burst type and re-armed without a cap or show_players' rules (now steady 0x01 only, 3
+        re-arms a member a session);
+      - a member's own load could warn (now rests the guard).
+
+      Open: undoing a `LeaveAction2` fade (its ChrCtrl bit, +0x1C7 bit 7 and +0x308 slot are not charted; the host's
+      samples print them), and the reward line's lot and flag (no reward hook; see flag_sync's lines of the same
+      second).
+    - **Next run (SEAMLESS-TEST-9 again, any boss both reach).** Expected on the guest:
+      - at about K+11, `helper-going-home step skipped (BlockClear_LeaveAction1, its departure event 0xfd3 to the other
+        games; its own game's copy ran ...)`;
+      - `BlockClear2_3` at about K+15;
+      - the reward line (PIM+0x1A1 0 -> 1);
+      - samples with `confirm seen ... (pad buttons ..., keys ...)`, and the pad capture line once.
+
+      Expected on the host:
+      - no `0x0e in ... id 4051` line and no `dropped a departure` line (one per departure only with an older guest
+        build or a differing send path);
+      - the guest's copy samples keep draw bit 1 and alpha 1, with 0x01 read ages under 0.1 s through K+30;
+      - one boss window per kill on each game;
+      - no guard warning, no empty-pool line.
+
+      Disproven by the host's 0x01 read age growing after a departure with `boss_clear_stays` on (another id: the 0x0e
+      lines name it), a guard warning during play with no boss, or the guest's pop-up now staying up after K+11 where
+      build 22 freed it.
+    - **Merged (2026-12-07, static, NOT run in game).** Final indices: `boss_clear_stays` 146, `unread_guard` 147,
+      `boss_clear_watch` 148; stamp letter `b` (the file carries `[defaults 2026-12-07d]`, 152 entries). Switch test
+      renamed `boss_clear_switches_sit_after_rejoin_watch` (adjacency to spec 01's `rejoin_watch`, index 146; the
+      table's end and stamp pins moved to spec 04's `hook_timing_sits_after_death_move_follows`). net_trace's per-member
+      read: spec 04's hook timer starts right after the original call, so the read book and the 0x0e drop count in the
+      hook's own part. The death sites' check (item 122) still runs in `install` before `boss_clear::install`.
+122. **A death restart's go-home always runs, whatever the HP; the Chapel jump moves both players on (2026-12-07,
+    built, NOT run in game; spec docs/plans/2026-12-07b/03-death-restart-never-skipped.md).**
+    - **What happened (live, test 8, build 22 host).** After a Scion win the host jumped off the Chapel; the Chapel held
+      it at 1 HP (`own hp -48`, 49 -> 1) while the game ran its real death (anim 4100/4101, flags 10010030 and 9910,
+      `GameMan+0xB60` = 18002020). The host's death kick called the go-home wrapper once (caller rva `0x5a8cdd`); the
+      gate read HP > 0 as alive and skipped it, the game never asked again, and the host stood in the death fall until
+      its menu quit loaded the pending respawn (the Stranded Graveyard).
+    - **Research (read-only, peek.cjs; listings in the session scratchpad only).** The call at `0x1405A8CD8` (`E8`, to
+      `0x140596450`, return `0x1405A8CDD`) lies inside `0x1405A89A0`..`0x1405A8D9A` (the host's death kick), right
+      after its call of the return target `0x140595BF0` at `0x1405A8CD0`; the call at `0x1405A93C8` (return
+      `0x1405A93CD`) inside `0x1405A9330`..`0x1405A93F0` (the phantom death go-home); the boss-clear handler's call at
+      `0x140598BD8` (return `0x140598BDD`) inside `0x140598B70`..`0x140598BEA`. Both functions' first 15 bytes are kept
+      as `DEATH_KICK_PROLOGUE` / `PHANTOM_GO_HOME_PROLOGUE` (solo_rules). The guest's own Chapel sequence (G1): flag
+      10010030 on in its own event script at G 05:52:30.786 (the host's fall), `+0xB60` 10012020 -> 18002020 at
+      30.801, its HP 0 at 33.25: the respawn point is set 2.45 s before its death. The death mark on a living player:
+      not answered statically; the new lines carry the bit (probe). The logs also show the death sequence's first step
+      called for ANOTHER player's death with this player at full HP and every other copy reading alive (the guest at
+      the host's fall, G 05:52:30.80, 5 calls; a host right after its own load, 12-07 00:34:59): "HP > 0 and no other
+      player dead" alone would mark a living player's own death; the HP floor (1) is required as well.
+    - **Change (live switch `death_restart_runs`, index 145 in this copy, on).** unseamless_core::death_restart (pure):
+      `death_restart(rva, sites_ok, own_death_seen)` = a charted death site (`DEATH_SITE_RVAS`, each checked on its own
+      at install before any hook goes in: `E8`, its rel32 target the wrapper, the function entries) or this player's own
+      death seen (never for
+      `BOSS_CLEAR_RET_RVA` 0x598BDD); `go_home_skip(armed, in_session, alive, pseudo_trip, death_restart)`. solo_rules
+      `gate_go_home` reads the caller first, passes the restart to `dead_guest_stays` (dead = restart or HP 0), writes
+      one decision line (the skip line with its reason "boss clear" / "a living player's go-home" and the death mark; `a
+      death restart's go-home runs (HP, caller, signal site|own death, death mark)`; `a go-home runs (caller) — dead |
+      not in a session | ...`; 20 each), and sets `DEATH_WARP` around the original call so the warp core's hook sends
+      `warp_is_living_trip(alive, death_warp)` (false) to travel. boss_rules `gate_start` notes, before every early
+      return, this player's own death (`own_death_start`: HP <= 0, or, for the world owner in a scripted-loss map only,
+      HP <= 1 with no other player dead), one line per
+      sequence (calls within 2 s; 5 sequences), `own_death_restart()` = such a call in the current load within 30 s.
+      respawn_target sends `alive 0` while it holds. The watchdog (log only, either way): `death restart stuck` once per
+      death after 10 s with no hold, no load, an active player and HP not back above the floor.
+    - **Change (live switch `death_move_follows`, index 146 in this copy, on).** `death_move(host, scripted_loss_map,
+      boss_beaten, own_story_set)`: the host's death restart in a scripted-loss map whose `+0xB60` became the post-loss
+      grace in this load (`boss_rules::SCRIPTED_LOSS_STORY`: 0xA010000, boss flag 10010800, grace 18002020) is the
+      story's move: `follow_host::story_move_due()` before the warp, and after the load `KIND_MOVED` "H|place" (a living
+      guest follows by build 21's warp, a held guest is released there). A guest's own death there after the boss
+      flag, with its own story move set within 1 s of its own death's start (`STORY_LEAD`), is not held (`guest_held`;
+      also not by the late hold; seen just after the hold began, the hold lets go into the restart): its reload goes to its
+      own new respawn point (respawn_target, the grace branch) in the host's world, and "G|place" after the load; the
+      host shows `{name} has moved on to {place}` (coop_messages, once per guest and load, only for the story's
+      destination block and grace). The normal scripted loss (boss not beaten) is held as before.
+    - **check-source.cjs.** A "charted call sites" section: `DEATH_SITE_RVAS[0]`, `[1]` (inside
+      `DEATH_SITE_FN_RVAS`) and `BOSS_CLEAR_RET_RVA` must follow an `E8` call of `GO_HOME_WRAPPER_RVA` (= solo_rules
+      `GO_HOME_OFFSET`), no byte relocated. 2.7.2.0: all three `matches`.
+    - **Tests.** `unseamless_core::death_restart::tests` (16: the_test_8_host_runs, the_phantom_death_site_runs,
+      a_boss_clear_go_home_of_a_living_guest_is_still_skipped, the_own_death_signal_runs_without_a_charted_site,
+      a_dead_player_and_the_solo_case_run_as_today, sites_off_after_a_failed_check_leave_only_the_own_death_signal,
+      a_death_warp_is_not_a_living_trip, death_move_table, the_normal_scripted_loss_still_holds_the_guest,
+      a_guest_jump_after_a_win_is_not_held, only_this_players_own_death_starts_the_mark, ...);
+      `boss_rules::tests` (one_own_death_line_per_sequence, the_mark_clears_at_the_next_load,
+      the_death_watchdog_reports_once, every_scripted_loss_has_its_story_row); `follow_host::tests`
+      (a_story_move_reports_after_the_load, the_host_is_told_once_per_guest_story_move);
+      `solo_rules::live_default_tests::death_restart_switches_sit_after_melina_share_guest_first` (the table's end and
+      the stamp `[defaults 2026-12-07a]` in this copy; the merge assigns the final indexes and letter).
+    - **Review fixes (2026-12-07, same copy, NOT run in game).** (1) The install check read `0x1405A9330`'s entry
+      after boss_rules had hooked it ("death step (guest)"), so it failed on every run and its single flag turned signal
+      (a) off for the host's kick too (row 4, a dead held guest, was test 8's hang again): the check now runs first in
+      `solo_rules::install`, one flag per site, the warn line names the failed part ("call" / "entry"); static xref:
+      `0x1405A89A0` is reached only from the host death step `0x1405A8590`. (2) G1's guest was killed by its own event
+      2.45 s after its story move was set at the HOST's fall; that is not the guest's own move: `STORY_SEEN` and
+      `story_came_with_own_death` (within 1 s either side) keep it held (build 22; the host's "H|" releases it), and the
+      host shows no "moved on" for a guest move in the load of its own story move or the next (`host_moved_first`). (3)
+      Every death restart at HP > 0 writes its own line (alone, no lobby, too); a dead player's still reads "dead". (4) The HP floor counts only for the world owner in
+      a scripted-loss map. Tests: one_failed_site_leaves_the_other, a_living_player_at_one_hp_elsewhere_is_not_marked,
+      the_host_fall_kill_of_a_guest_is_held (core); the_death_sites_are_checked_before_any_hook (solo_rules);
+      no_moved_on_message_after_the_hosts_own_story_move (follow_host). Open: whether a guest's own jump sets its own
+      `+0xB60` at all (if not, it stays held until the host jumps).
+    - **Next run (SEAMLESS-TEST-9).** A fresh prologue world: the Scion's normal loss unchanged; the host jumps off the
+      Chapel alone, with a living guest, with a dead held guest: `this player's own death at an HP floor (HP 1 ...)`,
+      `a death restart's go-home runs (HP 1, caller rva 0x5a8cdd, ...)`, a load into 0x12000000 in about 5 s, then
+      `this player's death restart was the story's move ... the others follow` and the guest's warp or quiet release
+      there; at startup two `the death site at ... reads as a call of the go-home wrapper` lines and no death-site warn;
+      after a Scion win with the host jumping first, the guest's death by its own event is held (`died with another
+      player alive`), not `moves on by itself`. A plain death each way: `a go-home runs ... dead`. A boss kill: the guest's `skipped a go-home (caller rva
+      0x598bdd) ... (boss clear ...)`. Disproven by a `death restart stuck` line, or a host warp at HP 1 sent as "A".
+    - **Merged (2026-12-07, static, NOT run in game).** Final indices: `death_restart_runs` 149, `death_move_follows`
+      150; stamp letter `c` (the file carries `[defaults 2026-12-07d]`, 152 entries). Switch test renamed
+      `death_restart_switches_sit_after_boss_clear_watch` (adjacency to spec 02's `boss_clear_watch`, index 149; the
+      table's end and stamp pins moved to spec 04's `hook_timing_sits_after_death_move_follows`). check-source on the
+      merged tree: both death sites and `BOSS_CLEAR_RET_RVA` match, no failures.
+    - **Cross review of the merged batch (2026-12-07, static, NOT run in game).** A bare HP-floor mark made the host's
+      place go out as dead: in the Scion's normal loss the host, held at 1 HP, can be marked by the first step's calls
+      for the GUEST's death before the guest's copy reads dead (the same order test 8 showed on the guest's game for the
+      host's fall); its places then said dead for up to 30 s, follow_host dropped the host's cutscene move ("the
+      traveller is down") and `spot_in_block` stayed false, so the held guest kept spectating instead of coming back
+      about 5 s after (test 9 row 1). Fixed: respawn_target sends dead only when `death_restart::place_says_dead` (the
+      switch on, the mark pending AND this load's death restart go-home already ran: `solo_rules::RESTART_RAN_LOAD`,
+      `death_restart_ran_this_load`); before that the place goes out alive as build 22. The host's own jump is unchanged
+      in effect (its story move is reported after the load, alive). follow_host's `traveller_down` doc names the rule.
+      Left as is: the same stray mark can still write a `death restart stuck` line on the host in the normal loss (log
+      only; the line prints the HP and `last go-home none`, which tells it from a real stuck restart) and let a living
+      host's go-home through within 30 s of it (none is called in the normal loss as far as the logs show; the next
+      run's row 1 checks for a `death restart's go-home runs` line there). Test:
+      `death_restart::tests::a_bare_floor_mark_does_not_send_the_place_as_dead`.
+123. **Side fixes the build 22 session showed: hook timing for the guest's frame stalls, a cap on horse_watch, the
+    forwarded file's clock line, character names masked, no dirty publish (2026-12-07, built, NOT run in game; spec
+    docs/plans/2026-12-07b/04-session-side-fixes.md).**
+    - **Hook timing (live switch `hook_timing`, index 145 in this copy, on; log only).** Live (test 8, G1): 8 guest
+      frames of 400-450 ms in about 2.6 min of session; the B4 line ("ours over 4 ms in 0 frames") times the module
+      ticks only. net_watch.rs: `HookSlot` (condition 'character type', 'multiplay state', grace usable, the other
+      logged conditions, net_trace's per-member read and send, door_watch's OS asks), `HookCounters` (relaxed atomics:
+      calls, total ns, longest call per 2 s window; ns per frame), `HookTimer` (a drop guard: one `Instant::now()` at the
+      start and one at the drop, only while `HOOK_TIMING_ON`, which `hook_tick` sets from the switch once a frame), and
+      `hook_time_us` for the OS asks (door_watch already measured them: no extra clock read). Timed: solo_rules'
+      `gate_multiplay_state`, `gate_chr_type`, `log_grace_usable`, `log_client_count`, `log_my_world`,
+      `log_my_world_now`, `log_map_owner`, `log_grace_level`, `gate_coop_count` (each from after the original returned
+      to its return), `gate_grace_check` (the guest's grace check: its repair and grace_map part before the original and
+      its part after, one call in `grace usable`) and `log_talk_env` (the talk question: both parts, or the whole of a
+      refused question, in `other conditions`; `HookTimer::start_with` + `hook_part`), net_trace's read (after the
+      original) and its send callback (whole). No hook was added or moved; no prologue changed. Lines: `net_watch: hooks over 2 s — {slot} {calls} calls {total} µs (max {max} µs); ...` when one slot
+      passed 2 ms in the window or a frame of 250 ms or more happened (in a session; 900 slot-only lines and, apart, 900
+      lines with a long frame, each with one cap line), and the slow-frame line's tail `; the hooks took {us} µs of the
+      {ms} ms frame at {UTC time} (most: {slot})` per such frame (8 kept per window; a window whose long frames all came
+      in this game's cutscene, which has no slow-frame line, writes them as `net: this game's frames of 250 ms or more
+      during a cutscene; ...`; with `net_watch` off the tails go into the hooks line). Off: no clock read in those hooks, no
+      timing lines (build 22).
+    - **horse_watch.** The "another player's horse" line is compared without the +0x1C4 / +0x1C5 bytes (still printed;
+      `horse_found_texts`), at most 10 lines per rider and load (`RiderLines`), then one `horse_watch: another player's
+      horse — ({n} more changes since the last load)` at the next load, or when the rider leaves this game.
+    - **The forwarded log (under `forward_priority`).** The host's forwarded files carry `[clock] forward: forwarded from
+      {peer}: its clock reads {+/-ms} against this PC's (shared clock, {age} s old)` right after the file's header, from
+      the host's own shared-clock sample of that guest (`net_watch::peer_clock_by_tag`, core `Best::best_with_age`; the
+      last known one when the session is over), and one in the stream every 5 min after the record that was last then
+      (`forward::ClockMarks`, `with_clock_lines`; written by coop.rs `with_clock` at each write of the file). A
+      `(repeated N times, first t1, last t2) ...` line carries the guest's UTC times of its first and last repeat.
+      npc_plain_look's `solo_rules: look of a non-player character` lines stay in the guest's own log (`DROPPED_STARTS`).
+    - **Character names (owner decision 9; not switchable).** core scrub.rs: `Hits::names`, `Scrubber::add_character_name`
+      (pass N1, last, whole words only: a letter, digit, `_` or non-ASCII byte on either side keeps the name; 2-32
+      characters), `char_tag_with(key, name)` = `char-` and 8 hex digits of SHA-256 over the key, a domain text and the
+      name (the player tags' key: the same tag on both PCs with one password), a process list (`learn_character_name`,
+      32 at most, `mask_learned_names`), `NAME_LINE` / `names_in_log`. DLL: `privacy::tick` (a module tick, once a second)
+      learns this game's own name (GameDataMan, its player data null-checked) and every other player's in its player
+      set (entry status 2, Active, only; the entry array and each player data pointer checked), only while
+      `runes::world_readable_for_logs()` and not `join_speed::in_load()` (no read at the title, in a load, at a quit or
+      a map exit: the set's copies are rebuilt then), and only names with no control or undecodable character
+      (`plausible_name`); it writes `privacy: character name to mask: {name}` once per name into the run log
+      (which keeps the names); `forward_text` masks learned names in every forwarded line, and the host's
+      `LogBundle::add` masks the names it learned in what a guest sent (a build 22 guest sends them as they are).
+      Launcher: `logsend::stage` reads the names from this session's mod logs first and masks them in every staged copy
+      (launcher.log too); `logsend: masked {n} character name(s) ({k} name(s) named by the mod log)` in launcher.log.
+      The diag `log privacy` section gains `character_names` and `name_masks`. Not covered: a name this game never had
+      in its world (a third player's that never loaded in, an old character's name in an old log).
+    - **publish.ps1.** Before anything is built: `git status --porcelain --untracked-files=all` over what the build is
+      made of (crates\, scripts\, Cargo.toml, Cargo.lock, rust-toolchain.toml, .cargo\, "Publish build.cmd"; docs\ does
+      not count) not empty -> `publish.ps1: the working tree has uncommitted changes: {files}; commit first or pass
+      -AllowDirty`; with `-AllowDirty` the release label gets ` (built from uncommitted changes)`.
+    - **Tests.** `net_watch::tests` (hook_time_sums_per_window, a_long_frame_names_its_largest_slot,
+      no_timing_line_below_the_threshold, a_cutscene_long_frame_still_gets_its_share, a_long_frame_window_has_its_own_cap,
+      a_two_part_hook_counts_once_with_both_parts); `horse_watch::tests` (the_flickering_byte_is_not_a_change,
+      ten_lines_per_rider_per_load); `forward::tests` (the_clock_line_leads_each_file,
+      a_repeat_line_carries_its_first_and_last_time; each_forward_rule_ranks_its_line and
+      a_repeated_line_is_sent_once_then_counted updated); `unseamless_core::scrub::tests` (character_names_become_tags,
+      a_name_inside_a_longer_word_is_left); `motion::tests::the_clock_offset_uses_the_smallest_round_trip_of_the_last_minute`
+      (the age); `privacy::tests::a_learned_name_is_masked_in_forwarded_lines_only` (and the section's keys),
+      `privacy::tests::names_are_read_only_in_the_world_and_garbage_is_not_learned`;
+      `logsend::tests::the_upload_has_no_character_name`; `solo_rules::live_default_tests::hook_timing_sits_after_melina_share_guest_first`
+      (index 145, 146 entries, stamp `[defaults 2026-12-07a]` in this copy; the merge assigns the final index and letter).
+    - **Next run (SEAMLESS-TEST-9, no extra steps).** Every frame of 250 ms or more on either game gets a hooks share:
+      a small share says the stalls are the PC's; one slot taking most of the frame names what the next plan cuts. The
+      uploads and the host's forwarded copies carry `char-<tag>` instead of the names; the forwarded copies start with
+      the clock line; horse_watch writes at most 10 lines per rider and load.
+    - **Merged (2026-12-07, static, NOT run in game).** Final index: `hook_timing` 151; stamp letter `d`, the batch's
+      last: `[defaults 2026-12-07d]`, 152 entries. Switch test renamed `hook_timing_sits_after_death_move_follows`
+      (adjacency to spec 03's `death_move_follows`; the only test that pins the table's end: index 151, 152 entries,
+      stamp `[defaults 2026-12-07d]`). net_trace's per-member read: the timer starts right after the original call,
+      before spec 02's read book and 0x0e drop. logsend: spec 01's flags test gained `names_known: 0`.
+    - **Cross review of the merged batch (2026-12-07, static, NOT run in game).** `world_player_names` read other players'
+      copies at entry status 2 only, but in this mod's sessions a partner's copy normally sits at 4 (test 8 host run 1:
+      "players status/target/mask ... 1:4/4/0x496"; item 9's seventh set; revive_players and boss_rules read 4), so the
+      partner's name was never learned and revive_players' lines (`{name}'s copy ...`) left unmasked. Fixed: status 2
+      or 4 (`privacy::copy_name_readable`, as `revive_players::copies`); a copy still being built stays out by the
+      player-data pointer check, the in-load guard, `plausible_name` and the 2-32 character name rule. Test:
+      `privacy::tests::a_partner_copy_at_status_4_has_its_name_read`.
+    - **Review of build 23 (2026-12-07, static, NOT run in game).** Privacy: a name that arrives in a message or a file
+      (a Melina bundle, kept in `pending-melina.txt` across runs; a partner's hand-in) is learned before it prints, by
+      `privacy::learn_name` (also `learn_names`' one path); before, a bundle whose player never loaded in this run left
+      its name in the upload. melina_share `bundle_name`, handins `on_count` / `on_handin`. Tests
+      `privacy::tests::a_name_from_a_message_or_a_file_is_learned_once`,
+      `melina_share_tests::a_bundles_name_is_found_before_it_is_logged`. logsend: the summary's flags come from the
+      originals of the staged mod logs, not the masked copies (a lowercase name equal to a flag line's word hid its
+      flag); test `logsend::tests::a_name_like_a_flag_word_keeps_the_flags`. No address, no switch.
+124. **Leaving and rejoining in place, the game side: the guest's join and the host's create never need a restart
+    (2026-12-07, built, NOT run in game; spec docs/plans/2026-12-07b/05-rejoin-in-place-game.md).**
+    - **Research 1 (static): the holder release the cleanup does.** `0x141EBD760` is `or eax,-1; lock xadd [rcx],eax;
+      ret` (it returns the OLD count). The cleanup `0x1423F6EE0`, at `0x1423F6F59..0x1423F6F7C`: holder = `[C+0x708]`; if
+      non-zero, the decrement on `holder+8`; with an old count of 1 or less, a call of the holder's vtable slot +8 with
+      `rcx` = the holder alone; then `[C+0x708]` = 0. Slot +8 of the holder vtable `0x1431FE7E0` is `0x1423FB1C0` (the
+      delete: `test rcx,rcx`, the owning heap's lookup `0x141EC9340`, vtable slot 0 (the destructor `0x1423FB160`) with
+      `edx` = 0, then the heap's free, its slot +0x68). Entry `48 85 C9 74 37 57 48 83 EC 20` (test rcx,rcx; je; push
+      rdi; sub rsp,20h): `HOLDER_DELETE_OFFSET` / `HOLDER_DELETE_PROLOGUE`, found and checked by check-source.cjs with no
+      script change (it reads every `*_PROLOGUE` paired with its `*_OFFSET`). The mod's `release_holder` does the same:
+      a `lock xadd`-equal `fetch_sub` on the dword at +8, and at an old count of 1 the delete with the holder alone; only
+      with the holder's vtable, that vtable's slot +8 reading the delete, and the delete's bytes checked at boot
+      (`HOLDER_DELETE_OK`).
+    - **Research 2 (static): the cleanup with `+0x41` 1 and the slot 0.** With `[C+0x708]` = 0 the cleanup jumps over the
+      release and the slot write (`je 0x1423F6F87`), then puts `+0x41` back to 0 and writes the config defaults again.
+      So the host's `Broken` repair writes the slot 0 first (a valid holder with one reference is released the game's
+      way before; any other value is leaked, never read or called), then calls the cleanup; no spare is landed over it.
+    - **Research 3 (static): the `+0x708` writers.** A re-scan of the container code (scratchpad only) found three:
+      `0x1423F6109` (the constructor `0x1423F6060`), `0x1423F6930` (the establish handler `0x1423F67D0`) and
+      `0x1423F6F7C` (the cleanup `0x1423F6EE0`); every other match of the pattern is in an unrelated function. The
+      slot holds a holder or 0 (no writer leaves anything else), so the guest's `Invalid` gate is freed memory and is
+      replaced, never read. Finished in the review (static, read-only, scratchpad only): the image holds no direct call
+      or jump to the veto method `0x1423F82E0`; its address is stored once, in `ManagerImplSteam`'s vtable
+      (`0x1431FDCE0` slot +8); the method's bit-2 test of `[reg+0x7C0]` occurs once in the image (in the method
+      itself), so no inlined copy of its body exists; the one `mov rcx,[rcx]; mov rax,[rcx]; jmp [rax+8]` thunk that
+      reaches it, `0x1423F58A0`, has one caller (`0x1401CED80`), and the only other match of that byte pattern is inside
+      other code with no reference. A call through a container's vtable from elsewhere cannot be told apart from any
+      other vtable +8 call by bytes; the rejoin_watch lines name such a caller live.
+    - **Research 4 (static): the facade.** The network facade sits at `G+0x48`: its state dword at facade+0x10 =
+      `[G+0x58]`, its "network allowed" byte at facade+0x20 = `[G+0x68]`. Its connect `0x140CAD600` returns at once for
+      state 1 or 2; with the byte at 0 it stores state 9 and builds nothing, else it runs the establish handler. One
+      line per world load: `session-probe: rejoin — load: facade state {[G+0x58]} network allowed {[G+0x68]}`.
+    - **Research 5 (static, the installed steam_api64.dll, read only).** `SteamAPI_ISteamUser_BLoggedOn` is exported at
+      RVA 0x1870, the same stub as `SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel` (a folded thunk through
+      vtable slot +8); `SteamAPI_ISteamGameServer_BLoggedOn` is at 0x1980. steam.rs `logged_on()` calls it only with the
+      ISteamUser pointer `resolve_user_accessor` returns (as `GetSteamID` does); `None` when Steam is not up.
+    - **The foreign veto call.** As item 120: the veto method is `ManagerImplSteam@DLNR3D`'s vtable slot +0x8 and the
+      image holds no direct call to it. Its only static route is the thunk `0x1423F58A0` from `0x1401CED80` (the
+      unique-id seeder, research 3 above); a vtable call from elsewhere is named live by build 23's `rejoin_watch`
+      lines (RVA). Nothing here depends on it: A1 (build 23) leaves every foreign call to the game.
+    - **The guest (live switch `join_rebuild`, index 154, on).** `LANDED` (`Landed { container, holder, wrapper, socketmgr }`)
+      replaces `HOLDER_LANDED` as the gate's input (`HOLDER_LANDED` stays written); `SPARE` (a built, never-landed
+      wrapper); `STANDUP_CONFIG` (the socket manager's `[0x58..0xA0]`, copied once); `CLEANED` (at most 8 holders the
+      game's cleanup released, recorded by the cleanup's entry hook, which is now placed with `rejoin_watch` or
+      `join_rebuild` on at start). `build_socket_layer` is standup step 6 alone (socket manager `0x14263C0F0`, wrapper
+      `0x142042660`, vtable `0x14327BF80`, the game heap; in game with a player; a failed try waits 2 s); the standup runs
+      steps 1-5 once (`stepped`; `STANDUP_STEPS` 1 done / 2 failed, `STANDUP_FAILED_AT`) and sets `built` only when the
+      interface resolved. `land_socket_holder(container, overwrite) -> Landing` takes the spare once, runs the init,
+      and writes the holder only when the init returned true and the service `[sm+0x38]` reads non-zero. `call_join`'s
+      preflight lands on `[G+0x60]` while its slot reads 0 and reads it back; 0 -> no wrapper call (`JoinCall::NoHolder`,
+      a failed attempt). The in-veto landing stays only for own creates; an own create whose slot still reads 0 leaves
+      bit 2 clear (`veto — own create with no holder after the levers`). `holder_gate(s, landed, container,
+      wrapper_vt_ok)`: NotLanded, Released (forgotten once the old session is gone), Ours, GameOwned (used; our old
+      holder released by the game, released the game's way at one reference, or left alone: `orphan_fate`), Invalid
+      (replaced after the old session is gone and 10 s). Nothing blocks: only the join's (or a needed reset's) bytes
+      refuse, with "Joining is not available with this game version."; a stuck lobby waits per request (a reset once a
+      second, the request ends after 20 s); a recovery ends after 30 s; every end has a `JoinEnd` (`last_join_end()`
+      for spec 06). `drive_establish_handler` no longer writes `+0x40`/`+0x41` (it runs only when they read 1/0), seeds
+      from `STANDUP_CONFIG`, and runs its gate probe once.
+    - **The host (live switch `host_repair`, index 155, on).** `container_plan` (Ready, Levers, CleanThenLevers, Broken,
+      Wait: a session still holds the holder, `+0x40` 0, Steam not signed in, no lever armed) before every later
+      create; repairs call the game's cleanup `0x1423F6EE0(C)` directly (never `0x1423F6560`), at most 3 in 2 min then a
+      60 s pause, their entry bytes (`CONTAINER_CLEANUP_PROLOGUE`, `ESTABLISH_HANDLER_PROLOGUE`) checked at boot
+      (`REPAIR_OK`); a false create with no reset drains; failed creates back off 600/1800/3600 frames; a long drain
+      never stops (a line every 30 s; the game's reset `0x140CB69B0(G,1)` after 120 s, once a minute, only for lobby
+      2/5/7 with no request, handle 0 and no players); Host with holder 0 for 120 frames ends the game session
+      (`leave_session_now("host alone")`); a skipped first create follows the foreign session as its own once it ends.
+      Stops only for `STOP_WRAPPER`, `STOP_RESET_BYTES`, `STOP_REPAIR_BYTES` ("Opening your world is not available with
+      this game version."); everything else reads Waiting (Opening), and F9 in Opening nudges the driver.
+    - **Switches.** `join_rebuild` 154 and `host_repair` 155, on, stamp `[defaults 2026-12-07f]`, 156 entries; off is
+      build 23. solo_rules' test that pinned the table's end (`send_auto_restart_ends_the_table`, named in item 123's
+      merge notes and in spec 01) is now `send_auto_restart_follows_veto_levers_own_calls`; the end, length and stamp pins
+      moved to `join_rebuild_sits_after_send_auto_restart`.
+    - **Launcher.** logsend's summary gains `join rebuilt` (the `holder released` / `game-owned` / `invalid` lines) and
+      `create repaired` (the `rehost — repair` line).
+    - **Tests.** `session_probe::tests`: a_foreign_veto_then_a_join_attempts, a_failed_landing_latches_nothing_and_skips_
+      the_wrapper, the_landing_needs_init_and_a_service, a_spare_is_landed_once_and_never_twice, released_waits_for_the_
+      old_session_then_rebuilds, a_game_owned_holder_is_used_and_our_orphan_released_only_at_one_ref, a_holder_the_game_
+      cleaned_is_never_read, an_invalid_holder_is_replaced_never_called, a_stuck_lobby_waits_per_request_and_ends_after_
+      20_s, only_differing_join_bytes_refuse_with_the_version_sentence, every_request_end_has_a_reason, the_switch_off_
+      keeps_build_23s_join, container_plan_table, a_torn_down_container_is_repaired_not_stopped, repairs_pause_after_
+      three_in_two_minutes, a_false_create_with_no_reset_drains, failed_creates_back_off_10_30_60_s, a_long_drain_never_
+      stops, the_drain_reset_only_for_an_empty_failed_or_leaving_lobby, only_differing_bytes_stop_the_create_driver,
+      a_host_session_with_no_holder_is_ended_host_alone, the_switch_off_keeps_build_23s_stops, the_saved_config_seeds_
+      the_descriptor_in_the_handlers_layout; `session_flow::tests::f9_in_opening_nudges_the_create_driver` (and the
+      version sentences in item_action_table / message_for_table); `solo_rules::live_default_tests::join_rebuild_sits_
+      after_send_auto_restart`, `join_rebuild_off_at_start_reads_only_an_explicit_off`; `logsend::tests::the_rebuild_
+      and_repair_flags_come_from_their_lines`.
+    - **Next run (SEAMLESS-TEST-9 rows 1-6 of spec 05).** No restart text and no `rehost — stopped:` line with a reason
+      other than the bytes ones; every guest request ends with a reason; at least one host `container plan` line other
+      than ready, followed by an open world.
+    - **Review of the build (Part B, 2026-12-07, static and unit tests only, NOT run in game).** Fixed:
+      - Decision reads were budgeted (`checked` through door_watch's OS budget: a refusal read as None). The landing
+        (`land_socket_holder`), the join's preflight, the veto hook's create landing and holderless guard, the cleanup
+        hook's `CLEANED` record (`note_cleaned`), `clear_connection_statics` and the repair's `+0x41` read now read
+        plainly (the live container, as `snapshot` reads it every frame; the wrapper and socket manager are the mod's own
+        allocations); `release_holder`, the orphan check and the holder gate's wrapper read ask the OS unbudgeted (once
+        per pointer for the gate: `WRAPPER_ASKED`). A refusal can no longer drop a good spare, throw away a socket
+        manager whose init started its worker thread, or skip the holderless guard.
+      - The holderless guard on an own create now clears bit 2 of `+0x7C0` whoever set it (`bit2_for_holderless_create`);
+        a bit the game had set is put back when the create call returns (`BIT2_TAKEN`, `restore_taken_bit2`), so the
+        create fails cleanly instead of reading through the null slot.
+      - A released holder's address handed out again: `rebuild_holder` forgets `LANDED` when the cleanup released our
+        holder and the slot holds a value again (`forget_released`), and a landing takes its holder out of `CLEANED`. An
+        `Invalid` gate is written over only when the slot cannot be a live holder (not a pointer, a wrong vtable, no
+        reference; `holder_action(.., freed)`); a holder whose wrapper reads otherwise waits (the 30 s recovery ends it).
+      - An orphan is released only with the cleanup's entry hook in place (`cleanup_watched`) and while it still reads
+        as ours: the holder's vtable, our wrapper at +0x10 and our socket manager in the wrapper (`Landed.socketmgr`).
+      - `build_socket_layer`: only a failed build starts the gap, now 2 s (under the join's 3 s retry), so a request's
+        second attempt can always build after a failed landing.
+      - The zombie guard reads `[G+0x60]` and `+0x708` plainly (no OS question per frame on a hosted session).
+      - The third-retry clean of a Ready container needs `clean_ok`: the holder's references at 1, a lever armed and
+        Steam not signed out; otherwise the create is retried on the intact container.
+      - A false create's own lobby 2 (read before the reset) no longer hides the reading that failed: the line names
+        the holder, bit 2, the registry, then `; lobby 2`.
+      - A request still wanted or joining that a newer one replaces ends `Superseded` (with `join_rebuild` on); a
+        `NoSocketLayer` end names the standup step that failed.
+      Tests added: a_holderless_own_create_clears_bit_2_whoever_set_it, only_a_failed_socket_build_waits_and_less_than_
+      a_retry, no_socket_layer_names_the_step, a_released_holders_address_reused_by_the_game_is_game_owned; cases added
+      to failed_creates_back_off_10_30_60_s, a_false_create_with_no_reset_drains, a_holder_the_game_cleaned_is_never_
+      read, an_invalid_holder_is_replaced_never_called and every_request_end_has_a_reason. Left for a live run: the
+      SEAMLESS-TEST-9 rows 1-6 and the one-run proof.
+125. **Leaving and rejoining in place, the link: every side-channel link ends cleanly, and a lost join retries by
+    itself (2026-12-07, built, NOT run in game; spec docs/plans/2026-12-07b/06-rejoin-in-place-link.md).**
+    - **Research 1 (static, the installed steam_api64.dll, read only; SHA-256
+      `ca1fa9a7609ab10b7926400559cf073e5888423cc156af72c6027d72a89eea73`).** Every flat method export below is a
+      two-instruction stub that jumps through one vtable slot of its first argument. ISteamNetworkingMessages (v002,
+      `SteamAPI_SteamNetworkingMessages_SteamAPI_v002` RVA 0x31B0): ReceiveMessagesOnChannel RVA 0x1870 slot +0x08,
+      AcceptSessionWithUser 0x1860 +0x10, **CloseSessionWithUser 0x1850 +0x18**, CloseChannelWithUser 0x1840 +0x20,
+      GetSessionConnectionInfo 0x1940 +0x28 (SendMessageToUser 0x2130 is not a stub). ISteamNetworking (v006,
+      `SteamAPI_SteamNetworking_v006` RVA 0x3210): IsP2PPacketAvailable 0x1870 +0x08, AcceptP2PSessionWithUser 0x1850
+      +0x18, CloseP2PSessionWithUser 0x1840 +0x20, **CloseP2PChannelWithUser 0x1940 +0x28**, GetP2PSessionState 0x18C0
+      +0x30 (SendP2PPacket 0x2130 and ReadP2PPacket 0x20C0 are not stubs). The orders match the headers and
+      session_probe's `ISTEAM_*` constants.
+    - **The folded stubs.** The linker folded identical stubs: `CloseSessionWithUser`'s address (0x1850) is also
+      `AcceptP2PSessionWithUser`'s and two dozen other interfaces' slot +0x18 exports; `CloseP2PChannelWithUser`'s
+      (0x1940) is also `GetSessionConnectionInfo`'s and every other slot +0x28 export. The interface pointer alone
+      decides which method runs, so steam.rs calls the Messages close only with the Messages pointer
+      (`Networking.close`, bound by name next to send/receive/accept; missing -> one line, `None`, and the send flag
+      8|32 still restarts a broken session), and session_probe calls slot +0x28 only on the game's Networking006
+      pointer (`TransportStandupDriver.iface`).
+    - **The game's own legacy closes (static, from the spec's reports).** The exe holds only the "SteamNetworking006"
+      interface string, never ISteamNetworkingMessages: a Messages close touches only the mod's channel 0x5543. Of the
+      game functions that reach its legacy interface holder `0x143C67320`, none calls CloseP2PSessionWithUser; two
+      (`0x142643F90`, `0x142645100`) call CloseP2PChannelWithUser on the socket manager's own channel
+      (`[socketmgr+0x50]`, 30 on the rig) for a deferred list of peers. The mod closes only its probe ping's channel 0
+      (`ISTEAM_CLOSE_CHANNEL_SLOT` 0x28), never the session, so the game's channel 30 is left to the game.
+    - **Research 2 (static, the Steamworks headers of the steamworks-sys 0.13.0 crate already in the cargo
+      registry).** In words: `CloseSessionWithUser` frees the session's resources at once, and a later message from
+      that user raises a new session request; a send on a failed or peer-closed session returns NoConnection unless
+      AutoRestartBrokenSession (32) is set, and closing the session is how a broken one is acknowledged;
+      `AcceptSessionWithUser` returns false when no session with the user is pending, true for an existing active one;
+      `CloseP2PChannelWithUser` closes one channel, and the session closes once every open channel to the user is
+      closed. The headers do not say whether a close drops unacknowledged reliable data, so the close waits for both
+      reliable counts (`GetSessionConnectionInfo`'s `RealTimeStatus` pending @40, sent-unacked @44) to read 0, at most
+      1 s. EResult 3 = NoConnection, 35 = ConnectFailed (steamclientpublic.h).
+    - **The link (live switch `link_lifecycle`, index 156, on).** coop.rs `LinkEnd` (ByeReceived, OwnBye, Leave, Quit,
+      GaveUp, AbsenceLeft, LostEnd, LobbyLost, NotFound, Refused, Differ, SetupFailed), `last_link_end()`, `end_link`
+      (mute, our goodbye acknowledged first, `end_of` read, `close_at_end` -> `close_session`, `LAST_END`,
+      `LINK_ENDED`); the transport mutes itself in the pump that reads the partner's goodbye once linked (no send to a
+      leaving player); a link start closes a broken session (states 4, 5) before its accept; a refused send (3 or 35)
+      on a session in state 0, 4 or 5 is repaired (close, accept, hello) at most every 2 s, 10 times a phase; a guest
+      lost 30 s and not joining ends its link; three lobby-owner readings end a host's link (lobby lost: a new lobby)
+      or a guest's (the host's lobby passed to it), only while the link is silent (review below); a host's give-up goes back to waiting in its lobby and passes the
+      old guest over until it is seen gone (or 30 s). session_probe's ping channel 0 is closed once when the target
+      goes or its link ended, and nothing is accepted or pinged to a player whose link ended until its next link.
+      Off: build 23's link.
+    - **The retry (live switch `rejoin_retry`, index 157, on).** auto_session's retry series (a guest's link end
+      GaveUp / LostEnd / LobbyLost / Refused or a game join end that can pass): "Reconnecting to your partner's
+      world..." once, tries F9's own `coop::join` after 3, 5, 10, 20 s, then every 30 s, only home, with the join
+      driver idle and no side-channel session; ends on a join, a goodbye, an own leave, builds that differ, a world not
+      listed with no series running, F9 (a new series) or 5 minutes ("Couldn't reach your partner's world. Press F9
+      to try again."). The
+      failure sentences of a series are held by session_flow (`held_failures`). steam.rs waits 30 s (not 8 s) before
+      "already open" while this process's own lobby was lost within 60 s. Off: build 23's guest.
+    - **Switches.** `link_lifecycle` 156 and `rejoin_retry` 157, on, stamp `[defaults 2026-12-07g]`, 158 entries; the
+      table's end, length and stamp pins moved from `join_rebuild_sits_after_send_auto_restart` to
+      `rejoin_retry_ends_the_table`.
+    - **Launcher.** logsend's summary gains `link repaired` (the `coop: repairing the side channel to` line) and
+      `retried by itself` (the `auto-session: retry series armed` line).
+    - **Mixed builds.** No wire change: the goodbye is still Progress kind `KIND_SESSION` codes 1-3. A build 22
+      partner's session is closed at any end only when it is broken, or at its own goodbye that it quits (review
+      below); `partner_has_fix` = the same build, or a build token whose release is 23 or later.
+    - **Tests.** `steam::tests`: the_skipped_peer_waits_until_seen_gone_or_30_s, a_listed_lobby_waits_30_s_after_our_
+      lobby_was_lost, close_is_optional_when_unbound; `coop::tests`: a_received_goodbye_means_no_send_after_the_pump_
+      that_read_it, a_goodbye_before_the_link_is_ignored, the_switch_off_keeps_build_23s_link, a_refused_send_marks_
+      the_link_for_a_repair, the_start_closes_only_a_broken_session, close_at_end_table, partner_has_fix_reads_same_or_
+      release_23, a_repair_never_closes_a_connecting_session, repairs_are_two_seconds_apart, our_goodbye_is_
+      acknowledged_before_the_close, end_generation_ends_only_its_own_generation, a_lost_guest_ends_only_when_not_
+      joining, three_foreign_owner_readings_lose_the_lobby; `session_probe::tests::the_ping_channel_closes_when_the_
+      target_goes`; `auto_session::tests`: retry_kind_table, retry_gaps_3_5_10_20_then_30, the_series_ends_at_5_
+      minutes_on_a_join_or_on_stop, a_try_waits_for_home_and_an_idle_driver, an_own_leave_never_retries;
+      `session_flow::tests::a_retryable_failure_is_held_and_a_final_one_said`; `solo_rules::live_default_tests`:
+      link_lifecycle_sits_after_host_repair, rejoin_retry_ends_the_table; `logsend::tests::the_link_repair_and_retry_
+      flags_come_from_their_lines`.
+    - **Review (2026-12-07, static and unit tests, NOT run in game).** Seven findings, all real, all fixed:
+      (1) the retry series' 5 minutes: a try still running at the cap ended after it and armed a new series right
+      after "Press F9 to try again"; now a series that ran out latches (`timed_out`, auto_session `arms` /
+      `timed_out_step`) until the connect key or a join, and that try's own failure sentence is dropped (the time-up
+      sentence said it). (2) `BUILDS_DIFFER` was process-wide and sticky; it is cleared when a search
+      (`run_discovery_inner`) or a link (`run_session`) starts (`forget_build_verdict`). (3) The spec's own conflict
+      (NotFound stops the series, yet row 6 host side wants retries until the host's world is listed again): a
+      not-found inside a running series goes on with it (`in_series`); with none running it stops and is said;
+      `NotFound`'s sentence is held like the other retryable ones, and a series whose last try found nothing ends
+      with "No open world found..." (`RETRY_NOT_LISTED`). (4, 7) The lobby-owner readings ended a link that still
+      answered (a host's Steam dropped from its own lobby for a few seconds while the relay link and the guest in
+      its world went on): now they end a link only while it is silent (lost, or nothing heard for 3 s,
+      `owner_ends_link`), a guest's only while its join driver is Idle or Wanted; a host whose link later ends (a
+      goodbye, an absence, a give-up) while its lobby still reads lost does not wait in that lobby
+      (`kept_lobby_lost`: the lost lobby noted, its generation ended, auto_session opens a new one). (5) The three
+      skip lines in steam.rs are capped (20 a session per kind, `door_watch::take_line`). (6) Decision 1 closed the
+      Steam session toward a build 22 partner at every end it did not make itself; build 22 never closes and sends
+      without AutoRestartBrokenSession, so a session we closed would sit "closed by peer" on its side and refuse its
+      next link in the same process. Now every end closes toward a partner without the fix only a broken session
+      (states 4, 5); only its goodbye that it quits (`BYE_QUIT`, its process exits) always closes. New tests:
+      `coop::tests` a_link_that_answers_is_never_ended_over_the_lobby_owner, a_new_search_forgets_the_build_verdict
+      (and close_at_end_table, our_goodbye_is_acknowledged_before_the_close extended); `auto_session::tests`
+      a_series_that_ran_out_waits_for_the_key_or_a_join, a_world_not_listed_goes_on_with_a_running_series.
+    - **Next run (SEAMLESS-TEST-9 rows 1-6 of spec 06).** No EResult 35 for a whole handshake; every link end line
+      carries its reason and its close; zero host sends after a goodbye line; on the cable row, the series line and a
+      join with no F9. Not run in game.

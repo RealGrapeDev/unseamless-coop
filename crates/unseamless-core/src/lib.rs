@@ -15,11 +15,13 @@
 /// the launcher, never as a persistent user environment variable (that would disarm the guard).
 pub const LAUNCH_MARKER: &str = "UNSEAMLESS_LAUNCH";
 
+pub mod boss_clear;
 pub mod build_check;
 pub mod config;
 pub mod crypto;
 pub mod cutscene;
 pub mod death_debuffs;
+pub mod death_restart;
 pub mod diagnostics;
 pub mod dlnw3d;
 pub mod framing;

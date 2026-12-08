@@ -29,6 +29,9 @@
 //!   log-only hook on its per-tick sleep entry, [`NET_TICK_ENTRY_OFFSET`]), the longest gap between game packets read or
 //!   sent, and the most packets Steam held queued, one line per reset. Gaps are kept as the longest per second of the
 //!   last [`GAP_SECONDS`] seconds, so the 33 ms ticks after a reset cannot push the hole out.
+//!
+//! 2026-12-07 (docs/plans/2026-12-07b/02-boss-clear-keeps-session.md): the unread guard (live switch `unread_guard`;
+//! see its section below).
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -191,6 +194,17 @@ pub(crate) fn shared_clock_ms() -> (u64, bool) {
         Some(offset) => (now.saturating_add_signed(offset), true),
         None => (now, false),
     }
+}
+
+/// The clock of the player whose tag is `tag` against this game's (spec 2026-12-07b/04 item 3, the host's forwarded files):
+/// (that game's clock minus this one's in ms, the sample's age in ms), from the best sample of the last minute; None
+/// before one, or out of a session.
+pub(crate) fn peer_clock_by_tag(tag: &str) -> Option<(i64, u64)> {
+    let now = mono_ms();
+    with_time_sync(|t| {
+        t.peers.iter().find(|(id, _)| peer_tag(**id) == tag).and_then(|(_, b)| b.best_with_age(now)).map(|(offset, _, age)| (offset, age))
+    })
+    .flatten()
 }
 
 /// From flag_sync: another game's ping. Answered at once, whatever this game's switches say.
@@ -751,7 +765,9 @@ pub fn log_links_now(why: &str) {
 /// Every frame on the game thread.
 pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(quick_net_tick));
+    let _ = catch_unwind(AssertUnwindSafe(hook_tick));
     let _ = catch_unwind(AssertUnwindSafe(frame));
+    let _ = catch_unwind(AssertUnwindSafe(unread_guard_tick));
     let _ = catch_unwind(AssertUnwindSafe(kill_watch_tick));
 }
 
@@ -1440,12 +1456,19 @@ fn frame() {
         return;
     }
     let secs = (now - c.window_start).as_secs_f32().max(0.001);
+    let window_from = c.window_start;
     c.window_start = now;
     let (slow, longest, slow_cut) = (std::mem::take(&mut c.slow), std::mem::take(&mut c.longest), std::mem::take(&mut c.slow_cut));
     let (ours_over, ours_in_slow, ours_longest) =
         (std::mem::take(&mut c.ours_over), std::mem::take(&mut c.ours_in_slow), std::mem::take(&mut c.ours_longest));
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): each frame of 250 ms or more since the last line, with the hooks' share.
+    // Review: a window whose only slow frames were in this game's cutscene has no slow-frame line; its long frames get
+    // a line of their own, so every long frame's share is written once.
+    let tails = take_long_frames();
     if in_session && let Some(note) = slow_note(slow, longest, slow_cut, secs) {
-        log::info!("{note}{}", ours_note(ours_over, ours_in_slow, ours_longest));
+        log::info!("{note}{}{tails}", ours_note(ours_over, ours_in_slow, ours_longest));
+    } else if in_session && let Some(line) = cutscene_long_note(&tails) {
+        log::info!("{line}");
     }
     let peers: Vec<(u64, Peer)> = PEERS
         .lock()
@@ -1461,6 +1484,10 @@ fn frame() {
             q.inbound.last = p.inbound.last;
             q.outbound.last = p.outbound.last;
         });
+        // The packets-in rate of this window, its start and its end, for the unread guard.
+        if let Ok(mut rates) = IN_RATES.try_lock() {
+            rates.get_or_insert_with(HashMap::new).insert(id, (p.inbound.packets as f32 / secs, window_from, now));
+        }
         let since = |w: &Way| w.last.map_or("never".to_string(), |t| format!("{:.2} s ago", t.elapsed().as_secs_f32()));
         log::info!(
             "net: {} — in {:.1} packets/s {:.0} B/s, longest gap {:.0} ms, last {} | out {:.1} packets/s {:.0} B/s, longest gap {:.0} ms | {}",
@@ -1474,6 +1501,330 @@ fn frame() {
             p.outbound.max_gap.as_secs_f32() * 1000.0,
             p2p_state(id).unwrap_or_else(|| "p2p state unavailable".to_string())
         );
+    }
+}
+
+// ---- the unread guard (docs/plans/2026-12-07b/02-boss-clear-keeps-session.md, live switch `unread_guard`) --------------
+//
+// Build 22 (SEAMLESS-TEST-9): after a boss kill the host stopped reading the guest's character sync (0x01, 0x18) while
+// the guest's packets kept arriving; the receive pool (2048 chunks a connection) filled and the network library closed
+// the link about 34 s later. The guard follows, per session member, its per-frame character sync
+// (`unseamless_core::boss_clear::GUARDED_KINDS`, 0x01: the one type a member's game sends every frame while its player is
+// in the world) once this game has read it steadily for 6 s in this session (net_trace's read notes). Unread for 3 s
+// while that member's packets keep arriving (a window of this module's per-player line that began after the last read,
+// above 10 a second, the last packet under 1 s old: so only with `net_watch` on), the member not loading and its last
+// load more than 10 s ago, the session running, this game not loading, no cutscene and neither in the last 10 s: one
+// warning per episode (20 a session), then one re-arm of the member's copy (show_players::rearm, at most 3 a member a
+// session). A read that closes an unsteady window ends the watch (a trickle is not a per-frame sync). The discard of old
+// messages is not built: calling the per-member read outside its handler's poll was not cleared by the research (PORT
+// item 121, R5).
+
+/// A player's last per-player window: packets in per second, the window's start and its end.
+type InWindow = (f32, Instant, Instant);
+/// The packets-in window of each player (net_watch's per-player line).
+static IN_RATES: Mutex<Option<HashMap<u64, InWindow>>> = Mutex::new(None);
+const GUARD_EVERY: Duration = Duration::from_millis(500);
+/// A packets-in rate older than this, or a last packet older than this, does not count as arriving.
+const IN_FRESH: Duration = Duration::from_secs(5);
+const IN_LAST_FRESH: Duration = Duration::from_secs(1);
+/// R5 (PORT item 121): the per-member read called outside its handler's poll is not cleared; no discard.
+const DISCARD_CLEARED: bool = false;
+const GUARD_WARN_MAX: u32 = 20;
+static GUARD_WARNS: AtomicU32 = AtomicU32::new(0);
+const GUARD_LINES_MAX: u32 = 60;
+static GUARD_LINES: AtomicU32 = AtomicU32::new(0);
+const POOL_GUESS_EVERY: Duration = Duration::from_secs(2);
+const POOL_GUESS_LINES_MAX: u32 = 100;
+static POOL_GUESS_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// One member's link as the guard reads it.
+#[derive(Debug, Clone, Copy, Default)]
+struct MemberLink {
+    /// This module's last per-player window: packets in per second, the window's start and end.
+    window: Option<InWindow>,
+    last_packet: Option<Instant>,
+    /// Its load word says a load runs.
+    loading: bool,
+    /// When its game last said it finished a load (show_players).
+    load_end: Option<Instant>,
+}
+
+/// The member's packets-in rate when its packets count as arriving with nothing of the type read since `last_read`
+/// (pure): not loading and not within `LOAD_SETTLE` of its last load's end; a fresh window above `PACKETS_IN_RATE` that
+/// began after the last read (a window from before a stop or a load never counts); the last packet under 1 s old.
+fn arriving(l: &MemberLink, last_read: Option<Instant>, now: Instant) -> Option<f32> {
+    use unseamless_core::boss_clear::{LOAD_SETTLE, PACKETS_IN_RATE};
+    if l.loading || l.load_end.is_some_and(|t| now.saturating_duration_since(t) < LOAD_SETTLE) {
+        return None;
+    }
+    let (rate, from, to) = l.window?;
+    let fresh = rate > PACKETS_IN_RATE && now.saturating_duration_since(to) < IN_FRESH;
+    let after_read = last_read.is_none_or(|r| from >= r);
+    let last_ok = l.last_packet.is_some_and(|t| now.saturating_duration_since(t) < IN_LAST_FRESH);
+    (fresh && after_read && last_ok).then_some(rate)
+}
+
+/// One read note as the guard takes it (net_trace's `ReadNote`).
+#[derive(Debug, Clone, Copy)]
+struct NoteView {
+    peer: u64,
+    kind: u8,
+    last: Instant,
+    per_s: f32,
+    /// Steady read windows in a row.
+    steady: u32,
+}
+
+/// One watched (member, type): its episode and the rate it was read at.
+#[derive(Debug, Clone, Copy)]
+struct Watched {
+    watch: unseamless_core::boss_clear::TypeWatch,
+    rate: f32,
+}
+
+/// What the guard keeps in a session.
+#[derive(Debug, Default)]
+struct GuardBook {
+    watched: HashMap<(u64, u8), Watched>,
+    /// When each member was first seen in this session: a read note older than that is not this session's.
+    joined: HashMap<u64, Instant>,
+    /// The re-arms done per member this session.
+    rearms: HashMap<u64, u32>,
+}
+
+/// What one pass decided for one watched (member, type).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GuardAct {
+    peer: u64,
+    kind: u8,
+    guard: unseamless_core::boss_clear::Guard,
+    unread: Duration,
+    /// The member's packets-in rate when they count as arriving (the guard's first condition).
+    in_rate: Option<f32>,
+    pool_use: Option<f32>,
+    /// This episode's re-arm was due but the member had its `REARMS_PER_MEMBER` this session.
+    rearm_capped: bool,
+}
+
+/// The game state one pass reads.
+#[derive(Debug, Clone, Copy)]
+struct GuardCtx {
+    protocol: u32,
+    /// This game loads, or did within `LOAD_SETTLE`.
+    loading: bool,
+    /// A cutscene plays here, or did within `LOAD_SETTLE`.
+    cutscene: bool,
+}
+
+/// One pass of the unread guard (pure). Forgets the members that left; notes when each member was first seen; watches a
+/// member's type once `watch_kind` says so; a read that closed an unsteady window ends that watch; follows each watched
+/// type's reads; returns the step of every watched type (sorted). A re-arm past `REARMS_PER_MEMBER` is not done.
+fn guard_pass(
+    book: &mut GuardBook,
+    notes: &[NoteView],
+    links: &HashMap<u64, MemberLink>,
+    members: &[u64],
+    now: Instant,
+    ctx: GuardCtx,
+) -> Vec<GuardAct> {
+    use unseamless_core::boss_clear::{Guard, REARMS_PER_MEMBER, TypeWatch, WATCH_RATE, estimated_pool_use, unread_step, watch_kind};
+    book.watched.retain(|(peer, _), _| members.contains(peer));
+    book.joined.retain(|peer, _| members.contains(peer));
+    book.rearms.retain(|peer, _| members.contains(peer));
+    for &m in members {
+        book.joined.entry(m).or_insert(now);
+    }
+    for n in notes {
+        let Some(&since) = book.joined.get(&n.peer) else { continue };
+        if n.last < since {
+            continue;
+        }
+        let key = (n.peer, n.kind);
+        let unwatch = match book.watched.get_mut(&key) {
+            Some(w) => {
+                let new_read = w.watch.last_read.is_none_or(|t| t < n.last);
+                if new_read && !watch_kind(n.kind, n.steady) {
+                    true
+                } else {
+                    if new_read {
+                        w.watch.read(n.last);
+                    }
+                    if n.per_s >= WATCH_RATE {
+                        w.rate = n.per_s;
+                    }
+                    false
+                }
+            }
+            None => {
+                if watch_kind(n.kind, n.steady) {
+                    let mut watch = TypeWatch::default();
+                    watch.read(n.last);
+                    book.watched.insert(key, Watched { watch, rate: n.per_s });
+                }
+                false
+            }
+        };
+        if unwatch {
+            book.watched.remove(&key);
+        }
+    }
+    let mut acts = Vec::new();
+    for (&(peer, kind), w) in book.watched.iter_mut() {
+        let unread = w.watch.last_read.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        let pool_use = estimated_pool_use(w.rate, unread);
+        let link = links.get(&peer).copied().unwrap_or_default();
+        let in_rate = arriving(&link, w.watch.last_read, now);
+        let guard = unread_step(&w.watch, now, in_rate.is_some(), ctx.protocol, ctx.loading, ctx.cutscene, pool_use, DISCARD_CLEARED);
+        let mut rearm_capped = false;
+        if guard == Guard::Rearm {
+            let done = book.rearms.entry(peer).or_insert(0);
+            if *done >= REARMS_PER_MEMBER {
+                rearm_capped = true;
+            } else {
+                *done += 1;
+            }
+        }
+        // A capped re-arm still counts as this episode's (no retry every pass).
+        w.watch.did(guard);
+        let guard = if rearm_capped { Guard::Nothing } else { guard };
+        acts.push(GuardAct { peer, kind, guard, unread, in_rate, pool_use, rearm_capped });
+    }
+    acts.sort_by_key(|a| (a.peer, a.kind));
+    acts
+}
+
+/// A member's copy as the warning shows it (game thread).
+fn copy_text(steam_id: u64) -> String {
+    match crate::show_players::copy_views().into_iter().find(|c| c.steam_id == steam_id) {
+        Some(c) => format!(
+            "{:#x} status {} update {} draw bit {} fade entry {}",
+            c.addr,
+            c.load,
+            c.update,
+            u8::from(!c.hidden),
+            if c.fading { "yes" } else { "no" }
+        ),
+        None => "none here".to_string(),
+    }
+}
+
+struct GuardState {
+    book: GuardBook,
+    next: Instant,
+    next_pool_line: Instant,
+    /// This game's own load or cutscene was seen until this moment plus `LOAD_SETTLE`.
+    rest_until: Option<Instant>,
+}
+
+static GUARD: Mutex<Option<GuardState>> = Mutex::new(None);
+
+/// Every frame on the game thread; a pass every [`GUARD_EVERY`] in a session.
+fn unread_guard_tick() {
+    use unseamless_core::boss_clear::LOAD_SETTLE;
+    let now = Instant::now();
+    let Ok(mut g) = GUARD.try_lock() else { return };
+    let st = g.get_or_insert_with(|| GuardState { book: GuardBook::default(), next: now, next_pool_line: now, rest_until: None });
+    if now < st.next {
+        return;
+    }
+    st.next = now + GUARD_EVERY;
+    let sess = session();
+    let in_session = sess.is_some_and(|(l, _)| matches!(l, LobbyState::Host | LobbyState::Client));
+    if !in_session {
+        st.book = GuardBook::default();
+        st.rest_until = None;
+        GUARD_WARNS.store(0, Ordering::Relaxed);
+        return;
+    }
+    let (loading, cutscene) = (crate::join_speed::in_load(), crate::cutscene_watch::playing_cached());
+    if loading || cutscene {
+        st.rest_until = Some(now + LOAD_SETTLE);
+    }
+    let resting = st.rest_until.is_some_and(|t| now < t);
+    let notes: Vec<NoteView> = crate::net_trace::read_notes()
+        .into_iter()
+        .map(|((peer, kind), n)| NoteView { peer, kind, last: n.last, per_s: n.per_s, steady: n.steady })
+        .collect();
+    let members = other_members();
+    let rates: HashMap<u64, InWindow> = IN_RATES.try_lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+    let lasts: HashMap<u64, Option<Instant>> =
+        PEERS.try_lock().ok().and_then(|g| g.as_ref().map(|m| m.iter().map(|(id, p)| (*id, p.inbound.last)).collect())).unwrap_or_default();
+    let loads: HashMap<u64, Instant> = PARTNER_LOADS.try_lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+    let links: HashMap<u64, MemberLink> = members
+        .iter()
+        .map(|&m| {
+            let link = MemberLink {
+                window: rates.get(&m).copied(),
+                last_packet: lasts.get(&m).copied().flatten(),
+                loading: loads.get(&m).is_some_and(|t| now.saturating_duration_since(*t) < NET_PARTNER_LOAD_MAX),
+                load_end: crate::show_players::last_loaded(m).map(|(t, _)| t),
+            };
+            (m, link)
+        })
+        .collect();
+    let ctx = GuardCtx { protocol: sess.map_or(0, |(_, p)| p), loading: loading || resting, cutscene };
+    let acts = guard_pass(&mut st.book, &notes, &links, &members, now, ctx);
+    let pool_line_due = now >= st.next_pool_line;
+    for a in &acts {
+        guard_act(a);
+        if pool_line_due && a.in_rate.is_some() && a.unread >= unseamless_core::boss_clear::UNREAD_WARN {
+            st.next_pool_line = now + POOL_GUESS_EVERY;
+            if crate::solo_rules::live_recv_pool_watch()
+                && crate::door_watch::take_line(&POOL_GUESS_LINES, POOL_GUESS_LINES_MAX, "net_watch: estimated pool lines")
+            {
+                log::info!(
+                    "net_watch: receive pool about {:.0} % used (estimated: {}'s type {:#04x} unread {:.1} s)",
+                    a.pool_use.unwrap_or(0.0) * 100.0,
+                    peer_tag(a.peer),
+                    a.kind,
+                    a.unread.as_secs_f32()
+                );
+            }
+        }
+    }
+}
+
+/// What the guard does for one step (game thread).
+fn guard_act(a: &GuardAct) {
+    use unseamless_core::boss_clear::Guard;
+    if a.rearm_capped {
+        if crate::door_watch::take_line(&GUARD_LINES, GUARD_LINES_MAX, "net_watch: re-arm lines") {
+            log::info!(
+                "net_watch: {}'s copy not re-armed again (unread type {:#04x}; {} re-arms this session already)",
+                peer_tag(a.peer),
+                a.kind,
+                unseamless_core::boss_clear::REARMS_PER_MEMBER
+            );
+        }
+        return;
+    }
+    match a.guard {
+        Guard::Nothing | Guard::Discard => {}
+        Guard::Warn => {
+            if crate::door_watch::take_line(&GUARD_WARNS, GUARD_WARN_MAX, "net_watch: unread warnings") {
+                log::warn!(
+                    "net_watch: {}'s type {:#04x} messages unread for {:.1} s while its packets arrive ({:.0}/s); pool about {:.0} % used (estimated); its copy: {}",
+                    peer_tag(a.peer),
+                    a.kind,
+                    a.unread.as_secs_f32(),
+                    a.in_rate.unwrap_or(0.0),
+                    a.pool_use.unwrap_or(0.0) * 100.0,
+                    copy_text(a.peer)
+                );
+            }
+        }
+        Guard::Rearm => {
+            if !crate::solo_rules::live_unread_guard() {
+                if crate::door_watch::take_line(&GUARD_LINES, GUARD_LINES_MAX, "net_watch: re-arm lines") {
+                    log::info!("net_watch: would re-arm {}'s copy (unread type {:#04x}; unread_guard off)", peer_tag(a.peer), a.kind);
+                }
+                return;
+            }
+            let (chr, step) = crate::show_players::rearm(a.peer);
+            if crate::door_watch::take_line(&GUARD_LINES, GUARD_LINES_MAX, "net_watch: re-arm lines") {
+                log::info!("net_watch: re-armed {}'s copy {chr:#x} (unread type {:#04x}): {step:?}", peer_tag(a.peer), a.kind);
+            }
+        }
     }
 }
 
@@ -1491,6 +1842,12 @@ fn slow_note(slow: u32, longest: Duration, slow_cut: u32, secs: f32) -> Option<S
         note.push_str(&format!("; {slow_cut} more during a cutscene"));
     }
     Some(note)
+}
+
+/// The line for long frames that no slow-frame line carries (pure; spec 2026-12-07b/04 item 1, review): None without
+/// any.
+fn cutscene_long_note(tails: &str) -> Option<String> {
+    (!tails.is_empty()).then(|| format!("net: this game's frames of 250 ms or more during a cutscene{tails}"))
 }
 
 /// A link step slower than this is named (spec 2026-12-05b/06 item 4).
@@ -1739,9 +2096,436 @@ fn kill_watch_tick() {
     }
 }
 
+// ---- docs/plans/2026-12-07b/04-session-side-fixes.md item 1 (live switch `hook_timing`, log only) ----------------------
+//
+// Live (build 22, test 8, G1): 8 guest frames of 400-450 ms in about 2.6 min of session, some before the boss kill; the
+// B4 line said "ours over 4 ms in 0 frames", but it times the module ticks, not the hooks. The hot hooks: the world
+// condition 'character type' about 8,500 calls a second on the guest, 'multiplay state' about 2,500 (host) and 1,900
+// (guest), grace usable about 400 (`solo_rules::log_condition`), net_trace's per-member read and send at message rate, and
+// door_watch's OS memory asks (about 11.6 ms each on the guest). Here each of them is timed per call (this mod's own part:
+// after the original returned), into fixed slots: per 2 s window the calls, the total and the longest call; per frame the
+// total and the slot that took most. A frame of [`STALL`] or more in a session gets that share in the slow-frame line;
+// a window line is written only when a slot passed [`HOOK_SLOT_NOTE`] in it or such a frame happened. With the switch
+// off no hook reads the clock (the switch is read once a frame into [`HOOK_TIMING_ON`]).
+
+/// The timed hooks, each one slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookSlot {
+    /// solo_rules' 'character type' world condition (EcTestChrType).
+    CharType,
+    /// solo_rules' 'multiplay state' world condition.
+    MultiplayState,
+    /// solo_rules' grace usable query (env 37).
+    GraceUsable,
+    /// The other logged world conditions (client type count, is my world, is my world now, is my map owner, grace level).
+    OtherCondition,
+    /// net_trace's per-member read.
+    TraceRead,
+    /// net_trace's per-member send.
+    TraceSend,
+    /// door_watch's OS memory asks (the time the OS took).
+    OsAsk,
+}
+
+const HOOK_SLOTS: usize = 7;
+
+impl HookSlot {
+    const ALL: [HookSlot; HOOK_SLOTS] = [
+        HookSlot::CharType,
+        HookSlot::MultiplayState,
+        HookSlot::GraceUsable,
+        HookSlot::OtherCondition,
+        HookSlot::TraceRead,
+        HookSlot::TraceSend,
+        HookSlot::OsAsk,
+    ];
+
+    fn text(self) -> &'static str {
+        match self {
+            HookSlot::CharType => "condition 'character type'",
+            HookSlot::MultiplayState => "condition 'multiplay state'",
+            HookSlot::GraceUsable => "grace usable",
+            HookSlot::OtherCondition => "other conditions",
+            HookSlot::TraceRead => "session read",
+            HookSlot::TraceSend => "session send",
+            HookSlot::OsAsk => "OS memory asks",
+        }
+    }
+}
+
+/// A window line is written when one slot took more than this in the window (µs), or a long frame happened.
+const HOOK_SLOT_NOTE: u64 = 2_000;
+/// The window lines of one game written only for a slot's time (one every 2 s at most: 30 min of them).
+const HOOK_LINES_MAX: u32 = 900;
+static HOOK_LINES: AtomicU32 = AtomicU32::new(0);
+/// The window lines with a long frame in them have their own cap (review: the slot-only lines must not use up the
+/// lines of the stalls the probe is for).
+const HOOK_LONG_LINES_MAX: u32 = 900;
+static HOOK_LONG_LINES: AtomicU32 = AtomicU32::new(0);
+/// The long frames kept for the next slow-frame line (more in one window are counted, not described).
+const LONG_FRAMES_KEPT: usize = 8;
+
+/// One slot's window: calls, total and longest call (ns).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct SlotStats {
+    calls: u32,
+    total_ns: u64,
+    max_ns: u64,
+}
+
+/// The hooks' counters (any thread; relaxed atomics, never a lock in a hook).
+struct HookCounters {
+    calls: [AtomicU32; HOOK_SLOTS],
+    total: [std::sync::atomic::AtomicU64; HOOK_SLOTS],
+    max: [std::sync::atomic::AtomicU64; HOOK_SLOTS],
+    /// This frame's time per slot (taken by the game thread's tick).
+    frame: [std::sync::atomic::AtomicU64; HOOK_SLOTS],
+}
+
+impl HookCounters {
+    const fn new() -> Self {
+        Self {
+            calls: [const { AtomicU32::new(0) }; HOOK_SLOTS],
+            total: [const { std::sync::atomic::AtomicU64::new(0) }; HOOK_SLOTS],
+            max: [const { std::sync::atomic::AtomicU64::new(0) }; HOOK_SLOTS],
+            frame: [const { std::sync::atomic::AtomicU64::new(0) }; HOOK_SLOTS],
+        }
+    }
+
+    /// One call of `slot` that took `ns`.
+    fn add(&self, slot: HookSlot, ns: u64) {
+        let i = slot as usize;
+        self.calls[i].fetch_add(1, Ordering::Relaxed);
+        self.total[i].fetch_add(ns, Ordering::Relaxed);
+        self.max[i].fetch_max(ns, Ordering::Relaxed);
+        self.frame[i].fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// The window's counts, started over.
+    fn take_window(&self) -> [SlotStats; HOOK_SLOTS] {
+        std::array::from_fn(|i| SlotStats {
+            calls: self.calls[i].swap(0, Ordering::Relaxed),
+            total_ns: self.total[i].swap(0, Ordering::Relaxed),
+            max_ns: self.max[i].swap(0, Ordering::Relaxed),
+        })
+    }
+
+    /// This frame's time per slot (ns), started over.
+    fn take_frame(&self) -> [u64; HOOK_SLOTS] {
+        std::array::from_fn(|i| self.frame[i].swap(0, Ordering::Relaxed))
+    }
+
+    fn clear(&self) {
+        let _ = self.take_window();
+        let _ = self.take_frame();
+    }
+}
+
+static HOOKS: HookCounters = HookCounters::new();
+/// `hook_timing`, read once a frame by [`hook_tick`]: the hooks read only this.
+static HOOK_TIMING_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A hook's start time when `hook_timing` is on (one clock read), else None (no clock read).
+pub(crate) fn hook_clock() -> Option<Instant> {
+    HOOK_TIMING_ON.load(Ordering::Relaxed).then(Instant::now)
+}
+
+/// A timed hook call of `slot` that started at `started` (the second clock read).
+pub(crate) fn hook_time(slot: HookSlot, started: Instant) {
+    HOOKS.add(slot, started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+}
+
+/// A call of `slot` whose time the caller measured already (door_watch's OS asks, in µs): no clock read here.
+pub(crate) fn hook_time_us(slot: HookSlot, micros: u32) {
+    if HOOK_TIMING_ON.load(Ordering::Relaxed) {
+        HOOKS.add(slot, u64::from(micros) * 1_000);
+    }
+}
+
+/// Times a hook's own part from its creation to its drop (`let _timer = HookTimer::start(..)` after the original
+/// returned). Nothing with `hook_timing` off.
+pub(crate) struct HookTimer(HookSlot, Option<Instant>);
+
+impl HookTimer {
+    pub(crate) fn start(slot: HookSlot) -> Self {
+        Self(slot, hook_clock())
+    }
+
+    /// For a hook with work of its own before the original too: `before` is that part's time ([`hook_part`]); the
+    /// call counts once, with both parts (the start is moved back by `before`, so the original's time is left out).
+    pub(crate) fn start_with(slot: HookSlot, before: Option<Duration>) -> Self {
+        let before = before.unwrap_or_default();
+        Self(slot, hook_clock().map(|now| now.checked_sub(before).unwrap_or(now)))
+    }
+}
+
+/// The time since `started` (a [`hook_clock`] read; None with `hook_timing` off: no clock read).
+pub(crate) fn hook_part(started: Option<Instant>) -> Option<Duration> {
+    started.map(|s| s.elapsed())
+}
+
+impl Drop for HookTimer {
+    fn drop(&mut self) {
+        if let Some(started) = self.1 {
+            hook_time(self.0, started);
+        }
+    }
+}
+
+/// The slot that took most of a frame (pure): None when the hooks took nothing.
+fn largest_slot(frame: &[u64; HOOK_SLOTS]) -> Option<(HookSlot, u64)> {
+    let (i, ns) = frame.iter().enumerate().max_by_key(|(_, ns)| **ns)?;
+    (*ns > 0).then_some((HookSlot::ALL[i], *ns))
+}
+
+/// A frame of [`STALL`] or more in a session, as the slow-frame line describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LongFrame {
+    /// The UTC time it ended (`hh:mm:ss.mmm`).
+    at: String,
+    ms: u32,
+    hooks_ns: u64,
+    most: Option<HookSlot>,
+}
+
+impl LongFrame {
+    fn of(at: String, took: Duration, frame: &[u64; HOOK_SLOTS]) -> Self {
+        Self {
+            at,
+            ms: took.as_millis().min(u128::from(u32::MAX)) as u32,
+            hooks_ns: frame.iter().sum(),
+            most: largest_slot(frame).map(|(slot, _)| slot),
+        }
+    }
+
+    /// The slow-frame line's tail for this frame (pure).
+    fn tail(&self) -> String {
+        format!(
+            "; the hooks took {} µs of the {} ms frame at {} (most: {})",
+            self.hooks_ns / 1_000,
+            self.ms,
+            self.at,
+            self.most.map_or("none", HookSlot::text)
+        )
+    }
+}
+
+/// The window line (pure): every slot called in the window, when one of them took more than [`HOOK_SLOT_NOTE`] or a
+/// long frame happened (`long_frames`); else None. `tails`: the long frames' own tails when the slow-frame line will not
+/// carry them (`net_watch` off).
+fn hooks_line(stats: &[SlotStats; HOOK_SLOTS], long_frames: u32, tails: &str) -> Option<String> {
+    let busy = stats.iter().any(|s| s.total_ns / 1_000 > HOOK_SLOT_NOTE);
+    if !busy && long_frames == 0 {
+        return None;
+    }
+    let parts: Vec<String> = HookSlot::ALL
+        .iter()
+        .zip(stats.iter())
+        .filter(|(_, s)| s.calls > 0)
+        .map(|(slot, s)| {
+            format!("{} {} calls {} µs (max {:.1} µs)", slot.text(), s.calls, s.total_ns / 1_000, s.max_ns as f64 / 1_000.0)
+        })
+        .collect();
+    let mut line = format!("net_watch: hooks over 2 s — {}", if parts.is_empty() { "no calls".to_string() } else { parts.join("; ") });
+    if long_frames > 0 {
+        line.push_str(&format!("; {long_frames} frame(s) of 250 ms or more in it{tails}"));
+    }
+    Some(line)
+}
+
+/// [`hook_tick`]'s state (game thread).
+struct HookWindow {
+    last_frame: Option<Instant>,
+    window_start: Option<Instant>,
+    long_in_window: u32,
+    /// Long frames for the next slow-frame line ([`take_long_frames`]).
+    long: Vec<LongFrame>,
+}
+
+static HOOK_WINDOW: Mutex<HookWindow> = Mutex::new(HookWindow { last_frame: None, window_start: None, long_in_window: 0, long: Vec::new() });
+
+/// Per frame on the game thread, before [`frame`]: the switch into [`HOOK_TIMING_ON`], this frame's hook time, and the
+/// window line.
+fn hook_tick() {
+    let on = crate::solo_rules::live_hook_timing();
+    let was = HOOK_TIMING_ON.swap(on, Ordering::Relaxed);
+    let Ok(mut w) = HOOK_WINDOW.try_lock() else { return };
+    if !on {
+        if was {
+            HOOKS.clear();
+            *w = HookWindow { last_frame: None, window_start: None, long_in_window: 0, long: Vec::new() };
+        }
+        return;
+    }
+    let now = Instant::now();
+    let in_session = session().is_some_and(|(l, _)| matches!(l, LobbyState::Host | LobbyState::Client));
+    let frame_ns = HOOKS.take_frame();
+    let took = w.last_frame.replace(now).map(|last| now - last);
+    if !in_session {
+        // Out of a session nothing is said; the window starts again.
+        let _ = HOOKS.take_window();
+        w.window_start = None;
+        w.long_in_window = 0;
+        w.long.clear();
+        return;
+    }
+    if let Some(took) = took
+        && took >= STALL
+    {
+        w.long_in_window += 1;
+        if w.long.len() < LONG_FRAMES_KEPT {
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            w.long.push(LongFrame::of(crate::forward::utc_clock_text(since), took, &frame_ns));
+        }
+    }
+    let start = *w.window_start.get_or_insert(now);
+    if now - start < WINDOW {
+        return;
+    }
+    w.window_start = Some(now);
+    let stats = HOOKS.take_window();
+    let long_frames = std::mem::take(&mut w.long_in_window);
+    // With `net_watch` off there is no slow-frame line: the frames' tails go into this line.
+    let tails: String = if crate::solo_rules::live_net_watch() { String::new() } else { w.long.drain(..).map(|f| f.tail()).collect() };
+    drop(w);
+    if let Some(line) = hooks_line(&stats, long_frames, &tails)
+        && match hook_line_cap(long_frames) {
+            HookCap::Long => {
+                crate::door_watch::take_line(&HOOK_LONG_LINES, HOOK_LONG_LINES_MAX, "net_watch: hook timing with a long frame")
+            }
+            HookCap::Slots => crate::door_watch::take_line(&HOOK_LINES, HOOK_LINES_MAX, "net_watch: hook timing"),
+        }
+    {
+        log::info!("{line}");
+    }
+}
+
+/// Which cap a window line counts against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookCap {
+    /// A long frame happened in the window.
+    Long,
+    /// Only a slot's time.
+    Slots,
+}
+
+/// The cap of a window line with `long_frames` frames of 250 ms or more (pure).
+fn hook_line_cap(long_frames: u32) -> HookCap {
+    if long_frames > 0 { HookCap::Long } else { HookCap::Slots }
+}
+
+/// The long frames kept since the last call, as the slow-frame line's tails (game thread).
+fn take_long_frames() -> String {
+    HOOK_WINDOW.try_lock().map(|mut w| w.long.drain(..).map(|f| f.tail()).collect()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-07b/04 item 1: each slot sums its calls, time and longest call per window; the frame's time is kept
+    /// apart and taken per frame; a taken window starts over.
+    #[test]
+    fn hook_time_sums_per_window() {
+        let c = HookCounters::new();
+        c.add(HookSlot::CharType, 400);
+        c.add(HookSlot::CharType, 1_600);
+        c.add(HookSlot::OsAsk, 11_600_000);
+        let frame = c.take_frame();
+        assert_eq!(frame[HookSlot::CharType as usize], 2_000);
+        assert_eq!(frame[HookSlot::OsAsk as usize], 11_600_000);
+        assert_eq!(c.take_frame(), [0; HOOK_SLOTS], "the frame starts over");
+        c.add(HookSlot::CharType, 1_000);
+        let w = c.take_window();
+        assert_eq!(w[HookSlot::CharType as usize], SlotStats { calls: 3, total_ns: 3_000, max_ns: 1_600 });
+        assert_eq!(w[HookSlot::OsAsk as usize], SlotStats { calls: 1, total_ns: 11_600_000, max_ns: 11_600_000 });
+        assert_eq!(w[HookSlot::TraceSend as usize], SlotStats::default());
+        assert_eq!(c.take_window(), [SlotStats::default(); HOOK_SLOTS], "the window starts over");
+        assert_eq!(HookSlot::ALL.len(), HOOK_SLOTS);
+        for (i, slot) in HookSlot::ALL.iter().enumerate() {
+            assert_eq!(*slot as usize, i);
+        }
+    }
+
+    /// Spec 2026-12-07b/04 item 1: a long frame's tail names the hooks' total and the slot that took most of it.
+    #[test]
+    fn a_long_frame_names_its_largest_slot() {
+        let mut frame = [0u64; HOOK_SLOTS];
+        frame[HookSlot::CharType as usize] = 3_200_000;
+        frame[HookSlot::MultiplayState as usize] = 900_000;
+        frame[HookSlot::OsAsk as usize] = 11_600_000;
+        assert_eq!(largest_slot(&frame), Some((HookSlot::OsAsk, 11_600_000)));
+        let f = LongFrame::of("05:50:00.125".to_string(), Duration::from_millis(431), &frame);
+        assert_eq!(f.tail(), "; the hooks took 15700 µs of the 431 ms frame at 05:50:00.125 (most: OS memory asks)");
+        let quiet = LongFrame::of("05:50:07.000".to_string(), Duration::from_millis(412), &[0; HOOK_SLOTS]);
+        assert_eq!(largest_slot(&[0; HOOK_SLOTS]), None);
+        assert_eq!(quiet.tail(), "; the hooks took 0 µs of the 412 ms frame at 05:50:07.000 (most: none)");
+    }
+
+    /// Spec 2026-12-07b/04 item 1: no window line while every slot stays at 2 ms or less and no long frame happened;
+    /// one past it lists every slot that was called.
+    #[test]
+    fn no_timing_line_below_the_threshold() {
+        let mut stats = [SlotStats::default(); HOOK_SLOTS];
+        stats[HookSlot::CharType as usize] = SlotStats { calls: 17_000, total_ns: 2_000_000, max_ns: 3_000 };
+        stats[HookSlot::TraceRead as usize] = SlotStats { calls: 240, total_ns: 120_000, max_ns: 900 };
+        assert_eq!(hooks_line(&stats, 0, ""), None, "2 ms exactly is not past it");
+        stats[HookSlot::CharType as usize].total_ns = 2_001_000;
+        assert_eq!(
+            hooks_line(&stats, 0, "").as_deref(),
+            Some(
+                "net_watch: hooks over 2 s — condition 'character type' 17000 calls 2001 µs (max 3.0 µs); session read 240 calls 120 µs (max 0.9 µs)"
+            )
+        );
+        // A long frame writes the line whatever the slots took.
+        let quiet = [SlotStats::default(); HOOK_SLOTS];
+        assert_eq!(
+            hooks_line(&quiet, 2, "; tail").as_deref(),
+            Some("net_watch: hooks over 2 s — no calls; 2 frame(s) of 250 ms or more in it; tail")
+        );
+    }
+
+    /// Review of spec 2026-12-07b/04 item 1: a window whose long frames came in a cutscene (no slow-frame line) writes
+    /// them in a line of their own; none, no line.
+    #[test]
+    fn a_cutscene_long_frame_still_gets_its_share() {
+        assert_eq!(slow_note(0, Duration::ZERO, 1, 2.0), None, "a cutscene-only window has no slow-frame line");
+        let tail = LongFrame::of("05:52:05.500".to_string(), Duration::from_millis(430), &[0; HOOK_SLOTS]).tail();
+        assert_eq!(
+            cutscene_long_note(&tail).as_deref(),
+            Some(
+                "net: this game's frames of 250 ms or more during a cutscene; the hooks took 0 µs of the 430 ms frame at 05:52:05.500 (most: none)"
+            )
+        );
+        assert_eq!(cutscene_long_note(""), None);
+    }
+
+    /// Review of spec 2026-12-07b/04 item 1: a window with a long frame counts against its own cap, so the slot-only
+    /// lines cannot use up the stalls' lines.
+    #[test]
+    fn a_long_frame_window_has_its_own_cap() {
+        assert_eq!(hook_line_cap(0), HookCap::Slots);
+        assert_eq!(hook_line_cap(1), HookCap::Long);
+        let slots = AtomicU32::new(HOOK_LINES_MAX);
+        let long = AtomicU32::new(0);
+        assert!(!crate::door_watch::take_line(&slots, HOOK_LINES_MAX, "test"), "the slot-only cap is used up");
+        assert!(crate::door_watch::take_line(&long, HOOK_LONG_LINES_MAX, "test"), "a long frame's line is still written");
+    }
+
+    /// Review of spec 2026-12-07b/04 item 1: a hook with a part before the original counts once with both parts.
+    #[test]
+    fn a_two_part_hook_counts_once_with_both_parts() {
+        HOOK_TIMING_ON.store(true, Ordering::Relaxed);
+        let before = Some(Duration::from_millis(5));
+        drop(HookTimer::start_with(HookSlot::GraceUsable, before));
+        HOOK_TIMING_ON.store(false, Ordering::Relaxed);
+        let w = HOOKS.take_window();
+        let _ = HOOKS.take_frame();
+        let s = w[HookSlot::GraceUsable as usize];
+        assert_eq!(s.calls, 1);
+        assert!(s.total_ns >= 5_000_000, "the part before the original is in: {}", s.total_ns);
+        assert_eq!(hook_part(None), None, "with hook_timing off no clock is read");
+    }
 
     #[test]
     fn the_slow_frame_line_names_our_own_frames() {
@@ -2136,5 +2920,180 @@ mod tests {
         assert_eq!(w.unread_due(t + s(30)), None, "once a minute at most");
         assert_eq!(w.unread_due(t + s(61)), Some(1));
         assert_eq!(w.unread_due(t + s(200)), None, "the count started over");
+    }
+
+    const RUNNING: GuardCtx = GuardCtx { protocol: unseamless_core::boss_clear::PROTOCOL_RUNNING, loading: false, cutscene: false };
+
+    /// A steady 0x01 read note at `last` (60 a second, 3 steady windows).
+    fn steady(peer: u64, last: Instant) -> NoteView {
+        NoteView { peer, kind: 0x01, last, per_s: 60.0, steady: unseamless_core::boss_clear::STEADY_WINDOWS }
+    }
+
+    /// Member 7's packets at 60 a second in a window from `from` to `now`, the last packet just now.
+    fn flowing(from: Instant, now: Instant) -> HashMap<u64, MemberLink> {
+        HashMap::from([(7, MemberLink { window: Some((60.0, from, now)), last_packet: Some(now), loading: false, load_end: None })])
+    }
+
+    /// A book that has seen member 7 since `t` (the first pass of the session).
+    fn joined_at(t: Instant) -> GuardBook {
+        let mut book = GuardBook::default();
+        assert!(guard_pass(&mut book, &[], &HashMap::new(), &[7], t, RUNNING).is_empty());
+        book
+    }
+
+    /// A member's steady per-frame type is watched, warned about after 3 s unread while its packets arrive, re-armed
+    /// once, and a read ends the episode; a member that left is forgotten.
+    #[test]
+    fn the_guard_warns_then_rearms_a_watched_type_once() {
+        use unseamless_core::boss_clear::Guard;
+        let t = Instant::now();
+        let ms = |n: u64| Duration::from_millis(n);
+        let read = t + ms(100);
+        let mut book = joined_at(t);
+        let notes = [steady(7, read), NoteView { peer: 7, kind: 0x18, last: read, per_s: 0.5, steady: 0 }];
+        let step = |book: &mut GuardBook, at: u64| {
+            let now = t + ms(at);
+            guard_pass(book, &notes, &flowing(read + ms(1), now), &[7], now, RUNNING)
+        };
+        let acts = step(&mut book, 600);
+        assert_eq!(acts.len(), 1, "only the steady per-frame type is watched");
+        assert_eq!((acts[0].kind, acts[0].guard), (0x01, Guard::Nothing));
+        assert_eq!(step(&mut book, 2_600)[0].guard, Guard::Nothing);
+        let warn = step(&mut book, 3_100)[0];
+        assert_eq!((warn.guard, warn.in_rate), (Guard::Warn, Some(60.0)), "the warning carries the packets-in rate");
+        assert_eq!(step(&mut book, 3_600)[0].guard, Guard::Rearm);
+        assert_eq!(step(&mut book, 4_100)[0].guard, Guard::Nothing, "one re-arm an episode");
+        assert_eq!(step(&mut book, 9_100)[0].guard, Guard::Nothing, "no discard (R5 not cleared)");
+        // A read ends the episode; the next one warns again.
+        let read2 = t + ms(9_100);
+        let later = [steady(7, read2)];
+        let now = t + ms(9_600);
+        assert_eq!(guard_pass(&mut book, &later, &flowing(read2, now), &[7], now, RUNNING)[0].guard, Guard::Nothing);
+        let now = t + ms(12_200);
+        assert_eq!(guard_pass(&mut book, &later, &flowing(read2, now), &[7], now, RUNNING)[0].guard, Guard::Warn);
+        // The member left: forgotten.
+        assert!(guard_pass(&mut book, &later, &HashMap::new(), &[], now, RUNNING).is_empty());
+        assert!(book.watched.is_empty() && book.joined.is_empty());
+    }
+
+    /// No step while the member's packets do not arrive, during a load or a cutscene, or outside a running session.
+    #[test]
+    fn the_guard_rests_without_packets_in_a_load_or_a_cutscene() {
+        use unseamless_core::boss_clear::Guard;
+        let t = Instant::now();
+        let read = t + Duration::from_millis(100);
+        let notes = [steady(7, read)];
+        let at = t + Duration::from_secs(10);
+        for (ctx, arriving) in [
+            (RUNNING, false),
+            (GuardCtx { loading: true, ..RUNNING }, true),
+            (GuardCtx { cutscene: true, ..RUNNING }, true),
+            (GuardCtx { protocol: 3, ..RUNNING }, true),
+        ] {
+            let mut book = joined_at(t);
+            let links = if arriving { flowing(read, at) } else { HashMap::new() };
+            let acts = guard_pass(&mut book, &notes, &links, &[7], at, ctx);
+            assert_eq!(acts[0].guard, Guard::Nothing, "{ctx:?} arriving {arriving}");
+        }
+        // The estimate: 60 a second for 9.9 s over 2048 chunks.
+        let mut book = joined_at(t);
+        let acts = guard_pass(&mut book, &notes, &flowing(read, at), &[7], at, RUNNING);
+        assert!((acts[0].pool_use.unwrap() - 594.0 / 2048.0).abs() < 1e-3);
+    }
+
+    /// Review of the guard: a burst read at 60 a second for 2 s, then silence (0x02's cycle, the 0x0e death spam, or a
+    /// single 0x01 burst) is never watched, so it never warns or re-arms.
+    #[test]
+    fn a_burst_then_silence_is_never_watched() {
+        let t = Instant::now();
+        let read = t + Duration::from_millis(100);
+        let mut book = joined_at(t);
+        let notes = [
+            NoteView { peer: 7, kind: 0x01, last: read, per_s: 60.0, steady: 1 },
+            NoteView { peer: 7, kind: 0x02, last: read, per_s: 120.0, steady: 0 },
+            NoteView { peer: 7, kind: 0x0e, last: read, per_s: 62.0, steady: 5 },
+        ];
+        for s in 1..30 {
+            let now = t + Duration::from_secs(s);
+            assert!(guard_pass(&mut book, &notes, &flowing(read, now), &[7], now, RUNNING).is_empty(), "{s} s");
+        }
+    }
+
+    /// A watched type whose next read closes an unsteady window (a trickle) is no longer watched.
+    #[test]
+    fn a_trickle_ends_the_watch() {
+        let t = Instant::now();
+        let read = t + Duration::from_millis(100);
+        let mut book = joined_at(t);
+        let now = t + Duration::from_secs(1);
+        assert_eq!(guard_pass(&mut book, &[steady(7, read)], &flowing(read, now), &[7], now, RUNNING).len(), 1);
+        let trickle = NoteView { peer: 7, kind: 0x01, last: t + Duration::from_secs(5), per_s: 2.0, steady: 0 };
+        let now = t + Duration::from_secs(6);
+        assert!(guard_pass(&mut book, &[trickle], &flowing(read, now), &[7], now, RUNNING).is_empty());
+    }
+
+    /// Review of the guard: a read note from before the member was seen in this session (an older session, or before
+    /// a leave and rejoin) is not this session's: nothing is watched from it.
+    #[test]
+    fn an_older_sessions_read_is_not_watched() {
+        let t = Instant::now();
+        let old_read = t;
+        let rejoin = t + Duration::from_secs(300);
+        let mut book = joined_at(rejoin);
+        for s in [1, 4, 10] {
+            let now = rejoin + Duration::from_secs(s);
+            assert!(guard_pass(&mut book, &[steady(7, old_read)], &flowing(rejoin, now), &[7], now, RUNNING).is_empty());
+        }
+    }
+
+    /// Review of the guard: the member's own load (its load word, or a load that ended under 10 s ago) and a packets-in
+    /// window that began before the last read never count as "its packets arrive".
+    #[test]
+    fn a_loading_member_is_not_guarded() {
+        use unseamless_core::boss_clear::Guard;
+        let t = Instant::now();
+        let read = t + Duration::from_millis(100);
+        let now = t + Duration::from_secs(5);
+        let ok = MemberLink { window: Some((60.0, read, now)), last_packet: Some(now), loading: false, load_end: None };
+        assert_eq!(arriving(&ok, Some(read), now), Some(60.0));
+        assert_eq!(arriving(&MemberLink { loading: true, ..ok }, Some(read), now), None, "its load word runs");
+        let just_loaded = MemberLink { load_end: Some(now - Duration::from_secs(9)), ..ok };
+        assert_eq!(arriving(&just_loaded, Some(read), now), None, "its load ended 9 s ago");
+        let long_ago = MemberLink { load_end: Some(now - Duration::from_secs(11)), ..ok };
+        assert_eq!(arriving(&long_ago, Some(read), now), Some(60.0));
+        let before = MemberLink { window: Some((60.0, read - Duration::from_millis(500), now)), ..ok };
+        assert_eq!(arriving(&before, Some(read), now), None, "the window began before the last read");
+        let slow = MemberLink { window: Some((6.0, read, now)), ..ok };
+        assert_eq!(arriving(&slow, Some(read), now), None, "6 packets a second");
+        let quiet = MemberLink { last_packet: Some(now - Duration::from_secs(2)), ..ok };
+        assert_eq!(arriving(&quiet, Some(read), now), None, "no packet for 2 s");
+        let stale = MemberLink { window: Some((60.0, read, now - Duration::from_secs(5))), ..ok };
+        assert_eq!(arriving(&stale, Some(read), now), None, "the window is 5 s old");
+        // In a pass: a loading member is never warned about.
+        let mut book = joined_at(t);
+        let links = HashMap::from([(7, MemberLink { loading: true, ..ok })]);
+        let acts = guard_pass(&mut book, &[steady(7, read)], &links, &[7], now, RUNNING);
+        assert_eq!(acts[0].guard, Guard::Nothing);
+    }
+
+    /// At most `REARMS_PER_MEMBER` re-arms a member a session; the next episode's re-arm is reported as capped.
+    #[test]
+    fn re_arms_are_capped_per_member() {
+        use unseamless_core::boss_clear::{Guard, REARMS_PER_MEMBER};
+        let t = Instant::now();
+        let mut book = joined_at(t);
+        let mut rearms = 0;
+        let mut capped = 0;
+        for episode in 0..(REARMS_PER_MEMBER + 2) as u64 {
+            let read = t + Duration::from_secs(1 + episode * 20);
+            for half in 1..20u64 {
+                let now = read + Duration::from_millis(half * 500);
+                let acts = guard_pass(&mut book, &[steady(7, read)], &flowing(read, now), &[7], now, RUNNING);
+                rearms += acts.iter().filter(|a| a.guard == Guard::Rearm).count();
+                capped += acts.iter().filter(|a| a.rearm_capped).count();
+            }
+        }
+        assert_eq!(rearms, REARMS_PER_MEMBER as usize);
+        assert_eq!(capped, 2);
     }
 }

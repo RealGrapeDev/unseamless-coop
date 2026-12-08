@@ -61,8 +61,8 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default)]
 struct State {
-    /// Last logged state per remote player (address -> text).
-    logged: HashMap<usize, String>,
+    /// The "another player's horse" lines per remote player (address -> its last text and its count this load).
+    logged: HashMap<usize, RiderLines>,
     /// Last pending-ride value per remote player (address -> +0x84).
     pending: HashMap<usize, i32>,
     /// Summons to look at again.
@@ -81,6 +81,75 @@ struct State {
     checked: Checked,
     /// Summoned horses watched until they are active (spec 2026-12-06/10).
     nudges: Vec<NudgeWatch>,
+}
+
+/// The most "another player's horse" lines per rider and load (spec 2026-12-07b/04 item 2: test 8 wrote 45 on the
+/// guest and 21 on the host in minutes, most of them the +0x1C4 byte flickering 0x84 / 0x94).
+const HORSE_LINES_PER_LOAD: u32 = 10;
+
+/// One rider's "another player's horse" lines (pure): the last text's key (the text without the +0x1C4 / +0x1C5 bytes,
+/// [`horse_found_texts`]), the load it counts in, the lines written in it and the changes not written.
+#[derive(Default, Debug)]
+struct RiderLines {
+    key: String,
+    load: u32,
+    lines: u32,
+    more: u32,
+}
+
+impl RiderLines {
+    /// The lines of a rider first seen in `load`.
+    fn new(load: u32) -> Self {
+        Self { load, ..Self::default() }
+    }
+
+    /// A frame's text with key `key` in load `load`: (the count of the last load's unwritten changes, to say first,
+    /// if any; whether this text's line is written). A same key is no change; a new load starts the count again.
+    fn step(&mut self, load: u32, key: &str) -> (Option<u32>, bool) {
+        let mut said = None;
+        if load != self.load {
+            said = (self.more > 0).then_some(self.more);
+            self.load = load;
+            self.lines = 0;
+            self.more = 0;
+        }
+        if self.key == key {
+            return (said, false);
+        }
+        self.key = key.to_string();
+        if self.lines < HORSE_LINES_PER_LOAD {
+            self.lines += 1;
+            (said, true)
+        } else {
+            self.more += 1;
+            (said, false)
+        }
+    }
+}
+
+/// The count line of a rider's unwritten changes (pure).
+fn horse_more_text(more: u32) -> String {
+    format!("horse_watch: another player's horse — ({more} more changes since the last load)")
+}
+
+/// The "horse found" text and its change key (pure): the key leaves out the +0x1C4 and +0x1C5 bytes, which flicker
+/// while nothing else changes; the text prints them.
+#[allow(clippy::too_many_arguments)]
+fn horse_found_texts(
+    backread: u8,
+    b1c4: u8,
+    b1c5: u8,
+    b1c8: u8,
+    rider: (i32, u64),
+    horse_pending: i32,
+    handle: u64,
+    own_handle: u64,
+) -> (String, String) {
+    let (rp, rpp) = rider;
+    let rest = format!(
+        "+1C8 {b1c8:#x}; rider pending {rp} {rpp:#x}, horse pending {horse_pending} (handle {handle:#x}; own {own_handle:#x})"
+    );
+    (format!("horse found: backread {backread} {rest}"), format!("horse found: backread {backread} +1C4 {b1c4:#x} +1C5 {b1c5:#x} {rest}"))
 }
 
 /// A summon to look at again.
@@ -940,7 +1009,14 @@ fn frame() {
     }
     let Ok(mut guard) = STATE.lock() else { return };
     let state = guard.get_or_insert_with(State::default);
-    state.logged.retain(|a, _| others.contains(a));
+    // A rider gone from this game: its unwritten changes are said now (its count would be lost with it).
+    state.logged.retain(|a, lines| {
+        let keep = others.contains(a);
+        if !keep && lines.more > 0 {
+            log::info!("{}", horse_more_text(lines.more));
+        }
+        keep
+    });
     state.pending.retain(|a, _| others.contains(a));
     let probe = crate::solo_rules::live_horse_origin_probe();
     let load = crate::world_load::seq();
@@ -979,27 +1055,34 @@ fn frame() {
         let horse = lookup(wcm, peek::<u64>(handle_at as usize));
         let rider_ride = peek::<usize>(rider + 0x18);
         let (rp, rpp) = (peek::<i32>(rider_ride + 0x84), peek::<u64>(rider_ride + 0x88));
-        let text = if horse < 0x10000 {
-            format!("horse not found (handle {:#x}; this game's own {own_handle:#x}); rider pending {rp} {rpp:#x}", peek::<u64>(handle_at as usize))
+        let (key, text) = if horse < 0x10000 {
+            let text =
+                format!("horse not found (handle {:#x}; this game's own {own_handle:#x}); rider pending {rp} {rpp:#x}", peek::<u64>(handle_at as usize));
+            (text.clone(), text)
         } else {
             let horse_ride = peek::<usize>(horse + 0x18);
-            format!(
-                "horse found: backread {} +1C4 {:#x} +1C5 {:#x} +1C8 {:#x}; rider pending {rp} {rpp:#x}, horse pending {} (handle {:#x}; own {own_handle:#x})",
+            horse_found_texts(
                 peek::<u8>(horse + 0x20),
                 peek::<u8>(horse + 0x1c4),
                 peek::<u8>(horse + 0x1c5),
                 peek::<u8>(horse + 0x1c8),
+                (rp, rpp),
                 peek::<i32>(horse_ride + 0x84),
-                peek::<u64>(handle_at as usize)
+                peek::<u64>(handle_at as usize),
+                own_handle,
             )
         };
         if probe && horse >= 0x10000 {
             watch_horse(state, &ctx, rider, horse, rp);
             found.push((horse, rider));
         }
-        if state.logged.get(&rider) != Some(&text) {
+        // Spec 2026-12-07b/04 item 2: compared without the flickering bytes, at most 10 lines per rider and load.
+        let (said, write) = state.logged.entry(rider).or_insert_with(|| RiderLines::new(load)).step(load, &key);
+        if let Some(more) = said {
+            log::info!("{}", horse_more_text(more));
+        }
+        if write {
             log::info!("horse_watch: another player's horse — {text}");
-            state.logged.insert(rider, text);
         }
         state.pending.insert(rider, rp);
         if rp != 5 {
@@ -1170,6 +1253,38 @@ fn summon(base: usize, rider: usize, horse: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-07b/04 item 2: the +0x1C4 / +0x1C5 bytes are printed but not compared: their flicker writes no line.
+    #[test]
+    fn the_flickering_byte_is_not_a_change() {
+        let (key_a, text_a) = horse_found_texts(1, 0x84, 0x18, 0x10, (0, 0), 0, 0x1234, 0x5678);
+        let (key_b, text_b) = horse_found_texts(1, 0x94, 0x1c, 0x10, (0, 0), 0, 0x1234, 0x5678);
+        assert_eq!(key_a, key_b);
+        assert_ne!(text_a, text_b);
+        assert!(text_a.contains("+1C4 0x84 +1C5 0x18 +1C8 0x10") && !key_a.contains("+1C4"), "{text_a} / {key_a}");
+        let mut lines = RiderLines::new(3);
+        assert_eq!(lines.step(3, &key_a), (None, true), "the first sight");
+        assert_eq!(lines.step(3, &key_b), (None, false), "only the flicker");
+        let (key_c, _) = horse_found_texts(1, 0x94, 0x1c, 0x10, (5, 9), 0, 0x1234, 0x5678);
+        assert_eq!(lines.step(3, &key_c), (None, true), "a real change (the rider's pending ride)");
+    }
+
+    /// Spec 2026-12-07b/04 item 2: at most 10 lines per rider and load; the changes past them are counted and said once
+    /// at the next load, which starts the count again.
+    #[test]
+    fn ten_lines_per_rider_per_load() {
+        let mut lines = RiderLines::new(7);
+        let written = (0..25).filter(|i| lines.step(7, &format!("text {i}")).1).count();
+        assert_eq!(written, HORSE_LINES_PER_LOAD as usize);
+        assert_eq!(lines.more, 15);
+        assert_eq!(lines.step(8, "text 24"), (Some(15), false), "the same text in the next load: only the count");
+        assert_eq!(lines.step(8, "new"), (None, true), "the next load writes again");
+        assert_eq!(lines.step(9, "new"), (None, false), "nothing left unsaid");
+        assert_eq!(
+            horse_more_text(15),
+            "horse_watch: another player's horse — (15 more changes since the last load)"
+        );
+    }
 
     /// The field offsets the probe reads by the SDK's names are the ones the logs and the plan name (+0x30, +0x34,
     /// +0x38, +0x3C, the chunk position at +0x80, +0x20, the bytes +0x1C4/+0x1C5/+0x1C8/+0x1C9, the modules at +0x190).

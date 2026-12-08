@@ -114,6 +114,62 @@ pub fn forget(chr: usize) {
     }
 }
 
+/// What the unread guard's re-arm did (docs/plans/2026-12-07b/02-boss-clear-keeps-session.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rearm {
+    /// No copy of that player in this game.
+    NoCopy,
+    /// Nothing done: the `show_players` switch is off.
+    ShowPlayersOff,
+    /// Nothing done: that player's game has not said it finished loading (its copy is shown on that word).
+    NotInWorld,
+    /// Forgotten (handled again next frame as a new creation); it was drawn.
+    Drawn,
+    /// Forgotten; its draw flag is set but its tint alpha +0x240 is 0 (a fade like the boss clear's departure,
+    /// `BlockClear_LeaveAction2`): the re-arm does not undo a fade.
+    Faded,
+    /// Forgotten; mid in-area warp, so its own fade shows it.
+    Warping,
+    /// Forgotten and its draw flag set now.
+    Shown,
+}
+
+/// The step of a re-arm (pure): show_players' own rules first (its switch, the player's "finished loading" word), then
+/// the copy's state (`hidden`: draw flag off; `faded`: tint alpha +0x240 at 0; `warping`: in the in-area fade list).
+fn rearm_step(found: bool, show_on: bool, in_world: bool, hidden: bool, faded: bool, warping: bool) -> Rearm {
+    match (found, show_on, in_world, hidden) {
+        (false, ..) => Rearm::NoCopy,
+        (true, false, ..) => Rearm::ShowPlayersOff,
+        (true, true, false, _) => Rearm::NotInWorld,
+        (true, true, true, false) if faded => Rearm::Faded,
+        (true, true, true, false) => Rearm::Drawn,
+        (true, true, true, true) if warping => Rearm::Warping,
+        (true, true, true, true) => Rearm::Shown,
+    }
+}
+
+/// The unread guard's re-arm of `steam_id`'s copy (game thread), under show_players' own rules (its switch on, the
+/// player's game in the world): [`forget`] and the draw-flag step at once (the draw flag only; the spawn invincibility
+/// of a new creation is left as it is). A copy faded out by a departure event keeps its fade (`Rearm::Faded`). Returns
+/// the copy's address (0: none) and the step.
+pub(crate) fn rearm(steam_id: u64) -> (usize, Rearm) {
+    let found = others().into_iter().find(|(_, id, _)| *id == steam_id);
+    let (addr, hidden) = found.map_or((0, false), |(a, _, h)| (a, h));
+    let in_world = STATE.lock().ok().is_some_and(|g| g.as_ref().is_some_and(|s| s.in_world.contains(&steam_id)));
+    let faded = found.is_some() && crate::patch::field::<f32>(addr, 0x240) <= 0.0;
+    let warping = found.is_some() && hidden && fading_ids().contains(&steam_id);
+    let step = rearm_step(found.is_some(), crate::solo_rules::live_show_players(), in_world, hidden, faded, warping);
+    if matches!(step, Rearm::Drawn | Rearm::Faded | Rearm::Warping | Rearm::Shown) {
+        forget(addr);
+    }
+    if step == Rearm::Shown {
+        // SAFETY: a PlayerIns of this game's player set (found this frame), on the game thread; its own draw flag
+        // (ChrIns+0x1C5 bit 3), as the frame step writes it.
+        unsafe { (*(addr as *mut PlayerIns)).superclass_mut().chr_flags1c5.set_enable_render(true) };
+    }
+    (addr, step)
+}
+
 fn fading_ids() -> Vec<u64> {
     crate::sdk::with_instance::<CSSessionManager, _>(|s| {
         if s.stay_in_multiplay_area_warp_data.as_ptr().is_null() {
@@ -157,6 +213,58 @@ fn others() -> Vec<(usize, u64, bool)> {
 /// How many other players' characters are in this game right now (for net_watch's settled rule).
 pub(crate) fn others_here() -> usize {
     others().len()
+}
+
+/// One other player's copy as the boss-clear samples and the unread guard's warning show it (log only).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CopyView {
+    pub addr: usize,
+    pub steam_id: u64,
+    pub hidden: bool,
+    /// In the session's in-area warp fade list.
+    pub fading: bool,
+    /// The player set entry's load status and update type (raw bytes).
+    pub load: u8,
+    pub update: u8,
+}
+
+/// Every other player's copy here with its set entry's state (game thread; empty with no `WorldChrMan`).
+pub(crate) fn copy_views() -> Vec<CopyView> {
+    let fading = fading_ids();
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize);
+        let set = &wcm.player_chr_set;
+        let mut out = Vec::new();
+        for i in 0..set.capacity as usize {
+            // SAFETY: an index inside the set's entry array; plain reads of its pointer and its two state bytes (read as
+            // bytes, never as the SDK's enums).
+            let (chr, load, update) = unsafe {
+                let entry = set.entries.as_ptr().add(i);
+                (
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)),
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status) as *const u8),
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_update_type) as *const u8),
+                )
+            };
+            let Some(chr) = chr else { continue };
+            let addr = chr.as_ptr() as usize;
+            if Some(addr) == main {
+                continue;
+            }
+            // SAFETY: a PlayerIns of the set; its session entry pointer is null-checked.
+            let (steam_id, hidden) = unsafe {
+                let p: &PlayerIns = chr.as_ref();
+                let entry = p.session_manager_player_entry.as_ptr();
+                let id = if entry.is_null() { 0 } else { (*entry).steam_id };
+                (id, !p.superclass().chr_flags1c5.enable_render())
+            };
+            if steam_id != 0 {
+                out.push(CopyView { addr, steam_id, hidden, fading: fading.contains(&steam_id), load, update });
+            }
+        }
+        out
+    })
+    .unwrap_or_default()
 }
 
 /// Every frame on the game thread (reads; writes only at the moments above).
@@ -228,6 +336,25 @@ fn frame() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rearm_shows_only_a_hidden_copy_that_is_not_warping() {
+        // rearm_step(found, show_on, in_world, hidden, faded, warping)
+        assert_eq!(rearm_step(false, true, true, true, false, false), Rearm::NoCopy);
+        assert_eq!(rearm_step(true, true, true, false, false, false), Rearm::Drawn);
+        assert_eq!(rearm_step(true, true, true, true, false, true), Rearm::Warping);
+        assert_eq!(rearm_step(true, true, true, true, false, false), Rearm::Shown);
+        assert_eq!(rearm_step(true, true, true, true, true, false), Rearm::Shown, "hidden: the draw flag is the step");
+    }
+
+    /// Review of the guard: the re-arm keeps show_players' rules, and a copy faded out with its draw flag on (the
+    /// departure's fade) is reported as such, not as drawn.
+    #[test]
+    fn a_rearm_keeps_show_players_rules_and_names_a_fade() {
+        assert_eq!(rearm_step(true, false, true, true, false, false), Rearm::ShowPlayersOff);
+        assert_eq!(rearm_step(true, true, false, true, false, false), Rearm::NotInWorld);
+        assert_eq!(rearm_step(true, true, true, false, true, false), Rearm::Faded);
+    }
 
     #[test]
     fn an_older_builds_load_word_reads_as_unknown() {

@@ -32,8 +32,10 @@
 //! *maintain ticks* (≈30 ticks of silence before "Lost contact"; see `peer.rs`). Keep that ~1 s beat
 //! stable or those wall-clock meanings drift.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -46,14 +48,14 @@ use unseamless_core::menu::{
 };
 use unseamless_core::notifications::Severity;
 use unseamless_core::peer::{
-    CONFIG_SYNCED_MESSAGE, PEER_ARRIVED_MESSAGE, PEER_DEPARTED_MESSAGE, PEER_RETURNED_MESSAGE, Peer,
+    CONFIG_SYNCED_MESSAGE, PEER_ARRIVED_MESSAGE, PEER_DEPARTED_MESSAGE, PEER_RETURNED_MESSAGE, Peer, ProgressEvent,
     Session, lost_contact_message, version_mismatch_message,
 };
-use unseamless_core::protocol::{PROTOCOL_VERSION, SharedSettings};
+use unseamless_core::protocol::{ModMessage, PROTOCOL_VERSION, SharedSettings};
 use unseamless_core::transport::{PeerId, Transport};
 
 use crate::notify::{clear_banner, set_banner, toast};
-use crate::steam::{self, LobbyDiscovery, LobbyIntent, LobbyResult, Networking};
+use crate::steam::{self, LinkStatus, LobbyDiscovery, LobbyIntent, LobbyResult, Networking};
 
 /// Poll the receive side this often (responsive handshake / config sync).
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -180,6 +182,590 @@ static BYE: Mutex<Option<(u64, u32, String)>> = Mutex::new(None);
 fn take_bye(generation: u64) -> Option<(u32, String)> {
     let mut bye = BYE.lock().unwrap_or_else(|e| e.into_inner());
     if bye.as_ref().is_some_and(|b| b.0 == generation) { bye.take().map(|b| (b.1, b.2)) } else { None }
+}
+
+// ---- Rejoin probe (docs/plans/2026-12-07b/01-rejoin-without-restart.md, PORT item 120) -------------------------
+//
+// Log only, live switch `rejoin_watch`: what Steam holds for the partner before a link's first send, the first send
+// Steam refuses in a link, the sends this game makes after the partner's goodbye, and the failures summed when the
+// link ends. Test 8: after a partner quit, the surviving game kept sending to it for 3-4 s; those sends opened a new
+// Steam connection to a player who was gone, and every send of the next link to that player failed (EResult 35) for
+// the whole handshake. Nothing here changes a send or a session.
+
+/// The last goodbye this game received, from whom and when (any link of this process).
+static BYE_SEEN: Mutex<Option<(PeerId, Instant)>> = Mutex::new(None);
+/// When this game's side-channel link to a player ended: its goodbye arrived or its link's driver returned (cleared
+/// when a new link to that player starts). Read by the old game-link ping's line (session_probe).
+static LINK_ENDED: Mutex<Option<(PeerId, Instant)>> = Mutex::new(None);
+/// Lines per kind and process ([`crate::door_watch::take_line`]).
+const REJOIN_LINES_MAX: u32 = 20;
+static BEFORE_FIRST_SEND_LINES: AtomicU32 = AtomicU32::new(0);
+static FIRST_FAILED_LINES: AtomicU32 = AtomicU32::new(0);
+static AFTER_BYE_LINES: AtomicU32 = AtomicU32::new(0);
+static FAILED_SUM_LINES: AtomicU32 = AtomicU32::new(0);
+static HANDSHAKE_LINES: AtomicU32 = AtomicU32::new(0);
+/// The sends after a goodbye are counted this long at most (or until the link ends).
+const AFTER_BYE_WINDOW: Duration = Duration::from_secs(10);
+/// Distinct failure codes kept per link.
+const FAIL_CODES_MAX: usize = 8;
+
+/// How long ago this game's link to `peer` ended (its goodbye or its driver's return), if it did and no new link to
+/// it has started since.
+pub(crate) fn link_ended_ago(peer: u64) -> Option<Duration> {
+    let ended = LINK_ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    ended.filter(|(who, _)| *who == peer).map(|(_, at)| at.elapsed())
+}
+
+fn note_link_ended(peer: PeerId, now: Instant) {
+    let mut ended = LINK_ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    if !ended.is_some_and(|(who, _)| who == peer) {
+        *ended = Some((peer, now));
+    }
+}
+
+/// Since the last goodbye from `peer` this game received, in words.
+fn since_bye_text(peer: PeerId, now: Instant) -> String {
+    let seen = *BYE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    match seen {
+        Some((who, at)) if who == peer => format!("{:.1} s after its last goodbye", now.saturating_duration_since(at).as_secs_f64()),
+        _ => "no goodbye from it seen in this game".to_string(),
+    }
+}
+
+/// One link's sends as Steam answered them, and the sends after the partner's goodbye (pure: the times are passed in).
+#[derive(Debug)]
+struct SendWatch {
+    started: Instant,
+    /// Sends Steam refused in this link, and their distinct codes in order.
+    failed: u32,
+    codes: Vec<i32>,
+    /// The first refusal (code, since the link start), waiting for its line; `first_seen` stays once one was seen.
+    first: Option<(i32, Duration)>,
+    first_seen: bool,
+    /// The partner's goodbye in this link, the sends since, and whether their line was written.
+    bye_at: Option<Instant>,
+    after_bye: u32,
+    after_bye_told: bool,
+}
+
+impl SendWatch {
+    fn new(now: Instant) -> Self {
+        SendWatch {
+            started: now,
+            failed: 0,
+            codes: Vec::new(),
+            first: None,
+            first_seen: false,
+            bye_at: None,
+            after_bye: 0,
+            after_bye_told: false,
+        }
+    }
+
+    /// One send and Steam's answer (`steam::RESULT_OK` = sent).
+    fn on_send(&mut self, result: i32, now: Instant) {
+        if self.bye_at.is_some() && !self.after_bye_told {
+            self.after_bye += 1;
+        }
+        if result == steam::RESULT_OK {
+            return;
+        }
+        self.failed += 1;
+        if !self.codes.contains(&result) && self.codes.len() < FAIL_CODES_MAX {
+            self.codes.push(result);
+        }
+        if !self.first_seen {
+            self.first_seen = true;
+            self.first = Some((result, now.saturating_duration_since(self.started)));
+        }
+    }
+
+    /// The link's first refusal, once: (code, since the link start).
+    fn take_first(&mut self) -> Option<(i32, Duration)> {
+        self.first.take()
+    }
+
+    /// The partner's goodbye arrived (the first one of the link counts).
+    fn on_goodbye(&mut self, now: Instant) {
+        if self.bye_at.is_none() {
+            self.bye_at = Some(now);
+        }
+    }
+
+    /// The sends after the goodbye, once: when the link ends (`ended`) or [`AFTER_BYE_WINDOW`] after the goodbye.
+    /// (sends, the span they were counted over).
+    fn after_bye_due(&mut self, now: Instant, ended: bool) -> Option<(u32, Duration)> {
+        let at = self.bye_at?;
+        let span = now.saturating_duration_since(at);
+        if self.after_bye_told || !(ended || span >= AFTER_BYE_WINDOW) {
+            return None;
+        }
+        self.after_bye_told = true;
+        Some((self.after_bye, span.min(AFTER_BYE_WINDOW)))
+    }
+
+    /// The refused sends of the link and their codes ("3, 35"), if any.
+    fn failures(&self) -> Option<(u32, String)> {
+        (self.failed > 0).then(|| (self.failed, self.codes.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")))
+    }
+}
+
+/// The side channel's full Steam state for a rejoin line ("no status" without the status query).
+fn full_status(link_status: Option<&crate::steam::LinkStatus>, peer: PeerId) -> String {
+    link_status.map_or_else(|| "no status (the status query did not resolve)".to_string(), |ls| ls.describe_full(peer))
+}
+
+/// Every frame of a link's loop (rejoin_watch on): the first refused send's line and the after-goodbye count.
+fn rejoin_lines(watch: &RefCell<SendWatch>, link_status: Option<&crate::steam::LinkStatus>, peer: PeerId, now: Instant, ended: bool) {
+    let first = watch.borrow_mut().take_first();
+    if let Some((code, after)) = first
+        && crate::door_watch::take_line(&FIRST_FAILED_LINES, REJOIN_LINES_MAX, "coop: first failed send")
+    {
+        log::info!(
+            "coop: first failed send to {} (EResult {code}) {:.3} s after the link start, {}: {}",
+            peer_tag(peer),
+            after.as_secs_f64(),
+            since_bye_text(peer, now),
+            full_status(link_status, peer),
+        );
+    }
+    let due = watch.borrow_mut().after_bye_due(now, ended);
+    if let Some((n, span)) = due
+        && crate::door_watch::take_line(&AFTER_BYE_LINES, REJOIN_LINES_MAX, "coop: sends after the goodbye")
+    {
+        log::info!(
+            "coop: sends after the goodbye from {}: {n} over {:.1} s; {}",
+            peer_tag(peer),
+            span.as_secs_f64(),
+            full_status(link_status, peer),
+        );
+    }
+}
+
+/// A link's end (rejoin_watch on): the last of [`rejoin_lines`], then the refused sends summed (`summary`: false when
+/// the caller's own line already carries them, the handshake give-up).
+fn rejoin_link_end(watch: &RefCell<SendWatch>, link_status: Option<&crate::steam::LinkStatus>, peer: PeerId, summary: bool) {
+    let now = Instant::now();
+    note_link_ended(peer, now);
+    if !crate::solo_rules::live_rejoin_watch() {
+        return;
+    }
+    rejoin_lines(watch, link_status, peer, now, true);
+    let failures = watch.borrow().failures();
+    if summary
+        && let Some((n, codes)) = failures
+        && crate::door_watch::take_line(&FAILED_SUM_LINES, REJOIN_LINES_MAX, "coop: failed sends this link")
+    {
+        log::info!("coop: {n} failed sends to {} this link (EResult {codes}); {}", peer_tag(peer), full_status(link_status, peer));
+    }
+}
+
+// ---- The link's life (docs/plans/2026-12-07b/06-rejoin-in-place-link.md, PORT item 125) ---------------------------
+//
+// Live switch `link_lifecycle` (rejoin_retry reads the ends). Owner, test 8: "Is there a reason we are forced to
+// restart to leave and rejoin or is there a way to fix this as well." Test 8: after a partner's goodbye this game kept
+// sending to it for 3-4 s; those sends opened a new Steam session to a player who was gone, it failed (state 5), was
+// never closed, and refused every send of the next link to that player for the whole handshake. Now a received goodbye
+// mutes the link in the pump that read it and ends it; every end closes the Steam session it opened (our own goodbye
+// acknowledged first; toward a partner without this fix only a broken one, so a build 22 partner is never left
+// refusing); a link start closes a broken leftover; a refused send closes, accepts and says hello again; a guest lost
+// 30 s more ends its link; a lobby that is no longer ours ends a link that went silent (never one that answers). No
+// wire change: the goodbye is still Progress kind
+// `KIND_SESSION`, codes 1-3.
+
+/// How a side-channel link, or the search for one, ended (for the close, the log and auto_session's retry).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LinkEnd {
+    /// The partner's goodbye (its `BYE_*` code).
+    ByeReceived(u32),
+    /// Our own goodbye was sent (F10, the item, the menu Leave).
+    OwnBye,
+    /// This driver went stale with no goodbye of ours sent (a leave before the link, a newer Open/Join, the join
+    /// driver's quiet leave after a failed game join).
+    Leave,
+    /// This game is shutting down (`SteamAPI_Shutdown`).
+    Quit,
+    /// The handshake never completed within [`HANDSHAKE_TIMEOUT`].
+    GaveUp,
+    /// The host's partner left its lobby and the game session, silent ([`Absence::Left`]).
+    AbsenceLeft,
+    /// A guest silent [`LOST_END_AFTER`] past "lost" and not joining, or whose host's lobby passed to it.
+    LostEnd,
+    /// The host's own lobby is no longer its own.
+    LobbyLost,
+    /// The search never saw a lobby with this password.
+    NotFound,
+    /// The search saw a lobby with this password and never entered it (full, or refused).
+    Refused,
+    /// The handshake never completed and the builds differ.
+    Differ,
+    /// Steam or the lobby could not be set up.
+    SetupFailed,
+}
+
+impl LinkEnd {
+    /// A failure whose sentence is held for the guest's retry series (`auto_session::retry_kind` gives these `Again`;
+    /// `NotFound` is `Again` only inside a series that runs, review of 2026-12-07b/06: auto_session says it when none
+    /// does).
+    pub(crate) fn retryable(self) -> bool {
+        matches!(self, LinkEnd::GaveUp | LinkEnd::LostEnd | LinkEnd::LobbyLost | LinkEnd::Refused | LinkEnd::NotFound)
+    }
+}
+
+impl std::fmt::Display for LinkEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LinkEnd::ByeReceived(code) => write!(f, "the partner's goodbye, code {code}"),
+            LinkEnd::OwnBye => f.write_str("our goodbye"),
+            LinkEnd::Leave => f.write_str("left with no goodbye of ours"),
+            LinkEnd::Quit => f.write_str("this game quits"),
+            LinkEnd::GaveUp => f.write_str("the handshake gave up"),
+            LinkEnd::AbsenceLeft => f.write_str("the partner left the lobby and the game session"),
+            LinkEnd::LostEnd => f.write_str("lost"),
+            LinkEnd::LobbyLost => f.write_str("our lobby is no longer ours"),
+            LinkEnd::NotFound => f.write_str("no lobby with this password was listed"),
+            LinkEnd::Refused => f.write_str("the listed lobby was never entered"),
+            LinkEnd::Differ => f.write_str("the handshake gave up and the builds differ"),
+            LinkEnd::SetupFailed => f.write_str("Steam or the lobby could not be set up"),
+        }
+    }
+}
+
+/// The last end of this process: (the side-channel generation it ended, how, when).
+static LAST_END: Mutex<Option<(u64, LinkEnd, Instant)>> = Mutex::new(None);
+/// When this process's own host lobby was last lost ([`LinkEnd::LobbyLost`]).
+static LOBBY_LOST_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// The build verdict of the current search or link says the builds differ (set on every change of the verdict to Same
+/// or Differ; cleared when a search or a link starts, [`forget_build_verdict`]).
+static BUILDS_DIFFER: AtomicBool = AtomicBool::new(false);
+/// Line caps, 20 a session per kind.
+const LINK_LINES_MAX: u32 = 20;
+static BYE_END_LINES: AtomicU32 = AtomicU32::new(0);
+static LINK_END_LINES: AtomicU32 = AtomicU32::new(0);
+static BROKEN_START_LINES: AtomicU32 = AtomicU32::new(0);
+static REPAIR_LINES: AtomicU32 = AtomicU32::new(0);
+static LOST_END_LINES: AtomicU32 = AtomicU32::new(0);
+static OWNER_LINES: AtomicU32 = AtomicU32::new(0);
+static HOST_GAVE_UP_LINES: AtomicU32 = AtomicU32::new(0);
+/// Steam's `ESteamNetworkingConnectionState`: connected, closed by the peer, a problem detected locally.
+const STATE_CONNECTED: i32 = 3;
+const STATE_CLOSED_BY_PEER: i32 = 4;
+const STATE_PROBLEM_LOCALLY: i32 = 5;
+/// `k_EResultNoConnection` and `k_EResultConnectFailed` (steamclientpublic.h): the send results a repair answers.
+const RESULT_NO_CONNECTION: i32 = 3;
+const RESULT_CONNECT_FAILED: i32 = 35;
+/// Repairs are at least this far apart, and at most this many in the handshake (and again once linked).
+const REPAIR_GAP: Duration = Duration::from_secs(2);
+const REPAIRS_MAX: u32 = 10;
+/// Our own goodbye's acknowledgement is polled this often, at most this long, before the close.
+const ACK_POLL: Duration = Duration::from_millis(10);
+const ACK_MAX: Duration = Duration::from_secs(1);
+/// A guest lost this long past the "lost" edge (itself 30 silent maintain ticks) and not joining ends its link.
+const LOST_END_AFTER: Duration = Duration::from_secs(30);
+/// Readings in a row (a second apart) that end a link over the lobby's owner.
+const OWNER_READINGS: u32 = 3;
+/// The first release whose partner takes a close of our own end (this fix).
+const FIX_RELEASE: u64 = 23;
+
+/// The last end of a link or a search in this process (auto_session's retry).
+pub(crate) fn last_link_end() -> Option<(u64, LinkEnd, Instant)> {
+    *LAST_END.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether this process's own host lobby was lost within `d` (steam's existence check waits longer then).
+pub(crate) fn lobby_lost_within(d: Duration) -> bool {
+    LOBBY_LOST_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() <= d)
+}
+
+/// Whether the build verdict of the current search or link says the builds differ (auto_session never retries then).
+pub(crate) fn builds_differ() -> bool {
+    BUILDS_DIFFER.load(Ordering::Relaxed)
+}
+
+/// A new search or link starts with no build verdict (review of 2026-12-07b/06: a Differ read on an earlier partner, or
+/// an earlier build of the same partner, stopped every later retry until some link read Same).
+fn forget_build_verdict() {
+    BUILDS_DIFFER.store(false, Ordering::Relaxed);
+}
+
+fn record_end(generation: u64, end: LinkEnd) {
+    let now = Instant::now();
+    *LAST_END.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, end, now));
+    if end == LinkEnd::LobbyLost {
+        *LOBBY_LOST_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
+}
+
+/// A session Steam holds broken: closed by the peer, or a problem detected locally.
+fn broken_state(state: i32) -> bool {
+    state == STATE_CLOSED_BY_PEER || state == STATE_PROBLEM_LOCALLY
+}
+
+/// Whether a link's end closes the Steam session (pure; decision 1, as reviewed). The partner's goodbye that it quits
+/// (`BYE_QUIT`: its process exits, nothing of it is left to refuse): always. Every other end, ours or the partner's
+/// (a goodbye that leaves its process up, a give-up, the partner gone from the lobby, a lost or lost-lobby end, builds
+/// that differ): only when the partner runs this fix, or the session is broken anyway. A partner without the fix
+/// (build 22) never calls `CloseSessionWithUser` and sends without AutoRestartBrokenSession, so a session we closed
+/// would sit "closed by peer" on its side and refuse its next link in the same process (Steam's header). A search
+/// that never linked has nothing to close.
+fn close_at_end(end: LinkEnd, state: i32, partner_has_fix: bool) -> bool {
+    match end {
+        LinkEnd::ByeReceived(code) if code == crate::session_flow::BYE_QUIT => true,
+        LinkEnd::ByeReceived(_)
+        | LinkEnd::GaveUp
+        | LinkEnd::AbsenceLeft
+        | LinkEnd::LostEnd
+        | LinkEnd::LobbyLost
+        | LinkEnd::Differ
+        | LinkEnd::OwnBye
+        | LinkEnd::Leave
+        | LinkEnd::Quit => partner_has_fix || broken_state(state),
+        LinkEnd::NotFound | LinkEnd::Refused | LinkEnd::SetupFailed => false,
+    }
+}
+
+/// Whether a link start closes what Steam holds for the partner before accepting (pure): only a broken session (states
+/// 4 and 5); a connecting one (1-3) may be the partner's own new connect.
+fn close_before_accept(state: i32) -> bool {
+    broken_state(state)
+}
+
+/// Whether a refused send repairs the session now (pure): a refusal (EResult 3 or 35), Steam's state none or broken (0,
+/// 4, 5: never a connect in progress through the relay, which takes seconds) and [`REPAIR_GAP`] since the last repair.
+fn repair_due(result: i32, state: i32, since_last: Option<Duration>) -> bool {
+    (result == RESULT_NO_CONNECTION || result == RESULT_CONNECT_FAILED)
+        && (state == 0 || broken_state(state))
+        && since_last.is_none_or(|d| d >= REPAIR_GAP)
+}
+
+/// Whether the partner runs this fix (pure): the same build, or a token whose release number is 23 or later. A
+/// development build, an older or an unknown partner: no.
+fn partner_has_fix(verdict: &Verdict, partner: &Partner) -> bool {
+    if *verdict == Verdict::Same {
+        return true;
+    }
+    let Partner::Token(text) = partner else { return false };
+    build_check::parse(text).is_some_and(|b| {
+        !b.release.is_empty() && b.release.bytes().all(|c| c.is_ascii_digit()) && b.release.parse::<u64>().is_ok_and(|n| n >= FIX_RELEASE)
+    })
+}
+
+/// How the wait for our own goodbye's acknowledgement ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ack {
+    /// Both reliable counts read 0.
+    Acked,
+    /// The session is not connected (nothing more will be acknowledged).
+    NotConnected(i32),
+    /// Still unacknowledged after [`ACK_MAX`].
+    Capped,
+    /// No status query.
+    NoStatus,
+}
+
+/// Wait for our goodbye to be acknowledged (pure but for the two closures): `read` gives (state, pending reliable,
+/// sent unacked reliable), `wait` waits one poll and returns the time waited so far.
+fn wait_for_ack(mut read: impl FnMut() -> Option<(i32, i32, i32)>, mut wait: impl FnMut() -> Duration, max: Duration) -> (Ack, Duration) {
+    let mut waited = Duration::ZERO;
+    loop {
+        let Some((state, pending, unacked)) = read() else { return (Ack::NoStatus, waited) };
+        if state != STATE_CONNECTED {
+            return (Ack::NotConnected(state), waited);
+        }
+        if pending == 0 && unacked == 0 {
+            return (Ack::Acked, waited);
+        }
+        if waited >= max {
+            return (Ack::Capped, waited);
+        }
+        waited = wait();
+    }
+}
+
+/// What a link needs of Steam: the side channel's sends and receives, its session and its status (a fake in the tests).
+trait Wire {
+    fn send_code(&self, peer: PeerId, bytes: &[u8]) -> i32;
+    fn receive(&self) -> Vec<(PeerId, Vec<u8>)>;
+    fn accept(&self, peer: PeerId) -> bool;
+    fn close(&self, peer: PeerId) -> bool;
+    /// (state, end reason, end text); `None` without the status query.
+    fn end_of(&self, peer: PeerId) -> Option<(i32, i32, String)>;
+    /// (state, pending reliable, sent unacked reliable); `None` without the status query.
+    fn queue(&self, peer: PeerId) -> Option<(i32, i32, i32)>;
+}
+
+/// The real [`Wire`]: Steam's `ISteamNetworkingMessages` and the session status query.
+struct SteamWire {
+    net: Networking,
+    status: Option<LinkStatus>,
+}
+
+impl Wire for SteamWire {
+    fn send_code(&self, peer: PeerId, bytes: &[u8]) -> i32 {
+        self.net.send_code(peer, bytes)
+    }
+    fn receive(&self) -> Vec<(PeerId, Vec<u8>)> {
+        self.net.receive()
+    }
+    fn accept(&self, peer: PeerId) -> bool {
+        self.net.accept_session(peer)
+    }
+    fn close(&self, peer: PeerId) -> bool {
+        self.net.close_session(peer)
+    }
+    fn end_of(&self, peer: PeerId) -> Option<(i32, i32, String)> {
+        self.status.as_ref().map(|s| s.end_of(peer))
+    }
+    fn queue(&self, peer: PeerId) -> Option<(i32, i32, i32)> {
+        self.status.as_ref().map(|s| s.queue(peer))
+    }
+}
+
+/// The cells a link's loop shares with its transport (one thread).
+#[derive(Default)]
+struct LinkFlags {
+    /// Set: the transport sends nothing (the link is ending).
+    closing: Cell<bool>,
+    /// Set by the loop: linked, and a goodbye ends this link (`link_lifecycle` on; a guest, or a host under
+    /// `session_repeat`). Only then does a goodbye mute the transport.
+    linked: Cell<bool>,
+    /// A send Steam refused with 3 or 35 (its code), for the repair.
+    broken: Cell<Option<i32>>,
+    /// The partner's goodbye code, as the transport read it.
+    bye: Cell<Option<u32>>,
+}
+
+/// A link starts (`link_lifecycle` on): a broken session Steam still holds for the partner is closed first (read,
+/// close), then accepted as before. Returns what was closed.
+fn start_link<W: Wire>(wire: &W, peer: PeerId) -> Option<(i32, i32, String)> {
+    let closed = wire.end_of(peer).filter(|(state, _, _)| close_before_accept(*state)).inspect(|_| {
+        wire.close(peer);
+    });
+    wire.accept(peer);
+    closed
+}
+
+/// Every end of a link (`link_lifecycle` on): mute it; with our goodbye sent, wait for it to be acknowledged (at most
+/// [`ACK_MAX`]); close the Steam session when [`close_at_end`] says so (its state and end reason read first, the close
+/// erases them); record the end; one line.
+#[allow(clippy::too_many_arguments)]
+fn end_link<W: Wire>(wire: &W, peer: PeerId, generation: u64, why: LinkEnd, flags: &LinkFlags, fix: bool, said_bye: bool, repairs: u32) {
+    flags.closing.set(true);
+    let ack = said_bye.then(|| {
+        let start = Instant::now();
+        wait_for_ack(
+            || wire.queue(peer),
+            || {
+                std::thread::sleep(ACK_POLL);
+                start.elapsed()
+            },
+            ACK_MAX,
+        )
+    });
+    let (state, reason, text) = wire.end_of(peer).unwrap_or((-1, 0, String::from("no status")));
+    let close = close_at_end(why, state, fix);
+    let closed = close && wire.close(peer);
+    record_end(generation, why);
+    note_link_ended(peer, Instant::now());
+    let session = match (close, closed) {
+        (true, true) => "closed".to_string(),
+        (true, false) => "left open (the close is not available)".to_string(),
+        (false, _) => format!("left open: partner build {}", if fix { "has the fix" } else { "without the fix" }),
+    };
+    let repaired = if repairs > 0 { format!("; {repairs} repair(s) this link") } else { String::new() };
+    if let LinkEnd::ByeReceived(code) = why {
+        if crate::door_watch::take_line(&BYE_END_LINES, LINK_LINES_MAX, "coop: goodbye ends the link") {
+            log::info!(
+                "coop: goodbye from {} ends the link (code {code}); no further send; {session} — state {state} end reason {reason} \"{text}\"{repaired}",
+                peer_tag(peer)
+            );
+        }
+        return;
+    }
+    let acked = match ack {
+        None => "no goodbye of ours to acknowledge".to_string(),
+        Some((Ack::Acked, d)) => format!("acknowledged in {} ms", d.as_millis()),
+        Some((Ack::NotConnected(s), d)) => format!("not acknowledged (state {s}) after {} ms", d.as_millis()),
+        Some((Ack::Capped, d)) => format!("not acknowledged after {} ms", d.as_millis()),
+        Some((Ack::NoStatus, _)) => "acknowledgement not readable (no status query)".to_string(),
+    };
+    if crate::door_watch::take_line(&LINK_END_LINES, LINK_LINES_MAX, "coop: link ended") {
+        log::info!(
+            "coop: link to {} ended ({why}); {acked}; Steam session {session} — state {state} end reason {reason} \"{text}\"{repaired}",
+            peer_tag(peer)
+        );
+    }
+}
+
+/// End the published session of generation `g` only (a guest's link that ended at the partner's goodbye or as lost): the
+/// generation moves on only if it is still `g` (never a session a new F9 just started), then the state reads Off with
+/// no toast. The join driver then sees a newer generation (no quiet leave of its own).
+fn end_generation(g: u64) -> bool {
+    if !end_generation_in(&SESSION_GEN, g) {
+        return false;
+    }
+    SESSION.store(SessionState::Off.as_u8(), Ordering::Relaxed);
+    IS_HOST.store(false, Ordering::Relaxed);
+    PHASE.store(Phase::Off.as_u8(), Ordering::Relaxed);
+    clear_banner(BANNER_SESSION);
+    clear_banner(BANNER_VERSION);
+    clear_banner(BANNER_BUILD);
+    clear_banner(BANNER_LIVENESS);
+    true
+}
+
+/// [`end_generation`]'s step on the counter (pure but for the atomic): `g` -> `g + 1`, only from `g`.
+fn end_generation_in(counter: &AtomicU64, g: u64) -> bool {
+    counter.compare_exchange(g, g + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// A guest's lost link ends (pure): lost for [`LOST_END_AFTER`] past the edge, and its join driver Idle or Wanted (a
+/// join in flight or in the game session is ended by the join driver when the game's session ends).
+fn lost_guest_ends(is_host: bool, lost_for: Option<Duration>, join: crate::session_probe::JoinState) -> bool {
+    use crate::session_probe::JoinState;
+    !is_host && lost_for.is_some_and(|d| d >= LOST_END_AFTER) && matches!(join, JoinState::Idle | JoinState::Wanted)
+}
+
+/// One reading of the lobby's owner (pure): a host counts readings that are not itself (another owner, or none: its
+/// Steam dropped out of its own lobby), a guest readings that are itself (the host's lobby passed to it). True at
+/// [`OWNER_READINGS`] in a row.
+fn owner_lost(is_host: bool, owner_is_self: Option<bool>, count: &mut u32) -> bool {
+    let off = if is_host { owner_is_self != Some(true) } else { owner_is_self == Some(true) };
+    *count = if off { *count + 1 } else { 0 };
+    *count >= OWNER_READINGS
+}
+
+/// Whether the lobby's owner ends the link (pure; review of 2026-12-07b/06): the owner readings say the lobby is lost
+/// AND the link is silent (lost, or nothing heard for [`ABSENT_SILENCE`]): Steam's lobby is only discovery, and a link
+/// that answers is never ended over it (the rule `Absence::Answers` already keeps). A guest also only while its join
+/// driver is Idle or Wanted (a join in flight or in the game session is ended by the join driver, as [`lost_guest_ends`]).
+fn owner_ends_link(is_host: bool, lobby_lost: bool, lost: bool, silent_for: Duration, join: crate::session_probe::JoinState) -> bool {
+    use crate::session_probe::JoinState;
+    lobby_lost && (lost || silent_for >= ABSENT_SILENCE) && (is_host || matches!(join, JoinState::Idle | JoinState::Wanted))
+}
+
+/// A host whose link ended (a goodbye, an absence, a give-up) while its lobby read as not its own (pure): it does not
+/// wait in that lobby (no guest can find it there); its session ends and auto_session opens a new one.
+fn kept_lobby_lost(is_host: bool, owner_readings: u32) -> bool {
+    is_host && owner_readings >= OWNER_READINGS
+}
+
+/// [`kept_lobby_lost`]'s end: one line, the lost lobby noted (the existence check's 30 s wait), the generation ended.
+fn end_in_lost_lobby(generation: u64) -> SessionEnd {
+    if crate::door_watch::take_line(&OWNER_LINES, LINK_LINES_MAX, "coop: lobby owner") {
+        log::info!("coop: our lobby is no longer ours (x3) and its link ended; not waiting in it");
+    }
+    *LOBBY_LOST_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    end_generation(generation);
+    SessionEnd::Ended
+}
+
+/// The goodbye in a batch of the partner's frames, if any (read only: the frames go on to the `Peer` as they are).
+fn goodbye_in(frames: &[(PeerId, Vec<u8>)]) -> Option<u32> {
+    frames.iter().find_map(|(_, bytes)| match ModMessage::decode(bytes) {
+        Ok(ModMessage::Progress { kind, id, .. }) if kind == crate::session_flow::KIND_SESSION => Some(id),
+        _ => None,
+    })
 }
 
 /// The co-op session flags the menu gates on. A named struct (not a `(bool, bool)` tuple) so the two
@@ -449,9 +1035,25 @@ fn forwarded_log_summary(snapshot: &ForwardedLogSnapshot) -> String {
 fn write_forwarded_log_snapshot(dir: &Path, snapshot: &ForwardedLogSnapshot) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     for artifact in &snapshot.artifacts {
-        std::fs::write(dir.join(&artifact.file_name), &artifact.contents)?;
+        std::fs::write(dir.join(&artifact.file_name), with_clock(&snapshot.run_id, &artifact.peer, &artifact.contents))?;
     }
     Ok(())
+}
+
+/// A forwarded file as written (spec 2026-12-07b/04 item 3, live switch `forward_priority`): its clock line first, and
+/// one in the stream every 5 minutes (forward.rs). Off: the bundle's contents as they are (build 22).
+fn with_clock(run_id: &str, peer: &str, contents: &str) -> String {
+    if !crate::solo_rules::live_forward_priority() {
+        return contents.to_string();
+    }
+    let now = Instant::now();
+    let live = crate::net_watch::peer_clock_by_tag(peer);
+    let mut guard = crate::forward::CLOCK_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    let marks = guard.get_or_insert_with(Default::default);
+    let line = crate::forward::clock_line(peer, marks.clock(peer, live, now));
+    let kept = marks.marks(run_id, peer, now, crate::forward::last_seq(contents), &line);
+    drop(guard);
+    crate::forward::with_clock_lines(contents, &line, &kept)
 }
 
 fn clear_current_run_forwarded_logs() {
@@ -676,14 +1278,18 @@ pub fn leave() {
 /// clobber it back to "off". The guard lives here (not at each call site) so no caller can forget it —
 /// the time-of-check/time-of-use gap between a caller's own `stale` check and these stores is what let a
 /// timed-out driver reset a freshly-started session.
-fn fail_session(generation: u64, why: impl Into<String>) {
+///
+/// `end` (docs/plans/2026-12-07b/06-rejoin-in-place-link.md): the end's kind, recorded for auto_session's retry; a
+/// retryable one ([`LinkEnd::retryable`]) has its sentence held for the retry series (`session_flow::driver_failed`).
+fn fail_session(generation: u64, why: impl Into<String>, end: LinkEnd) {
     if stale(generation) {
         return;
     }
     let why = why.into();
     record_failure(why.clone());
+    record_end(generation, end);
     // The toast below is invisible with the overlay off: session_flow says it on the game's message line.
-    crate::session_flow::driver_failed(&why);
+    crate::session_flow::driver_failed(&why, end.retryable());
     PHASE.store(Phase::Failed.as_u8(), Ordering::Relaxed);
     SESSION.store(SessionState::Off.as_u8(), Ordering::Relaxed);
     IS_HOST.store(false, Ordering::Relaxed);
@@ -749,19 +1355,25 @@ fn run_discovery(password: String, intent: LobbyIntent, forward_pref: bool, gene
 fn run_discovery_inner(password: String, intent: LobbyIntent, forward_pref: bool, generation: u64) {
     begin_attempt();
     PHASE.store(Phase::Linking.as_u8(), Ordering::Relaxed);
+    // Spec 2026-12-07b/06 (review): a build verdict belongs to the link it was read on; a new search starts unjudged.
+    forget_build_verdict();
 
     let Some(self_id) = wait_self_id(generation) else {
         // `None` means either we went stale (user left — `fail_session` then no-ops) or the SteamID
         // genuinely never resolved; the toast is correct only in the latter, which the guard handles.
         log::warn!("coop: own SteamID never resolved (or session left); lobby discovery not started");
-        fail_session(generation, "Steam isn't ready (own SteamID never resolved). Is Steam running and logged in?");
+        fail_session(
+            generation,
+            "Steam isn't ready (own SteamID never resolved). Is Steam running and logged in?",
+            LinkEnd::SetupFailed,
+        );
         return;
     };
     with_report(|r| r.self_id_at = Some(elapsed()));
 
     let Some(mut discovery) = LobbyDiscovery::start(self_id, &password, intent, generation) else {
         log::warn!("coop: Steam matchmaking unavailable; lobby discovery not started");
-        fail_session(generation, "Steam matchmaking unavailable (Steam not up or an export is missing).");
+        fail_session(generation, "Steam matchmaking unavailable (Steam not up or an export is missing).", LinkEnd::SetupFailed);
         return;
     };
 
@@ -823,15 +1435,26 @@ fn run_discovery_inner(password: String, intent: LobbyIntent, forward_pref: bool
             }
             LobbyResult::Pending => {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
-                    fail_session(generation, match intent {
-                        LobbyIntent::Host => "Couldn't open the world. Steam matchmaking timed out.",
-                        LobbyIntent::Join => "No open world found with this password.",
-                    });
+                    // Spec 2026-12-07b/06: a search that saw a lobby with this password and never entered it was
+                    // refused (a full lobby: the ghost member of a guest's old process), not "nothing open".
+                    let end = match intent {
+                        LobbyIntent::Host => LinkEnd::SetupFailed,
+                        LobbyIntent::Join if discovery.listed_once() => LinkEnd::Refused,
+                        LobbyIntent::Join => LinkEnd::NotFound,
+                    };
+                    fail_session(
+                        generation,
+                        match intent {
+                            LobbyIntent::Host => "Couldn't open the world. Steam matchmaking timed out.",
+                            LobbyIntent::Join => "No open world found with this password.",
+                        },
+                        end,
+                    );
                     return;
                 }
             }
             LobbyResult::Failed(why) => {
-                fail_session(generation, why);
+                fail_session(generation, why, LinkEnd::SetupFailed);
                 return;
             }
         }
@@ -852,6 +1475,12 @@ fn run_discovery_inner(password: String, intent: LobbyIntent, forward_pref: bool
     match run_session(self_id, peer_id, is_host, forward, generation, &mut discovery) {
         // Dropping `discovery` leaves the lobby (its Drop).
         SessionEnd::Ended => return,
+        // A guest's link ended at the host's goodbye or as lost (`link_lifecycle`): the published session of this
+        // generation ends (never a newer one), and the lobby is left by the Drop.
+        SessionEnd::PartnerLeft | SessionEnd::LostEnd => {
+            end_generation(generation);
+            return;
+        }
         SessionEnd::PeerLeft => {
             if stale(generation) {
                 return;
@@ -935,6 +1564,10 @@ enum SessionEnd {
     Ended,
     /// A host's partner left the lobby (and the game session): the host goes back to waiting in the lobby it keeps.
     PeerLeft,
+    /// Guest (`link_lifecycle`): the host's goodbye ended the link. The caller ends this generation's session.
+    PartnerLeft,
+    /// Guest (`link_lifecycle`): the link was lost and is not coming back (or the host's lobby passed to us).
+    LostEnd,
 }
 
 /// RAII reset for client log-forwarding: created (set on) only for a forwarding client, it turns
@@ -971,7 +1604,7 @@ fn run_session(
     // unconditionally.
     if self_id == peer_id {
         log::error!("coop: resolved partner is our own SteamID; nothing to connect to");
-        fail_session(generation, "Resolved partner is our own SteamID, nothing to connect to.");
+        fail_session(generation, "Resolved partner is our own SteamID, nothing to connect to.", LinkEnd::SetupFailed);
         return SessionEnd::Ended;
     }
     // Publish the peer for consumers that drive the game's own transport at it (the rung-3
@@ -984,17 +1617,50 @@ fn run_session(
     let setup_started = Instant::now();
     let Some(net) = Networking::resolve() else {
         log::warn!("coop: ISteamNetworkingMessages unavailable; side-channel not started");
-        fail_session(generation, "Steam networking unavailable, couldn't open the co-op channel.");
+        fail_session(generation, "Steam networking unavailable, couldn't open the co-op channel.", LinkEnd::SetupFailed);
         return SessionEnd::Ended;
     };
+    // Fork (2026-12-02): the side channel's Steam link status every few seconds (connection logs).
+    let link_status = LinkStatus::resolve();
+    // Spec 2026-12-07b/06: the link's Steam calls, shared by the transport and this loop (one thread).
+    let wire = Rc::new(SteamWire { net, status: link_status });
+    let mut last_link_log = Instant::now();
+    // Rejoin probe (`rejoin_watch`): a new link to this player starts; what Steam holds for it before this link
+    // touches it (the new side channel, and the old game link).
+    {
+        let mut ended = LINK_ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        if ended.is_some_and(|(who, _)| who == peer_id) {
+            *ended = None;
+        }
+    }
+    if crate::solo_rules::live_rejoin_watch()
+        && crate::door_watch::take_line(&BEFORE_FIRST_SEND_LINES, REJOIN_LINES_MAX, "coop: before the first send")
+    {
+        log::info!(
+            "coop: before the first send to {}: {}; game p2p {}",
+            peer_tag(peer_id),
+            full_status(link_status.as_ref(), peer_id),
+            crate::session_probe::game_p2p_state(peer_id),
+        );
+    }
     // We know the peer out of band, so accept its session up front rather than waiting on the
     // SessionRequest callback (which we deliberately don't pump — see COOP-CONNECTION.md). The first
     // outbound send also implicitly opens the session from our side.
-    net.accept_session(peer_id);
+    // Spec 2026-12-07b/06 (`link_lifecycle`, C3): a broken session Steam still holds for this player (closed by it, or
+    // failed here) is closed first, so it cannot refuse this link's sends.
+    if crate::solo_rules::live_link_lifecycle() {
+        if let Some((state, reason, text)) = start_link(&*wire, peer_id)
+            && crate::door_watch::take_line(&BROKEN_START_LINES, LINK_LINES_MAX, "coop: a broken session before the link")
+        {
+            log::info!(
+                "coop: a broken session to {} before the link (state {state}, end reason {reason} \"{text}\"); closed",
+                peer_tag(peer_id)
+            );
+        }
+    } else {
+        wire.accept(peer_id);
+    }
     with_report(|r| r.session_accepted_at = Some(elapsed()));
-    // Fork (2026-12-02): the side channel's Steam link status every few seconds (connection logs).
-    let link_status = crate::steam::LinkStatus::resolve();
-    let mut last_link_log = Instant::now();
 
     log::info!(
         "coop: side-channel up as {} with partner {} (Steam P2P)",
@@ -1007,7 +1673,15 @@ fn run_session(
         set_banner(BANNER_SESSION, Severity::Info, LINKING_MESSAGE);
     }
 
-    let transport = SteamP2PTransport { net, local_id: self_id, peer_id };
+    let watch = Rc::new(RefCell::new(SendWatch::new(Instant::now())));
+    let flags = Rc::new(LinkFlags::default());
+    let transport = SteamP2PTransport {
+        net: Rc::clone(&wire),
+        local_id: self_id,
+        peer_id,
+        watch: Rc::clone(&watch),
+        flags: Rc::clone(&flags),
+    };
     let mut peer =
         Peer::new(self_id, host_id, PROTOCOL_VERSION, crate::state::snapshot(), crate::config::fresh_auth_nonce());
     if is_host {
@@ -1051,6 +1725,7 @@ fn run_session(
     // The build check (docs/plans/2026-12-04/05-build-identity-licence-publish.md): every session starts from a
     // clean reading of the partner's build (a host keeps `discovery` across guests), and judges each change of it.
     discovery.forget_partner_build();
+    forget_build_verdict();
     let our_build = crate::build_info::ours();
     let mut partner_seen = Partner::Unknown;
     let mut build_verdict = Verdict::Unknown;
@@ -1070,22 +1745,48 @@ fn run_session(
     // docs/plans/2026-12-06/13-session-side-fixes.md item 3: when this game first had the host's proof (the host
     // verifies ours about one message trip later; until then it drops our log records).
     let mut host_proof_at: Option<Instant> = None;
+    // Spec 2026-12-07b/06 (`link_lifecycle`): the repairs of this link (all, and those of the current phase: before the
+    // link, then once linked), the last one, when the link went lost, and the lobby owner's readings.
+    let mut repairs = 0u32;
+    let mut repairs_phase = 0u32;
+    let mut last_repair: Option<Instant> = None;
+    let mut lost_at: Option<Instant> = None;
+    let mut owner_at = Instant::now();
+    let mut owner_readings = 0u32;
 
     loop {
+        // Spec 2026-12-07b/06: both switches are read each pass. A goodbye ends the link (and mutes the transport in
+        // the pump that reads it) only once linked, on a guest or a host that keeps its lobby.
+        let lifecycle = crate::solo_rules::live_link_lifecycle();
+        let honour_bye = lifecycle && linked && (!is_host || session_repeat());
+        flags.linked.set(honour_bye);
         // Teardown: the user Left (or a new session superseded us). The caller then drops `discovery` (the
         // lobby is left) and `_forward_guard` resets forwarding; nothing else to undo.
         if stale(generation) {
             // The goodbye of this session, if one was left for it: one message, sent before the lobby is left.
-            if let Some((code, who)) = take_bye(generation)
+            let bye = take_bye(generation);
+            let mut said = false;
+            if let Some((code, who)) = bye.clone()
                 && linked
             {
                 let out = session.peer_mut().progress(crate::session_flow::KIND_SESSION, code, who);
                 session.broadcast(out);
+                said = true;
                 log::info!("coop: said goodbye (code {code})");
             }
             if forward {
                 note_forwarded(forwarded_sent, session.peer().dropped_logs(), crate::forward::queue_drops().saturating_sub(queue_drops_before));
             }
+            if lifecycle {
+                // Our goodbye is acknowledged before the close (at most 1 s, inside the shutdown hook's 3 s).
+                let why = match bye {
+                    Some((crate::session_flow::BYE_QUIT, _)) => LinkEnd::Quit,
+                    _ if said => LinkEnd::OwnBye,
+                    _ => LinkEnd::Leave,
+                };
+                end_link(&*wire, peer_id, generation, why, &flags, partner_has_fix(&build_verdict, &partner_seen), said, repairs);
+            }
+            rejoin_link_end(&watch, link_status.as_ref(), peer_id, true);
             return SessionEnd::Ended;
         }
 
@@ -1123,7 +1824,80 @@ fn run_session(
             heard_at = Instant::now();
         }
         // Fork: shared progress, side channel -> game thread.
-        crate::progress::deliver(session.peer_mut().take_progress());
+        let mut received = session.peer_mut().take_progress();
+        // Spec 2026-12-07b/06 (C1): the goodbye the transport read (it muted the link before the `Peer` saw the batch).
+        // A goodbye the `Peer` did not queue (its proof not verified yet) still reaches session_flow for its sentence.
+        let read_bye = flags.bye.take();
+        let peer_bye = received.iter().find(|e| e.kind == crate::session_flow::KIND_SESSION && e.from == peer_id).map(|e| e.id);
+        if honour_bye
+            && peer_bye.is_none()
+            && let Some(code) = read_bye
+        {
+            received.push(ProgressEvent { from: peer_id, kind: crate::session_flow::KIND_SESSION, id: code, who: String::new() });
+        }
+        let bye_code = peer_bye.or(read_bye.filter(|_| honour_bye));
+        // Rejoin probe: the partner's goodbye (with `link_lifecycle` off the link itself goes on as before).
+        if bye_code.is_some() {
+            let now = Instant::now();
+            *BYE_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((peer_id, now));
+            note_link_ended(peer_id, now);
+            watch.borrow_mut().on_goodbye(now);
+        }
+        crate::progress::deliver(received);
+        // The goodbye ends the link at once (owner decision 3): nothing more is sent to a player who is leaving. A host
+        // passes it over in its lobby until it is seen gone (it leaves the lobby only after its goodbye) and waits for
+        // the next partner; a guest's session of this generation ends (its caller).
+        if honour_bye && let Some(code) = bye_code {
+            end_link(
+                &*wire,
+                peer_id,
+                generation,
+                LinkEnd::ByeReceived(code),
+                &flags,
+                partner_has_fix(&build_verdict, &partner_seen),
+                false,
+                repairs,
+            );
+            if forward {
+                note_forwarded(forwarded_sent, session.peer().dropped_logs(), crate::forward::queue_drops().saturating_sub(queue_drops_before));
+            }
+            rejoin_link_end(&watch, link_status.as_ref(), peer_id, true);
+            if kept_lobby_lost(is_host, owner_readings) {
+                return end_in_lost_lobby(generation);
+            }
+            if is_host {
+                discovery.skip_peer(peer_id);
+                return SessionEnd::PeerLeft;
+            }
+            return SessionEnd::PartnerLeft;
+        }
+        // Spec 2026-12-07b/06 (C5): a send Steam refused (3 or 35) on a session it holds broken or not at all is
+        // repaired: closed, accepted and the hello said again, at most every 2 s and 10 times a phase. A connect in
+        // progress (states 1-3, seconds through the relay) is left alone.
+        if lifecycle
+            && !flags.closing.get()
+            && let Some(code) = flags.broken.take()
+            && repairs_phase < REPAIRS_MAX
+            && last_repair.is_none_or(|t| t.elapsed() >= REPAIR_GAP)
+            && let Some((state, reason, text)) = wire.end_of(peer_id)
+            && repair_due(code, state, last_repair.map(|t| t.elapsed()))
+        {
+            if repairs == 0 && crate::door_watch::take_line(&REPAIR_LINES, LINK_LINES_MAX, "coop: repairing the side channel") {
+                log::info!(
+                    "coop: repairing the side channel to {}: send EResult {code}, state {state}, end reason {reason} \"{text}\"; closed, accepted, hello again",
+                    peer_tag(peer_id)
+                );
+            }
+            wire.close(peer_id);
+            wire.accept(peer_id);
+            session.connect();
+            repairs += 1;
+            repairs_phase += 1;
+            last_repair = Some(Instant::now());
+        }
+        if crate::solo_rules::live_rejoin_watch() {
+            rejoin_lines(&watch, link_status.as_ref(), peer_id, Instant::now(), false);
+        }
         if session.peer().relinks() != relinks {
             relinks = session.peer().relinks();
             log::info!("coop: peer re-linked with a new nonce; sequence gates reset");
@@ -1141,13 +1915,36 @@ fn run_session(
                 let verdict = absence(absent_checks, crate::session_flow::PLAYERS.load(Ordering::Relaxed), heard_at.elapsed());
                 match verdict {
                     Absence::Wait => {}
-                    Absence::Left => return SessionEnd::PeerLeft,
+                    Absence::Left => {
+                        if lifecycle {
+                            end_link(
+                                &*wire,
+                                peer_id,
+                                generation,
+                                LinkEnd::AbsenceLeft,
+                                &flags,
+                                partner_has_fix(&build_verdict, &partner_seen),
+                                false,
+                                repairs,
+                            );
+                        }
+                        rejoin_link_end(&watch, link_status.as_ref(), peer_id, true);
+                        if lifecycle && kept_lobby_lost(is_host, owner_readings) {
+                            return end_in_lost_lobby(generation);
+                        }
+                        return SessionEnd::PeerLeft;
+                    }
                     // Logged once per absence and reason.
                     Absence::InGame | Absence::Answers => {
                         if absent_logged != Some(verdict) {
                             absent_logged = Some(verdict);
                             if verdict == Absence::InGame {
                                 log::info!("coop: the partner left our lobby but is still in the game session; link kept");
+                            } else if crate::solo_rules::live_rejoin_watch() {
+                                log::info!(
+                                    "coop: the partner is not in our lobby's member list but its link still answers; link kept ({})",
+                                    since_bye_text(peer_id, Instant::now())
+                                );
                             } else {
                                 log::info!("coop: the partner is not in our lobby's member list but its link still answers; link kept");
                             }
@@ -1171,6 +1968,11 @@ fn run_session(
             let v = build_check::verdict(&our_build, &partner_seen);
             if v != build_verdict {
                 build_verdict = v;
+                match build_verdict {
+                    Verdict::Same => BUILDS_DIFFER.store(false, Ordering::Relaxed),
+                    Verdict::Differ(_) => BUILDS_DIFFER.store(true, Ordering::Relaxed),
+                    Verdict::Unknown => {}
+                }
                 let step = Instant::now();
                 note_build_verdict(generation, &our_build, &partner_seen, &build_verdict, linked);
                 crate::net_watch::step_took("the build check and its notice", "the co-op thread", step);
@@ -1205,9 +2007,88 @@ fn run_session(
         adopt_host_config(&session, is_host, &mut mirrored);
 
         let was_linked = linked;
+        let was_lost = lost;
         let step = Instant::now();
         update_link_status(&session, peer_id, &mut linked, &mut lost);
         crate::net_watch::step_took("the link status update", "the co-op thread", step);
+        if linked && !was_linked {
+            // Spec 2026-12-07b/06: the repairs start counting again once linked.
+            repairs_phase = 0;
+        }
+        if lifecycle {
+            // Spec 2026-12-07b/06 (D): on the "lost" edge, one repair check (a broken session only); a guest lost a
+            // further 30 s and not joining ends its link (the host keeps it while its lobby lists the partner).
+            if lost && !was_lost {
+                lost_at = Some(Instant::now());
+                if let Some((state, reason, text)) = wire.end_of(peer_id)
+                    && broken_state(state)
+                    && repairs_phase < REPAIRS_MAX
+                {
+                    if repairs == 0 && crate::door_watch::take_line(&REPAIR_LINES, LINK_LINES_MAX, "coop: repairing the side channel") {
+                        log::info!(
+                            "coop: repairing the side channel to {}: lost, state {state}, end reason {reason} \"{text}\"; closed, accepted, hello again",
+                            peer_tag(peer_id)
+                        );
+                    }
+                    wire.close(peer_id);
+                    wire.accept(peer_id);
+                    session.connect();
+                    repairs += 1;
+                    repairs_phase += 1;
+                    last_repair = Some(Instant::now());
+                }
+            } else if !lost {
+                lost_at = None;
+            }
+            if lost_guest_ends(is_host, lost_at.map(|t| t.elapsed()), crate::session_probe::join_state()) {
+                if crate::door_watch::take_line(&LOST_END_LINES, LINK_LINES_MAX, "coop: lost and not joining") {
+                    log::info!(
+                        "coop: {} lost for {} s and not joining; link ended",
+                        peer_tag(peer_id),
+                        heard_at.elapsed().as_secs()
+                    );
+                }
+                end_link(&*wire, peer_id, generation, LinkEnd::LostEnd, &flags, partner_has_fix(&build_verdict, &partner_seen), false, repairs);
+                rejoin_link_end(&watch, link_status.as_ref(), peer_id, true);
+                return SessionEnd::LostEnd;
+            }
+            // Spec 2026-12-07b/06 (D): the lobby's owner, once a second. A host whose Steam dropped out of its own
+            // lobby ends the link and its session (auto_session opens a new lobby); a guest the host's lobby passed
+            // to ends its link and leaves it. Review: only a link that went silent (one that answers is kept, and a
+            // host's later end of it does not wait in the lost lobby: `kept_lobby_lost`), and a guest only when not
+            // joining or in the game session.
+            if owner_at.elapsed() >= Duration::from_secs(1) {
+                owner_at = Instant::now();
+                let reading = discovery.owner_is_self();
+                let lobby_lost = owner_lost(is_host, reading, &mut owner_readings);
+                if owner_ends_link(is_host, lobby_lost, lost, heard_at.elapsed(), crate::session_probe::join_state()) {
+                    let fix = partner_has_fix(&build_verdict, &partner_seen);
+                    if is_host {
+                        if crate::door_watch::take_line(&OWNER_LINES, LINK_LINES_MAX, "coop: lobby owner") {
+                            log::info!(
+                                "coop: our lobby is no longer ours (owner {} x3); link ended",
+                                match reading {
+                                    Some(true) => "self",
+                                    Some(false) => "other",
+                                    None => "unreadable",
+                                }
+                            );
+                        }
+                        end_link(&*wire, peer_id, generation, LinkEnd::LobbyLost, &flags, fix, false, repairs);
+                        rejoin_link_end(&watch, link_status.as_ref(), peer_id, true);
+                        // No failure sentence: the host's view goes Opening and auto_session opens a new lobby.
+                        end_generation(generation);
+                        return SessionEnd::Ended;
+                    }
+                    if crate::door_watch::take_line(&OWNER_LINES, LINK_LINES_MAX, "coop: lobby owner") {
+                        log::info!("coop: the host's lobby passed to us; leaving it");
+                    }
+                    end_link(&*wire, peer_id, generation, LinkEnd::LostEnd, &flags, fix, false, repairs);
+                    rejoin_link_end(&watch, link_status.as_ref(), peer_id, true);
+                    return SessionEnd::LostEnd;
+                }
+            }
+        }
         if linked && !was_linked && !stale(generation) {
             // Handshake landed: mark the session connected and drop the setup banner (the connected
             // toast from `update_link_status` is the user-facing confirmation). Guarded on the generation
@@ -1228,10 +2109,43 @@ fn run_session(
                     "coop: the handshake never completed and the builds differ - that is the likely cause (see BUILD MISMATCH above)"
                 );
             }
-            fail_session(generation, "Couldn't reach your friend, no response. Try again.");
+            if crate::solo_rules::live_rejoin_watch()
+                && crate::door_watch::take_line(&HANDSHAKE_LINES, REJOIN_LINES_MAX, "coop: handshake never completed")
+            {
+                let (n, codes) = watch.borrow().failures().unwrap_or((0, String::new()));
+                log::info!(
+                    "coop: the handshake with {} never completed: {n} failed sends{} ({}); {}",
+                    peer_tag(peer_id),
+                    if n > 0 { format!(" (EResult {codes})") } else { String::new() },
+                    since_bye_text(peer_id, Instant::now()),
+                    full_status(link_status.as_ref(), peer_id),
+                );
+            }
+            // Spec 2026-12-07b/06: the give-up ends the link (its session closed); builds that differ are their own end
+            // (never retried).
+            let why = if matches!(build_verdict, Verdict::Differ(_)) { LinkEnd::Differ } else { LinkEnd::GaveUp };
+            if lifecycle {
+                end_link(&*wire, peer_id, generation, why, &flags, partner_has_fix(&build_verdict, &partner_seen), false, repairs);
+            }
             if forward {
                 note_forwarded(forwarded_sent, session.peer().dropped_logs(), crate::forward::queue_drops().saturating_sub(queue_drops_before));
             }
+            // A host that keeps its lobby goes back to waiting in it, nothing said: the guest is passed over until it is
+            // seen gone (or 30 s), then any member is resolved again. (Off: build 23 left the lobby and auto_session
+            // opened it again 15 s later.)
+            if lifecycle && is_host && session_repeat() {
+                if crate::door_watch::take_line(&HOST_GAVE_UP_LINES, LINK_LINES_MAX, "coop: the handshake gave up") {
+                    log::info!("coop: the handshake with {} gave up; back to waiting in our lobby", peer_tag(peer_id));
+                }
+                rejoin_link_end(&watch, link_status.as_ref(), peer_id, false);
+                if kept_lobby_lost(is_host, owner_readings) {
+                    return end_in_lost_lobby(generation);
+                }
+                discovery.skip_peer(peer_id);
+                return SessionEnd::PeerLeft;
+            }
+            fail_session(generation, "Couldn't reach your friend, no response. Try again.", why);
+            rejoin_link_end(&watch, link_status.as_ref(), peer_id, false);
             return SessionEnd::Ended;
         }
 
@@ -1290,7 +2204,7 @@ fn note_build_verdict(generation: u64, ours: &Build, partner: &Partner, verdict:
 /// field isn't clobbered by the sync — then toast it once. `mirrored` is the change-detector seed,
 /// updated in place so only a *changed* sync re-applies (the no-op initial seed never toasts). A no-op
 /// for a host: its own config is authoritative, so it has nothing to adopt.
-fn adopt_host_config(session: &Session<SteamP2PTransport>, is_host: bool, mirrored: &mut Config) {
+fn adopt_host_config<W: Wire>(session: &Session<SteamP2PTransport<W>>, is_host: bool, mirrored: &mut Config) {
     if is_host {
         return;
     }
@@ -1410,19 +2324,33 @@ fn wait_self_id(generation: u64) -> Option<PeerId> {
 /// payload is one encoded [`unseamless_core::protocol::ModMessage`] — `ISteamNetworkingMessages` is
 /// message-oriented, so each send maps to exactly one received frame (no stream framing needed, unlike
 /// the TCP bridge).
-struct SteamP2PTransport {
-    net: Networking,
+struct SteamP2PTransport<W: Wire = SteamWire> {
+    net: Rc<W>,
     local_id: PeerId,
     peer_id: PeerId,
+    /// This link's sends as Steam answered them (rejoin probe; shared with the link's loop, one thread).
+    watch: Rc<RefCell<SendWatch>>,
+    /// Spec 2026-12-07b/06: the link's lifecycle cells (shared with the link's loop, one thread).
+    flags: Rc<LinkFlags>,
 }
 
-impl Transport for SteamP2PTransport {
+impl<W: Wire> Transport for SteamP2PTransport<W> {
     fn send(&mut self, bytes: &[u8]) {
+        // Spec 2026-12-07b/06 (C1): a link that is ending sends nothing (not even the pump's broadcast after the
+        // goodbye was read in the same pump).
+        if self.flags.closing.get() {
+            return;
+        }
         // Count only sends Steam accepted for delivery — paired with the received count below, a
         // `sent > 0, received = 0` report is the unambiguous one-way-NAT signature.
-        if self.net.send_to(self.peer_id, bytes) {
+        let result = self.net.send_code(self.peer_id, bytes);
+        if result == steam::RESULT_OK {
             with_report(|r| r.messages_sent += 1);
         }
+        if result == RESULT_NO_CONNECTION || result == RESULT_CONNECT_FAILED {
+            self.flags.broken.set(Some(result));
+        }
+        self.watch.borrow_mut().on_send(result, Instant::now());
     }
 
     fn poll(&mut self) -> Vec<(PeerId, Vec<u8>)> {
@@ -1439,7 +2367,17 @@ impl Transport for SteamP2PTransport {
         // deliver from a user whose session we never accepted (we accept only `peer_id`), but that's
         // an implicit Steam semantic — make the 2-player invariant explicit here so a stray frame
         // from anyone else is dropped before it can reach the `Peer` (roster, actions, liveness).
-        frames.into_iter().filter(|(from, _)| *from == self.peer_id).collect()
+        let frames: Vec<(PeerId, Vec<u8>)> = frames.into_iter().filter(|(from, _)| *from == self.peer_id).collect();
+        // Spec 2026-12-07b/06 (C1): once linked, the partner's goodbye mutes the link before the `Peer` handles the
+        // batch, so the broadcast at the end of this pump sends nothing to a player who is leaving.
+        if self.flags.linked.get()
+            && !self.flags.closing.get()
+            && let Some(code) = goodbye_in(&frames)
+        {
+            self.flags.closing.set(true);
+            self.flags.bye.set(Some(code));
+        }
+        frames
     }
 
     fn local_id(&self) -> PeerId {
@@ -1504,5 +2442,418 @@ mod tests {
         assert_eq!(absence(3, 1, heard), Absence::Answers);
         assert_eq!(absence(30, 0, Duration::from_millis(2999)), Absence::Answers);
         assert_eq!(absence(31, 0, quiet), Absence::Left);
+    }
+
+    /// Spec 2026-12-07b/01 (rejoin probe): from the partner's goodbye on, every send is counted (refused or not), and
+    /// the count is told once: when the link ends, or 10 s after the goodbye (then the link's end tells nothing more).
+    #[test]
+    fn sends_after_a_goodbye_are_counted_until_the_link_ends() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut w = SendWatch::new(t0);
+        w.on_send(steam::RESULT_OK, at(10));
+        assert_eq!(w.after_bye_due(at(20), true), None, "no goodbye: nothing to tell");
+        w.on_goodbye(at(1000));
+        w.on_goodbye(at(1500));
+        w.on_send(steam::RESULT_OK, at(1100));
+        w.on_send(35, at(2000));
+        w.on_send(steam::RESULT_OK, at(3000));
+        assert_eq!(w.after_bye_due(at(4000), false), None, "the link goes on, under 10 s");
+        assert_eq!(w.after_bye_due(at(4500), true), Some((3, Duration::from_millis(3500))));
+        assert_eq!(w.after_bye_due(at(5000), true), None, "told once");
+        w.on_send(steam::RESULT_OK, at(5000));
+        assert_eq!(w.after_bye, 3, "not counted after the line");
+
+        // A link that goes on past 10 s: told at 10 s, over 10 s.
+        let mut w = SendWatch::new(t0);
+        w.on_goodbye(at(0));
+        for i in 0..5 {
+            w.on_send(steam::RESULT_OK, at(i * 100));
+        }
+        assert_eq!(w.after_bye_due(at(9999), false), None);
+        assert_eq!(w.after_bye_due(at(12_000), false), Some((5, AFTER_BYE_WINDOW)));
+        assert_eq!(w.after_bye_due(at(13_000), true), None);
+    }
+
+    /// Spec 2026-12-07b/01: a link's first refused send is told once (with its time since the link start); later
+    /// refusals are only counted, with their distinct codes, for the link's end.
+    #[test]
+    fn the_first_failed_send_is_logged_once_per_link() {
+        let t0 = Instant::now();
+        let mut w = SendWatch::new(t0);
+        w.on_send(steam::RESULT_OK, t0);
+        assert_eq!(w.take_first(), None);
+        assert_eq!(w.failures(), None);
+        w.on_send(35, t0 + Duration::from_micros(17));
+        w.on_send(35, t0 + Duration::from_millis(500));
+        w.on_send(3, t0 + Duration::from_secs(1));
+        assert_eq!(w.take_first(), Some((35, Duration::from_micros(17))));
+        assert_eq!(w.take_first(), None, "once");
+        w.on_send(35, t0 + Duration::from_secs(2));
+        assert_eq!(w.take_first(), None, "a later refusal is not a first one");
+        assert_eq!(w.failures(), Some((4, "35, 3".to_string())));
+        // The next link starts its own watch.
+        let mut next = SendWatch::new(t0 + Duration::from_secs(5));
+        next.on_send(3, t0 + Duration::from_secs(6));
+        assert_eq!(next.take_first(), Some((3, Duration::from_secs(1))));
+    }
+
+    // ---- Spec 2026-12-07b/06: the link's lifecycle (a fake wire in place of Steam) ----
+
+    const ME: PeerId = 0x0100_0000_0000_0001;
+    const THEM: PeerId = 0x0100_0000_0000_0002;
+
+    /// A fake [`Wire`]: inbound frames, the send count, a log of the session calls, and Steam's answers.
+    #[derive(Default)]
+    struct FakeWire {
+        inbound: RefCell<Vec<(PeerId, Vec<u8>)>>,
+        sends: Cell<u32>,
+        calls: RefCell<Vec<&'static str>>,
+        send_result: Cell<i32>,
+        /// `end_of`'s answer (`None`: no status query).
+        end: RefCell<Option<(i32, i32, String)>>,
+        /// `queue`'s answers, one per call (the last one repeats).
+        queue: RefCell<Vec<(i32, i32, i32)>>,
+    }
+
+    impl Wire for FakeWire {
+        fn send_code(&self, _peer: PeerId, _bytes: &[u8]) -> i32 {
+            self.sends.set(self.sends.get() + 1);
+            self.send_result.get()
+        }
+        fn receive(&self) -> Vec<(PeerId, Vec<u8>)> {
+            std::mem::take(&mut *self.inbound.borrow_mut())
+        }
+        fn accept(&self, _peer: PeerId) -> bool {
+            self.calls.borrow_mut().push("accept");
+            true
+        }
+        fn close(&self, _peer: PeerId) -> bool {
+            self.calls.borrow_mut().push("close");
+            true
+        }
+        fn end_of(&self, _peer: PeerId) -> Option<(i32, i32, String)> {
+            self.calls.borrow_mut().push("end_of");
+            self.end.borrow().clone()
+        }
+        fn queue(&self, _peer: PeerId) -> Option<(i32, i32, i32)> {
+            self.calls.borrow_mut().push("queue");
+            let mut q = self.queue.borrow_mut();
+            if q.len() > 1 { Some(q.remove(0)) } else { q.first().copied() }
+        }
+    }
+
+    fn test_peer(id: PeerId, host: PeerId, nonce: u8) -> Peer {
+        let mut config = Config::default();
+        config.session.password = "test-password".into();
+        Peer::new(id, host, PROTOCOL_VERSION, config, [nonce; unseamless_core::protocol::AUTH_NONCE_LEN])
+    }
+
+    fn bye_frame(code: u32) -> (PeerId, Vec<u8>) {
+        (THEM, ModMessage::Progress { seq: 1, kind: crate::session_flow::KIND_SESSION, id: code, who: String::new() }.encode())
+    }
+
+    /// The partner's hello (its `Peer::connect`), which our `Peer` answers with sends.
+    fn hello_frames() -> Vec<(PeerId, Vec<u8>)> {
+        test_peer(THEM, THEM, 0x22).connect().into_iter().map(|m| (THEM, m.encode())).collect()
+    }
+
+    fn session_over(wire: &Rc<FakeWire>, flags: &Rc<LinkFlags>) -> Session<SteamP2PTransport<FakeWire>> {
+        let transport = SteamP2PTransport {
+            net: Rc::clone(wire),
+            local_id: ME,
+            peer_id: THEM,
+            watch: Rc::new(RefCell::new(SendWatch::new(Instant::now()))),
+            flags: Rc::clone(flags),
+        };
+        Session::new(test_peer(ME, THEM, 0x11), transport)
+    }
+
+    #[test]
+    fn a_received_goodbye_means_no_send_after_the_pump_that_read_it() {
+        // Control: without the goodbye our Peer answers the hello (sends go out).
+        let wire = Rc::new(FakeWire::default());
+        let flags = Rc::new(LinkFlags::default());
+        flags.linked.set(true);
+        wire.inbound.borrow_mut().extend(hello_frames());
+        let mut session = session_over(&wire, &flags);
+        session.pump();
+        assert!(wire.sends.get() > 0, "the hello is answered");
+        assert!(!flags.closing.get());
+        // The same batch with the partner's goodbye in it: nothing is sent in the pump that read it, or after.
+        let wire = Rc::new(FakeWire::default());
+        let flags = Rc::new(LinkFlags::default());
+        flags.linked.set(true);
+        wire.inbound.borrow_mut().extend(hello_frames());
+        wire.inbound.borrow_mut().push(bye_frame(crate::session_flow::BYE_QUIT));
+        let mut session = session_over(&wire, &flags);
+        session.pump();
+        assert_eq!(wire.sends.get(), 0, "no send after the goodbye was read");
+        assert!(flags.closing.get());
+        assert_eq!(flags.bye.get(), Some(crate::session_flow::BYE_QUIT));
+        session.maintain();
+        session.connect();
+        assert_eq!(wire.sends.get(), 0, "nor in a later maintain or hello");
+    }
+
+    #[test]
+    fn a_goodbye_before_the_link_is_ignored() {
+        let wire = Rc::new(FakeWire::default());
+        let flags = Rc::new(LinkFlags::default());
+        wire.inbound.borrow_mut().push(bye_frame(crate::session_flow::BYE_LEFT));
+        assert_eq!(goodbye_in(&[bye_frame(crate::session_flow::BYE_LEFT)]), Some(crate::session_flow::BYE_LEFT));
+        let mut session = session_over(&wire, &flags);
+        session.pump();
+        assert!(!flags.closing.get(), "not linked: the goodbye does not mute the link");
+        assert_eq!(flags.bye.get(), None);
+        session.connect();
+        assert!(wire.sends.get() > 0);
+    }
+
+    #[test]
+    fn the_switch_off_keeps_build_23s_link() {
+        // With `link_lifecycle` off the loop never sets `linked` or `closing`: a goodbye is read as before (the
+        // Peer's progress), the transport keeps sending, and a refused send changes nothing the loop acts on.
+        let flags = LinkFlags::default();
+        assert!(!flags.linked.get() && !flags.closing.get() && flags.broken.get().is_none() && flags.bye.get().is_none());
+        let wire = Rc::new(FakeWire::default());
+        let flags = Rc::new(flags);
+        wire.inbound.borrow_mut().extend(hello_frames());
+        wire.inbound.borrow_mut().push(bye_frame(crate::session_flow::BYE_HOST_CLOSED));
+        let mut session = session_over(&wire, &flags);
+        session.pump();
+        assert!(wire.sends.get() > 0);
+        assert!(!flags.closing.get());
+        assert!(wire.calls.borrow().is_empty(), "no close, no accept, no status read");
+    }
+
+    #[test]
+    fn a_refused_send_marks_the_link_for_a_repair() {
+        let wire = Rc::new(FakeWire::default());
+        let flags = Rc::new(LinkFlags::default());
+        let mut session = session_over(&wire, &flags);
+        wire.send_result.set(steam::RESULT_OK);
+        session.connect();
+        assert_eq!(flags.broken.get(), None);
+        wire.send_result.set(RESULT_CONNECT_FAILED);
+        session.connect();
+        assert_eq!(flags.broken.get(), Some(35));
+        flags.broken.set(None);
+        wire.send_result.set(RESULT_NO_CONNECTION);
+        session.connect();
+        assert_eq!(flags.broken.get(), Some(3));
+    }
+
+    #[test]
+    fn the_start_closes_only_a_broken_session() {
+        for (state, closes) in [(4, true), (5, true), (0, false), (1, false), (2, false), (3, false)] {
+            let wire = FakeWire::default();
+            *wire.end.borrow_mut() = Some((state, 1001, "reason".to_string()));
+            let closed = start_link(&wire, THEM);
+            assert_eq!(closed.is_some(), closes, "state {state}");
+            let want: Vec<&str> = if closes { vec!["end_of", "close", "accept"] } else { vec!["end_of", "accept"] };
+            assert_eq!(*wire.calls.borrow(), want, "state {state}");
+        }
+        // No status query: accepted as before.
+        let wire = FakeWire::default();
+        assert_eq!(start_link(&wire, THEM), None);
+        assert_eq!(*wire.calls.borrow(), vec!["end_of", "accept"]);
+        assert!(close_before_accept(4) && close_before_accept(5));
+        assert!(!close_before_accept(0) && !close_before_accept(3));
+    }
+
+    #[test]
+    fn close_at_end_table() {
+        use LinkEnd::*;
+        use crate::session_flow::{BYE_HOST_CLOSED, BYE_LEFT, BYE_QUIT};
+        // The partner quits (its process exits): always closed.
+        for state in [0, 1, 2, 3, 4, 5] {
+            assert!(close_at_end(ByeReceived(BYE_QUIT), state, false), "state {state}: the partner's process exits");
+        }
+        // Every other end, ours or the partner's: closed toward a partner with the fix, or a broken session; never
+        // toward a partner without the fix (build 22) whose process stays up, in states 0-3 (review 2026-12-07b/06).
+        for end in [ByeReceived(BYE_LEFT), ByeReceived(BYE_HOST_CLOSED), GaveUp, AbsenceLeft, LostEnd, LobbyLost, Differ, OwnBye, Leave, Quit] {
+            for state in [0, 1, 2, 3] {
+                assert!(close_at_end(end, state, true), "{end:?} state {state}: a partner with the fix");
+                assert!(!close_at_end(end, state, false), "{end:?} state {state}: a build 22 partner keeps its session");
+            }
+            assert!(close_at_end(end, 4, false) && close_at_end(end, 5, false), "{end:?}: broken anyway");
+        }
+        for end in [NotFound, Refused, SetupFailed] {
+            assert!(!close_at_end(end, 4, true), "{end:?}: never linked");
+        }
+        // The retryable ends are the ones auto_session tries again.
+        let retry: Vec<LinkEnd> =
+            [ByeReceived(1), OwnBye, Leave, Quit, GaveUp, AbsenceLeft, LostEnd, LobbyLost, NotFound, Refused, Differ, SetupFailed]
+                .into_iter()
+                .filter(|e| e.retryable())
+                .collect();
+        assert_eq!(retry, vec![GaveUp, LostEnd, LobbyLost, NotFound, Refused]);
+    }
+
+    #[test]
+    fn partner_has_fix_reads_same_or_release_23() {
+        let token = |release: &str| Partner::Token(format!("1|{release}|abc123|def456"));
+        assert!(partner_has_fix(&Verdict::Same, &Partner::Unknown));
+        assert!(partner_has_fix(&Verdict::Unknown, &token("23")));
+        assert!(partner_has_fix(&Verdict::Differ("x".into()), &token("24")));
+        assert!(partner_has_fix(&Verdict::Unknown, &token("100")));
+        assert!(!partner_has_fix(&Verdict::Unknown, &token("22")));
+        assert!(!partner_has_fix(&Verdict::Unknown, &token("dev")));
+        assert!(!partner_has_fix(&Verdict::Unknown, &Partner::Older));
+        assert!(!partner_has_fix(&Verdict::Unknown, &Partner::Unknown));
+        assert!(!partner_has_fix(&Verdict::Unknown, &Partner::Token("garbage".into())));
+    }
+
+    #[test]
+    fn a_repair_never_closes_a_connecting_session() {
+        for state in [1, 2, 3] {
+            assert!(!repair_due(35, state, None), "state {state}: a connect in progress");
+            assert!(!repair_due(3, state, None), "state {state}");
+        }
+        for state in [0, 4, 5] {
+            assert!(repair_due(35, state, None), "state {state}");
+            assert!(repair_due(3, state, None), "state {state}");
+        }
+        // Only a refusal repairs.
+        assert!(!repair_due(1, 4, None));
+        assert!(!repair_due(2, 4, None));
+    }
+
+    #[test]
+    fn repairs_are_two_seconds_apart() {
+        assert!(!repair_due(35, 4, Some(Duration::from_millis(1999))));
+        assert!(repair_due(35, 4, Some(REPAIR_GAP)));
+        assert!(repair_due(35, 4, Some(Duration::from_secs(9))));
+        assert_eq!(REPAIRS_MAX, 10);
+    }
+
+    #[test]
+    fn our_goodbye_is_acknowledged_before_the_close() {
+        // The pure wait, on a simulated clock: acknowledged, not connected, capped, no status.
+        let poll = |answers: Vec<Option<(i32, i32, i32)>>| {
+            let mut answers = answers.into_iter();
+            let mut clock = Duration::ZERO;
+            wait_for_ack(
+                move || answers.next().flatten(),
+                move || {
+                    clock += ACK_POLL;
+                    clock
+                },
+                ACK_MAX,
+            )
+        };
+        assert_eq!(poll(vec![Some((3, 1, 0)), Some((3, 0, 1)), Some((3, 0, 0))]), (Ack::Acked, ACK_POLL * 2));
+        assert_eq!(poll(vec![Some((3, 1, 0)), Some((4, 1, 0))]), (Ack::NotConnected(4), ACK_POLL));
+        assert_eq!(poll(vec![None]), (Ack::NoStatus, Duration::ZERO));
+        let (ack, waited) = poll(vec![Some((3, 1, 1)); 200]);
+        assert_eq!(ack, Ack::Capped);
+        assert!(waited >= ACK_MAX && waited < ACK_MAX + ACK_POLL * 2);
+        // The link's end: muted, the queue read until acknowledged, then the status, then the close.
+        let wire = FakeWire::default();
+        *wire.queue.borrow_mut() = vec![(3, 1, 0), (3, 0, 0)];
+        *wire.end.borrow_mut() = Some((3, 0, String::new()));
+        let flags = LinkFlags::default();
+        end_link(&wire, THEM, 0, LinkEnd::OwnBye, &flags, true, true, 0);
+        assert!(flags.closing.get());
+        assert_eq!(*wire.calls.borrow(), vec!["queue", "queue", "end_of", "close"]);
+        // A build 22 partner: acknowledged, the session left open.
+        let wire = FakeWire::default();
+        *wire.queue.borrow_mut() = vec![(3, 0, 0)];
+        *wire.end.borrow_mut() = Some((3, 0, String::new()));
+        end_link(&wire, THEM, 0, LinkEnd::OwnBye, &LinkFlags::default(), false, true, 0);
+        assert_eq!(*wire.calls.borrow(), vec!["queue", "end_of"]);
+        // No goodbye of ours: no wait.
+        let wire = FakeWire::default();
+        end_link(&wire, THEM, 0, LinkEnd::GaveUp, &LinkFlags::default(), true, false, 2);
+        assert_eq!(*wire.calls.borrow(), vec!["end_of", "close"]);
+        // A give-up toward a partner without the fix (build 22), its session connecting: left open (review).
+        let wire = FakeWire::default();
+        *wire.end.borrow_mut() = Some((1, 0, String::new()));
+        end_link(&wire, THEM, 0, LinkEnd::GaveUp, &LinkFlags::default(), false, false, 0);
+        assert_eq!(*wire.calls.borrow(), vec!["end_of"]);
+    }
+
+    #[test]
+    fn end_generation_ends_only_its_own_generation() {
+        let counter = AtomicU64::new(7);
+        assert!(!end_generation_in(&counter, 6), "an older generation's end moves nothing");
+        assert_eq!(counter.load(Ordering::Relaxed), 7);
+        assert!(end_generation_in(&counter, 7));
+        assert_eq!(counter.load(Ordering::Relaxed), 8);
+        assert!(!end_generation_in(&counter, 7), "once");
+        assert_eq!(counter.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn a_lost_guest_ends_only_when_not_joining() {
+        use crate::session_probe::JoinState::*;
+        let long = Some(LOST_END_AFTER);
+        assert!(lost_guest_ends(false, long, Idle));
+        assert!(lost_guest_ends(false, long, Wanted));
+        assert!(!lost_guest_ends(false, long, Joining), "the join driver ends a join in flight");
+        assert!(!lost_guest_ends(false, long, Leaving));
+        assert!(!lost_guest_ends(false, long, InSession), "in the game session: the join driver ends it");
+        assert!(!lost_guest_ends(false, Some(Duration::from_secs(29)), Idle), "not yet");
+        assert!(!lost_guest_ends(false, None, Idle), "not lost");
+        assert!(!lost_guest_ends(true, long, Idle), "a host keeps its link while its lobby lists the partner");
+    }
+
+    #[test]
+    fn three_foreign_owner_readings_lose_the_lobby() {
+        // A host: readings that are not itself, three in a row.
+        let mut n = 0;
+        assert!(!owner_lost(true, Some(false), &mut n));
+        assert!(!owner_lost(true, None, &mut n));
+        assert!(owner_lost(true, Some(false), &mut n));
+        // One reading of itself starts the count again.
+        let mut n = 0;
+        assert!(!owner_lost(true, Some(false), &mut n));
+        assert!(!owner_lost(true, Some(false), &mut n));
+        assert!(!owner_lost(true, Some(true), &mut n));
+        assert!(!owner_lost(true, Some(false), &mut n));
+        // A guest: the host's lobby passed to it (readings of itself); unreadable is not.
+        let mut n = 0;
+        assert!(!owner_lost(false, None, &mut n));
+        assert!(!owner_lost(false, Some(false), &mut n));
+        assert!(!owner_lost(false, Some(true), &mut n));
+        assert!(!owner_lost(false, Some(true), &mut n));
+        assert!(owner_lost(false, Some(true), &mut n));
+    }
+
+    #[test]
+    fn a_new_search_forgets_the_build_verdict() {
+        // Review of 2026-12-07b/06: a Differ read on an earlier partner (or an earlier build of this one) no longer
+        // stops the retries of a later search; run_discovery_inner and run_session both start with this.
+        BUILDS_DIFFER.store(true, Ordering::Relaxed);
+        assert!(builds_differ());
+        forget_build_verdict();
+        assert!(!builds_differ());
+    }
+
+    #[test]
+    fn a_link_that_answers_is_never_ended_over_the_lobby_owner() {
+        use crate::session_probe::JoinState::*;
+        let quiet = ABSENT_SILENCE;
+        let heard = Duration::from_millis(200);
+        // Review of 2026-12-07b/06: a host dropped from its own lobby for a few seconds while the relay link to its
+        // guest still answers keeps the link (and the guest in its world keeps the side channel).
+        assert!(!owner_ends_link(true, true, false, heard, Idle), "host: the link answers");
+        assert!(!owner_ends_link(false, true, false, heard, Idle), "guest: the link answers");
+        // Silent (lost, or nothing heard for 3 s): ended.
+        assert!(owner_ends_link(true, true, true, heard, InSession), "host: lost");
+        assert!(owner_ends_link(true, true, false, quiet, Joining), "host: silent");
+        assert!(owner_ends_link(false, true, false, quiet, Idle));
+        assert!(owner_ends_link(false, true, true, heard, Wanted));
+        // A guest joining or in the game session: the join driver ends those, never the owner readings.
+        assert!(!owner_ends_link(false, true, true, quiet, InSession), "guest in the host's world");
+        assert!(!owner_ends_link(false, true, true, quiet, Joining));
+        assert!(!owner_ends_link(false, true, true, quiet, Leaving));
+        // No lost lobby: nothing.
+        assert!(!owner_ends_link(true, false, true, quiet, Idle));
+        // A host whose link ends later while its lobby still reads lost does not wait in that lobby.
+        assert!(kept_lobby_lost(true, OWNER_READINGS));
+        assert!(!kept_lobby_lost(true, OWNER_READINGS - 1));
+        assert!(!kept_lobby_lost(false, OWNER_READINGS), "a guest never waits in a lobby");
     }
 }

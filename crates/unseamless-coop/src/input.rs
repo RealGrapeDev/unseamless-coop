@@ -38,7 +38,7 @@
 //! hooks are installed once and never removed (process-lifetime, like our task handles — unhooking a
 //! live input path is a use-after-free risk).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
 use pelite::pe64::imports::Import;
@@ -410,7 +410,7 @@ pub unsafe fn install() -> Result<(), HookError> {
     // Controller hook is best-effort: a failure leaves keyboard/mouse suppression (the critical path)
     // intact, so log and continue rather than fail the whole install. Without it, the pad just isn't
     // blanked and can't drive the menu — the backtick key still toggles and navigates.
-    match unsafe { install_xinput() } {
+    match install_xinput_once() {
         Ok(()) => log::info!(
             "input: hooked XInput GetState via the game's IAT (controller menu nav + RB+L3+R3 toggle; pad blanked while open)"
         ),
@@ -419,6 +419,32 @@ pub unsafe fn install() -> Result<(), HookError> {
         ),
     }
     Ok(())
+}
+
+/// [`install_xinput`]'s state: 0 not tried, 1 installed (or being installed), 2 failed.
+static XINPUT_INSTALL: AtomicU8 = AtomicU8::new(0);
+
+/// [`install_xinput`] at most once per process, whoever asks first (the overlay's install, or boss_clear's probe on a
+/// guest: docs/plans/2026-12-07b/02-boss-clear-keeps-session.md). A second swap would record our own replacement as
+/// the original and call itself, so every caller goes through here. `Ok` when the capture is (or is being) installed.
+pub(crate) fn install_xinput_once() -> Result<(), HookError> {
+    match XINPUT_INSTALL.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => {
+            // SAFETY: the IAT swap of `install_xinput`, run once (the state above).
+            let r = unsafe { install_xinput() };
+            if r.is_err() {
+                XINPUT_INSTALL.store(2, Ordering::SeqCst);
+            }
+            r
+        }
+        Err(1) => Ok(()),
+        Err(_) => Err(HookError::ExportNotFound("XInputGetState (an earlier install failed)")),
+    }
+}
+
+/// Whether the pad capture is installed: [`pad_snapshot`] reads the live pad (no blanking without the overlay).
+pub(crate) fn pad_capture_on() -> bool {
+    XINPUT_INSTALL.load(Ordering::Relaxed) == 1
 }
 
 /// Interpose `XInputGetState` through the **game's import table (IAT)** — never by patching

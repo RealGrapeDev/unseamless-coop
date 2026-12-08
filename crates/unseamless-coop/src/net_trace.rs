@@ -16,6 +16,14 @@
 //! change: [`detail_for`]), every message is logged with its type, length, the first bytes and the session
 //! state, up to [`DETAIL_MAX`] lines a session. The side channel's frames (ours) are logged the same way.
 //! Live switch `net_watch`.
+//!
+//! 2026-12-07 (docs/plans/2026-12-07b/02-boss-clear-keeps-session.md, PORT item 121), whatever the switches:
+//! - every read that returned a message notes its time, its caller (rva) and its rate per member and type
+//!   ([`read_age`], [`read_notes`]: net_watch's unread guard and boss_clear's samples);
+//! - type 0x0e (a Lua event: family, id, two arguments) in and out gets its own line, the first 20 per id, then a
+//!   count per id each window (with `boss_clear_watch` or `net_watch` on);
+//! - a session member's departure event (boss_clear::drop_read) is answered as nothing: the game's read has taken it
+//!   off the queue, so no handler runs it and its chunk is free.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -245,16 +253,197 @@ type ReadFn = extern "win64" fn(usize, usize, u32, usize, u32, u8) -> u32;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const READ_FORWARDS: usize = <ReadFn as crate::hook::Arity>::ARGS;
 
+/// The game's Lua event message (16 bytes: family, event id, two arguments; the sender `0x140CA0360`, the reader
+/// `0x140C9B5A0` through the any-member poll `0x140CB1F70`). docs/plans/2026-12-07b/02-boss-clear-keeps-session.md.
+const LUA_EVENT: u8 = 0x0e;
+
+/// The family and event id of a Lua event message at `data` with `len` bytes, `readable` of them the caller's (never
+/// more than 8 bytes read).
+fn lua_event_at(kind: u32, data: usize, len: u32, readable: u32) -> Option<(u32, u32)> {
+    if (kind & 0xff) as u8 != LUA_EVENT || len.min(readable) < 8 {
+        return None;
+    }
+    let head: Vec<u8> = (0..8).map(|i| peek::<u8>(data + i)).collect();
+    unseamless_core::boss_clear::lua_event(&head)
+}
+
+/// What the per-member read answers its caller (pure): the original's length, or 0 for a Lua event message `drop` takes
+/// (the game's read has consumed it, so its buffer chunk is free; no handler sees it).
+fn answered_len(len: u32, kind: u32, event: Option<(u32, u32)>, drop: impl FnOnce(u32, u32) -> bool) -> u32 {
+    match event {
+        Some((family, id)) if len != 0 && (kind & 0xff) as u8 == LUA_EVENT && drop(family, id) => 0,
+        _ => len,
+    }
+}
+
+/// When this game last read a message of one type from one member, the read's caller (rva), and its rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReadNote {
+    pub last: Instant,
+    pub caller_rva: usize,
+    /// Reads per second over the last full window of [`WINDOW`] (0 before the first window ends).
+    pub per_s: f32,
+    /// Closed windows in a row that were steady (`unseamless_core::boss_clear::steady_window`); 0 after a burst or a hole.
+    pub steady: u32,
+    this_window: u32,
+    window_from: Instant,
+    /// The longest time between two reads in the open window.
+    gap_max: Duration,
+}
+
+/// The read notes of every (member, type) (pure over the times given; kept small: cleared past [`READ_BOOK_MAX`];
+/// emptied when this game enters or leaves a session).
+#[derive(Default)]
+pub(crate) struct ReadBook {
+    notes: HashMap<(u64, u8), ReadNote>,
+}
+
+const READ_BOOK_MAX: usize = 512;
+
+impl ReadBook {
+    pub(crate) fn note(&mut self, peer: u64, kind: u8, now: Instant, caller_rva: usize) {
+        if self.notes.len() >= READ_BOOK_MAX && !self.notes.contains_key(&(peer, kind)) {
+            self.notes.clear();
+        }
+        let n = self.notes.entry((peer, kind)).or_insert(ReadNote {
+            last: now,
+            caller_rva,
+            per_s: 0.0,
+            steady: 0,
+            this_window: 0,
+            window_from: now,
+            gap_max: Duration::ZERO,
+        });
+        // The time since the last read belongs to the window this read may close.
+        n.gap_max = n.gap_max.max(now.saturating_duration_since(n.last));
+        let span = now.saturating_duration_since(n.window_from);
+        if span >= WINDOW {
+            n.per_s = n.this_window as f32 / span.as_secs_f32();
+            n.steady = if unseamless_core::boss_clear::steady_window(n.per_s, n.gap_max) { n.steady.saturating_add(1) } else { 0 };
+            n.this_window = 0;
+            n.window_from = now;
+            n.gap_max = Duration::ZERO;
+        }
+        n.this_window += 1;
+        n.last = now;
+        n.caller_rva = caller_rva;
+    }
+
+    /// How long ago the last read of `kind` from `peer` was, and its caller (rva).
+    pub(crate) fn age(&self, peer: u64, kind: u8, now: Instant) -> Option<(Duration, usize)> {
+        self.notes.get(&(peer, kind)).map(|n| (now.saturating_duration_since(n.last), n.caller_rva))
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<((u64, u8), ReadNote)> {
+        self.notes.iter().map(|(k, v)| (*k, *v)).collect()
+    }
+
+    /// A new session: no note of an older one is kept.
+    pub(crate) fn clear(&mut self) {
+        self.notes.clear();
+    }
+}
+
+static READS: Mutex<Option<ReadBook>> = Mutex::new(None);
+
+/// How long ago this game last read a message of `kind` from `steam_id`, and that read's caller (rva).
+pub(crate) fn read_age(steam_id: u64, kind: u8) -> Option<(Duration, usize)> {
+    READS.try_lock().ok().and_then(|g| g.as_ref().and_then(|b| b.age(steam_id, kind, Instant::now())))
+}
+
+/// Every (member, type) read note (the unread guard's view).
+pub(crate) fn read_notes() -> Vec<((u64, u8), ReadNote)> {
+    READS.try_lock().ok().and_then(|g| g.as_ref().map(ReadBook::snapshot)).unwrap_or_default()
+}
+
+/// The Lua event lines: the first [`EVENT_LINES_PER_ID`] per (direction, family, id) in a session, then a count per id
+/// each window (pure; the death spam is about 120 a second). Started over when this game enters or leaves a session.
+#[derive(Default)]
+pub(crate) struct EventLines {
+    lines: HashMap<(bool, u32, u32), u32>,
+    window: HashMap<(u32, u32), u32>,
+}
+
+const EVENT_LINES_PER_ID: u32 = 20;
+const EVENT_IDS_MAX: usize = 256;
+
+impl EventLines {
+    /// One event; true to write its own line.
+    pub(crate) fn note(&mut self, inbound: bool, family: u32, id: u32) -> bool {
+        // Past 256 ids a new id gets no lines of its own, but it is still counted each window.
+        let own_line = if self.lines.len() >= EVENT_IDS_MAX && !self.lines.contains_key(&(inbound, family, id)) {
+            false
+        } else {
+            let n = self.lines.entry((inbound, family, id)).or_insert(0);
+            *n += 1;
+            *n <= EVENT_LINES_PER_ID
+        };
+        if own_line {
+            return true;
+        }
+        if self.window.len() < 64 || self.window.contains_key(&(family, id)) {
+            *self.window.entry((family, id)).or_insert(0) += 1;
+        }
+        false
+    }
+
+    /// The counts of the ids past their own lines since the last call, sorted.
+    pub(crate) fn take_window(&mut self) -> Vec<((u32, u32), u32)> {
+        let mut v: Vec<((u32, u32), u32)> = self.window.drain().collect();
+        v.sort();
+        v
+    }
+}
+
+static EVENTS: Mutex<Option<EventLines>> = Mutex::new(None);
+static EVENT_COUNT_LINES: AtomicU32 = AtomicU32::new(0);
+const EVENT_COUNT_LINES_MAX: u32 = 300;
+
+/// A Lua event in or out: its line (the first 20 per id), with `boss_clear_watch` or `net_watch` on.
+fn on_lua_event(inbound: bool, peer: u64, family: u32, id: u32) {
+    if !(crate::solo_rules::live_boss_clear_watch() || crate::solo_rules::live_net_watch()) {
+        return;
+    }
+    let write = EVENTS.try_lock().ok().is_some_and(|mut g| g.get_or_insert_with(EventLines::default).note(inbound, family, id));
+    if write {
+        log::info!("net_trace: 0x0e {} {}: family {family:#x} id {id} ({id:#x})", if inbound { "in" } else { "out" }, peer_tag(peer));
+    }
+}
+
 /// The per-member read, wrapped: forwards every argument (two on the stack) and logs a message it returned.
 fn gate_read(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook's saved registers at the function's entry: rcx manager, rdx member, r8d type, r9 buffer,
     // [rsp+0x28] size, [rsp+0x30] in-world flag (rsp = the return address).
-    let (mgr, member, kind, buf, size, flag) = unsafe {
+    let (mgr, member, kind, buf, size, flag, ret) = unsafe {
         let r = &*regs;
-        (r.rcx as usize, r.rdx as usize, r.r8 as u32, r.r9 as usize, r.get_stack(5) as u32, r.get_stack(6) as u8)
+        (r.rcx as usize, r.rdx as usize, r.r8 as u32, r.r9 as usize, r.get_stack(5) as u32, r.get_stack(6) as u8, r.get_stack(0) as usize)
     };
     // SAFETY: the byte-checked original, called with its own arguments.
     let len = unsafe { std::mem::transmute::<usize, ReadFn>(ori)(mgr, member, kind, buf, size, flag) };
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
+    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::TraceRead);
+    if len != 0 {
+        // The read's age per member and type, and its caller, for the unread guard and the boss-clear samples (any
+        // switch: a try_lock and a map entry per message read).
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let peer = peek::<u64>(member + MEMBER_STEAM_ID);
+            let base = BASE.load(Ordering::Relaxed);
+            let rva = if base != 0 && ret > base { ret - base } else { 0 };
+            if let Ok(mut g) = READS.try_lock() {
+                g.get_or_insert_with(ReadBook::default).note(peer, (kind & 0xff) as u8, Instant::now(), rva);
+            }
+        }));
+    }
+    // A Lua event read from another game: its line, and a session member's departure event dropped (boss_clear).
+    let event = if len != 0 { catch_unwind(AssertUnwindSafe(|| lua_event_at(kind, buf, len, size))).ok().flatten() } else { None };
+    let len = answered_len(len, kind, event, |family, id| {
+        catch_unwind(AssertUnwindSafe(|| {
+            let peer = peek::<u64>(member + MEMBER_STEAM_ID);
+            on_lua_event(true, peer, family, id);
+            crate::boss_clear::drop_read(peer, family, id)
+        }))
+        .unwrap_or(false)
+    });
     if is_cutscene_end(len, kind)
         && let Ok(mut g) = LAST_HOST_END.try_lock()
     {
@@ -289,10 +478,18 @@ pub fn install(base: usize) {
             hook_closure_jmp_back(
                 send,
                 |regs: *mut Registers| {
+                    // Spec 2026-12-07b/04 item 1 (`hook_timing`): the whole callback.
+                    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::TraceSend);
                     let r = &*regs;
                     let (member, kind, data, len) = (r.rdx as usize, r.r8 as u32, r.r9 as usize, r.get_stack(5) as u32);
                     // A send's length is the caller's own data length.
                     let _ = catch_unwind(AssertUnwindSafe(|| on_message(false, member, kind, data, len, len)));
+                    // A Lua event sent to a member: its line (docs/plans/2026-12-07b/02-boss-clear-keeps-session.md).
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        if let Some((family, id)) = lua_event_at(kind, data, len, len) {
+                            on_lua_event(false, peek::<u64>(member + MEMBER_STEAM_ID), family, id);
+                        }
+                    }));
                 },
                 CallbackOption::None,
                 HookFlags::empty(),
@@ -327,6 +524,46 @@ pub fn install(base: usize) {
 /// Every frame on the game thread: the per-type summary, and a detail window at each session change.
 pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(frame));
+    let _ = catch_unwind(AssertUnwindSafe(event_window));
+}
+
+static EVENT_WINDOW: Mutex<Option<Instant>> = Mutex::new(None);
+/// Whether this game was in a session at the last frame (0 unknown, 1 out, 2 in).
+static EVENT_SESSION: AtomicU32 = AtomicU32::new(0);
+
+/// The session code [`EVENT_SESSION`] keeps (pure).
+fn session_code(in_session: bool) -> u32 {
+    if in_session { 2 } else { 1 }
+}
+
+/// Every frame: on entering or leaving a session the Lua event lines and the read notes start over (a rejoin in the same
+/// game run gets its own first 20 lines per id, and the unread guard never reads an older session's reads); every
+/// [`WINDOW`]: the Lua events past their own lines, counted per id (one line, capped).
+fn event_window() {
+    let lobby = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state);
+    let code = session_code(matches!(lobby, Some(LobbyState::Host | LobbyState::Client)));
+    if EVENT_SESSION.load(Ordering::Relaxed) != code
+        && let (Ok(mut events), Ok(mut reads)) = (EVENTS.try_lock(), READS.try_lock())
+    {
+        *events = Some(EventLines::default());
+        if let Some(book) = reads.as_mut() {
+            book.clear();
+        }
+        EVENT_SESSION.store(code, Ordering::Relaxed);
+    }
+    let now = Instant::now();
+    let Ok(mut start) = EVENT_WINDOW.try_lock() else { return };
+    let began = *start.get_or_insert(now);
+    if now - began < WINDOW {
+        return;
+    }
+    *start = Some(now);
+    let counts = EVENTS.try_lock().ok().map(|mut g| g.get_or_insert_with(EventLines::default).take_window()).unwrap_or_default();
+    if counts.is_empty() || !crate::door_watch::take_line(&EVENT_COUNT_LINES, EVENT_COUNT_LINES_MAX, "net_trace: 0x0e counts") {
+        return;
+    }
+    let text: Vec<String> = counts.iter().map(|((f, id), n)| format!("{id} ({f:#x}) x{n}")).collect();
+    log::info!("net_trace: 0x0e per id over {:.1} s: {}", (now - began).as_secs_f32(), text.join(", "));
 }
 
 fn frame() {
@@ -383,6 +620,107 @@ fn listed_peer(peer: u64, own: Option<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_departure_reads_as_nothing() {
+        let drop_leave = |f: u32, id: u32| (f, id) == (0x36, 0xFD3);
+        assert_eq!(answered_len(16, 0x0e, Some((0x36, 0xFD3)), drop_leave), 0, "the departure: nothing read");
+        assert_eq!(answered_len(16, 0x0e, Some((0x36, 0xFDF)), drop_leave), 16, "another event passes");
+        assert_eq!(answered_len(16, 0x0e, None, drop_leave), 16, "no head: passes");
+        assert_eq!(answered_len(0, 0x0e, Some((0x36, 0xFD3)), drop_leave), 0, "nothing read stays nothing");
+        assert_eq!(answered_len(16, 0x01, Some((0x36, 0xFD3)), drop_leave), 16, "another type never asks");
+        assert_eq!(answered_len(16, 0x1_000e, Some((0x36, 0xFD3)), drop_leave), 0, "the type is the low byte");
+        let mut asked = false;
+        let _ = answered_len(76, 0x01, Some((0x36, 0xFD3)), |_, _| {
+            asked = true;
+            true
+        });
+        assert!(!asked, "the drop is asked only for a Lua event");
+    }
+
+    #[test]
+    fn read_ages_are_kept_per_member_and_type() {
+        let t0 = Instant::now();
+        let mut book = ReadBook::default();
+        book.note(1, 0x01, t0, 0x3a43d9);
+        book.note(1, 0x18, t0 + Duration::from_millis(500), 0xcb1fc3);
+        book.note(2, 0x01, t0 + Duration::from_secs(1), 0x3a43d9);
+        let now = t0 + Duration::from_secs(4);
+        assert_eq!(book.age(1, 0x01, now), Some((Duration::from_secs(4), 0x3a43d9)));
+        assert_eq!(book.age(1, 0x18, now), Some((Duration::from_millis(3500), 0xcb1fc3)));
+        assert_eq!(book.age(2, 0x01, now), Some((Duration::from_secs(3), 0x3a43d9)));
+        assert_eq!(book.age(2, 0x18, now), None, "never read");
+        // The rate: 60 reads in the first 2 s, then one more after the window closed.
+        let mut book = ReadBook::default();
+        for i in 0..60 {
+            book.note(1, 0x01, t0 + Duration::from_millis(i * 33), 1);
+        }
+        book.note(1, 0x01, t0 + Duration::from_secs(2), 1);
+        let note = book.snapshot()[0].1;
+        assert!((note.per_s - 30.0).abs() < 0.5, "{}", note.per_s);
+    }
+
+    /// Review of the guard: a steady per-frame read counts its windows in a row; a burst or a hole starts the count over.
+    #[test]
+    fn a_read_window_is_steady_only_without_a_hole() {
+        let t0 = Instant::now();
+        let mut book = ReadBook::default();
+        let mut at = t0;
+        // 60 a second for a little over 6 s: three closed windows, all steady.
+        for _ in 0..400 {
+            book.note(1, 0x01, at, 1);
+            at += Duration::from_millis(16);
+        }
+        assert_eq!(book.snapshot()[0].1.steady, 3);
+        // A 1.5 s hole, then reads again: the window it closes is not steady.
+        at += Duration::from_millis(1500);
+        for _ in 0..200 {
+            book.note(1, 0x01, at, 1);
+            at += Duration::from_millis(16);
+        }
+        let note = book.snapshot()[0].1;
+        assert!(note.steady <= 1, "the count started over: {}", note.steady);
+        // A burst type: 240 reads in 2 s, then 4 s of nothing, then a read.
+        let mut book = ReadBook::default();
+        let mut at = t0;
+        for _ in 0..2 {
+            for _ in 0..240 {
+                book.note(2, 0x02, at, 1);
+                at += Duration::from_millis(8);
+            }
+            at += Duration::from_secs(4);
+        }
+        book.note(2, 0x02, at, 1);
+        assert_eq!(book.snapshot()[0].1.steady, 0);
+        book.clear();
+        assert!(book.snapshot().is_empty());
+    }
+
+    #[test]
+    fn a_session_change_is_told_apart() {
+        assert_ne!(session_code(true), session_code(false));
+        assert_ne!(session_code(false), 0, "the first frame always starts the lines over");
+    }
+
+    #[test]
+    fn lua_event_lines_are_capped_per_id_then_counted() {
+        let mut lines = EventLines::default();
+        for _ in 0..EVENT_LINES_PER_ID {
+            assert!(lines.note(true, 0x36, 0xFD3));
+        }
+        assert!(!lines.note(true, 0x36, 0xFD3), "past its own lines");
+        assert!(lines.note(false, 0x36, 0xFD3), "the other direction has its own lines");
+        assert!(!lines.note(true, 0x36, 0xFD3));
+        assert_eq!(lines.take_window(), vec![((0x36, 0xFD3), 2)]);
+        assert!(lines.take_window().is_empty(), "a window is counted once");
+        // Past 256 ids a new id has no lines of its own but is still counted.
+        let mut lines = EventLines::default();
+        for id in 0..EVENT_IDS_MAX as u32 {
+            assert!(lines.note(true, 0x36, id));
+        }
+        assert!(!lines.note(true, 0x36, 0xFFFF));
+        assert_eq!(lines.take_window(), vec![((0x36, 0xFFFF), 1)]);
+    }
 
     #[test]
     fn this_games_own_slot_is_left_out_of_the_summary() {

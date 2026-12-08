@@ -56,6 +56,8 @@ impl SessionActionsTick {
         timed("net_watch", crate::net_watch::tick);
         // Every session message by type (summary; each one while a load is near).
         timed("net_trace", crate::net_trace::tick);
+        // A boss clear keeps the session: its 1 s samples for 30 s after a boss defeat (log only).
+        timed("boss_clear", crate::boss_clear::tick);
         // Rune count changes (log; shared runes build on it).
         timed("runes", crate::runes::tick);
         // Endings and the next journey: the host's held request, the guest's follow at home.
@@ -98,6 +100,8 @@ impl SessionActionsTick {
         timed("door_watch", crate::door_watch::tick);
         // Melina's grace talk object while she is near (log only, live switch `melina_watch`).
         timed("talk_sync", crate::talk_sync::tick);
+        // The character names this game knows, masked in what leaves the PC (spec 2026-12-07b/04 item 4).
+        timed("privacy", crate::privacy::tick);
     }
 }
 
@@ -366,6 +370,8 @@ impl Feature for SessionActionsTick {
         held_leave_tick();
         // The moment this game finished loading (read by the modules below).
         crate::world_load::tick();
+        // The rejoin probe's per-frame part (`rejoin_watch`, log only): G and the last load for the veto hook.
+        crate::session_probe::rejoin_tick();
         // The roster size and the moment a session ended (modules or not: SDK reads only).
         crate::session_flow::tick_facts();
         // The co-op modules below exist only when gameplay.solo_rules installed them.

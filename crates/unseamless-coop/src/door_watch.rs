@@ -441,6 +441,8 @@ fn readable_with(addr: usize, len: usize, budgeted: bool, at: &'static std::pani
     }
     let answer = readable_region(addr);
     let micros = u32::try_from(now.elapsed().as_micros()).unwrap_or(u32::MAX);
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): the OS's time, already measured here (no extra clock read).
+    crate::net_watch::hook_time_us(crate::net_watch::HookSlot::OsAsk, micros);
     note_asker(at, Some(micros));
     if !budgeted {
         REGION_UNBUDGETED.fetch_add(1, Ordering::Relaxed);

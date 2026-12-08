@@ -217,11 +217,14 @@ impl LogBundle {
 
     /// Keep one forwarded record. Its message is a raw log line of another PC, so it goes through the
     /// privacy scrub here, once, on arrival (the sender scrubs too; this is the host's own guarantee and
-    /// does not follow the sender's live switch). The label is the caller's and is not touched.
+    /// does not follow the sender's live switch). The label is the caller's and is not touched. The
+    /// character names this process learned are masked too (`scrub::mask_learned_names`; spec
+    /// 2026-12-07b/04 item 4): a build 22 guest sends them as they are.
     pub fn add(&mut self, peer: impl Into<String>, mut record: LogRecord) {
         let peer = peer.into();
         let mut hits = crate::scrub::Hits::default();
         record.message = crate::scrub::contained_text(crate::scrub::global(), &record.message, &mut hits);
+        record.message = crate::scrub::mask_learned_names(&record.message, &mut hits);
         let changed = u64::from(hits.total() > 0);
         match self.rewrites.iter_mut().find(|(label, _)| *label == peer) {
             Some((_, count)) => *count = count.saturating_add(changed),

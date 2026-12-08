@@ -206,6 +206,9 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("solo_rules: grace log: usable", 4, 1),
     ("solo_rules: grace log: level", 4, 1),
     ("solo_rules: go-home wrapper", 4, 0),
+    // The Lua dispatcher passes three (state, event context, params); the bodies forward the four registers.
+    ("boss_clear: the return handler (BlockClear2_3)", 4, 3),
+    ("boss_clear: the leave action (BlockClear_LeaveAction1)", 4, 3),
     // The float argument travels in xmm1 (forwarded as an f32 in the second position).
     ("spectate_hud: the HUD gauge fill", 4, 3),
     ("spirit_share: the spirit share create read", 4, 2),

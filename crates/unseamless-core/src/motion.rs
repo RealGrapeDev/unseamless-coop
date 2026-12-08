@@ -165,6 +165,16 @@ pub mod clock {
             let n = fresh.clone().count();
             fresh.min_by_key(|s| s.2).map(|s| (s.1, s.2, n))
         }
+
+        /// [`Best::best`]'s sample with its age (ms on the same clock): (offset, round trip, age). Spec 2026-12-07b/04
+        /// item 3: the host's forwarded files say how old the clock line's sample is.
+        pub fn best_with_age(&self, now_ms: u64) -> Option<(i64, u32, u64)> {
+            self.samples
+                .iter()
+                .filter(|s| now_ms.saturating_sub(s.0) <= SAMPLE_WINDOW_MS)
+                .min_by_key(|s| s.2)
+                .map(|s| (s.1, s.2, now_ms.saturating_sub(s.0)))
+        }
     }
 }
 
@@ -570,6 +580,9 @@ mod tests {
         // A minute later the old samples are gone.
         assert_eq!(best.best(72_000), Some((13_250, 180, 2)));
         assert_eq!(best.best(200_000), None);
+        // Spec 2026-12-07b/04 item 3: the same sample, with its age.
+        assert_eq!(best.best_with_age(72_000), Some((13_250, 180, 51_000)));
+        assert_eq!(best.best_with_age(200_000), None);
     }
 
     #[test]

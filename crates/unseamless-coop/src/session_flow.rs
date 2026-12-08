@@ -49,6 +49,9 @@ const HOST_OPEN: &str = "Your world is open. Waiting for your partner.";
 const HOST_REOPENING: &str = "Your world's session ended. Opening it again...";
 const HOST_CLOSED: &str = "Your world is closed.";
 const HOST_CANNOT_OPEN: &str = "Your world cannot be opened again in this game session. Restart the game.";
+/// `host_repair` on (docs/plans/2026-12-07b/05-rejoin-in-place-game.md): the create driver stops only for bytes that
+/// differ (the create, the reset or a repair's entry), which a restart does not cure either.
+const HOST_CANNOT_OPEN_VERSION: &str = "Opening your world is not available with this game version.";
 const GUEST_SEARCHING: &str = "Looking for your partner's world...";
 const GUEST_JOINING: &str = "Found your partner. Joining their world...";
 const GUEST_JOINED: &str = "You joined {name}'s world.";
@@ -69,8 +72,17 @@ const NOT_OPEN_YET: &str = "Your partner's world is not open yet. Waiting...";
 const JOIN_WAITS: &str = "Joining as soon as your own world has settled...";
 const JOIN_FAILED: &str = "Could not join your partner's world. Try again.";
 const CANNOT_JOIN: &str = "Joining again needs a game restart.";
+/// `join_rebuild` on (same spec): the one join refusal left, the join wrapper's bytes differ (no restart cures it).
+const JOIN_UNSUPPORTED: &str = "Joining is not available with this game version.";
 const LEAVE_REFUSED: &str = "Leaving is not available with this game version.";
 const NO_WORLD_FOUND: &str = "No open world found. Ask your partner to open their world, then try again.";
+/// Spec 2026-12-07b/06: the guest's retry series (auto_session), said once when it arms and once when its time is up
+/// (`{key}` = the connect key's name).
+pub(crate) const RETRY_ARMED: &str = "Reconnecting to your partner's world...";
+pub(crate) const RETRY_TIME_UP: &str = "Couldn't reach your partner's world. Press {key} to try again.";
+pub(crate) const RETRY_TIME_UP_NO_KEY: &str = "Couldn't reach your partner's world.";
+/// A series whose last try found no listed world ends with the not-found sentence (review of 2026-12-07b/06).
+pub(crate) const RETRY_NOT_LISTED: &str = NO_WORLD_FOUND;
 /// The co-op driver's text when a join search found no lobby (`coop.rs` `run_discovery`).
 const DRIVER_NO_WORLD: &str = "No open world found with this password.";
 
@@ -211,6 +223,9 @@ static HOST_VIEW: AtomicU8 = AtomicU8::new(HostView::Opening as u8);
 static GUEST_VIEW: AtomicU8 = AtomicU8::new(GuestView::Home as u8);
 /// Failure reasons from the co-op driver thread, waiting to be said.
 static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Spec 2026-12-07b/06 (`rejoin_retry`): failure sentences held for the guest's retry series; auto_session takes
+/// them ([`held_failures`]), drops them when a series arms or goes on, and says them when it does not.
+static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// A session end whose sentence waits for its reason: this module's tick count when it was seen.
 static END_PENDING: Mutex<Option<u64>> = Mutex::new(None);
 static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -588,12 +603,48 @@ pub(crate) fn join_waits() {
 
 /// The join driver: the request ended without a session.
 pub(crate) fn join_failed() {
+    // Spec 2026-12-07b/06: held for the retry (auto_session says it when the join's end is final).
+    if hold_failure(crate::solo_rules::live_rejoin_retry(), role() == Role::Guest, active(), true) {
+        hold(JOIN_FAILED.to_string());
+        return;
+    }
     say(JOIN_FAILED.to_string());
 }
 
-/// The join driver: no further join can be made in this game process.
+/// Whether a failure's sentence is held for the retry series (pure): the switch on, a guest, the flow active and a
+/// failure that can pass.
+fn hold_failure(retry_on: bool, guest: bool, active: bool, retryable: bool) -> bool {
+    retry_on && guest && active && retryable
+}
+
+fn hold(text: String) {
+    log::info!("session_flow: held for the retry: {text}");
+    if let Ok(mut h) = HELD.lock()
+        && h.len() < 8
+    {
+        h.push(text);
+    }
+}
+
+/// The failure sentences held for the retry series, taken (auto_session, the game thread).
+pub(crate) fn held_failures() -> Vec<String> {
+    HELD.lock().map(|mut h| std::mem::take(&mut *h)).unwrap_or_default()
+}
+
+/// The join driver: no further join can be made in this game process (`join_rebuild` off only).
 pub(crate) fn guest_cannot_join() {
     say(CANNOT_JOIN.to_string());
+}
+
+/// The join driver (`join_rebuild` on): the join wrapper's bytes differ from the charted ones; said on any press.
+pub(crate) fn join_unsupported() {
+    say(JOIN_UNSUPPORTED.to_string());
+}
+
+/// The host's "cannot open" sentence: with `host_repair` on only bytes that differ stop the create driver, so the
+/// sentence names the game version, not a restart (pure; `repair` = the switch).
+fn cannot_open_text(text: &'static str, repair: bool) -> &'static str {
+    if text == HOST_CANNOT_OPEN && repair { HOST_CANNOT_OPEN_VERSION } else { text }
 }
 
 /// `session_actions`: the leave entry does not read as expected.
@@ -602,7 +653,12 @@ pub(crate) fn leave_refused() {
 }
 
 /// The co-op driver thread: an attempt failed (`why` = its plain-words reason). Only queued here; [`tick`] says it.
-pub(crate) fn driver_failed(why: &str) {
+/// Spec 2026-12-07b/06: a `retryable` failure of a guest is held for the retry series instead ([`held_failures`]).
+pub(crate) fn driver_failed(why: &str, retryable: bool) {
+    if hold_failure(crate::solo_rules::live_rejoin_retry(), role() == Role::Guest, active(), retryable) {
+        hold(failed_text(why));
+        return;
+    }
     if let Ok(mut f) = FAILED.lock()
         && f.len() < 8
     {
@@ -618,7 +674,7 @@ fn failed_text(why: &str) -> String {
 fn do_action(action: Action, why: &'static str) {
     match action {
         Action::Nothing => {}
-        Action::Say(text) => say(text.to_string()),
+        Action::Say(text) => say(cannot_open_text(text, crate::solo_rules::live_host_repair()).to_string()),
         Action::Leave => crate::features::session_actions::leave_session_now(why),
         Action::OpenWorld | Action::Join => {
             if crate::steam_ready::status() != crate::steam_ready::Status::Ready || !crate::playstate::in_gameplay() {
@@ -658,17 +714,40 @@ pub(crate) fn item_used(which: u8, why: &'static str) {
     do_action(item_action(role, which, stored_view(role)), why);
 }
 
-/// The connect key: what the own item does while out of a session, nothing otherwise.
+/// What the connect key does (pure; `repair` = the `host_repair` switch).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyConnect {
+    /// What the own item does.
+    Item,
+    /// The host's world is opening (a repair, a wait or a backoff): the create driver starts over now.
+    Nudge,
+    Nothing,
+}
+
+fn key_connect_for(role: Role, view: u8, repair: bool) -> KeyConnect {
+    match role {
+        Role::Host => match HostView::from_u8(view) {
+            HostView::Closed | HostView::CannotOpen => KeyConnect::Item,
+            HostView::Opening if repair => KeyConnect::Nudge,
+            _ => KeyConnect::Nothing,
+        },
+        Role::Guest if matches!(GuestView::from_u8(view), GuestView::Home | GuestView::Returning) => KeyConnect::Item,
+        _ => KeyConnect::Nothing,
+    }
+}
+
+/// The connect key: what the own item does while out of a session, nothing otherwise. With `host_repair` on, a host
+/// whose world is still opening (a repair, a wait or a backoff) has the create driver start over at once.
 pub(crate) fn key_connect() {
     let role = role();
     let view = stored_view(role);
-    let acts = match role {
-        Role::Host => matches!(HostView::from_u8(view), HostView::Closed | HostView::CannotOpen),
-        Role::Guest => matches!(GuestView::from_u8(view), GuestView::Home | GuestView::Returning),
-        Role::None => false,
-    };
-    if acts {
-        do_action(item_action(role, if role == Role::Host { 1 } else { 2 }, view), "F9");
+    match key_connect_for(role, view, crate::solo_rules::live_host_repair()) {
+        KeyConnect::Item => do_action(item_action(role, if role == Role::Host { 1 } else { 2 }, view), "F9"),
+        KeyConnect::Nudge => {
+            log::info!("session_flow: F9 while the world is opening: the create driver starts over");
+            crate::session_probe::host_reopened();
+        }
+        KeyConnect::Nothing => {}
     }
 }
 
@@ -767,9 +846,9 @@ fn tick_inner() {
         match message_for(role, from, to, lobby == LOBBY_HOST) {
             Msg::None => {}
             Msg::Text(text) => {
-                // The restart sentence is said once per process.
+                // The restart (or version) sentence is said once per process.
                 if text != HOST_CANNOT_OPEN || !CANNOT_OPEN_SAID.swap(true, Ordering::Relaxed) {
-                    say_named(text);
+                    say_named(cannot_open_text(text, crate::solo_rules::live_host_repair()));
                 }
             }
             Msg::PartnerGone | Msg::SessionEnd => {
@@ -866,6 +945,28 @@ mod tests {
 
     const TRY_CREATE: u32 = 1;
     const ON_LEAVE: u32 = 7;
+
+    #[test]
+    fn a_retryable_failure_is_held_and_a_final_one_said() {
+        // Held: the switch on, a guest, the flow active, a failure that can pass.
+        assert!(hold_failure(true, true, true, true));
+        // Said as today: a final failure, the switch off, a host, the flow not active.
+        assert!(!hold_failure(true, true, true, false));
+        assert!(!hold_failure(false, true, true, true));
+        assert!(!hold_failure(true, false, true, true));
+        assert!(!hold_failure(true, true, false, true));
+        // The held sentences are handed over once, in order.
+        let _ = held_failures();
+        hold("one".to_string());
+        hold("two".to_string());
+        assert_eq!(held_failures(), vec!["one".to_string(), "two".to_string()]);
+        assert!(held_failures().is_empty());
+        // The not-listed sentence is the one the failure says (held like the others: a running series goes on after
+        // it, review of 2026-12-07b/06; said by auto_session when no series runs), and the series' end when its last
+        // try found no listed world.
+        assert_eq!(failed_text(DRIVER_NO_WORLD), NO_WORLD_FOUND);
+        assert_eq!(RETRY_NOT_LISTED, NO_WORLD_FOUND);
+    }
 
     #[test]
     fn host_view_table() {
@@ -994,6 +1095,13 @@ mod tests {
         let h = |v: HostView| item_action(Role::Host, 1, v as u8);
         assert_eq!(h(HostView::Closed), Action::OpenWorld);
         assert_eq!(h(HostView::CannotOpen), Action::Say(HOST_CANNOT_OPEN));
+        // Spec 05: with `host_repair` on the item says the version sentence (only differing bytes stop the driver);
+        // off, build 23's restart sentence. Every other sentence passes through unchanged.
+        let Action::Say(text) = h(HostView::CannotOpen) else { panic!("a sentence") };
+        assert_eq!(cannot_open_text(text, true), HOST_CANNOT_OPEN_VERSION);
+        assert_eq!(cannot_open_text(text, false), HOST_CANNOT_OPEN);
+        assert!(!HOST_CANNOT_OPEN_VERSION.contains("Restart"));
+        assert_eq!(cannot_open_text(HOST_USED_GUEST_ITEM, true), HOST_USED_GUEST_ITEM);
         assert_eq!(h(HostView::Opening), Action::Leave);
         assert_eq!(h(HostView::Open), Action::Leave);
         assert_eq!(h(HostView::WithGuest), Action::Leave);
@@ -1022,6 +1130,27 @@ mod tests {
         assert_eq!(item_name_for(Role::Guest, 1, HostView::Opening, GuestView::InWorld), ItemName::HostNotYours);
     }
 
+    /// Spec 05: F9 on a host whose world is opening (a repair, a wait or a backoff) has the create driver start over
+    /// (`host_reopened`) with `host_repair` on; off, nothing (build 23). Closed and CannotOpen use the item as before; the
+    /// guest's key is unchanged.
+    #[test]
+    fn f9_in_opening_nudges_the_create_driver() {
+        let opening = HostView::Opening as u8;
+        assert_eq!(key_connect_for(Role::Host, opening, true), KeyConnect::Nudge);
+        assert_eq!(key_connect_for(Role::Host, opening, false), KeyConnect::Nothing);
+        for repair in [true, false] {
+            assert_eq!(key_connect_for(Role::Host, HostView::Closed as u8, repair), KeyConnect::Item);
+            assert_eq!(key_connect_for(Role::Host, HostView::CannotOpen as u8, repair), KeyConnect::Item);
+            assert_eq!(key_connect_for(Role::Host, HostView::Open as u8, repair), KeyConnect::Nothing);
+            assert_eq!(key_connect_for(Role::Host, HostView::WithGuest as u8, repair), KeyConnect::Nothing);
+            assert_eq!(key_connect_for(Role::Guest, GuestView::Home as u8, repair), KeyConnect::Item);
+            assert_eq!(key_connect_for(Role::Guest, GuestView::Returning as u8, repair), KeyConnect::Item);
+            assert_eq!(key_connect_for(Role::Guest, GuestView::Searching as u8, repair), KeyConnect::Nothing);
+            assert_eq!(key_connect_for(Role::Guest, GuestView::InWorld as u8, repair), KeyConnect::Nothing);
+            assert_eq!(key_connect_for(Role::None, opening, repair), KeyConnect::Nothing);
+        }
+    }
+
     #[test]
     fn message_for_table() {
         let host = |from: HostView, to: HostView, up: bool| message_for(Role::Host, from as u8, to as u8, up);
@@ -1040,6 +1169,14 @@ mod tests {
             assert_eq!(host(from, HostView::Closed, false), Msg::Text(HOST_CLOSED));
         }
         assert_eq!(host(HostView::Opening, HostView::CannotOpen, false), Msg::Text(HOST_CANNOT_OPEN));
+        // Spec 05: the sentence shown for it (the version one with `host_repair` on).
+        let Msg::Text(text) = host(HostView::Opening, HostView::CannotOpen, false) else { panic!("a sentence") };
+        assert_eq!(cannot_open_text(text, true), "Opening your world is not available with this game version.");
+        assert_eq!(cannot_open_text(text, false), HOST_CANNOT_OPEN);
+        assert_eq!(cannot_open_text(HOST_OPEN, true), HOST_OPEN);
+        // The guest's version sentence names no restart either.
+        assert_eq!(JOIN_UNSUPPORTED, "Joining is not available with this game version.");
+        assert!(!JOIN_UNSUPPORTED.contains("restart"));
         assert_eq!(host(HostView::Open, HostView::WithGuest, true), Msg::None);
         assert_eq!(host(HostView::Closed, HostView::Opening, false), Msg::None);
 

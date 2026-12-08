@@ -19,6 +19,12 @@
 //! - a death respawn: not followed by the living (a dead host goes back to the living players instead:
 //!   respawn_target, `respawn_near_living`).
 //!
+//! 2026-12-07b (live switch `death_move_follows`, docs/plans/2026-12-07b/03-death-restart-never-skipped.md, PORT item
+//! 122): a death restart that is the story's move ([`story_move_due`]: the host's in a scripted-loss map, solo_rules'
+//! go-home gate; a guest's own after a Scion win, boss_rules) is reported once the load after it has finished with this
+//! player active ([`KIND_MOVED`], "H|" or "G|" with the live place): a living guest follows the host's, a held guest is
+//! released there (build 21's paths); a guest's own tells the host ([`on_moved`]: "{name} has moved on to {place}").
+//!
 //! A held death and a trip (boss_rules): when a living player starts a trip or is moved, its last place is dropped
 //! (respawn_target), and the hold no longer ends after [`TRIP_WAIT`] of that player missing; once its place in the new
 //! map has arrived, the dead player respawns there with no YOU DIED (the owner's rule: "the you died shouldnt show for
@@ -55,6 +61,149 @@ const FOLLOW_MAX: Duration = Duration::from_secs(30);
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 static LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// 2026-12-07b: a story move is given up this long after it was due with no load, or after the load with no place.
+const STORY_WAIT: Duration = Duration::from_secs(60);
+
+/// A death restart that is the story's move, reported after the next load (2026-12-07b).
+struct StoryMove {
+    /// The load it was due in, this player's block then, its role ("H" host, "G" guest) and when it was due.
+    load: u32,
+    from: u32,
+    role: &'static str,
+    at: Instant,
+    /// When a later load was first seen finished.
+    loaded_at: Option<Instant>,
+}
+
+static STORY: Mutex<Option<StoryMove>> = Mutex::new(None);
+/// The host's "moved on" message: the last (sender, this game's load) it was shown for (once per move).
+static STORY_SHOWN: Mutex<Option<(u64, u32)>> = Mutex::new(None);
+/// Review of spec 03: the load (+ 1; 0 = none) in which this host's own death restart was the story's move.
+static HOST_STORY_LOAD: AtomicU32 = AtomicU32::new(0);
+
+/// 2026-12-07b: this player's death restart is the story's move (solo_rules' go-home gate for the host, boss_rules for a
+/// guest's own move after a Scion win): remembered with the current load and the role; reported by [`tick`] once a later
+/// load has finished with this player active. Outside a session nothing is remembered.
+pub fn story_move_due() {
+    let role = match lobby() {
+        Some(LobbyState::Host) => "H",
+        Some(LobbyState::Client) => "G",
+        _ => return,
+    };
+    let load = crate::world_load::seq();
+    if role == "H" {
+        HOST_STORY_LOAD.store(load.wrapping_add(1), Ordering::Relaxed);
+    }
+    let from = crate::boss_rules::own_block().unwrap_or(0);
+    if let Ok(mut s) = STORY.lock() {
+        *s = Some(StoryMove { load, from, role, at: Instant::now(), loaded_at: None });
+    }
+    log::info!("follow_host: this player's death restart is the story's move ({role}) — its place is sent after the load");
+}
+
+/// What a due story move does this frame (pure): wait, give up (why), or report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoryStep {
+    Wait,
+    GiveUp(&'static str),
+    Report,
+}
+
+/// [`StoryStep`] from the facts: `loaded` (a later load has finished), `due_for` (since it was due), `loaded_for` (since
+/// the load was first seen finished), `place` (this player's live place is readable), `session`.
+fn story_step(loaded: bool, due_for: Duration, loaded_for: Option<Duration>, place: bool, session: bool) -> StoryStep {
+    if !session {
+        StoryStep::GiveUp("not in a session any more")
+    } else if !loaded {
+        if due_for > STORY_WAIT { StoryStep::GiveUp("no load came") } else { StoryStep::Wait }
+    } else if place {
+        StoryStep::Report
+    } else if loaded_for.is_some_and(|d| d > STORY_WAIT) {
+        StoryStep::GiveUp("no place after the load")
+    } else {
+        StoryStep::Wait
+    }
+}
+
+/// The story move's report, once (tick).
+fn report_story_move() {
+    let Ok(mut guard) = STORY.lock() else { return };
+    let Some(m) = guard.as_mut() else { return };
+    let loaded = crate::world_load::seq() != m.load;
+    if loaded && m.loaded_at.is_none() {
+        m.loaded_at = Some(Instant::now());
+    }
+    let place = if loaded { live_place() } else { None };
+    match story_step(loaded, m.at.elapsed(), m.loaded_at.map(|t| t.elapsed()), place.is_some(), lobby().is_some()) {
+        StoryStep::Wait => {}
+        StoryStep::GiveUp(why) => {
+            guard.take();
+            log::info!("follow_host: the story's move was not sent: {why}");
+        }
+        StoryStep::Report => {
+            let Some(m) = guard.take() else { return };
+            drop(guard);
+            let Some((block, pos, yaw)) = place else { return };
+            let grace = crate::patch::field::<u32>(crate::grace_watch::game_man(), 0xb60);
+            let spot = Spot { block, pos, rot: [0.0, yaw, 0.0], grace, alive: true, fight: crate::boss_rules::fight_on() };
+            log::info!(
+                "follow_host: this player's death restart was the story's move: block {:#x} -> {:#x} ({:.1}, {:.1}, {:.1}) — {}",
+                m.from,
+                block,
+                pos[0],
+                pos[1],
+                pos[2],
+                if m.role == "H" { "the others follow" } else { "the host is told" }
+            );
+            crate::progress::report(KIND_MOVED, SEQ.fetch_add(1, Ordering::Relaxed), format!("{}|{}", m.role, crate::respawn_target::encode(&spot)));
+        }
+    }
+}
+
+/// Whether a moved player's place is a scripted loss's story destination (its map and post-loss grace), the host's
+/// message's test for a guest's "G|" move (a build 22 guest's cutscene move to the same place reads the same).
+fn story_spot(spot: &Spot) -> bool {
+    crate::boss_rules::SCRIPTED_LOSS_STORY.iter().any(|(from, _, grace)| {
+        spot.grace == *grace
+            && crate::boss_rules::SCRIPTED_LOSS_MOVES.iter().any(|(f, to)| f == from && *to == spot.block)
+    })
+}
+
+/// The host tells its player once per guest move: `prev` the last (sender, load) shown.
+fn story_message_due(prev: Option<(u64, u32)>, from: u64, load: u32) -> bool {
+    prev != Some((from, load))
+}
+
+/// Review of spec 03 (finding 2): this host's own story move was due in this load or the one before it (`own`: that
+/// load + 1, 0 = none): a guest's move to the same place then followed the host, and the host is not told "moved on".
+fn host_moved_first(own: u32, load: u32) -> bool {
+    own != 0 && load.wrapping_sub(own.wrapping_sub(1)) <= 1
+}
+
+/// The host's message for a guest's own story move (owner decision 6), once per move.
+fn tell_host(from: u64, spot: &Spot) {
+    if !crate::solo_rules::live_death_move_follows() || lobby() != Some(LobbyState::Host) || !story_spot(spot) {
+        return;
+    }
+    let load = crate::world_load::seq();
+    if host_moved_first(HOST_STORY_LOAD.load(Ordering::Relaxed), load) {
+        log::info!("follow_host: a guest's move to block {:#x} came after this host's own story move — no message", spot.block);
+        return;
+    }
+    let due = STORY_SHOWN.lock().ok().is_some_and(|mut s| {
+        let due = story_message_due(*s, from, load);
+        *s = Some((from, load));
+        due
+    });
+    if !due {
+        return;
+    }
+    let name = crate::revive_players::name_of_player(from).unwrap_or_else(|| "Your partner".to_string());
+    let place = crate::travel::grace_place(spot.block, spot.grace).unwrap_or_else(|| "the next area".to_string());
+    log::info!("follow_host: a guest moved on by itself to block {:#x} (grace {}) — the host is told", spot.block, spot.grace);
+    crate::coop_messages::show_logged_as(&format!("{name} has moved on to {place}"), &format!("a guest has moved on to {place}"));
+}
 
 fn log_some() -> bool {
     LOGS.fetch_add(1, Ordering::Relaxed) < 200
@@ -194,7 +343,9 @@ pub fn trip_state() -> TripState {
     }
 }
 
-/// The traveller's place sent after its trip began says it is dead (respawn_target sends `alive 0` only at 0 HP).
+/// The traveller's place sent after its trip began says it is dead (respawn_target sends `alive 0` for a dead player with
+/// no place, and, with `death_restart_runs`, once this player's own death restart's go-home has run in this load; never
+/// for a bare HP-floor mark: unseamless_core::death_restart::place_says_dead).
 fn traveller_down(trip: &Trip, spot: &Spot, received: Instant) -> bool {
     received >= trip.at && !spot.alive
 }
@@ -237,6 +388,7 @@ pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         watch_own_moves();
         follow_pending();
+        report_story_move();
     }));
 }
 
@@ -368,6 +520,10 @@ pub fn on_moved(from: u64, text: &str) {
         trip_started(from, spot.block);
     }
     crate::respawn_target::record(from, spot);
+    // 2026-12-07b (`death_move_follows`): a guest's own story move tells the host; the host follows by its own jump.
+    if !host {
+        tell_host(from, &spot);
+    }
     if !moves || !host || lobby() != Some(LobbyState::Client) || crate::solo_rules::player_alive() != Some(true) {
         return;
     }
@@ -479,6 +635,48 @@ mod tests {
         if let Some(earlier) = at.checked_sub(Duration::from_secs(1)) {
             assert!(!arrived_with(true, &trip, &spot(0x1200_0000, false), earlier));
         }
+    }
+
+    /// docs/plans/2026-12-07b/03: a story move waits for a later load and this player's place there, then reports once;
+    /// it is given up without a load for 60 s, without a place 60 s after the load, or out of a session.
+    #[test]
+    fn a_story_move_reports_after_the_load() {
+        let s = Duration::from_secs;
+        assert_eq!(story_step(false, s(5), None, true, true), StoryStep::Wait);
+        assert_eq!(story_step(false, s(61), None, false, true), StoryStep::GiveUp("no load came"));
+        assert_eq!(story_step(true, s(8), Some(s(0)), false, true), StoryStep::Wait);
+        assert_eq!(story_step(true, s(8), Some(s(1)), true, true), StoryStep::Report);
+        assert_eq!(story_step(true, s(90), Some(s(61)), false, true), StoryStep::GiveUp("no place after the load"));
+        assert_eq!(story_step(true, s(1), Some(s(1)), true, false), StoryStep::GiveUp("not in a session any more"));
+    }
+
+    /// The host's message: only for the Stranded Graveyard with its grace (the Chapel's story destination), once per
+    /// guest and load.
+    #[test]
+    fn the_host_is_told_once_per_guest_story_move() {
+        let spot = |block, grace| Spot { block, pos: [0.0; 3], rot: [0.0; 3], grace, alive: true, fight: false };
+        assert!(story_spot(&spot(0x1200_0000, 18_002_020)));
+        assert!(!story_spot(&spot(0x1200_0000, 10_012_020)));
+        assert!(!story_spot(&spot(0x0A01_0000, 18_002_020)));
+        assert!(story_message_due(None, 7, 3));
+        assert!(!story_message_due(Some((7, 3)), 7, 3));
+        assert!(story_message_due(Some((7, 3)), 8, 3));
+        assert!(story_message_due(Some((7, 3)), 7, 4));
+    }
+
+    /// Review of spec 03 (finding 2): the host jumped first (its story move due in load 5); a guest's move to the
+    /// Stranded Graveyard that arrives in load 5 or 6 followed it: no "moved on" message. Long after, or with no own
+    /// move, the message shows.
+    #[test]
+    fn no_moved_on_message_after_the_hosts_own_story_move() {
+        assert!(host_moved_first(6, 5));
+        assert!(host_moved_first(6, 6));
+        assert!(!host_moved_first(6, 7));
+        assert!(!host_moved_first(0, 5));
+        assert!(!host_moved_first(0, 0));
+        // The host's move due in load 0 (stored as 1).
+        assert!(host_moved_first(1, 0));
+        assert!(host_moved_first(1, 1));
     }
 
     /// A traveller whose place after the trip began says it is dead is down (the trip ends: the usual release); one

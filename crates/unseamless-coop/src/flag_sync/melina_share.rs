@@ -540,6 +540,11 @@ pub(super) fn on_event(e: &crate::progress::ProgressEvent, lobby: Option<LobbySt
     if e.kind != KIND_MELINA_DONE {
         return false;
     }
+    // Review of build 23: the bundle's character need not be in this run's world (its copy may never load here), so its
+    // name is learned for the log scrub before any line below prints it.
+    if let Some(name) = bundle_name(&e.who) {
+        crate::privacy::learn_name(name);
+    }
     if !share_on() {
         if role_of(lobby) == Role::Host {
             // A guest's own acceptance (a guest sends no gift copy with it).
@@ -678,6 +683,12 @@ fn keep_pending(bundle: Bundle, from_guest: bool) {
     }
 }
 
+/// The character name a bundle's text carries (pure): what stands before its last `|` (as [`melina::decode`] reads it),
+/// also when the ids after it do not read; a text without a `|` names nobody.
+fn bundle_name(who: &str) -> Option<&str> {
+    who.rsplit_once('|').map(|(name, _)| name)
+}
+
 /// Done: out of memory, and the owner's line out of the file.
 fn clear_pending() {
     let owner = PENDING.lock().ok().and_then(|mut p| p.take()).and_then(|p| p.owner);
@@ -698,6 +709,8 @@ fn read_file_once_per_load(me: &str) {
     let Some(text) = pending_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
     match melina::entry_for(&text, me) {
         Some((bundle, from_guest)) => {
+            // Review of build 23: kept from an earlier run, its player need not be in this one (learned before it prints).
+            crate::privacy::learn_name(&bundle.name);
             log::info!("flag_sync: a pending Melina acceptance from {} found for this character — taken now", bundle.name);
             if let Ok(mut p) = PENDING.lock() {
                 *p = Some(fresh(bundle, Some(me.to_string()), from_guest));
@@ -1096,6 +1109,18 @@ mod melina_share_tests {
         assert!(!ready_now(true, false, Some(3), false, true), "a map exit");
         assert!(!ready_now(true, false, Some(0), true, true), "a cutscene");
         assert!(!ready_now(true, false, Some(0), false, false), "a manager missing");
+    }
+
+    /// Review of build 23: the name a bundle's text carries is found for the log scrub, also in a text whose ids do not
+    /// read. Made-up names only.
+    #[test]
+    fn a_bundles_name_is_found_before_it_is_logged() {
+        assert_eq!(bundle_name("Ysolde Varr|951,953"), Some("Ysolde Varr"));
+        assert_eq!(bundle_name("Ysolde Varr|"), Some("Ysolde Varr"));
+        assert_eq!(bundle_name("Ysolde Varr|x,y"), Some("Ysolde Varr"), "ids that do not read");
+        assert_eq!(bundle_name("Ysolde Varr"), None);
+        let b = Bundle { name: "Ysolde Varr".to_string(), ids: BUNDLE_IDS.to_vec() };
+        assert_eq!(bundle_name(&melina::encode(&b)), Some(b.name.as_str()));
     }
 
     /// A retried write logs its id again only when the result (or the refusal's reason) changed.

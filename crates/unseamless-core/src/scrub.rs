@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::io::{self, BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::diagnostics::{peer_tag, peer_tag_with, tag_from_low32, tag_key};
@@ -60,6 +60,9 @@ pub struct Hits {
     pub paths: u32,
     /// Secrets (S1-S3).
     pub secrets: u32,
+    /// Character names (N1; docs/plans/2026-12-07b/04-session-side-fixes.md item 4): only the scrubbers of what
+    /// leaves the PC know any (an upload, a forwarded line); the run log on the PC keeps them.
+    pub names: u32,
 }
 
 impl Hits {
@@ -69,7 +72,11 @@ impl Hits {
     }
 
     pub fn total(&self) -> u32 {
-        self.ids().saturating_add(self.old_tags).saturating_add(self.paths).saturating_add(self.secrets)
+        self.ids()
+            .saturating_add(self.old_tags)
+            .saturating_add(self.paths)
+            .saturating_add(self.secrets)
+            .saturating_add(self.names)
     }
 
     pub fn add(&mut self, other: &Hits) {
@@ -79,6 +86,7 @@ impl Hits {
         self.old_tags = self.old_tags.saturating_add(other.old_tags);
         self.paths = self.paths.saturating_add(other.paths);
         self.secrets = self.secrets.saturating_add(other.secrets);
+        self.names = self.names.saturating_add(other.names);
     }
 }
 
@@ -97,6 +105,8 @@ pub struct Scrubber {
     paths: Vec<(Vec<u8>, &'static str)>,
     /// A secret as given, and what it becomes.
     secrets: Vec<(Vec<u8>, &'static str)>,
+    /// Character names (N1, [`Scrubber::add_character_name`]) and their tags; longest first.
+    names: Vec<(Vec<u8>, Vec<u8>)>,
     tags: Tags,
     /// A line containing this panics (the containment test).
     #[cfg(test)]
@@ -109,6 +119,7 @@ impl Scrubber {
         Self {
             paths: Vec::new(),
             secrets: Vec::new(),
+            names: Vec::new(),
             tags,
             #[cfg(test)]
             panic_on: None,
@@ -160,6 +171,25 @@ impl Scrubber {
         self.secrets.push((value.as_bytes().to_vec(), replacement));
     }
 
+    /// One character name this scrubber masks (N1): a whole-word match becomes `char-` and 8 hex digits, keyed like
+    /// the player tags (the fixed text `<character>` without a key). For the scrubbers of what leaves the PC only (the
+    /// launcher's upload); the DLL's file sink never gets one. False for a name [`usable_name`] refuses or one it has.
+    pub fn add_character_name(&mut self, name: &str) -> bool {
+        let Some(name) = usable_name(name) else { return false };
+        if self.names.iter().any(|(have, _)| have == name.as_bytes()) {
+            return false;
+        }
+        let tag = name_tag(&self.tags, name.as_bytes());
+        self.names.push((name.as_bytes().to_vec(), tag));
+        self.names.sort_by_key(|(literal, _)| std::cmp::Reverse(literal.len()));
+        true
+    }
+
+    /// How many character names the scrubber masks.
+    pub fn name_count(&self) -> usize {
+        self.names.len()
+    }
+
     /// How many profile folders of this PC the scrubber knows.
     pub fn literal_count(&self) -> usize {
         self.paths.len()
@@ -204,7 +234,7 @@ impl Scrubber {
         // of a log hold nothing, and this runs for every one of them). What a rule writes holds no
         // other rule's trigger, so what the line as it came in rules out stays ruled out.
         let seen = Seen::of(line);
-        let passes: [(bool, Pass); 10] = [
+        let passes: [(bool, Pass); 11] = [
             (seen.equals, Scrubber::pass_secret_key),
             (seen.slash, Scrubber::pass_webhook),
             (!self.secrets.is_empty(), Scrubber::pass_secret_literals),
@@ -215,6 +245,8 @@ impl Scrubber {
             (seen.word >= 15, Scrubber::pass_hex),
             (seen.word_of_two >= 5, Scrubber::pass_byte_dumps),
             (seen.dash, Scrubber::pass_old_tags),
+            // Last: a tag it writes (`char-` and hex) is no other rule's trigger.
+            (!self.names.is_empty(), Scrubber::pass_names),
         ];
         let mut current: Option<Vec<u8>> = None;
         for (may_match, pass) in passes {
@@ -585,6 +617,11 @@ impl Scrubber {
         applied(s, &edits)
     }
 
+    /// N1: a character name this scrubber knows, as a whole word, becomes its tag.
+    fn pass_names(&self, s: &[u8], hits: &mut Hits) -> Option<Vec<u8>> {
+        mask_names(s, &self.names, hits)
+    }
+
     /// A scrubber whose rules panic on every line that contains `marker` (the containment test).
     #[cfg(test)]
     fn panicking_on(marker: &'static [u8]) -> Self {
@@ -599,6 +636,141 @@ impl Scrubber {
 pub fn global() -> &'static Scrubber {
     static GLOBAL: OnceLock<Scrubber> = OnceLock::new();
     GLOBAL.get_or_init(|| Scrubber::shapes(Tags::Global))
+}
+
+// ---- character names (N1; docs/plans/2026-12-07b/04-session-side-fixes.md item 4) ----
+//
+// Test 8's uploads and the host's forwarded copies held both players' character names (no id, folder or secret: the
+// scrub counters were 0). The names this game knows (its own and the other players' in its world) are masked in what
+// leaves the PC: the lines a guest forwards and the host's copy of them ([`mask_learned_names`]), and the launcher's
+// upload ([`Scrubber::add_character_name`], learned from the mod log's own [`NAME_LINE`] lines before it stages). The
+// run log on the PC keeps them for the owner's own reading.
+
+/// What a character name is replaced by without a key.
+const MASKED_NAME: &[u8] = b"<character>";
+
+/// The mod log's line that names a character to mask (the DLL writes it once per name; the launcher reads it back).
+pub const NAME_LINE: &str = "privacy: character name to mask: ";
+
+/// The name as it is masked, if it can be: trimmed, 2 to 32 characters, no line break. A one-letter name would mask
+/// that letter in every line.
+pub fn usable_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    let chars = name.chars().count();
+    ((2..=32).contains(&chars) && !name.contains(['\n', '\r'])).then_some(name)
+}
+
+/// The tag of a character name under a key: `char-` and 8 hex digits of SHA-256 over the key, a fixed domain text and
+/// the name's UTF-8 bytes (the same keyed scheme as the player tags; two PCs with one password make one tag).
+pub fn char_tag_with(key: &[u8; 32], name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(key);
+    hasher.update(b"unseamless character name");
+    hasher.update(name.as_bytes());
+    let digest = hasher.finalize();
+    format!("char-{:08x}", u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]))
+}
+
+fn name_tag(tags: &Tags, name: &[u8]) -> Vec<u8> {
+    let name = String::from_utf8_lossy(name);
+    match tags {
+        Tags::Global => char_tag_with(tag_key(), &name).into_bytes(),
+        Tags::Key(key) => char_tag_with(key, &name).into_bytes(),
+        Tags::Mask => MASKED_NAME.to_vec(),
+    }
+}
+
+/// Whether a byte belongs to a word around a name: a letter, a digit, `_`, or any byte of a non-ASCII character.
+fn name_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Every whole-word copy of a name in `names` (longest first) replaced by its tag (pure); `None` when nothing changed.
+/// A name inside a longer word is left.
+fn mask_names(s: &[u8], names: &[(Vec<u8>, Vec<u8>)], hits: &mut Hits) -> Option<Vec<u8>> {
+    let mut current: Option<Vec<u8>> = None;
+    for (literal, tag) in names {
+        let line = current.as_deref().unwrap_or(s);
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut from = 0;
+        while let Some(at) = find(line, literal, from) {
+            let end = at + literal.len();
+            let before = at > 0 && name_word_byte(line[at - 1]);
+            let after = end < line.len() && name_word_byte(line[end]);
+            if before || after {
+                from = at + 1;
+                continue;
+            }
+            edits.push((at, end, tag.clone()));
+            hits.names += 1;
+            from = end;
+        }
+        if let Some(next) = applied(line, &edits) {
+            current = Some(next);
+        }
+    }
+    current
+}
+
+/// The character names this process learned ([`learn_character_name`]) with their tags under the process key; longest
+/// first.
+static LEARNED: RwLock<Vec<(Vec<u8>, Vec<u8>)>> = RwLock::new(Vec::new());
+/// The most names one process keeps (a session has four players; their new characters add a few).
+const LEARNED_MAX: usize = 32;
+
+/// Learn one character name of this game (its own, or another player's in its world): from now on
+/// [`mask_learned_names`] masks it. `Some(tag)` the first time a name is learned, else `None` (known, refused by
+/// [`usable_name`], or the list is full). Never logs (the caller writes the [`NAME_LINE`]).
+pub fn learn_character_name(name: &str) -> Option<String> {
+    let name = usable_name(name)?;
+    let mut list = LEARNED.write().unwrap_or_else(|p| p.into_inner());
+    if list.len() >= LEARNED_MAX || list.iter().any(|(have, _)| have == name.as_bytes()) {
+        return None;
+    }
+    let tag = name_tag(&Tags::Global, name.as_bytes());
+    list.push((name.as_bytes().to_vec(), tag.clone()));
+    list.sort_by_key(|(literal, _)| std::cmp::Reverse(literal.len()));
+    Some(String::from_utf8_lossy(&tag).into_owned())
+}
+
+/// How many character names this process learned.
+pub fn learned_name_count() -> usize {
+    LEARNED.read().map_or(0, |l| l.len())
+}
+
+/// A text on its way off the PC with every learned character name masked (the guest's forwarded lines, the host's copy
+/// of them). Contained: a panic leaves the same placeholder as a scrub panic. Never logs.
+pub fn mask_learned_names(text: &str, hits: &mut Hits) -> String {
+    let list = LEARNED.read().unwrap_or_else(|p| p.into_inner());
+    if list.is_empty() {
+        return text.to_string();
+    }
+    match catch_unwind(AssertUnwindSafe(|| mask_names(text.as_bytes(), &list, hits))) {
+        Ok(Some(changed)) => into_string(changed),
+        Ok(None) => text.to_string(),
+        Err(_) => {
+            SCRUB_PANICS.fetch_add(1, Ordering::Relaxed);
+            format!("<line dropped by the privacy scrub: {} bytes>", text.len())
+        }
+    }
+}
+
+/// The character names a mod log's [`NAME_LINE`] lines name (pure; the launcher reads them before it stages), in
+/// order, each once.
+pub fn names_in_log(log: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in log.split(|b| *b == b'\n') {
+        let Some(at) = find(line, NAME_LINE.as_bytes(), 0) else { continue };
+        let (name, _) = split_terminator(&line[at + NAME_LINE.len()..]);
+        let name = String::from_utf8_lossy(name);
+        if let Some(name) = usable_name(&name)
+            && !out.iter().any(|have| have == name)
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
 }
 
 const REDACTED: &[u8] = b"<redacted>";
@@ -2173,5 +2345,67 @@ mod tests {
             hits.paths
         );
         assert_eq!(hits.paths as usize, rounds);
+    }
+
+    /// Spec 2026-12-07b/04 item 4: a character name the upload's scrubber knows becomes its keyed tag (the same tag
+    /// under the same key, another under another), counted apart; `<character>` without a key. Made-up names only.
+    #[test]
+    fn character_names_become_tags() {
+        let mut s = keyed();
+        assert!(s.add_character_name("Vyke Tarn"));
+        assert!(s.add_character_name("  Rowan "), "trimmed");
+        assert!(!s.add_character_name("Rowan"), "known");
+        assert!(!s.add_character_name("Q"), "one letter would mask that letter everywhere");
+        assert!(!s.add_character_name(""));
+        assert_eq!(s.name_count(), 2);
+        let tag = char_tag_with(&KEY_A, "Vyke Tarn");
+        assert!(tag.starts_with("char-") && tag.len() == 13, "{tag}");
+        assert_eq!(tag, char_tag_with(&KEY_A, "Vyke Tarn"), "the same name, the same tag");
+        assert_ne!(tag, char_tag_with(&KEY_B, "Vyke Tarn"), "another key");
+        assert_ne!(tag, char_tag_with(&KEY_A, "Rowan"), "another name");
+        let mut hits = Hits::default();
+        let line = s.line("revive_players: Vyke Tarn's copy is drawn again; Rowan accepted (Rowan)", &mut hits).into_owned();
+        assert_eq!(
+            line,
+            format!("revive_players: {tag}'s copy is drawn again; {r} accepted ({r})", r = char_tag_with(&KEY_A, "Rowan"))
+        );
+        assert_eq!(hits.names, 3);
+        assert_eq!(hits.total(), 3, "a masked name counts as a change");
+        // Without a key: the fixed text.
+        let mut masked = Scrubber::shapes(Tags::Mask);
+        masked.add_character_name("Rowan");
+        assert_eq!(scrub(&masked, "from Rowan"), "from <character>");
+        // A scrubber with no names (the run log's sink) leaves them.
+        assert_eq!(scrub(&keyed(), "from Rowan"), "from Rowan");
+        // The other rules still run before it.
+        let a = id(0x1234_5678);
+        assert_eq!(scrub(&s, &format!("Rowan {a}")), format!("{} {}", char_tag_with(&KEY_A, "Rowan"), peer_tag_with(&KEY_A, a)));
+        // The mod log's name lines are read back, each name once, the terminator left out.
+        let log = format!("x\r\n2026Z [INFO] {NAME_LINE}Vyke Tarn\r\ny\n[INFO] {NAME_LINE}Rowan\n[INFO] {NAME_LINE}Rowan\n{NAME_LINE}Q\n");
+        assert_eq!(names_in_log(log.as_bytes()), vec!["Vyke Tarn".to_string(), "Rowan".to_string()]);
+        assert!(names_in_log(b"no names here\n").is_empty());
+    }
+
+    /// Spec 2026-12-07b/04 item 4: whole words only. A name inside a longer word (letters, digits, `_` or a non-ASCII
+    /// letter on either side) is left; punctuation, spaces and the line's ends count as word ends.
+    #[test]
+    fn a_name_inside_a_longer_word_is_left() {
+        let mut s = keyed();
+        s.add_character_name("Ash");
+        let tag = char_tag_with(&KEY_A, "Ash");
+        assert_eq!(scrub(&s, "Ashen Ash Ash_x xAsh Ash9 Ash's Ash"), format!("Ashen {tag} Ash_x xAsh Ash9 {tag}'s {tag}"));
+        assert_eq!(scrub(&s, "\u{e9}Ash Ash\u{e9}"), "\u{e9}Ash Ash\u{e9}");
+        assert_eq!(scrub(&s, "[Ash]"), format!("[{tag}]"));
+        // The longer of two overlapping names wins.
+        s.add_character_name("Ash Tree");
+        assert_eq!(scrub(&s, "Ash Tree"), char_tag_with(&KEY_A, "Ash Tree"));
+        // The process list: masked in what leaves, with its count.
+        let mut hits = Hits::default();
+        assert!(learn_character_name("Zelphine Quorr").is_some());
+        assert!(learn_character_name("Zelphine Quorr").is_none(), "learned once");
+        assert!(learned_name_count() >= 1);
+        let out = mask_learned_names("Zelphine Quorr joined; Zelphine Quorrs stays", &mut hits);
+        assert!(out.starts_with("char-") && out.ends_with("joined; Zelphine Quorrs stays"), "{out}");
+        assert_eq!(hits.names, 1);
     }
 }

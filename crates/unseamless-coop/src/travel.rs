@@ -212,6 +212,15 @@ fn popup_menu() -> usize {
     peek::<usize>(man + 0x80)
 }
 
+/// Whether the game's popup menu shows a dialog now (None: no popup menu), for boss_clear's guest samples (log only).
+pub(crate) fn popup_up() -> Option<bool> {
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let popup = popup_menu();
+    (popup >= 0x10000).then(|| dialog_up(popup))
+}
+
 fn dialog_up(popup: usize) -> bool {
     let inner = peek::<usize>(popup + 8);
     inner >= 0x10000 && (peek::<u32>(inner + 0x104) != 0 || peek::<u32>(inner + 0x340) != 0)
@@ -246,6 +255,14 @@ fn open_dialog(name: &str, place: Option<&str>) -> bool {
     };
     log::info!("travel: the follow dialog was asked for ({})", dialog_text(name, place).replace('\n', " / "));
     true
+}
+
+/// A grace's name by its map block and respawn id (`+0xB60`), as [`grace_name`] (follow_host's "moved on" message).
+pub(crate) fn grace_place(block: u32, respawn: u32) -> Option<String> {
+    let mut target = [0u32; 17];
+    target[0] = block;
+    target[4] = respawn;
+    grace_name(&target)
 }
 
 /// The grace a trip goes to, by name: its respawn id (`+0xB60`, the bonfire entity + 1000) names a
@@ -313,6 +330,8 @@ fn player_in_world() -> bool {
 
 /// From the warp-core hook (before the warp runs): a warp of this game's player began (`alive` = not a
 /// death respawn). Its destination is already in GameMan: sent to the other games with the trip.
+/// 2026-12-07b (docs/plans/2026-12-07b/03): a death warp is never a living trip, whatever the HP reads (the hook passes
+/// `alive` = false for a death restart's go-home; the host's story move is sent by follow_host after its load).
 pub fn on_warp_requested(alive: bool, caller: usize) {
     if !alive || FOLLOWING.swap(false, Ordering::Relaxed) {
         return;

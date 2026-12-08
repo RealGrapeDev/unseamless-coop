@@ -279,7 +279,11 @@ fn suppress_now() -> bool {
 /// `0` on a site-B fire rather than left showing a stale site-A address. Per-fire logging is `debug!`
 /// per the logging rule (the update task can re-decide a polled leave every frame while armed); the
 /// aggregated milestone line comes from the feature.
-fn record_suppression(site: u8, caller: usize) {
+///
+/// docs/plans/2026-12-07b/02-boss-clear-keeps-session.md: site A's line also names the caller's rva and, when the caller
+/// is the leave helper `0x1409F9F10`, the helper's own caller (`outer`) and the path it means
+/// (`unseamless_core::boss_clear::leave_reason`: "boss clear (Lua)", "Lua", "go-home" or "other").
+fn record_suppression(site: u8, caller: usize, path: &str) {
     SUPPRESSED_TOTAL.fetch_add(1, Ordering::Relaxed);
     LAST_SITE.store(site, Ordering::Relaxed);
     // Site A stores its caller; site B clears it (0) so the milestone line never misattributes a
@@ -287,9 +291,34 @@ fn record_suppression(site: u8, caller: usize) {
     LAST_CALLER.store(if site == SITE_PRIMITIVE { caller } else { 0 }, Ordering::Relaxed);
     log::debug!(
         "stay-connected: suppressed leave (site {}) caller={caller:#x} (caller-ImageBase = \
-         caller-0x140000000)",
+         caller-0x140000000){path}",
         if site == SITE_PRIMITIVE { "A: leave_session" } else { "B: update-task inline" },
     );
+}
+
+/// The leave helper's frame at leave_session's entry: its return address sits 0x30 above the entry `rsp` (the helper
+/// pushes rbx and reserves 0x20 before its call).
+const LEAVE_HELPER_OUTER: usize = 0x30;
+
+/// Site A's path text: ` caller rva {rva}[ (outer rva {o})] — {reason}`, or empty without the image base. `rsp` is the
+/// entry stack pointer of this very call (its slots are this thread's live stack).
+fn leave_path(caller: usize, rsp: usize) -> String {
+    let join = INLINE_JOIN_VA.load(Ordering::Relaxed);
+    if join == 0 || caller == 0 {
+        return String::new();
+    }
+    let base = join - LEAVE_INLINE_JOIN_OFFSET;
+    let rva = caller.wrapping_sub(base);
+    let outer = (rva == unseamless_core::boss_clear::LEAVE_HELPER_RETURN && rsp >= 0x10000).then(|| {
+        // SAFETY: the caller is the leave helper, whose frame above this entry is laid out as LEAVE_HELPER_OUTER says;
+        // a slot of this thread's own live stack.
+        unsafe { ((rsp + LEAVE_HELPER_OUTER) as *const usize).read_volatile() }.wrapping_sub(base)
+    });
+    let reason = unseamless_core::boss_clear::leave_reason(rva, outer, crate::boss_clear::boss_recent());
+    match outer {
+        Some(o) => format!(" caller rva {rva:#x} (outer rva {o:#x}) — {reason}"),
+        None => format!(" caller rva {rva:#x} — {reason}"),
+    }
 }
 
 /// Site-A gate body (`Retn` hook on `leave_session`). Armed → count + return 0 without running the
@@ -311,7 +340,7 @@ fn gate_leave_session(regs: *mut Registers, ori: usize) -> usize {
             return false;
         }
         let caller = if r.rsp != 0 { unsafe { (r.rsp as *const usize).read_volatile() } } else { 0 };
-        record_suppression(SITE_PRIMITIVE, caller);
+        record_suppression(SITE_PRIMITIVE, caller, &leave_path(caller, r.rsp as usize));
         true
     }))
     .unwrap_or(false); // a panic degrades to vanilla, never unwinds across the boundary
@@ -349,7 +378,7 @@ fn gate_leave_inline(regs: *mut Registers, ori: usize) -> usize {
         if r.r14 != 0 {
             unsafe { ((r.r14 as usize + DEFERRED_LEAVE_BYTE_OFF) as *mut u8).write_volatile(0) };
         }
-        record_suppression(SITE_INLINE, 0);
+        record_suppression(SITE_INLINE, 0, "");
         Some(INLINE_JOIN_VA.load(Ordering::Relaxed))
     }))
     .unwrap_or(None); // a panic degrades to vanilla, never unwinds across the boundary

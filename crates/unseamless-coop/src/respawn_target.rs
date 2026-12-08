@@ -24,6 +24,14 @@
 //! 2026-12-05b (docs/plans/2026-12-05b/03-scripted-loss-return.md): a fight-off edge sends this player's place on the
 //! next tick ([`send_soon`], live switch `scripted_loss_ends_fight`), and every sent place whose block or fight changed
 //! is logged (at most 50 lines), so the host's place during cutscenes is seen rather than inferred.
+//!
+//! 2026-12-07b (docs/plans/2026-12-07b/03-death-restart-never-skipped.md, PORT item 122): while this player's own death
+//! restart is pending (boss_rules::own_death_restart: the Chapel holds the world owner at 1 HP through its real death)
+//! the place it sends says dead (live switch `death_restart_runs`), so a held dead guest waits for the host's new place;
+//! cross review of the merged batch: only once that restart's go-home has run in this load (a bare HP-floor mark, as
+//! the first step's calls for the guest's death can leave on the host in the Scion's normal loss, sends alive as build
+//! 22, so the host's cutscene move still releases the held guest);
+//! a guest's own story move after a Scion win reloads at its own new respawn point, not at the host (`death_move_follows`).
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -121,10 +129,15 @@ pub fn tick() {
         let live = crate::follow_host::live_place();
         let recorded = crate::grace_watch::own_spot().filter(|(b, _, _)| live.is_none_or(|(l, _, _)| *b == l));
         let place = recorded.or_else(|| live.map(|(b, p, yaw)| (b, p, [0.0, yaw, 0.0])));
+        // 2026-12-07b (`death_restart_runs`): a death restart at the HP floor is a death (test 8: "alive true" at HP 1);
+        // cross review: only once its go-home ran in this load, never for a bare floor mark.
+        let alive = !unseamless_core::death_restart::place_says_dead(
+            crate::solo_rules::live_death_restart_runs(),
+            crate::boss_rules::own_death_restart(),
+            crate::solo_rules::death_restart_ran_this_load(),
+        );
         let spot = match place {
-            Some((block, pos, rot)) => {
-                Spot { block, pos, rot, grace: last_grace(), alive: true, fight: crate::boss_rules::fight_on() }
-            }
+            Some((block, pos, rot)) => Spot { block, pos, rot, grace: last_grace(), alive, fight: crate::boss_rules::fight_on() },
             None if crate::solo_rules::player_alive() == Some(false) => {
                 Spot { block: 0, pos: [0.0; 3], rot: [0.0; 3], grace: last_grace(), alive: false, fight: false }
             }
@@ -248,6 +261,19 @@ pub(crate) fn point_reload_at(gm: usize, s: &Spot) -> bool {
 /// grace_watch's hook on the return target, when the guest's death step calls it: point the reload at the host.
 pub fn before_death_reload() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        // 2026-12-07b (`death_move_follows`): this guest's own story move after a Scion win reloads at its own new
+        // respawn point (the post-loss grace its game just set), in the host's world, not at the host (whatever
+        // `reload_at_host` says: that switch is about following the host).
+        if crate::boss_rules::own_story_move() && crate::boss_rules::in_session_now() {
+            let (gm, grace) = (crate::grace_watch::game_man(), last_grace());
+            if gm >= 0x10000 && grace != 0 {
+                point_reload_at_grace(gm, grace);
+                if LOGS.fetch_add(1, Ordering::Relaxed) < 50 {
+                    log::info!("respawn_target: this guest's own story move — its death reload goes to its new respawn point (grace {grace})");
+                }
+                return;
+            }
+        }
         if !crate::solo_rules::live_reload_at_host() || !crate::boss_rules::in_session_now() {
             return;
         }
@@ -269,15 +295,7 @@ pub fn before_death_reload() {
                 }
             }
             Some(s) => {
-                // SAFETY: GameMan's respawn and slot fields, written as fast travel writes the grace (flag 1) and with
-                // the slot flags cleared, on the game thread before the target is read.
-                unsafe {
-                    ((gm + 0xb60) as *mut u32).write_volatile(s.grace);
-                    ((gm + 0xb5f) as *mut u8).write_volatile(1);
-                    ((gm + 0xb6c) as *mut u32).write_volatile(s.grace);
-                    ((gm + 0xb28) as *mut u8).write_volatile(0);
-                    ((gm + 0xb58) as *mut u8).write_volatile(0);
-                }
+                point_reload_at_grace(gm, s.grace);
                 if n < 50 {
                     log::info!("respawn_target: everyone is down — the guest's death reload goes to the host's grace {}", s.grace);
                 }
@@ -289,6 +307,19 @@ pub fn before_death_reload() {
             }
         }
     }));
+}
+
+/// The reload goes to `grace` (the grace branch): GameMan's respawn and slot fields, written as fast travel writes the
+/// grace (flag 1) and with the slot flags cleared.
+fn point_reload_at_grace(gm: usize, grace: u32) {
+    // SAFETY: GameMan's respawn and slot fields, on the game thread before the return target reads them.
+    unsafe {
+        ((gm + 0xb60) as *mut u32).write_volatile(grace);
+        ((gm + 0xb5f) as *mut u8).write_volatile(1);
+        ((gm + 0xb6c) as *mut u32).write_volatile(grace);
+        ((gm + 0xb28) as *mut u8).write_volatile(0);
+        ((gm + 0xb58) as *mut u8).write_volatile(0);
+    }
 }
 
 /// A living player's place is used for the host's respawn only this fresh (sent once a second while the dead host

@@ -92,8 +92,22 @@
 //! set it, and the timing lines show how long after 0 HP it came. Review 2026-12-05b: those camera reads check their links (WorldChrMan, ChrCam, this player)
 //! once per load ([`CAM_KNOWN`], asked on the 0 HP frame), never on the cut; a hold released inside the probe's 2 s
 //! still writes its camera line ([`cam_probe_release_text`]).
+//!
+//! 2026-12-07b (build 23, docs/plans/2026-12-07b/03-death-restart-never-skipped.md, PORT item 122), live switches
+//! `death_restart_runs` and `death_move_follows`: test 8's host fell off the Chapel after a Scion win; the Chapel held it
+//! at 1 HP while the game ran its real death, and the go-home gate skipped its death restart (HP > 0 read as alive).
+//! The first step now notes this player's own death before every early return ([`note_death_start`]): dead, or (the
+//! world owner in a scripted-loss map) at the HP floor with no other player dead ([`OwnDeath`]; solo_rules' gate lets a
+//! go-home through while it holds in this load, respawn_target sends this player as dead meanwhile); one line per
+//! sequence (calls within 2 s are one), 5 sequences a session; a watchdog line when such a death has run 10 s with no
+//! hold and no load. A guest's own death in a scripted-loss map after its boss was beaten, with this game's own story
+//! move set (its respawn point became the map's post-loss grace in this load, [`SCRIPTED_LOSS_STORY`]) within
+//! `STORY_LEAD` of its own death's start, is not held (or, set a frame after the hold began, released into the death
+//! restart): it reloads at that grace in the host's world and follow_host tells the host ([`guest_story_check`]). Set
+//! long before (test 8's G1: the host's fall made the guest's event set it, then kill the guest 2.45 s later) it is the
+//! host's move: held as build 22, released quietly by the host's "H|".
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -158,6 +172,17 @@ static START_HOOKED: AtomicBool = AtomicBool::new(false);
 static RUNE_LOGS: AtomicU32 = AtomicU32::new(0);
 const RUNE_LOG_MAX: u32 = 2000;
 static OTHER_STARTS: AtomicU32 = AtomicU32::new(0);
+/// 2026-12-07b: the own-death lines written (one per sequence, at most 5 a session).
+static OWN_LINES: AtomicU32 = AtomicU32::new(0);
+const OWN_LINES_MAX: u32 = 5;
+/// 2026-12-07b: this player's own death as the first step saw it (signal (b), the watchdog, the sequences).
+static OWN_DEATH: Mutex<OwnDeath> = Mutex::new(OwnDeath::new());
+/// 2026-12-07b (`death_move_follows`): the load (+ 1; 0 = none) in which this guest's own death was its story move.
+static STORY_MOVE_LOAD: AtomicU32 = AtomicU32::new(0);
+/// 2026-12-07b: this game's respawn point (`GameMan+0xB60`) at the start of the current load: (load, value).
+static STORY_BASE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+/// Review of spec 03: when this game's own story move was first seen set in the current load: (load, when).
+static STORY_SEEN: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
 /// Boss defeats seen (flag_sync counts this game's boss flags and the partner's).
 pub static BOSS_DEFEATS: AtomicU32 = AtomicU32::new(0);
 
@@ -219,6 +244,77 @@ enum After {
     Normal { load: u32, since: Instant, ran: bool },
     /// Released quietly: the first step stays skipped (the late step already started the respawn).
     Quiet { load: u32 },
+}
+
+/// This player's own death as the death sequence's first step saw it (2026-12-07b).
+struct OwnDeath {
+    /// The load the last own-death call came in (`None`: none yet).
+    load: Option<u32>,
+    /// The last own-death call, and when this sequence began.
+    last_call: Option<Instant>,
+    began: Option<Instant>,
+    /// The watchdog: since when this death has run without a hold (`None`: not watched), and whether it was reported.
+    unheld_since: Option<Instant>,
+    reported: bool,
+    /// The last call that was not this player's own death (its own sequences, for its line).
+    other_last: Option<Instant>,
+}
+
+impl OwnDeath {
+    const fn new() -> Self {
+        OwnDeath { load: None, last_call: None, began: None, unheld_since: None, reported: false, other_last: None }
+    }
+
+    /// One own-death call in `load`: whether it begins a new sequence (its line is due; the watchdog starts again).
+    fn own_call(&mut self, load: u32, now: Instant) -> bool {
+        let since = self.last_call.map(|t| now.saturating_duration_since(t));
+        let new = unseamless_core::death_restart::new_sequence(since) || self.load != Some(load);
+        self.load = Some(load);
+        self.last_call = Some(now);
+        if new {
+            self.began = Some(now);
+            self.unheld_since = Some(now);
+            self.reported = false;
+        }
+        new
+    }
+
+    /// One call for another player's death: whether it begins a new sequence of those.
+    fn other_call(&mut self, now: Instant) -> bool {
+        let new = unseamless_core::death_restart::new_sequence(self.other_last.map(|t| now.saturating_duration_since(t)));
+        self.other_last = Some(now);
+        new
+    }
+
+    /// When this player's own death sequence began, if it was in `load`.
+    fn began_in(&self, load: u32) -> Option<Instant> {
+        if self.load == Some(load) { self.began } else { None }
+    }
+
+    /// Signal (b): an own-death call in this load, recently.
+    fn pending(&self, load: u32, now: Instant) -> bool {
+        unseamless_core::death_restart::own_death_pending(self.load, load, self.last_call.map(|t| now.saturating_duration_since(t)))
+    }
+
+    /// The watchdog, once a frame: `held` (or loading) restarts its time, a load or HP back above the floor ends it.
+    /// Returns the time since the death began when its "stuck" line is due (once per death).
+    fn watchdog(&mut self, load: u32, held: bool, recovered: bool, now: Instant) -> Option<Duration> {
+        let since = self.unheld_since?;
+        if self.load != Some(load) || recovered {
+            self.unheld_since = None;
+            return None;
+        }
+        if held {
+            self.unheld_since = Some(now);
+            return None;
+        }
+        let unheld = now.saturating_duration_since(since);
+        if !unseamless_core::death_restart::stuck_due(unheld, false, false, self.reported) {
+            return None;
+        }
+        self.reported = true;
+        Some(now.saturating_duration_since(self.began.unwrap_or(since)))
+    }
 }
 
 static EARLY: Mutex<Option<Early>> = Mutex::new(None);
@@ -818,6 +914,213 @@ pub(crate) fn other_player_dead() -> bool {
     .unwrap_or(false)
 }
 
+/// 2026-12-07b, signal (b) of the go-home gate: this player's own death sequence was seen in this load, recently (dead,
+/// or at the HP floor with no other player dead).
+pub(crate) fn own_death_restart() -> bool {
+    OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner).pending(crate::world_load::seq(), Instant::now())
+}
+
+/// 2026-12-07b: this guest's own death in this load was its story move (respawn_target points its reload at its own
+/// respawn point; gate_step never holds it).
+pub(crate) fn own_story_move() -> bool {
+    STORY_MOVE_LOAD.load(Ordering::Relaxed) == crate::world_load::seq().wrapping_add(1)
+}
+
+/// The death mark (`[[chr+0x58]+0xC8]+0x24` bit 0, the bit the death watcher's poll `0x1403F4740` tests) of this game's
+/// player, as text for the lines ("1", "0", "unknown"). Probe only (PORT item 122: whether a living player ever has it).
+pub(crate) fn own_death_mark_text() -> String {
+    let chr = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| wcm.main_player.as_ref().map(|p| p.as_ptr() as usize))
+        .flatten()
+        .unwrap_or(0);
+    let holder = crate::patch::field::<usize>(chr, 0x58);
+    let block = crate::patch::field::<usize>(holder, 0xC8);
+    if block < 0x10000 {
+        return "unknown".to_string();
+    }
+    (crate::patch::field::<u32>(block, 0x24) & 1).to_string()
+}
+
+/// This game's player's current animation id (probe for the own-death line; `None` = no active player).
+fn own_anim() -> Option<i32> {
+    crate::sdk::with_active_main_player(|p| {
+        let ta = &p.superclass().modules.time_act;
+        let slot = (ta.read_idx as usize) % ta.anim_queue.len();
+        ta.anim_queue[slot].anim_id
+    })
+}
+
+/// Each scripted loss's map, its boss's flag and the grace its story move sets as the respawn point (the Grafted Scion:
+/// 10010800, the Stranded Graveyard's 18002020; test 8: both games' `GameMan+0xB60` turned 18002020 at the host's fall,
+/// the guest's from 10012020, the host's from 10012020 after 0 at the load).
+pub(crate) const SCRIPTED_LOSS_STORY: [(u32, u32, u32); 1] = [(0x0A01_0000, 10_010_800, 18_002_020)];
+
+/// This game's respawn point (`GameMan+0xB60`; 0 when GameMan is not there).
+fn respawn_point() -> u32 {
+    crate::patch::field::<u32>(crate::grace_watch::game_man(), 0xb60)
+}
+
+/// The respawn point at the start of the current load (taken on the first ask in a load: every frame from [`frame`]).
+fn story_base(now: u32) -> u32 {
+    let load = crate::world_load::seq();
+    let mut base = STORY_BASE.lock().unwrap_or_else(PoisonError::into_inner);
+    match *base {
+        Some((l, v)) if l == load => v,
+        _ => {
+            *base = Some((load, now));
+            now
+        }
+    }
+}
+
+/// 2026-12-07b: (in a scripted-loss map, its boss beaten, this game's own story move set in this load).
+pub(crate) fn death_move_facts() -> (bool, bool, bool) {
+    let Some(block) = own_block() else { return (false, false, false) };
+    let Some(&(_, boss_flag, grace)) = SCRIPTED_LOSS_STORY.iter().find(|(b, _, _)| *b == block) else {
+        return (false, false, false);
+    };
+    let beaten = crate::flag_sync::read_flag(boss_flag) == Some(true);
+    (true, beaten, own_story_set(grace))
+}
+
+/// Whether this game's respawn point became `grace` in this load.
+fn own_story_set(grace: u32) -> bool {
+    let now = respawn_point();
+    let at_load = story_base(now);
+    unseamless_core::death_restart::story_set(now, at_load, grace)
+}
+
+/// Review of spec 03: when this game's own story move was first seen set in this load (`set`: it is set now; recorded
+/// on the first frame or call that sees it). `None` while it is not set.
+fn story_seen(set: bool) -> Option<Instant> {
+    if !set {
+        return None;
+    }
+    let load = crate::world_load::seq();
+    let mut seen = STORY_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    match *seen {
+        Some((l, t)) if l == load => Some(t),
+        _ => {
+            let now = Instant::now();
+            *seen = Some((load, now));
+            Some(now)
+        }
+    }
+}
+
+/// Per frame (no flag read): the story move's first sight in this load, in a scripted-loss map.
+fn note_story_seen() {
+    let grace = own_block().and_then(|b| SCRIPTED_LOSS_STORY.iter().find(|(m, _, _)| *m == b).map(|&(_, _, g)| g));
+    let _ = story_seen(grace.is_some_and(own_story_set));
+}
+
+/// What the first step's own note found (2026-12-07b).
+#[derive(Clone, Copy, Default)]
+struct StartNote {
+    /// This player's own death (dead, or at the HP floor with no other player dead).
+    own: bool,
+    /// A new sequence of calls for another player's death (its line is due).
+    other_line: bool,
+    /// This guest's own story move: not held.
+    guest_story: bool,
+}
+
+/// The first step's note, before every early return (so signal (b) and the watchdog work with the hold off).
+fn note_death_start() -> StartNote {
+    let hp = crate::solo_rules::own_hp();
+    // The other players' state and the place matter only above 0 HP (the floor's test). Review of spec 03 (finding 5):
+    // the floor exists only for the world owner (lobby Host or no session) in a scripted-loss map.
+    let above = hp.is_some_and(|h| h > 0);
+    let floor_here = above && lobby() != Some(LobbyState::Client) && scripted_loss_here();
+    let other_dead = floor_here && other_player_dead();
+    let own = unseamless_core::death_restart::own_death_start(hp, other_dead, floor_here);
+    let now = Instant::now();
+    let load = crate::world_load::seq();
+    let mut note = StartNote { own, ..StartNote::default() };
+    let mut d = OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner);
+    if own {
+        let new = d.own_call(load, now);
+        drop(d);
+        if new && hp.is_some_and(|h| h > 0) && crate::door_watch::take_line(&OWN_LINES, OWN_LINES_MAX, "boss_rules: own death lines") {
+            log::info!(
+                "boss_rules: this player's own death at an HP floor (HP {}, map {:#x}, death mark {}, anim {}) — left to the game; {}",
+                hp.unwrap_or(0),
+                own_block().unwrap_or(0),
+                own_death_mark_text(),
+                own_anim().map_or_else(|| "unknown".to_string(), |a| a.to_string()),
+                if crate::solo_rules::live_death_restart_runs() { "its restart will run" } else { "death_restart_runs is off: build 22's gate" }
+            );
+        }
+    } else {
+        note.other_line = d.other_call(now);
+        drop(d);
+    }
+    if own && hp.is_some_and(|h| h <= 0) {
+        note.guest_story = guest_story_check();
+        if note.guest_story {
+            mark_guest_story("not held: it moves on by itself");
+        }
+    }
+    note
+}
+
+/// A dead guest's own story move (owner decision 6, `death_move_follows`): in a scripted-loss map whose boss was
+/// beaten, with this game's own story move set within `STORY_LEAD` of its own death's start (review of spec 03: test
+/// 8's G1 had it set 2.45 s before the event killed the guest, at the host's fall: the host's move, held as build 22).
+fn guest_story_check() -> bool {
+    if lobby() != Some(LobbyState::Client) || !crate::solo_rules::live_death_move_follows() {
+        return false;
+    }
+    let (map, beaten, story) = death_move_facts();
+    let story_at = story_seen(story);
+    let began = OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner).began_in(crate::world_load::seq());
+    let own = story && unseamless_core::death_restart::story_came_with_own_death(story_at, began);
+    !unseamless_core::death_restart::guest_held(map, beaten, own, true)
+}
+
+/// The guest's own story move, once per load: noted (respawn_target's reload at its grace, follow_host's report after
+/// the reload, gate_step's late hold skips it) and logged.
+fn mark_guest_story(what: &str) {
+    let mark = crate::world_load::seq().wrapping_add(1);
+    if STORY_MOVE_LOAD.swap(mark, Ordering::Relaxed) != mark {
+        log::info!(
+            "boss_rules: a guest's death after the boss here was beaten, with its own story move set (grace {}) — {what}",
+            respawn_point()
+        );
+        crate::follow_host::story_move_due();
+    }
+}
+
+/// Review of spec 03: a guest whose death was held at its first step, and whose own story move is seen within
+/// `STORY_LEAD` of that death's start (the respawn point set a frame after 0 HP), is released into its death restart.
+/// Asked only in that window (cheap otherwise).
+fn guest_story_after_hold() -> bool {
+    let began = OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner).began_in(crate::world_load::seq());
+    began.is_some_and(|t| t.elapsed() <= unseamless_core::death_restart::STORY_LEAD) && guest_story_check()
+}
+
+/// 2026-12-07b, log only (whatever `death_restart_runs` says): this player's own death began, ran 10 s with no hold and
+/// no load (an active player, HP not back above the floor) -> one warn line per death.
+fn death_watchdog() {
+    let now = Instant::now();
+    let held = held();
+    let hp = crate::solo_rules::own_hp();
+    let recovered = hp.is_some_and(|h| h > unseamless_core::death_restart::HP_FLOOR);
+    let due = OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner).watchdog(
+        crate::world_load::seq(),
+        held || hp.is_none(),
+        recovered,
+        now,
+    );
+    let Some(since) = due else { return };
+    let (decision, rva) = crate::solo_rules::last_go_home();
+    log::warn!(
+        "boss_rules: death restart stuck — {:.1} s since this player's death began, no load and no hold (lobby {:?}, HP {}, last go-home {decision} at caller rva {rva:#x})",
+        since.as_secs_f32(),
+        lobby(),
+        hp.unwrap_or(0)
+    );
+}
+
 /// The partner's rest counters (host: the guests' rests; guest: the host's world resets).
 fn partner_rests() -> (u32, u32) {
     (
@@ -880,6 +1183,7 @@ fn gate_step(regs: *mut Registers, ori: usize, step: Step) -> usize {
             || !in_session()
             || !fight_recent()
             || partner_alive().is_none()
+            || own_story_move()
         {
             return false;
         }
@@ -963,8 +1267,15 @@ fn frame() {
         off = off_reason(f.is_some(), alive, left.map(|(_, map, own)| (map, own)));
     }
     log_fight_edge(bar, off, rule, loss_rule);
+    // 2026-12-07b: the respawn point at the load's start (the story move's baseline) and, in a scripted-loss map, when
+    // the story move was first seen (before early_frame, which reads it).
+    if crate::grace_watch::game_man() >= 0x10000 {
+        let _ = story_base(respawn_point());
+        note_story_seen();
+    }
     early_frame();
     camera_guard();
+    death_watchdog();
     let Ok(mut guard) = HELD.lock() else { return };
     let Some(held) = guard.as_mut() else { return };
     let partner = partner_alive();
@@ -1204,6 +1515,9 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
     ORI_START.store(ori, Ordering::Relaxed);
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    // 2026-12-07b: this player's own death is noted before every early return (signal (b), the watchdog, a guest's own
+    // story move), with the hold on or off.
+    let note = catch_unwind(note_death_start).unwrap_or_default();
     let skip = catch_unwind(AssertUnwindSafe(|| {
         if !death_hold_on() {
             return false;
@@ -1226,14 +1540,23 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
         if early.is_some() {
             return true;
         }
+        // 2026-12-07b (`death_move_follows`): a guest's own story move after the boss here was beaten is not held.
+        if note.guest_story {
+            return false;
+        }
         if !in_session() || partner_alive().is_none() {
             return false;
         }
         // 2026-12-03 (test 2): the first step also runs on the host when a guest dies. Only this game's own death is
-        // held; any other call is the game's, as before the hold existed.
+        // held; any other call is the game's, as before the hold existed. 2026-12-07b: this player's own death at an HP
+        // floor is left to the game too (its line came from the note); one line per sequence, 5 sequences a session.
         if crate::solo_rules::player_alive() != Some(false) {
-            if OTHER_STARTS.fetch_add(1, Ordering::Relaxed) < 5 {
-                log::info!("boss_rules: the death sequence started while this player is alive (another player's death) — left to the game");
+            if !note.own && note.other_line && OTHER_STARTS.fetch_add(1, Ordering::Relaxed) < 5 {
+                log::info!(
+                    "boss_rules: the death sequence started while this player is alive (HP {}, death mark {}; another player's death) — left to the game",
+                    crate::solo_rules::own_hp().unwrap_or(0),
+                    own_death_mark_text()
+                );
             }
             return false;
         }
@@ -1323,7 +1646,11 @@ fn early_frame() {
         (false, Some(_)) => early.moved_since = None,
         _ => {}
     }
-    let normal = if BOSS_DEFEATS.load(Ordering::Relaxed) != early.defeats {
+    // Review of spec 03: this guest's own story move seen right after the hold began (owner decision 6).
+    let own_story = guest_story_after_hold();
+    let normal = if own_story {
+        Some("this guest's own story move (its death after the boss here was beaten)")
+    } else if BOSS_DEFEATS.load(Ordering::Relaxed) != early.defeats {
         Some("the boss was defeated")
     } else if partner_rests() != early.rests {
         Some("a living player rested at a grace")
@@ -1342,6 +1669,9 @@ fn early_frame() {
         let early = guard.take().expect("checked above");
         drop(guard);
         release_early(early, why, false, None);
+        if own_story {
+            mark_guest_story("released from the hold: it moves on by itself");
+        }
         return;
     }
     // 2026-12-05b (`scripted_loss_ends_fight`): both quiet releases wait until this game's cutscene has been off
@@ -1639,6 +1969,74 @@ fn rune_log_step(amount: i32, logged: u32) -> (bool, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/plans/2026-12-07b/03: the game polls the first step every frame while dead; 5 calls within 2 s are one
+    /// sequence (one line), a call after a longer gap or in another load is a new one.
+    #[test]
+    fn one_own_death_line_per_sequence() {
+        let mut d = OwnDeath::new();
+        let t0 = Instant::now();
+        let lines = (0..5u64).filter(|i| d.own_call(3, t0 + Duration::from_millis(17 * i))).count();
+        assert_eq!(lines, 1);
+        assert!(!d.own_call(3, t0 + Duration::from_millis(1900)));
+        assert!(d.own_call(3, t0 + Duration::from_millis(1900) + Duration::from_millis(2001)));
+        assert!(d.own_call(4, t0 + Duration::from_secs(5)));
+        // Another player's calls count their own sequences.
+        assert!(d.other_call(t0));
+        assert!(!d.other_call(t0 + Duration::from_millis(500)));
+        assert!(d.other_call(t0 + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn the_mark_clears_at_the_next_load() {
+        let mut d = OwnDeath::new();
+        let t0 = Instant::now();
+        assert!(!d.pending(3, t0));
+        d.own_call(3, t0);
+        assert!(d.pending(3, t0 + Duration::from_secs(5)));
+        assert!(!d.pending(4, t0 + Duration::from_secs(5)));
+        // Stale within the load (a stray call long ago).
+        assert!(!d.pending(3, t0 + unseamless_core::death_restart::OWN_DEATH_FRESH + Duration::from_secs(1)));
+    }
+
+    /// The watchdog: 10 s of an own death with no hold and no load -> one line; a hold restarts its time; a load or HP
+    /// back above the floor ends it.
+    #[test]
+    fn the_death_watchdog_reports_once() {
+        let mut d = OwnDeath::new();
+        let t0 = Instant::now();
+        assert_eq!(d.watchdog(3, false, false, t0), None);
+        d.own_call(3, t0);
+        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(9)), None);
+        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(10)), Some(Duration::from_secs(10)));
+        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(20)), None);
+        // Held for a while: the time starts again when the hold ends.
+        let mut h = OwnDeath::new();
+        h.own_call(3, t0);
+        assert_eq!(h.watchdog(3, true, false, t0 + Duration::from_secs(30)), None);
+        assert_eq!(h.watchdog(3, false, false, t0 + Duration::from_secs(35)), None);
+        assert_eq!(h.watchdog(3, false, false, t0 + Duration::from_secs(40)), Some(Duration::from_secs(40)));
+        // A load ends it.
+        let mut l = OwnDeath::new();
+        l.own_call(3, t0);
+        assert_eq!(l.watchdog(4, false, false, t0 + Duration::from_secs(11)), None);
+        assert_eq!(l.watchdog(3, false, false, t0 + Duration::from_secs(12)), None);
+        // HP back above the floor ends it.
+        let mut r = OwnDeath::new();
+        r.own_call(3, t0);
+        assert_eq!(r.watchdog(3, false, true, t0 + Duration::from_secs(11)), None);
+    }
+
+    /// Every scripted-loss map has its story row (boss flag, post-loss grace), and the rows agree with the moves.
+    #[test]
+    fn every_scripted_loss_has_its_story_row() {
+        for block in SCRIPTED_LOSS_BLOCKS {
+            let row = SCRIPTED_LOSS_STORY.iter().find(|(b, _, _)| *b == block);
+            assert!(row.is_some_and(|(_, flag, grace)| *flag != 0 && *grace != 0), "{block:#x}");
+            assert!(SCRIPTED_LOSS_MOVES.iter().any(|(from, _)| *from == block));
+        }
+        assert_eq!(SCRIPTED_LOSS_STORY[0], (0x0A01_0000, 10_010_800, 18_002_020));
+    }
 
     /// Spec 2026-12-06/07: a talk's owner is the boss when a bar slot holds its handle now, or when it was one of the
     /// fight's bosses and a bar counted within 10 s; empty or unreadable handles never are.

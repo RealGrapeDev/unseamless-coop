@@ -34,6 +34,14 @@
 //! and the host drops log records of a peer it has not linked (`Peer::handle`, `Log`), so the first 32 records after
 //! the rejoin never reached it. While held, a full queue keeps its oldest lines (the first records) and drops new
 //! ones, whatever their rank. Flag and load lines are never folded ([`FOLD_EXEMPT_MODULES`]).
+//!
+//! Build 23 (docs/plans/2026-12-07b/04-session-side-fixes.md items 3 and 4, same switch): a `(repeated N times, first
+//! t1, last t2)` line carries the guest's times of the first and the last repeat (build 22 printed only the time of the
+//! count line); npc_plain_look's look lines stay home with the probes (21 of them, every look -1, used the join's line
+//! budget in test 8); the host's forwarded files start with a clock line (`forward: forwarded from {peer}: its clock
+//! reads {+/-ms} against this PC's`, from the shared-clock pings, [`clock_line`]) and repeat it every
+//! [`CLOCK_LINE_EVERY`] in the stream ([`ClockMarks`], [`with_clock_lines`]). Not switchable: the character names this
+//! game learned are masked in every forwarded line (`privacy::forward_text`).
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -137,11 +145,27 @@ fn masked(text: &str) -> String {
     out
 }
 
-/// One folded text: when its window started, its first text, and how often it came again in the window.
+/// One folded text: when its window started, its first text, how often it came again in the window, and the wall
+/// times (since 1970) of its first and last repeat.
 struct Fold {
     since: std::time::Instant,
     first: String,
     again: u32,
+    first_again: std::time::Duration,
+    last_again: std::time::Duration,
+}
+
+impl Fold {
+    /// The count line of a window with repeats (pure): its repeats' first and last times, then the first text.
+    fn count_line(&self) -> String {
+        format!(
+            "(repeated {} times, first {}, last {}) {}",
+            self.again,
+            utc_clock_text(self.first_again),
+            utc_clock_text(self.last_again),
+            self.first
+        )
+    }
 }
 
 /// The repeated-line folder (pure apart from its clock argument).
@@ -153,13 +177,18 @@ struct Folder {
 }
 
 impl Folder {
-    /// Whether an ordinary line is sent (true) or folded into its text's window (false).
-    fn admit(&mut self, text: &str, now: std::time::Instant) -> bool {
+    /// Whether an ordinary line is sent (true) or folded into its text's window (false). `wall`: this PC's time since
+    /// 1970, for the count line.
+    fn admit(&mut self, text: &str, now: std::time::Instant, wall: std::time::Duration) -> bool {
         let key = masked(text);
         if let Some(f) = self.texts.get_mut(&key)
             && now.saturating_duration_since(f.since) < FOLD_WINDOW
         {
+            if f.again == 0 {
+                f.first_again = wall;
+            }
             f.again += 1;
+            f.last_again = wall;
             return false;
         }
         if !self.texts.contains_key(&key) && self.texts.len() >= FOLD_MAX {
@@ -167,11 +196,12 @@ impl Folder {
             return true;
         }
         // A new window; an ended one's count goes out with the next [`Folder::due`].
-        if let Some(old) = self.texts.insert(key, Fold { since: now, first: text.to_string(), again: 0 })
+        let fold = Fold { since: now, first: text.to_string(), again: 0, first_again: wall, last_again: wall };
+        if let Some(old) = self.texts.insert(key, fold)
             && old.again > 0
             && self.ended.len() < FOLD_MAX
         {
-            self.ended.push(format!("(repeated {} times) {}", old.again, old.first));
+            self.ended.push(old.count_line());
         }
         true
     }
@@ -184,7 +214,7 @@ impl Folder {
                 return true;
             }
             if f.again > 0 {
-                out.push(format!("(repeated {} times) {}", f.again, f.first));
+                out.push(f.count_line());
             }
             false
         });
@@ -312,12 +342,21 @@ fn folds(target: &str) -> bool {
     !target.split("::").any(|part| FOLD_EXEMPT_MODULES.contains(&part))
 }
 
-/// The probe lines and the periodic network lines that are not forwarded (by their text's start).
-const DROPPED_STARTS: [&str; 6] = ["presence-probe:", "session-probe:", "net: messages ", "net: side channel ", "net: peer-", "net: +"];
+/// The probe lines and the periodic network lines that are not forwarded (by their text's start). Build 23 (spec
+/// 2026-12-07b/04 item 3): npc_plain_look's look lines too (solo_rules, live switch `npc_plain_look`).
+const DROPPED_STARTS: [&str; 7] = [
+    "presence-probe:",
+    "session-probe:",
+    "net: messages ",
+    "net: side channel ",
+    "net: peer-",
+    "net: +",
+    "solo_rules: look of a non-player character",
+];
 
 /// Where a record goes in the forward (pure): warnings and errors always first; the probes, the periodic `net:`
-/// lines (`net: messages ...`, `net: side channel ...`, `net: {peer} — in ...`) and the per-message traces (`net: +...`,
-/// build 22) not at all; the boss, session, cutscene,
+/// lines (`net: messages ...`, `net: side channel ...`, `net: {peer} — in ...`), the per-message traces (`net: +...`,
+/// build 22) and the NPC look probe's lines (build 23) not at all; the boss, session, cutscene,
 /// follow, respawn, door and wall modules first; everything else after them.
 pub(crate) fn forward_rank(level: log::Level, target: &str, text: &str) -> Rank {
     if level <= log::Level::Warn {
@@ -330,12 +369,117 @@ pub(crate) fn forward_rank(level: log::Level, target: &str, text: &str) -> Rank 
     if HIGH_MODULES.contains(&module) { Rank::High } else { Rank::Low }
 }
 
-/// A time since 1970 as the UTC time of day `hh:mm:ss.mmm` (pure).
-fn utc_clock_text(since_epoch: std::time::Duration) -> String {
+/// A time since 1970 as the UTC time of day `hh:mm:ss.mmm` (pure; net_watch's long-frame tails too).
+pub(crate) fn utc_clock_text(since_epoch: std::time::Duration) -> String {
     let ms_of_day = since_epoch.as_millis() % 86_400_000;
     let (h, m, s, ms) = (ms_of_day / 3_600_000, ms_of_day / 60_000 % 60, ms_of_day / 1000 % 60, ms_of_day % 1000);
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
 }
+
+/// How often the host's forwarded files repeat the clock line in the stream (spec 2026-12-07b/04 item 3).
+pub(crate) const CLOCK_LINE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+/// The most clock lines kept per file (a day of them).
+const CLOCK_MARKS_MAX: usize = 288;
+/// Where the forwarded file's header ends and its records begin (`LogBundle::forwarded_artifacts`).
+const BEGIN_FORWARDED: &str = "==== begin forwarded log ====\n";
+
+/// The clock line of a forwarded file (pure): the guest's clock against this PC's (`clock`: offset ms, the sample's
+/// age ms; the shared clock's best sample of the last minute, or the last one this PC had).
+pub(crate) fn clock_line(peer: &str, clock: Option<(i64, u64)>) -> String {
+    match clock {
+        Some((offset, age_ms)) => format!(
+            "forward: forwarded from {peer}: its clock reads {offset:+} ms against this PC's (shared clock, {} s old); the times in its lines are its own",
+            age_ms / 1000
+        ),
+        None => format!(
+            "forward: forwarded from {peer}: its clock against this PC's is not measured yet (no shared-clock answer from it); the times in its lines are its own"
+        ),
+    }
+}
+
+/// The sequence number of the last record line of a forwarded file (pure): its lines start with `[` and the number.
+pub(crate) fn last_seq(contents: &str) -> Option<u32> {
+    contents.lines().rev().find_map(record_seq)
+}
+
+/// A record line's sequence number (`[  123] INFO  ...`), if the line is one.
+fn record_seq(line: &str) -> Option<u32> {
+    let rest = line.strip_prefix('[')?;
+    let (number, _) = rest.split_once(']')?;
+    number.trim().parse().ok()
+}
+
+/// A forwarded file with its clock lines (pure): `first` right after the header, each mark `(seq, line)` after the
+/// record `seq` and its continuation lines (before the first record with a higher number), marks past the last record at
+/// the end. Without the header's end marker the contents are returned as they are.
+pub(crate) fn with_clock_lines(contents: &str, first: &str, marks: &[(u32, String)]) -> String {
+    let Some(at) = contents.find(BEGIN_FORWARDED) else { return contents.to_string() };
+    let (head, body) = contents.split_at(at + BEGIN_FORWARDED.len());
+    let mut out = String::with_capacity(contents.len() + first.len() + 1 + marks.len() * 160);
+    out.push_str(head);
+    out.push_str(&format!("[clock] {first}\n"));
+    let mut pending = marks.iter().peekable();
+    let mut lines = body.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        if let Some(seq) = record_seq(line) {
+            while let Some((_, text)) = pending.next_if(|(after, _)| *after < seq) {
+                out.push_str(&format!("[clock] {text}\n"));
+            }
+        }
+        out.push_str(line);
+        if lines.peek().is_some() {
+            out.push('\n');
+        }
+    }
+    for (_, text) in pending {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("[clock] {text}"));
+    }
+    out
+}
+
+/// The clock lines of the host's forwarded files (spec 2026-12-07b/04 item 3): per (run id, peer) file, when the last
+/// one went into the stream, the lines put there (after which record), and per peer the last clock this PC had.
+#[derive(Default)]
+pub(crate) struct ClockMarks {
+    files: std::collections::HashMap<(String, String), MarkedFile>,
+    known: std::collections::HashMap<String, (i64, u64, std::time::Instant)>,
+}
+
+/// One file's clock lines: when the last went in, and each with the record it follows.
+type MarkedFile = (std::time::Instant, Vec<(u32, String)>);
+
+impl ClockMarks {
+    /// The clock of `peer` now (pure apart from the arguments): the live one (offset, age ms) when there is one (kept),
+    /// else the last kept one, its age grown by the time since.
+    pub(crate) fn clock(&mut self, peer: &str, live: Option<(i64, u64)>, now: std::time::Instant) -> Option<(i64, u64)> {
+        if let Some((offset, age)) = live {
+            self.known.insert(peer.to_string(), (offset, age, now));
+            return live;
+        }
+        let (offset, age, at) = self.known.get(peer)?;
+        Some((*offset, age.saturating_add(now.saturating_duration_since(*at).as_millis() as u64)))
+    }
+
+    /// The marks of one file at `now`: its first write starts the clock (the header carries that line); then every
+    /// [`CLOCK_LINE_EVERY`] `line` goes in after the last record so far (`seq`; none yet: nothing).
+    pub(crate) fn marks(&mut self, run: &str, peer: &str, now: std::time::Instant, seq: Option<u32>, line: &str) -> Vec<(u32, String)> {
+        let entry = self.files.entry((run.to_string(), peer.to_string())).or_insert_with(|| (now, Vec::new()));
+        if now.saturating_duration_since(entry.0) >= CLOCK_LINE_EVERY
+            && let Some(seq) = seq
+            && entry.1.len() < CLOCK_MARKS_MAX
+        {
+            entry.0 = now;
+            entry.1.push((seq, line.to_string()));
+        }
+        entry.1.clone()
+    }
+}
+
+/// The host's clock lines (written by coop.rs on the co-op thread and the export thread).
+pub(crate) static CLOCK_MARKS: Mutex<Option<ClockMarks>> = Mutex::new(None);
 
 /// How many records this process dropped from the full forward queue (never sent to the host).
 pub fn queue_drops() -> u64 {
@@ -394,14 +538,14 @@ impl Log for ForwardLogger {
         if periodic_block(&text) && DIAG_SENT.swap(true, Ordering::Relaxed) {
             return;
         }
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         if !high
             && folds(target)
             && let Ok(mut folder) = FOLDER.try_lock()
-            && !folder.get_or_insert_with(Folder::default).admit(&text, std::time::Instant::now())
+            && !folder.get_or_insert_with(Folder::default).admit(&text, std::time::Instant::now(), since)
         {
             return;
         }
-        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         push(level, format!("{} {text}", utc_clock_text(since)), high);
     }
 
@@ -444,6 +588,11 @@ mod tests {
         // Build 22 (spec 13 item 3): the per-message traces stay home too.
         assert_eq!(r(Level::Info, "unseamless_coop::net_trace", "net: +16 ms side channel read tag 0x55"), Rank::Drop);
         assert_eq!(r(Level::Warn, "unseamless_coop::net_trace", "net: +16 ms late"), Rank::High);
+        // Build 23 (spec 2026-12-07b/04 item 3): the NPC look probe's lines stay home too.
+        assert_eq!(
+            r(Level::Info, "unseamless_coop::solo_rules", "solo_rules: look of a non-player character in a session — NpcParam 1"),
+            Rank::Drop
+        );
         // The modules that go first.
         for module in HIGH_MODULES {
             assert_eq!(r(Level::Info, &format!("unseamless_coop::{module}"), "x"), Rank::High, "{module}");
@@ -471,28 +620,81 @@ mod tests {
         assert_eq!(masked("no numbers"), "no numbers");
         let t = std::time::Instant::now();
         let s = std::time::Duration::from_secs;
+        // The wall clock: 05:50:00.000 UTC plus the same seconds.
+        let w = |secs: u64| std::time::Duration::from_millis(1_796_622_600_000 + secs * 1000);
         let mut f = Folder::default();
-        assert!(f.admit("SpEffect 11826 applied to entity 1", t));
-        assert!(!f.admit("SpEffect 11826 applied to entity 2", t + s(1)));
-        assert!(!f.admit("SpEffect 11827 applied to entity 3", t + s(9)));
-        assert!(f.admit("another line 5", t + s(2)));
+        assert!(f.admit("SpEffect 11826 applied to entity 1", t, w(0)));
+        assert!(!f.admit("SpEffect 11826 applied to entity 2", t + s(1), w(1)));
+        assert!(!f.admit("SpEffect 11827 applied to entity 3", t + s(9), w(9)));
+        assert!(f.admit("another line 5", t + s(2), w(2)));
         assert!(f.due(t + s(5)).is_empty(), "the window is still open");
-        assert_eq!(f.due(t + s(12)), vec!["(repeated 2 times) SpEffect 11826 applied to entity 1".to_string()]);
+        assert_eq!(f.due(t + s(12)), vec!["(repeated 2 times, first 05:50:01.000, last 05:50:09.000) SpEffect 11826 applied to entity 1".to_string()]);
         // A new window after the flush; a line that never came again leaves no count line.
-        assert!(f.admit("SpEffect 1 applied to entity 9", t + s(13)));
+        assert!(f.admit("SpEffect 1 applied to entity 9", t + s(13), w(13)));
         assert!(f.due(t + s(30)).is_empty());
         // A window that ended while nothing was flushed (the drain held) keeps its count line.
-        assert!(f.admit("held 1", t + s(40)));
-        assert!(!f.admit("held 2", t + s(41)));
-        assert!(f.admit("held 3", t + s(55)));
-        assert_eq!(f.due(t + s(56)), vec!["(repeated 1 times) held 1".to_string()]);
+        assert!(f.admit("held 1", t + s(40), w(40)));
+        assert!(!f.admit("held 2", t + s(41), w(41)));
+        assert!(f.admit("held 3", t + s(55), w(55)));
+        assert_eq!(f.due(t + s(56)), vec!["(repeated 1 times, first 05:50:41.000, last 05:50:41.000) held 1".to_string()]);
         // Full: a new text is sent and not folded.
         let mut f = Folder::default();
         for i in 0..FOLD_MAX {
-            assert!(f.admit(&format!("text {}", "x".repeat(i)), t));
+            assert!(f.admit(&format!("text {}", "x".repeat(i)), t, w(0)));
         }
-        assert!(f.admit("brand new", t));
-        assert!(f.admit("brand new", t), "not remembered while full");
+        assert!(f.admit("brand new", t, w(0)));
+        assert!(f.admit("brand new", t, w(0)), "not remembered while full");
+    }
+
+    /// Spec 2026-12-07b/04 item 3: a count line carries the times of its first and its last repeat, not only the time
+    /// it was sent (build 22's guest sent `(repeated 1 times)` ten seconds after the repeat).
+    #[test]
+    fn a_repeat_line_carries_its_first_and_last_time() {
+        let t = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let ms = std::time::Duration::from_millis;
+        let base = 1_796_622_600_000u64;
+        let mut f = Folder::default();
+        assert!(f.admit("look 1", t, ms(base)));
+        assert!(!f.admit("look 2", t + ms(1_250), ms(base + 1_250)));
+        assert!(!f.admit("look 3", t + ms(3_500), ms(base + 3_500)));
+        assert!(!f.admit("look 4", t + ms(7_020), ms(base + 7_020)));
+        let lines = f.due(t + s(11));
+        assert_eq!(lines, vec!["(repeated 3 times, first 05:50:01.250, last 05:50:07.020) look 1".to_string()]);
+    }
+
+    /// Spec 2026-12-07b/04 item 3: each forwarded file starts with the clock line; later clock lines go into the stream
+    /// after the record that was last when they were taken (continuation lines stay with their record).
+    #[test]
+    fn the_clock_line_leads_each_file() {
+        let first = clock_line("peer-k1", Some((13_465, 12_400)));
+        assert_eq!(
+            first,
+            "forward: forwarded from peer-k1: its clock reads +13465 ms against this PC's (shared clock, 12 s old); the times in its lines are its own"
+        );
+        assert!(clock_line("peer-k1", Some((-80, 0))).contains("reads -80 ms"));
+        assert!(clock_line("peer-k1", None).contains("not measured yet"));
+        let file = "==== unseamless-coop forwarded log ====\nrun_id  = 1\n==== begin forwarded log ====\n[    1] INFO  a\n[    2] INFO  b\n        more of b\n[    3] INFO  c";
+        assert_eq!(last_seq(file), Some(3));
+        assert_eq!(last_seq("==== begin forwarded log ====\n"), None);
+        let out = with_clock_lines(file, "FIRST", &[(2, "AFTER 2".to_string()), (3, "AFTER 3".to_string())]);
+        assert_eq!(
+            out,
+            "==== unseamless-coop forwarded log ====\nrun_id  = 1\n==== begin forwarded log ====\n[clock] FIRST\n[    1] INFO  a\n[    2] INFO  b\n        more of b\n[clock] AFTER 2\n[    3] INFO  c\n[clock] AFTER 3"
+        );
+        assert_eq!(with_clock_lines("no header", "FIRST", &[]), "no header");
+        // The marks: the first write starts the clock; one line per 5 min after the last record then.
+        let t = std::time::Instant::now();
+        let mut m = ClockMarks::default();
+        assert!(m.marks("r1", "peer-k1", t, Some(10), "L0").is_empty());
+        assert!(m.marks("r1", "peer-k1", t + std::time::Duration::from_secs(299), Some(50), "L1").is_empty());
+        assert_eq!(m.marks("r1", "peer-k1", t + CLOCK_LINE_EVERY, Some(60), "L2"), vec![(60, "L2".to_string())]);
+        assert_eq!(m.marks("r1", "peer-k1", t + CLOCK_LINE_EVERY * 2, None, "L3").len(), 1, "no record yet: no line");
+        assert!(m.marks("r2", "peer-k1", t + CLOCK_LINE_EVERY * 3, Some(1), "L4").is_empty(), "another link's file");
+        // The clock: the live one kept; without one, the last kept one with its age grown.
+        assert_eq!(m.clock("peer-k1", None, t), None);
+        assert_eq!(m.clock("peer-k1", Some((13_465, 2_000)), t), Some((13_465, 2_000)));
+        assert_eq!(m.clock("peer-k1", None, t + std::time::Duration::from_secs(30)), Some((13_465, 32_000)));
     }
 
     /// Spec 13 item 3: nothing is drained until the host has had a second to verify this game's proof.

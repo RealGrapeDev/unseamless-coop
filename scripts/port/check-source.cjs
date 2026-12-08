@@ -252,6 +252,45 @@ for (const t of arityTargets) {
 }
 if (!out.arity.some((l) => l.startsWith('arity:'))) out.arity.push('arity ok');
 
+// ---- charted call sites --------------------------------------------------------------
+// A hook that tells its caller by the return address (solo_rules' go-home gate: a death restart's call from the host's
+// death kick or the phantom death go-home; the boss-clear handler's call stays a living player's) needs each charted
+// return address to follow an E8 call of the hooked function, inside the charted function (its entry from the exception
+// table), with none of the five bytes on a relocated address. docs/plans/2026-12-07b/03-death-restart-never-skipped.md,
+// PORT item 122.
+const CALL_SITES = [
+  { name: 'DEATH_SITE_RVAS[0]', target: 'GO_HOME_WRAPPER_RVA', fn: 'DEATH_SITE_FN_RVAS[0]' },
+  { name: 'DEATH_SITE_RVAS[1]', target: 'GO_HOME_WRAPPER_RVA', fn: 'DEATH_SITE_FN_RVAS[1]' },
+  { name: 'BOSS_CLEAR_RET_RVA', target: 'GO_HOME_WRAPPER_RVA', fn: null },
+];
+out.callSites = [];
+for (const s of CALL_SITES) {
+  const ret = consts.get(s.name);
+  const target = consts.get(s.target);
+  const fnc = s.fn ? consts.get(s.fn) : null;
+  if (!ret || !target || (s.fn && !fnc)) {
+    out.callSites.push(`${s.name}: missing constant`);
+    failures.push(`call site ${s.name}: missing constant (${s.target}${s.fn ? ', ' + s.fn : ''})`);
+    continue;
+  }
+  const at = ret.rva - 5;
+  const isCall = pe.image[at] === 0xe8 && at + 5 + pe.image.readInt32LE(at + 1) === target.rva;
+  const f = pe.functionAt(at);
+  const inside = !fnc || (!!f && f.begin === fnc.rva && pe.isFunctionStart(fnc.rva));
+  const slot = relocatedIn([0, 1, 2, 3, 4].map((i) => at + i));
+  const ok = isCall && inside && slot === -1;
+  out.callSites.push(
+    `${s.name} at ${hex(BASE + ret.rva)}: ${ok ? 'matches' : 'DOES NOT MATCH'} (a call of ${hex(BASE + target.rva)}${fnc ? ' inside ' + hex(BASE + fnc.rva) : ''})`,
+  );
+  if (!isCall) failures.push(`${s.name}: the bytes before ${hex(BASE + ret.rva)} are not a call of ${hex(BASE + target.rva)}`);
+  if (!inside) failures.push(`${s.name}: ${hex(BASE + ret.rva)} is not inside the function at ${hex(BASE + fnc.rva)}`);
+  if (slot !== -1) failures.push(`${s.name}: the call before ${hex(BASE + ret.rva)} covers a relocated address at ${hex(BASE + slot)}`);
+}
+// The wrapper the death sites call is the one solo_rules hooks.
+const wrapper = consts.get('GO_HOME_WRAPPER_RVA');
+const hooked = consts.get('GO_HOME_OFFSET');
+if (wrapper && hooked && wrapper.rva !== hooked.rva) failures.push('GO_HOME_WRAPPER_RVA differs from solo_rules GO_HOME_OFFSET');
+
 // ---- retired landmarks (informational, never a failure) ------------------------------
 // A landmark that was removed from the sources because it never matched in a running game: this
 // shows the cause without a game run.

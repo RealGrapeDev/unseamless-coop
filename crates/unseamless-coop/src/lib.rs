@@ -85,6 +85,7 @@ mod join_speed;
 mod show_players;
 mod horse_watch;
 mod net_trace;
+mod boss_clear;
 mod instant_join;
 mod instant_leave;
 mod leave_watch;

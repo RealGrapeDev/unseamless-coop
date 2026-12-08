@@ -568,6 +568,12 @@ fn boot_check() {
     CREATE_OK.store(prologue_ok("create wrapper", image + CREATE_WRAPPER_OFFSET, &CREATE_WRAPPER_PROLOGUE), Ordering::Relaxed);
     JOIN_OK.store(prologue_ok("join wrapper", image + JOIN_WRAPPER_OFFSET, &JOIN_WRAPPER_PROLOGUE), Ordering::Relaxed);
     RESET_OK.store(prologue_ok("session reset", image + SESSION_RESET_OFFSET, &SESSION_RESET_PROLOGUE), Ordering::Relaxed);
+    // Spec 05: the host's repair calls the cleanup and the establish handler; a released orphan goes through the
+    // holder's delete. Checked here, before the rejoin hooks move the first two entries' bytes.
+    let cleanup_ok = prologue_ok("container cleanup", image + CONTAINER_CLEANUP_OFFSET, &CONTAINER_CLEANUP_PROLOGUE);
+    let establish_ok = prologue_ok("establish handler", image + ESTABLISH_HANDLER_OFFSET, &ESTABLISH_HANDLER_PROLOGUE);
+    REPAIR_OK.store(cleanup_ok && establish_ok, Ordering::Relaxed);
+    HOLDER_DELETE_OK.store(prologue_ok("holder delete", image + HOLDER_DELETE_OFFSET, &HOLDER_DELETE_PROLOGUE), Ordering::Relaxed);
     crate::stay_connected::check_leave_entry(image);
 }
 
@@ -1532,6 +1538,22 @@ fn install_create_gate_trace(config: &Config) {
     let vv = exe_base + VETO_VMETHOD_OFFSET;
     if prologue_ok("veto-field", vv, &VETO_VMETHOD_PROLOGUE) {
         install_offset_hook("veto-field", vv, log_veto_field);
+    }
+    // Rejoin probe (docs/plans/2026-12-07b/01-rejoin-without-restart.md): log-only entry hooks on the container's
+    // cleanup and its two establish handlers, placed only with `rejoin_watch` on at start and their entries as charted
+    // (a differing entry: prologue_ok's one warn line, and that hook is left out). "On at start" is the switch file's
+    // answer read here: this runs before the first `live_poll`, so `LIVE_ON` still holds the built-in default.
+    // Spec 05: the cleanup's entry hook is also placed for `join_rebuild` (it records the holders the game releases).
+    let watch = !crate::solo_rules::rejoin_watch_off_at_start() && crate::solo_rules::live_rejoin_watch();
+    let rebuild = !crate::solo_rules::join_rebuild_off_at_start() && crate::solo_rules::live_join_rebuild();
+    if crate::solo_rules::rejoin_watch_off_at_start() {
+        log::info!("session-probe: rejoin entry hooks not installed (live switch rejoin_watch is off at start)");
+    }
+    if watch {
+        install_rejoin_hooks(exe_base, false);
+    } else if rebuild {
+        log::info!("session-probe: rejoin — the container cleanup's entry hook only (join_rebuild)");
+        install_rejoin_hooks(exe_base, true);
     }
 }
 
@@ -4146,7 +4168,41 @@ fn log_builder_entry(_name: &'static str, regs: *mut Registers) {
 /// create veto). Confirms the field + points at the lever (set bit 2 before create). Read-only.
 fn log_veto_field(_name: &'static str, regs: *mut Registers) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if VETO_FIELD_READ.load(Ordering::Relaxed) {
+        // Rejoin probe (`rejoin_watch`, log only): a call that is not this mod's own join is named first, before the
+        // latch below returns (test 8: the game's own call 119.5 s after a load took the levers for the process).
+        if crate::solo_rules::live_rejoin_watch() {
+            // SAFETY: ilhook's saved registers of this call (read only).
+            note_veto_call(unsafe { &*regs });
+        }
+        // Cross review of the merged batch (`veto_levers_own_calls`, planned fix A1 of spec 01 moved into this batch): the
+        // levers and the latch below run only for this mod's own join or create, on the container it read before the
+        // wrapper call. Any other call goes to the game untouched: with `+0x7C0` bit 2 clear (test 8's foreign calls) the
+        // method's first test returns false, and the method never reads `+0x708` (static, 2.7.2.0; PORT item 120).
+        // SAFETY: ilhook's saved registers of this call (read only).
+        let container = unsafe { (*regs).rcx } as usize;
+        if levers_skip(
+            crate::solo_rules::live_veto_levers_own_calls(),
+            JOIN_IN_FLIGHT.load(Ordering::Relaxed),
+            CREATE_IN_FLIGHT.load(Ordering::Relaxed),
+            container,
+            OWN_CONTAINER.load(Ordering::Relaxed),
+        ) {
+            // Only where build 22 would have run the levers (the latch not set yet): its line, capped.
+            if !VETO_FIELD_READ.load(Ordering::Relaxed)
+                && crate::door_watch::take_line(&LEVER_SKIP_LINES, REJOIN_LINES_MAX, "session-probe: veto calls left to the game")
+            {
+                log::info!(
+                    "session-probe: veto call outside our own join or create on {container:#x} — left to the game (no lever, no latch; veto_levers_own_calls)"
+                );
+            }
+            return;
+        }
+        // Spec 05 A2 (`join_rebuild`): the latch keeps only its one-shot for the session-established drive and the
+        // bit-2/fabrication levers; the establish drive and the create's landing run on every own call while `+0x708`
+        // reads 0 (both no-ops when it is set).
+        let rebuild = crate::solo_rules::live_join_rebuild();
+        let latched = VETO_FIELD_READ.load(Ordering::Relaxed);
+        if latched && !rebuild {
             return;
         }
         // SAFETY: `rcx` at this entry = the container object; `+0x7c0` is an in-bounds dword field
@@ -4162,7 +4218,7 @@ fn log_veto_field(_name: &'static str, regs: *mut Registers) {
         // so it populates +0x7c0 bit2, +0x7f8 identity, and the +0x708 connection FOR REAL (past its
         // live-Steam-context gate), instead of fabricating stubs. One-shot (reuses VETO_FIELD_READ's
         // latch below is separate — guard here so we only drive once).
-        if DRIVE_SESSION_ESTABLISHED.load(Ordering::Relaxed) && !VETO_FIELD_READ.load(Ordering::Relaxed) {
+        if DRIVE_SESSION_ESTABLISHED.load(Ordering::Relaxed) && !latched {
             let fn_addr = SESSION_ESTABLISHED_FN.load(Ordering::Relaxed);
             let before_bit2 = (field >> 2) & 1;
             let before_708 = unsafe { ((container + 0x708) as *const usize).read_volatile() };
@@ -4198,12 +4254,28 @@ fn log_veto_field(_name: &'static str, regs: *mut Registers) {
         // object (refcount at +8) instead of null. This is the charted replacement for the hollow
         // fabrication below. We're at the veto vmethod entry (rcx=container) — the same container create
         // uses ([SessionSteam+0x58]) — and this fires before the +0x708 read in the gate4 helper.
+        let own_create = CREATE_IN_FLIGHT.load(Ordering::Relaxed);
         if LAND_SOCKET_HOLDER.load(Ordering::Relaxed) {
-            land_socket_holder(container);
+            if !rebuild {
+                land_socket_holder_build_23(container);
+            } else if own_create && peek::<usize>(container + 0x708) == 0 {
+                // Decision 2: the in-veto landing stays only for creates (the guest lands in `call_join`). The slot is
+                // read plainly (the live container, as the lines above read it): a budget refusal must not skip it.
+                if SPARE.load(Ordering::Relaxed) == 0 {
+                    build_socket_layer();
+                }
+                if let Landing::Landed { holder, service } = land_socket_holder(container, false)
+                    && crate::door_watch::take_line(&LANDING_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — landings")
+                {
+                    log::info!(
+                        "session-probe: rejoin — landed a socket holder in our own create on {container:#x}: {holder:#x}, init 1, service {service:#x}"
+                    );
+                }
+            }
         }
         // L3 lever: set bit 2 before the vmethod reads it (a few instructions ahead at 0x1423f82fb),
         // so its `test bit2; je return-false` first predicate passes. Only writes when armed + clear.
-        if SET_CREATE_VETO_BIT.load(Ordering::Relaxed) {
+        if SET_CREATE_VETO_BIT.load(Ordering::Relaxed) && !latched {
             if (field >> 2) & 1 == 0 {
                 unsafe { field_ptr.write_volatile(field | 0b100) };
                 log::info!(
@@ -4226,6 +4298,27 @@ fn log_veto_field(_name: &'static str, regs: *mut Registers) {
                 log::info!(
                     "session-probe: veto-field — LEVER fabricated [container+0x708]={obj:#x} \
                      (leaked 0x800B, refcount=1) to get past ctor 0x1423f71e0",
+                );
+            }
+        }
+        // Spec 05 A2: an own create whose holder slot still reads 0 after the levers leaves bit 2 clear for this call,
+        // whoever set it (our bit-2 lever, or the game's own logon path before the call), so the method returns false
+        // and the game fails the create before its unchecked read of the slot. A bit the game had set is put back
+        // when our create call returns ([`restore_taken_bit2`]). The slot is read plainly (a budget refusal must not
+        // skip the guard).
+        if rebuild && own_create && peek::<usize>(container + 0x708) == 0 {
+            let now = unsafe { field_ptr.read_volatile() };
+            if let Some(cleared) = bit2_for_holderless_create(now) {
+                // SAFETY: the same in-bounds dword as above; only bit 2 is taken back, for this call.
+                unsafe { field_ptr.write_volatile(cleared) };
+                if field & 0b100 != 0 {
+                    BIT2_TAKEN.store(container, Ordering::Relaxed);
+                }
+            }
+            if crate::door_watch::take_line(&VETO_CLEAR_LINES, REJOIN_LINES_MAX, "session-probe: veto — clear-bit lines") {
+                log::info!(
+                    "session-probe: veto — own create with no holder after the levers; bit 2 left clear (the create fails cleanly){}",
+                    if field & 0b100 != 0 { "; it was set before the call and is put back after it" } else { "" },
                 );
             }
         }
@@ -4266,9 +4359,23 @@ fn drive_establish_handler(container: usize) {
     let p40 = (container + 0x40) as *mut u8;
     let p41 = (container + 0x41) as *mut u8;
     let (before40, before41) = unsafe { (p40.read_volatile(), p41.read_volatile()) };
-    unsafe {
-        p40.write_volatile(1);
-        p41.write_volatile(0);
+    // Spec 05 A2 (`join_rebuild`): the flags are no longer written; the handler runs only when they read 1 / 0 (both
+    // host runs read exactly that).
+    let rebuild = crate::solo_rules::live_join_rebuild();
+    if rebuild {
+        if (before40, before41) != (1, 0) {
+            if crate::door_watch::take_line(&ESTABLISH_SKIP_LINES, REJOIN_LINES_MAX, "session-probe: drive-establish — skips") {
+                log::info!(
+                    "session-probe: drive-establish — +0x40={before40} +0x41={before41} on {container:#x} (not 1/0); not driving"
+                );
+            }
+            return;
+        }
+    } else {
+        unsafe {
+            p40.write_volatile(1);
+            p41.write_volatile(0);
+        }
     }
     // Leaked descriptor. The handler copies dwords [desc+0..0x34] into the builder's local[0x18..], which
     // the socketmgr sub-init then copies into socketmgr[0x58..0xa0] — the config region a ZEROED input
@@ -4279,7 +4386,13 @@ fn drive_establish_handler(container: usize) {
     // garbage), so this cycle tests empirically whether that's fatal (→ path B) or the build proceeds.
     let desc: &'static mut [u8] = vec![0u8; 0x140].leak();
     let desc_ptr = desc.as_mut_ptr() as usize;
-    let standup = STANDUP_CONNECTION.load(Ordering::Relaxed);
+    // `join_rebuild`: the config copied once at step 6 (a freed wrapper is never read).
+    let saved = if rebuild { *STANDUP_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) } else { None };
+    let standup = if rebuild { 0 } else { STANDUP_CONNECTION.load(Ordering::Relaxed) };
+    if let Some(cfg) = saved {
+        seed_descriptor(&cfg, desc);
+        log::info!("session-probe: drive-establish — seeded input desc from the saved socket manager config (join_rebuild)");
+    }
     if standup != 0 {
         // SAFETY: `standup` is the published socket-manager wrapper; [+8] is its socketmgr, whose
         // [0x58..0xa0] config region is in-bounds (the object is 0x150 bytes). Read-only copy into our buf.
@@ -4326,18 +4439,24 @@ fn drive_establish_handler(container: usize) {
     let sing = || unsafe { ((image + DLNW3D_SINGLETON_OFFSET) as *const usize).read_volatile() };
     let ready = || unsafe { ((image + DLNW3D_SINGLETON_READY_OFFSET) as *const u8).read_volatile() };
     let (s0, r0) = (sing(), ready());
-    let gate_fn = fn_addr.wrapping_add(0x2970);
-    let gate: extern "win64" fn(usize) -> u8 = unsafe { std::mem::transmute(gate_fn) };
-    let gate_ret = gate(container);
-    let (s1, r1) = (sing(), ready());
-    log::info!(
-        "session-probe: drive-establish — readiness gate 0x1423f9140 = {gate_ret}; singleton \
-         [0x144859ef0] {s0:#x}->{s1:#x} readiness [0x144859ef8] {r0}->{r1} (self-ref 0x144859f00 = empty \
-         sentinel; a stood-up service would be a distinct heap ptr)",
-    );
+    // The standalone gate probe: once per process with `join_rebuild` or `host_repair` on (it now runs on every own
+    // call while the slot reads 0).
+    let probe_gate = !(rebuild || crate::solo_rules::live_host_repair()) || !GATE_PROBED.swap(true, Ordering::Relaxed);
+    if probe_gate {
+        let gate_fn = fn_addr.wrapping_add(0x2970);
+        let gate: extern "win64" fn(usize) -> u8 = unsafe { std::mem::transmute(gate_fn) };
+        let gate_ret = gate(container);
+        let (s1, r1) = (sing(), ready());
+        log::info!(
+            "session-probe: drive-establish — readiness gate 0x1423f9140 = {gate_ret}; singleton \
+             [0x144859ef0] {s0:#x}->{s1:#x} readiness [0x144859ef8] {r0}->{r1} (self-ref 0x144859f00 = empty \
+             sentinel; a stood-up service would be a distinct heap ptr)",
+        );
+    }
     log::info!(
         "session-probe: drive-establish — calling 0x1423f67d0(container={container:#x}, desc={desc_ptr:#x}) \
-         [pre: +0x40={before40} +0x41={before41} +0x708=0; forced +0x40=1 +0x41=0, desc+0=1]",
+         [pre: +0x40={before40} +0x41={before41} +0x708=0; {}]",
+        if rebuild { "read 1/0, not written" } else { "forced +0x40=1 +0x41=0, desc+0=1" },
     );
     // SAFETY: win64 ABI; rcx=container, rdx=descriptor. Builds the connection via the container's Arxan
     // vtable[0x80], wraps + stores at +0x708. A hard fault surfaces via the crashdump SEH handler; the
@@ -4382,7 +4501,7 @@ fn drive_establish_handler(container: usize) {
 /// "SEAM CHARTED" section of docs/SESSION-DRIVE.md). Called from the veto-vmethod hook with the live
 /// container. No-op unless armed and the standup connection exists; never clobbers a `+0x708` a real
 /// session set up.
-fn land_socket_holder(container: usize) {
+fn land_socket_holder_build_23(container: usize) {
     // SAFETY: `container` is the veto vmethod's `rcx` — the live `ManagerImpl@DLNR3D`; `+0x708` is an
     // in-bounds qword field (the object is ~0x820+ bytes). Read-then-maybe-write of that one slot.
     let slot = (container + 0x708) as *mut usize;
@@ -4748,6 +4867,8 @@ pub struct SessionCreateDriver {
     /// `TryToCreateSession`, call the game's Host-transition fn `0x140cb5910` directly to jump the
     /// session-update task past its crashing connection-activation path straight to `Host`.
     force_host: bool,
+    /// `host_repair`: the container plan last logged.
+    last_plan: Option<Plan>,
 }
 
 impl SessionCreateDriver {
@@ -4762,6 +4883,7 @@ impl SessionCreateDriver {
             force_ready,
             fire_solo,
             force_host,
+            last_plan: None,
         }
     }
 }
@@ -4932,7 +5054,17 @@ impl SessionCreateDriver {
             DRIVE_FLAG,
             DRIVE_MODE,
         );
-        let ret = unsafe { create(base as *mut CSSessionManager, DRIVE_FLAG, DRIVE_MODE, &settings) };
+        let ret = {
+            // Rejoin probe: the create wrapper calls the veto method too (build 22 host run 1: a veto-field line inside
+            // the drive-create call); the veto hook takes that call for this mod's own (`veto_levers_own_calls`: only
+            // such calls run the levers).
+            note_own_container(base);
+            let _in_flight = FlagGuard::set(&CREATE_IN_FLIGHT);
+            let ret = unsafe { create(base as *mut CSSessionManager, DRIVE_FLAG, DRIVE_MODE, &settings) };
+            // Spec 05 (`join_rebuild`): a bit 2 the game had set and the veto hook took for this holderless create.
+            restore_taken_bit2();
+            ret
+        };
         let after = crate::sdk::with_instance::<CSSessionManager, _>(|s| {
             crate::session::read(s).lobby_state
         });
@@ -4986,6 +5118,47 @@ impl SessionCreateDriver {
         let again = idle && self.core.fires > 0;
         let draining = matches!(self.core.phase, CreatePhase::Draining { .. });
         let snap = if again || draining { snapshot() } else { None };
+        // Spec 05 B (`host_repair`): the container's plan before a later create, the holder under a Host session (the
+        // zombie guard), and whether a long drain may reset.
+        let repair = crate::solo_rules::live_host_repair();
+        let levers_armed = (DRIVE_ESTABLISH_HANDLER.load(Ordering::Relaxed) || LAND_SOCKET_HOLDER.load(Ordering::Relaxed))
+            && (crate::solo_rules::live_join_rebuild() || !VETO_FIELD_READ.load(Ordering::Relaxed));
+        let plan = match &snap {
+            Some(s) if repair && again && session_gone(s).is_ok() => {
+                let container = peek::<usize>(s.g + 0x60);
+                let logged_on =
+                    if container_state(s) == ContainerState::Established { None } else { crate::steam::logged_on() };
+                Some(container_plan(s, peek::<u8>(container + 0x40), logged_on, levers_armed))
+            }
+            _ => None,
+        };
+        // The third-retry clean of a Ready container ([`later_plan`]) only where its rebuild can run: the holder's
+        // references at exactly 1, a lever armed, and Steam not signed out (asked only when that clean is due).
+        let clean_ok = match (&snap, plan) {
+            (Some(s), Some(Plan::Ready)) if self.core.fails >= 3 && self.core.fails.is_multiple_of(3) => {
+                s.holder_refs == 1 && levers_armed && crate::steam::logged_on() != Some(false)
+            }
+            _ => false,
+        };
+        if let (Some(p), Some(s)) = (plan, &snap)
+            && self.last_plan != Some(p)
+        {
+            self.last_plan = Some(p);
+            if crate::door_watch::take_line(&PLAN_LINES, REJOIN_LINES_MAX, "session-probe: rehost — container plan lines") {
+                log::info!("session-probe: rehost — container plan {p} | {s}");
+            }
+        }
+        let host_holder = match manager {
+            Some((base, lobby))
+                if repair && lobby as u32 == LOBBY_HOST && matches!(self.core.phase, CreatePhase::Up { .. }) =>
+            {
+                // Plain reads, as [`snapshot`] makes them every frame: the live manager's container (built once per
+                // process) and its slot. No OS question per frame on the game thread.
+                let c = peek::<usize>(base + 0x60);
+                (c >= 0x10000).then(|| peek::<usize>(c + 0x708))
+            }
+            _ => None,
+        };
         let inputs = CreateInputs {
             frame: tick.frame,
             reopened,
@@ -5000,6 +5173,14 @@ impl SessionCreateDriver {
             quiet: if again { create_quiet() } else { None },
             container: snap.as_ref().map(container_state),
             left_by_mod: LEFT_BY_MOD.load(Ordering::Relaxed),
+            repair,
+            plan,
+            repair_bytes_ok: REPAIR_OK.load(Ordering::Relaxed),
+            reset_bytes_ok: RESET_OK.load(Ordering::Relaxed),
+            drain_reset_ok: draining && snap.as_ref().is_some_and(drain_reset_allowed),
+            host_holder,
+            est: snap.as_ref().map(|s| s.est),
+            clean_ok,
         };
         let before = self.core.phase;
         let (core, what) = create_step(self.core, &inputs);
@@ -5037,14 +5218,41 @@ impl SessionCreateDriver {
                 if let Some((base, _)) = manager {
                     if self.core.fires > 1 {
                         log::info!(
-                            "session-probe: rehost — create #{} preflight: container established | {}",
+                            "session-probe: rehost — create #{} preflight: container {} | {}",
                             self.core.fires,
+                            plan.map_or_else(|| "established".to_string(), |p| p.to_string()),
                             snap.map(|s| s.to_string()).unwrap_or_default(),
                         );
                     }
+                    if plan == Some(Plan::Levers) {
+                        clear_connection_statics(peek::<usize>(base + 0x60));
+                    }
                     let ret = self.call_create(tick, base);
-                    let reset_ok = ret || reset_failed_attempt(base);
-                    self.core = create_after_fire(self.core, tick.frame, ret, reset_ok);
+                    if repair {
+                        let failed = if ret { None } else { snapshot() };
+                        let reset_ok = ret || reset_failed_attempt(base);
+                        let lobby_after = if ret { None } else { Some(peek::<u32>(base + 0x0c)) };
+                        self.core =
+                            create_after_fire_repair(self.core, tick.frame, ret, reset_ok, RESET_OK.load(Ordering::Relaxed), lobby_after);
+                        if !ret {
+                            let next = self.core.retry_after.saturating_sub(tick.frame) / 60;
+                            if crate::door_watch::take_line(&REHOST_FAIL_LINES, REJOIN_LINES_MAX, "session-probe: rehost — failed create lines") {
+                                log::info!(
+                                    "session-probe: rehost — create #{} failed ({}); next in {next} s",
+                                    self.core.fires,
+                                    failed.as_ref().map_or_else(|| "no reading".to_string(), failed_reading),
+                                );
+                            }
+                            if self.core.fails == 3 {
+                                log::info!("session-probe: rehost — still opening after 3 failed creates (backing off)");
+                            }
+                        }
+                    } else {
+                        let reset_ok = ret || reset_failed_attempt(base);
+                        self.core = create_after_fire(self.core, tick.frame, ret, reset_ok);
+                    }
+                } else if repair {
+                    self.core = create_after_fire_repair(self.core, tick.frame, false, true, true, None);
                 } else {
                     self.core = create_after_fire(self.core, tick.frame, false, true);
                 }
@@ -5095,6 +5303,38 @@ impl SessionCreateDriver {
                     snap.map(|s| s.to_string()).unwrap_or_default(),
                 );
             }
+            CreateDo::DrainAt { frames, field } => {
+                if crate::door_watch::take_line(&DRAIN_LINES, REJOIN_LINES_MAX, "session-probe: rehost — drain lines") {
+                    log::info!("session-probe: rehost — drain at {} s: {field}", frames / 60);
+                }
+            }
+            CreateDo::DrainReset => {
+                if let Some(s) = snap {
+                    let after = drain_reset(s.g);
+                    log::info!("session-probe: rehost — reset(G,1) after a 120 s drain (lobby {} -> {after})", s.lobby);
+                }
+            }
+            CreateDo::Repair(plan) => {
+                if let Some(s) = snap {
+                    let container = peek::<usize>(s.g + 0x60);
+                    let part = repair_container(container, plan, &s);
+                    clear_connection_statics(container);
+                    self.last_plan = None;
+                    if crate::door_watch::take_line(&REPAIR_LINES, REJOIN_LINES_MAX, "session-probe: rehost — repair lines") {
+                        log::warn!(
+                            "session-probe: rehost — repair {plan}: cleanup {part}, then {}",
+                            snapshot().map(|s| s.to_string()).unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+            CreateDo::RepairsPaused => {
+                log::info!("session-probe: rehost — repairs paused 60 s (3 in 2 min)");
+            }
+            CreateDo::HostAlone => {
+                log::warn!("session-probe: rehost — container lost under a Host session; ending it (host alone)");
+                crate::features::session_actions::leave_session_now("host alone");
+            }
         }
         // A stop is logged once, when it is entered ("skipped" keeps only its own line). Nothing else is
         // called: session_flow reads `create_state()` and says it on screen.
@@ -5108,13 +5348,7 @@ impl SessionCreateDriver {
                 log::warn!("session-probe: rehost — stopped: {why}");
             }
         }
-        let state = match self.core.phase {
-            CreatePhase::Idle | CreatePhase::Draining { .. } => CreateState::Waiting,
-            CreatePhase::Up { .. } if lobby == Some(LOBBY_TRY_CREATE) => CreateState::InFlight,
-            CreatePhase::Up { .. } => CreateState::Up,
-            CreatePhase::Stopped(_) => CreateState::Stopped,
-        };
-        CREATE_STATE.store(state as u8, Ordering::Relaxed);
+        CREATE_STATE.store(create_state_of(self.core.phase, lobby, repair) as u8, Ordering::Relaxed);
     }
 }
 
@@ -5172,6 +5406,18 @@ const STOP_NEVER_GONE: &str = "the old session never fully ended";
 const STOP_NO_RESET: &str = "a failed create cannot be reset";
 const STOP_CREATES_FAILED: &str = "three creates failed";
 const STOP_SELF_ENDED: &str = "three sessions in a row ended by themselves";
+/// `host_repair`: the only stops left (the version sentence), besides [`STOP_WRAPPER`].
+const STOP_RESET_BYTES: &str = "the session reset's bytes differ";
+const STOP_REPAIR_BYTES: &str = "the container repair's bytes differ";
+/// `host_repair`: at most 3 repairs in 7200 frames (2 min), then a 3600-frame (60 s) pause.
+const REPAIR_WINDOW_FRAMES: u64 = 7200;
+const REPAIR_PAUSE_FRAMES: u64 = 3600;
+/// `host_repair`: a long drain's line every 1800 frames; the reset after 7200 frames, at most once every 3600.
+const DRAIN_LINE_FRAMES: u64 = 1800;
+const DRAIN_RESET_AFTER: u64 = 7200;
+const DRAIN_RESET_EVERY: u64 = 3600;
+/// `host_repair`: frames as Host with the holder slot at 0 before the session is ended (the zombie guard).
+const HOST_ALONE_FRAMES: u32 = 120;
 /// Frames a drain may take before it is warned about, and before the driver stops.
 const DRAIN_WARN_FRAMES: u64 = 600;
 const DRAIN_STOP_FRAMES: u64 = 1800;
@@ -5210,6 +5456,15 @@ struct CreateCore {
     settle_from: Option<u64>,
     /// No call before this frame (after one that returned false).
     retry_after: u64,
+    /// `host_repair`: the frames of the last three repairs, the end of a repair pause, the last clean before a third
+    /// retry, the last drain line and drain reset, frames as Host with no holder, and whether that session was ended.
+    repairs: [Option<u64>; 3],
+    repair_pause_until: u64,
+    clean_at: Option<u64>,
+    drain_line_at: u64,
+    drain_reset_at: Option<u64>,
+    host_zero: u32,
+    host_alone_done: bool,
 }
 
 /// One frame's readings for [`create_step`].
@@ -5234,6 +5489,19 @@ struct CreateInputs {
     container: Option<ContainerState>,
     /// The mod asked the game to leave since the session came up.
     left_by_mod: bool,
+    /// `host_repair` (spec 05 B) and its readings: the container's [`Plan`] (before a later create), the repair's and
+    /// the reset's bytes, whether a long drain may reset ([`drain_reset_allowed`]), `[C+0x708]` under a Host session,
+    /// and `[C+0x41]`.
+    repair: bool,
+    plan: Option<Plan>,
+    repair_bytes_ok: bool,
+    reset_bytes_ok: bool,
+    drain_reset_ok: bool,
+    host_holder: Option<usize>,
+    est: Option<u8>,
+    /// The third-retry clean of a Ready container may run: the holder's references read exactly 1, a lever is armed
+    /// for the rebuild, and Steam is not signed out.
+    clean_ok: bool,
 }
 
 /// What `on_frame_repeat` does with a step's answer.
@@ -5256,6 +5524,16 @@ enum CreateDo {
     Gone { frames: u64 },
     /// A drain takes long: log the field still set (once).
     StillWaiting(&'static str),
+    /// `host_repair`: a long drain's line (every 1800 frames).
+    DrainAt { frames: u64, field: &'static str },
+    /// `host_repair`: the game's reset after a 120 s drain.
+    DrainReset,
+    /// `host_repair`: repair the container ([`repair_container`]).
+    Repair(Plan),
+    /// `host_repair`: a fourth repair within 2 min: 60 s without one.
+    RepairsPaused,
+    /// `host_repair`: Host with no holder for 120 frames: end the game session (the world stays open).
+    HostAlone,
 }
 
 /// One frame of the create driver, as a pure function of its state and the frame's readings.
@@ -5266,6 +5544,24 @@ fn create_step(mut c: CreateCore, i: &CreateInputs) -> (CreateCore, CreateDo) {
         c.retry_after = 0;
         if matches!(c.phase, CreatePhase::Stopped(STOP_CREATES_FAILED | STOP_SELF_ENDED)) {
             c.phase = CreatePhase::Idle;
+        }
+        if i.repair {
+            c.repairs = [None; 3];
+            c.repair_pause_until = 0;
+            c.clean_at = None;
+        }
+    }
+    if i.repair {
+        // Only the bytes stops (and the skip) hold with `host_repair`; any other (left from the switch off) goes on.
+        if let CreatePhase::Stopped(why) = c.phase
+            && !matches!(why, STOP_WRAPPER | STOP_RESET_BYTES | STOP_REPAIR_BYTES | STOP_SKIPPED)
+        {
+            c.phase = CreatePhase::Idle;
+        }
+        // The foreign session the first create found has ended: followed as one of this driver's own.
+        if c.phase == CreatePhase::Stopped(STOP_SKIPPED) && i.lobby == Some(LOBBY_NONE) {
+            c.phase = CreatePhase::Idle;
+            c.fires = c.fires.max(1);
         }
     }
     let what = match c.phase {
@@ -5284,14 +5580,29 @@ fn create_step(mut c: CreateCore, i: &CreateInputs) -> (CreateCore, CreateDo) {
                     c.self_ended = 0;
                 }
                 c.phase = CreatePhase::Up { host_frames };
-                if i.frame.is_multiple_of(60) { CreateDo::Publish { host_frames } } else { CreateDo::Nothing }
+                // The zombie guard (`host_repair`): Host with the holder slot at 0 for 120 frames.
+                c.host_zero = if i.repair && i.host_holder == Some(0) { c.host_zero.saturating_add(1) } else { 0 };
+                if c.host_zero >= HOST_ALONE_FRAMES && !c.host_alone_done {
+                    c.host_alone_done = true;
+                    CreateDo::HostAlone
+                } else if i.frame.is_multiple_of(60) {
+                    CreateDo::Publish { host_frames }
+                } else {
+                    CreateDo::Nothing
+                }
             }
             Some(_) => {
                 let by_mod = i.left_by_mod;
                 c.self_ended = if by_mod { 0 } else { c.self_ended + 1 };
-                c.phase = if c.self_ended >= 3 {
+                c.host_zero = 0;
+                c.host_alone_done = false;
+                c.phase = if c.self_ended >= 3 && !i.repair {
                     CreatePhase::Stopped(STOP_SELF_ENDED)
                 } else {
+                    if c.self_ended >= 3 {
+                        // `host_repair`: the backoff of failed creates in place of the stop.
+                        c.retry_after = i.frame + create_backoff(c.self_ended);
+                    }
                     CreatePhase::Draining { since: i.frame, warned: false }
                 };
                 CreateDo::SessionEnded { by_mod }
@@ -5309,7 +5620,23 @@ fn create_step(mut c: CreateCore, i: &CreateInputs) -> (CreateCore, CreateDo) {
                     _ => "no session manager",
                 };
                 let waited = i.frame.saturating_sub(since);
-                if waited >= DRAIN_STOP_FRAMES {
+                if i.repair && waited >= DRAIN_STOP_FRAMES {
+                    // `host_repair`: a long drain never stops. After 120 s the game's reset, once a minute, only for an
+                    // empty failed or leaving lobby; any other field waits for the game.
+                    if waited >= DRAIN_RESET_AFTER
+                        && i.drain_reset_ok
+                        && i.reset_bytes_ok
+                        && c.drain_reset_at.is_none_or(|at| at < since || i.frame.saturating_sub(at) >= DRAIN_RESET_EVERY)
+                    {
+                        c.drain_reset_at = Some(i.frame);
+                        CreateDo::DrainReset
+                    } else if i.frame.saturating_sub(c.drain_line_at.max(since)) >= DRAIN_LINE_FRAMES {
+                        c.drain_line_at = i.frame;
+                        CreateDo::DrainAt { frames: waited, field }
+                    } else {
+                        CreateDo::Nothing
+                    }
+                } else if waited >= DRAIN_STOP_FRAMES {
                     c.phase = CreatePhase::Stopped(STOP_NEVER_GONE);
                     CreateDo::Nothing
                 } else if waited >= DRAIN_WARN_FRAMES && !warned {
@@ -5382,6 +5709,10 @@ fn later_create(c: &mut CreateCore, i: &CreateInputs) -> CreateDo {
             Some(Err(field)) => Some(format!("old session: {field}")),
             Some(Ok(())) => match (i.quiet, i.container) {
                 (Some(quiet), _) => Some(quiet.into()),
+                (None, _) if i.repair => match later_plan(c, i) {
+                    Ok(reason) => reason,
+                    Err(what) => return what,
+                },
                 (None, Some(ContainerState::Established)) => None,
                 (None, _) => {
                     c.phase = CreatePhase::Stopped(STOP_CONTAINER);
@@ -5404,6 +5735,80 @@ fn later_create(c: &mut CreateCore, i: &CreateInputs) -> CreateDo {
     c.settle_from = None;
     c.fires += 1;
     CreateDo::Fire
+}
+
+/// `host_repair`, a later create with every other gate open (spec 05 B2): the container's plan. `Ok(None)`: create
+/// (after the settle); `Ok(Some(reason))`: wait; `Err(what)`: a repair, its pause or a stop (the settle starts again).
+/// Before every third retry after false creates, a container that reads Ready with `+0x41` 1 is cleaned once (at most
+/// once per 2 min), only with [`CreateInputs::clean_ok`] (refs 1, a lever armed, Steam not signed out); otherwise the
+/// create is retried on the intact container.
+fn later_plan(c: &mut CreateCore, i: &CreateInputs) -> Result<Option<String>, CreateDo> {
+    match i.plan {
+        None => Ok(Some("no container reading".into())),
+        Some(Plan::Ready)
+            if c.fails >= 3
+                && c.fails.is_multiple_of(3)
+                && i.est == Some(1)
+                && i.clean_ok
+                && c.clean_at.is_none_or(|at| i.frame.saturating_sub(at) >= REPAIR_WINDOW_FRAMES) =>
+        {
+            c.clean_at = Some(i.frame);
+            Err(repair_gate(c, i, Plan::CleanThenLevers))
+        }
+        Some(Plan::Ready | Plan::Levers) => Ok(None),
+        Some(p @ (Plan::CleanThenLevers | Plan::Broken)) => Err(repair_gate(c, i, p)),
+        Some(Plan::Wait(why)) => Ok(Some(why.into())),
+    }
+}
+
+/// A repair's gates (`host_repair`): its entry bytes (differing: [`STOP_REPAIR_BYTES`]), a running pause, and at most 3
+/// repairs in 2 min (a fourth starts a 60 s pause). Never another stop.
+fn repair_gate(c: &mut CreateCore, i: &CreateInputs, plan: Plan) -> CreateDo {
+    c.settle_from = None;
+    if !i.repair_bytes_ok {
+        c.phase = CreatePhase::Stopped(STOP_REPAIR_BYTES);
+        return CreateDo::Nothing;
+    }
+    if i.frame < c.repair_pause_until {
+        return CreateDo::Wait("repairs paused (3 in 2 min)".into());
+    }
+    let recent = c.repairs.iter().flatten().filter(|at| i.frame.saturating_sub(**at) < REPAIR_WINDOW_FRAMES).count();
+    if recent >= 3 {
+        c.repair_pause_until = i.frame + REPAIR_PAUSE_FRAMES;
+        c.repairs = [None; 3];
+        return CreateDo::RepairsPaused;
+    }
+    let oldest = (0..3).min_by_key(|k| c.repairs[*k].unwrap_or(0)).unwrap_or(0);
+    c.repairs[oldest] = Some(i.frame);
+    CreateDo::Repair(plan)
+}
+
+/// `host_repair`'s [`create_after_fire`] (spec 05 B4): a false create with no reset drains (never
+/// [`STOP_NO_RESET`]); only the reset's differing bytes with a lobby 2/5 stop ([`STOP_RESET_BYTES`]). The next create
+/// waits [`create_backoff`] frames; never [`STOP_CREATES_FAILED`].
+fn create_after_fire_repair(
+    mut c: CreateCore,
+    frame: u64,
+    ret: bool,
+    reset_ok: bool,
+    reset_bytes_ok: bool,
+    lobby_after: Option<u32>,
+) -> CreateCore {
+    if ret {
+        c.phase = CreatePhase::Up { host_frames: 0 };
+        c.fails = 0;
+        return c;
+    }
+    c.fails += 1;
+    c.retry_after = frame + create_backoff(c.fails);
+    c.phase = if reset_ok {
+        CreatePhase::Idle
+    } else if !reset_bytes_ok && matches!(lobby_after, Some(LOBBY_FAILED_CREATE | LOBBY_FAILED_JOIN)) {
+        CreatePhase::Stopped(STOP_RESET_BYTES)
+    } else {
+        CreatePhase::Draining { since: frame, warned: false }
+    };
+    c
 }
 
 /// After the wrapper call of a [`CreateDo::Fire`]: `ret` is its answer, `reset_ok` whether the lobby state
@@ -5810,8 +6215,12 @@ pub struct SessionJoinDriver {
     last_wait: String,
     /// Wrapper calls made in this process (the join-poll trace's attempt number).
     calls: u32,
-    /// A failed attempt's lobby state could not be reset.
+    /// Build 23 (`join_rebuild` off): a failed attempt's lobby state could not be reset (with the switch on this lives
+    /// in the request: [`Req`]).
     lobby_stuck: bool,
+    /// `join_rebuild`: the holder gate last logged, and since when the gate reads invalid.
+    last_gate: Option<HolderGate>,
+    invalid_since: Option<Instant>,
     /// The "still joining after 45 s" line was logged for the join in flight.
     joining_diag: bool,
     /// The "protocol reset deferred" lines of this request, and when the last one was logged.
@@ -5854,6 +6263,8 @@ impl SessionJoinDriver {
             last_wait: String::new(),
             calls: 0,
             lobby_stuck: false,
+            last_gate: None,
+            invalid_since: None,
             joining_diag: false,
             defer_logs: 0,
             defer_at: None,
@@ -6009,7 +6420,40 @@ impl SessionJoinDriver {
     /// (`join_id`; `lobby_id_known`: it is the host game's session lobby id) and the wrapper call, with their
     /// log lines. `attempt` / `of` are the numbers the attempt line shows. Returns the lobby state after the
     /// call (`None` when it could not be made or read). Game thread, lobby state None.
-    fn call_join(&self, tick: Tick, base: usize, join_id: u64, lobby_id_known: bool, attempt: u32, of: u32) -> Option<u32> {
+    ///
+    /// `join_rebuild` (spec 05 A2): first the preflight. With `[G+0x60]+0x708` at 0 a spare socket layer is built when
+    /// none waits ([`build_socket_layer`]) and landed ([`land_socket_holder`]); the slot is read back, and when it still
+    /// reads 0 the wrapper is not called ([`JoinCall::NoHolder`]: a failed attempt, retried 3 s later).
+    fn call_join(&self, tick: Tick, base: usize, join_id: u64, lobby_id_known: bool, attempt: u32, of: u32) -> JoinCall {
+        if crate::solo_rules::live_join_rebuild() && LAND_SOCKET_HOLDER.load(Ordering::Relaxed) {
+            let container = g_field::<usize>(base, 0x60).unwrap_or(0);
+            // The slot is read plainly, as [`snapshot`] reads it every frame (review of spec 05: a budgeted check
+            // refused here failed the attempt without a landing).
+            let landing = if container < 0x10000 {
+                Landing::Failed("no network container at [G+0x60]".into())
+            } else if peek::<usize>(container + 0x708) == 0 {
+                if SPARE.load(Ordering::Relaxed) == 0 {
+                    build_socket_layer();
+                }
+                land_socket_holder(container, false)
+            } else {
+                Landing::AlreadySet
+            };
+            if let Landing::Landed { holder, service } = landing
+                && crate::door_watch::take_line(&LANDING_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — landings")
+            {
+                log::info!(
+                    "session-probe: rejoin — landed a socket holder in our own join on {container:#x}: {holder:#x}, init 1, service {service:#x}"
+                );
+            }
+            let after = peek::<usize>(if container < 0x10000 { 0 } else { container + 0x708 });
+            if let Err(why) = join_preflight(after, &landing) {
+                if crate::door_watch::take_line(&LANDING_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — landings") {
+                    log::warn!("session-probe: rejoin — landing failed ({why}); attempt {attempt} not called");
+                }
+                return JoinCall::NoHolder;
+            }
+        }
         let force_from = JOIN_FORCE_POLL_AFTER.load(Ordering::Relaxed);
         log::info!(
             "session-probe: drive-join attempt {}/{} @frame {}{}",
@@ -6027,7 +6471,7 @@ impl SessionJoinDriver {
             Ok(h) => h.0 as usize,
             Err(e) => {
                 log::error!("session-probe: drive-join — GetModuleHandle(NULL) failed: {e}");
-                return None;
+                return JoinCall::Called(None);
             }
         };
         // Build a minimal blob = the host SteamID64 (8 bytes). The parse likely needs more, but the
@@ -6133,7 +6577,13 @@ impl SessionJoinDriver {
             tick.frame,
             unseamless_core::diagnostics::peer_tag(host_id),
         );
-        let ret = unsafe { join(base as *mut CSSessionManager, 0, &desc, 0, 0) };
+        let ret = {
+            // Rejoin probe: the veto hook tells this join's own call from a foreign one (`veto_levers_own_calls`: only
+            // its own call runs the levers).
+            note_own_container(base);
+            let _in_flight = FlagGuard::set(&JOIN_IN_FLIGHT);
+            unsafe { join(base as *mut CSSessionManager, 0, &desc, 0, 0) }
+        };
         let after = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state);
         log::info!(
             "session-probe: drive-join returned {ret} — lobby_state now {after:?} \
@@ -6178,7 +6628,7 @@ impl SessionJoinDriver {
                  (0 => 0x1423fa290 fails the ready check) array[+0x18]={r18:#x} cap[+0x20]={r20} count[+0x24]={r24}",
             );
         }
-        after.map(|lobby| lobby as u32)
+        JoinCall::Called(after.map(|lobby| lobby as u32))
     }
 
     /// One frame under `session_repeat`: read the game, ask [`join_step`], carry out its answer.
@@ -6189,10 +6639,27 @@ impl SessionJoinDriver {
             EVER_CLIENT.store(true, Ordering::Relaxed);
         }
         let modules = crate::solo_rules::modules_installed();
+        let rebuild = crate::solo_rules::live_join_rebuild();
+        let intent = *JOIN_INTENT.lock().unwrap_or_else(|e| e.into_inner());
+        if rebuild || crate::solo_rules::live_host_repair() {
+            log_facade_on_load(snap.g);
+        }
+        let holder = if !rebuild {
+            holder_gate_build_23(
+                &snap,
+                VETO_FIELD_READ.load(Ordering::Relaxed),
+                HOLDER_LANDED.load(Ordering::Relaxed),
+                STANDUP_CONNECTION.load(Ordering::Relaxed),
+            )
+        } else if matches!(self.phase, JoinPhase::Wanted(_)) || !intent.taken {
+            self.rebuild_holder(&snap, now)
+        } else {
+            HolderGate::NotLanded
+        };
         let inputs = JoinInputs {
             now,
             lobby: snap.lobby,
-            intent: *JOIN_INTENT.lock().unwrap_or_else(|e| e.into_inner()),
+            intent,
             coop_generation: crate::coop::generation(),
             coop_in_session: crate::coop::session_flags().in_session,
             joins_blocked: JOINS_BLOCKED.load(Ordering::Relaxed),
@@ -6204,13 +6671,11 @@ impl SessionJoinDriver {
             f1a: snap.f1a,
             ceremony: modules && crate::pseudo_multi::ceremony_on(),
             lobby_stuck: self.lobby_stuck,
-            holder: holder_gate(
-                &snap,
-                VETO_FIELD_READ.load(Ordering::Relaxed),
-                HOLDER_LANDED.load(Ordering::Relaxed),
-                STANDUP_CONNECTION.load(Ordering::Relaxed),
-            ),
+            holder,
             ever_client: EVER_CLIENT.load(Ordering::Relaxed),
+            rebuild,
+            reset_ok: RESET_OK.load(Ordering::Relaxed),
+            socket_dead: STANDUP_STEPS.load(Ordering::Relaxed) == 2,
             gone: session_gone(&snap),
             unsettled: if HOME_SETTLED.load(Ordering::Relaxed) {
                 None
@@ -6225,13 +6690,17 @@ impl SessionJoinDriver {
         let mut queue: std::collections::VecDeque<JoinFx> = effects.into();
         while let Some(fx) = queue.pop_front() {
             match fx {
-                JoinFx::BecameClient { id } => {
+                JoinFx::BecameClient { id, serial } => {
                     let k = CLIENT_SESSIONS.fetch_add(1, Ordering::Relaxed) + 1;
                     let same = id != 0
                         && session_by_handle(&snap).is_some_and(|session| peek::<u64>(session + SESSION_LOBBY_ID_FIELD) == id);
                     log::info!(
                         "session-probe: rejoin — Client, session #{k} of this process (joined lobby equals the published lobby: {same})"
                     );
+                    if serial != 0 {
+                        set_last_join_end(serial, JoinEnd::Joined);
+                        log::info!("session-probe: rejoin — request #{serial} ended: {}", JoinEnd::Joined);
+                    }
                 }
                 JoinFx::Taken { serial, generation, adopted } => {
                     {
@@ -6254,15 +6723,22 @@ impl SessionJoinDriver {
                         self.last_wait = reason;
                     }
                 }
-                JoinFx::RequestEnded { serial, why } => {
+                JoinFx::RequestEnded { serial, end } => {
                     self.last_wait.clear();
-                    log::info!("session-probe: rejoin — request #{serial} ended: {why}");
+                    set_last_join_end(serial, end);
+                    let step = if end == JoinEnd::NoSocketLayer {
+                        no_socket_step(*STANDUP_FAILED_AT.lock().unwrap_or_else(|e| e.into_inner()))
+                    } else {
+                        String::new()
+                    };
+                    log::info!("session-probe: rejoin — request #{serial} ended: {end}{step}");
                 }
                 JoinFx::Say(what) => match what {
                     JoinSay::NotOpenYet => crate::session_flow::not_open_yet(),
                     JoinSay::JoinWaits => crate::session_flow::join_waits(),
                     JoinSay::JoinFailed => crate::session_flow::join_failed(),
                     JoinSay::CannotJoin => crate::session_flow::guest_cannot_join(),
+                    JoinSay::Unsupported => crate::session_flow::join_unsupported(),
                 },
                 JoinFx::Block(why) => {
                     JOINS_BLOCKED.store(true, Ordering::Relaxed);
@@ -6271,7 +6747,8 @@ impl SessionJoinDriver {
                 }
                 JoinFx::LeaveQuiet => crate::coop::leave_quiet(),
                 JoinFx::TryReset => {
-                    if !reset_failed_attempt(snap.g) {
+                    // With `join_rebuild` a refusal latches nothing: the request asks again a second later.
+                    if !reset_failed_attempt(snap.g) && !rebuild {
                         self.lobby_stuck = true;
                     }
                 }
@@ -6287,9 +6764,16 @@ impl SessionJoinDriver {
                     self.calls += 1;
                     self.joining_diag = false;
                     JOIN_ATTEMPT.store(self.calls, Ordering::Relaxed);
-                    let after = self.call_join(tick, snap.g, id, true, attempt as u32, JOIN_ATTEMPTS_PER_REQUEST as u32);
+                    let call = self.call_join(tick, snap.g, id, true, attempt as u32, JOIN_ATTEMPTS_PER_REQUEST as u32);
                     if let JoinPhase::Wanted(req) = self.phase {
-                        let (phase, more) = join_after_call(req, id, after.unwrap_or(LOBBY_NONE), &inputs);
+                        let (phase, more) = match call {
+                            JoinCall::Called(after) => join_after_call(req, id, after.unwrap_or(LOBBY_NONE), &inputs),
+                            JoinCall::NoHolder => {
+                                let mut more = Vec::new();
+                                let phase = failed_attempt(req, "no socket holder could be landed", &inputs, &mut more);
+                                (phase, more)
+                            }
+                        };
                         self.phase = phase;
                         queue.extend(more);
                     }
@@ -6308,13 +6792,18 @@ impl SessionJoinDriver {
                         log::info!("session-probe: rejoin — still joining after 45 s | {snap}");
                     }
                 }
-                JoinFx::SessionEnded { since } => {
+                JoinFx::SessionEnded { serial, since } => {
+                    let end = session_end_reason(crate::session_flow::own_leave_within(Duration::from_secs(10)));
                     log::info!(
                         "session-probe: rejoin — session #{} ended ({}) after {} s | {snap}",
                         CLIENT_SESSIONS.load(Ordering::Relaxed),
-                        if crate::session_flow::own_leave_within(Duration::from_secs(10)) { "own leave" } else { "ended by the game" },
+                        if end == JoinEnd::OwnLeave { "own leave" } else { "ended by the game" },
                         now.saturating_duration_since(since).as_secs(),
                     );
+                    if serial != 0 {
+                        set_last_join_end(serial, end);
+                        log::info!("session-probe: rejoin — request #{serial} ended: {end}");
+                    }
                 }
             }
         }
@@ -6326,6 +6815,104 @@ impl SessionJoinDriver {
             JoinPhase::InSession { .. } => JoinState::InSession,
         };
         JOIN_STATE.store(state as u8, Ordering::Relaxed);
+    }
+
+    /// `join_rebuild` (spec 05 A2): the holder gate for this frame and what follows from it: a change is logged; a
+    /// released holder is forgotten once the old session is gone (the next attempt's preflight builds and lands a new
+    /// one); a game-owned holder over ours has our old one released the game's way or left alone; an invalid one is
+    /// replaced after the old session is gone and 10 s (its value never read or called). Game thread.
+    fn rebuild_holder(&mut self, snap: &SessionSnapshot, now: Instant) -> HolderGate {
+        let image = IMAGE.load(Ordering::Relaxed);
+        let container = peek::<usize>(snap.g + 0x60);
+        let mut landed = *LANDED.lock().unwrap_or_else(|e| e.into_inner());
+        // Review of spec 05: our holder the game's cleanup released is gone; a holder now in the slot (even at the same
+        // recycled address) is the game's, never ours or an "invalid" one to replace. A slot at 0 keeps `Released`
+        // (the rebuild waits for the old session to be gone).
+        let released = landed.is_some_and(|l| CLEANED.lock().unwrap_or_else(|e| e.into_inner()).contains(&l.holder));
+        if forget_released(released, snap.holder) {
+            forget_landed();
+            landed = None;
+        }
+        let not_ours = landed.is_none_or(|l| l.holder != snap.holder);
+        let wrapper_vt_ok = image != 0
+            && snap.holder >= 0x10000
+            && snap.holder_vt_ok
+            && not_ours
+            && wrapper_readable(snap.holder_conn)
+            && peek::<usize>(snap.holder_conn) == image + WRAPPER_VTABLE_OFFSET;
+        let gate = holder_gate(snap, landed, container, wrapper_vt_ok);
+        if self.last_gate != Some(gate) {
+            self.last_gate = Some(gate);
+            if crate::door_watch::take_line(&GATE_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — holder gate lines") {
+                let cleaned = landed.is_some_and(|l| CLEANED.lock().unwrap_or_else(|e| e.into_inner()).contains(&l.holder));
+                log::info!(
+                    "session-probe: rejoin — holder {gate} on {container:#x} (landed {:#x} wraps {:#x}; cleaned by the game: {})",
+                    landed.map_or(0, |l| l.holder),
+                    landed.map_or(0, |l| l.wrapper),
+                    if cleaned { "yes" } else { "no" },
+                );
+            }
+        }
+        self.invalid_since = if gate == HolderGate::Invalid { Some(*self.invalid_since.get_or_insert(now)) } else { None };
+        if let (HolderGate::GameOwned { refs }, Some(old)) = (gate, landed.filter(|l| l.container == container))
+            && old.holder != snap.holder
+        {
+            let cleaned = CLEANED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            // Review of spec 05: released only while the old holder still reads as ours (the holder's vtable, our
+            // wrapper at +0x10, our socket manager in the wrapper), read once without the OS budget; and only with the
+            // cleanup's entry hook in place (else a release by the game could not be told apart).
+            let fate = orphan_fate(old.holder, &cleaned, cleanup_watched(), || {
+                if !crate::door_watch::readable_always(old.holder, 0x18) {
+                    return (false, None);
+                }
+                let still_ours = peek::<usize>(old.holder) == image + SOCKET_HOLDER_VTABLE_OFFSET
+                    && peek::<usize>(old.holder + 0x10) == old.wrapper
+                    && crate::door_watch::readable_always(old.wrapper, 0x10)
+                    && peek::<usize>(old.wrapper + 8) == old.socketmgr;
+                (still_ours, Some(peek::<u32>(old.holder + 8)))
+            });
+            let done = match fate {
+                Orphan::Release if !release_holder(old.holder) => "left alone (the release is not available)".to_string(),
+                other => other.to_string(),
+            };
+            forget_landed();
+            if crate::door_watch::take_line(&ORPHAN_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — game-owned holder lines") {
+                log::info!(
+                    "session-probe: rejoin — game-owned holder {:#x} (refs {refs}); our old holder {:#x} {done}",
+                    snap.holder,
+                    old.holder,
+                );
+            }
+        }
+        // Only a holder that cannot be live (not a pointer, a wrong vtable, no reference) is ever written over.
+        let freed = snap.holder < 0x10000 || !snap.holder_vt_ok || snap.holder_refs == 0;
+        match holder_action(gate, session_gone(snap), self.invalid_since.map(|t| now.saturating_duration_since(t)), freed) {
+            HolderDo::Nothing => {}
+            HolderDo::Forget => forget_landed(),
+            HolderDo::Replace => {
+                let waited = self.invalid_since.map_or(0, |t| now.saturating_duration_since(t).as_secs());
+                if SPARE.load(Ordering::Relaxed) == 0 {
+                    build_socket_layer();
+                }
+                match land_socket_holder(container, true) {
+                    Landing::Landed { holder, .. } => {
+                        self.invalid_since = None;
+                        if crate::door_watch::take_line(&INVALID_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — invalid holder lines") {
+                            log::warn!(
+                                "session-probe: rejoin — invalid holder {:#x} replaced after {waited} s (old value never read): {holder:#x}",
+                                snap.holder,
+                            );
+                        }
+                    }
+                    other => {
+                        if crate::door_watch::take_line(&INVALID_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — invalid holder lines") {
+                            log::warn!("session-probe: rejoin — invalid holder {:#x} not replaced yet ({other:?})", snap.holder);
+                        }
+                    }
+                }
+            }
+        }
+        gate
     }
 
     /// After a session, while a join waits with lobby None and a protocol state the game has not put back
@@ -6399,17 +6986,32 @@ fn home_unsettled(s: &SessionSnapshot) -> Option<&'static str> {
 }
 
 /// The socket holder `[C+0x708]` before a join. The game builds a new session from it with no null check, and
-/// never writes it at a session's end; the mod never writes it either after the first lever.
+/// never writes it at a session's end. Build 23 (`join_rebuild` off, [`holder_gate_build_23`]): the mod never writes
+/// it either after the first lever. Spec 05 (`join_rebuild` on, [`holder_gate`]): only three places write it (the
+/// container's constructor, the establish handler over an older value without a release, the cleanup to 0); every
+/// state is used, waited on or rebuilt, none blocks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HolderGate {
-    /// Null, and the first lever has not run: the first join lands it.
+    /// Null, and nothing of ours recorded on this container (build 23: the first lever has not run): the join lands it.
     NotLanded,
-    /// The holder the mod landed (or, with none landed by the mod, any real holder), with `refs` references.
+    /// Build 23: the holder the mod landed (or, with none landed by the mod, any real holder), with `refs` references.
     Ok { refs: u32 },
-    /// Set, but not what is expected: allowed (and printed) before the first Client, blocking after it.
+    /// Build 23: set, but not what is expected: allowed (and printed) before the first Client, blocking after it.
     Unexpected { vt_ok: bool, refs: u32, landed: bool, conn: bool },
-    /// Null after the first lever ran: a join would make the game read through null. Always blocking.
+    /// Build 23: null after the first lever ran: a join would make the game read through null. Always blocking.
     NullAfterLever,
+    /// Spec 05: null after our own landing on this container (the game's cleanup released it): rebuilt once the old
+    /// session is gone.
+    Released,
+    /// Spec 05: the holder we landed, wrapping our wrapper, with `refs` references.
+    Ours { refs: u32 },
+    /// Spec 05: a holder the game built (the holder's vtable, at least one reference, a wrapper with the wrapper's
+    /// vtable that is not ours): used, as the host's creates use theirs.
+    GameOwned { refs: u32 },
+    /// Spec 05: anything else (a wrong vtable, no reference): freed memory. Replaced after the old session is gone and
+    /// 10 s, never read or called; a holder with the holder's vtable and a reference whose wrapper reads otherwise is
+    /// never written over (it waits; [`holder_action`]).
+    Invalid,
 }
 
 impl std::fmt::Display for HolderGate {
@@ -6421,13 +7023,37 @@ impl std::fmt::Display for HolderGate {
                 write!(f, "UNEXPECTED vt_ok={vt_ok} refs={refs} landed={landed} conn={conn}")
             }
             HolderGate::NullAfterLever => write!(f, "NULL after the first lever"),
+            HolderGate::Released => write!(f, "released"),
+            HolderGate::Ours { refs } => write!(f, "ours (refs {refs})"),
+            HolderGate::GameOwned { refs } => write!(f, "game-owned (refs {refs})"),
+            HolderGate::Invalid => write!(f, "invalid"),
         }
     }
 }
 
-/// `veto_read`: the first lever ran (`VETO_FIELD_READ`); `landed`: the holder the mod landed (0 = none);
-/// `standup`: the connection the mod stood up (what a landed holder wraps).
-fn holder_gate(s: &SessionSnapshot, veto_read: bool, landed: usize, standup: usize) -> HolderGate {
+/// Spec 05's gate (pure): `landed` = [`LANDED`], `container` = `[G+0x60]`, `wrapper_vt_ok`: the slot's holder wraps an
+/// object with the wrapper's vtable `0x14327BF80` (read by the caller, only when the holder is not ours).
+fn holder_gate(s: &SessionSnapshot, landed: Option<Landed>, container: usize, wrapper_vt_ok: bool) -> HolderGate {
+    let ours = landed.filter(|l| l.container == container);
+    if s.holder == 0 {
+        return if ours.is_some() { HolderGate::Released } else { HolderGate::NotLanded };
+    }
+    if s.holder < 0x10000 || !s.holder_vt_ok || s.holder_refs == 0 {
+        return HolderGate::Invalid;
+    }
+    if ours.is_some_and(|l| l.holder == s.holder && l.wrapper == s.holder_conn) {
+        return HolderGate::Ours { refs: s.holder_refs };
+    }
+    if wrapper_vt_ok && ours.is_none_or(|l| l.wrapper != s.holder_conn) {
+        HolderGate::GameOwned { refs: s.holder_refs }
+    } else {
+        HolderGate::Invalid
+    }
+}
+
+/// Build 23's gate (`join_rebuild` off). `veto_read`: the first lever ran (`VETO_FIELD_READ`); `landed`: the holder the
+/// mod landed (0 = none); `standup`: the connection the mod stood up (what a landed holder wraps).
+fn holder_gate_build_23(s: &SessionSnapshot, veto_read: bool, landed: usize, standup: usize) -> HolderGate {
     if s.holder == 0 {
         return if veto_read { HolderGate::NullAfterLever } else { HolderGate::NotLanded };
     }
@@ -6458,6 +7084,12 @@ struct Req {
     /// The two on-screen "waiting" sentences were said for this request.
     told_wait: bool,
     told_id: bool,
+    /// `join_rebuild`: since when a failed attempt's lobby state holds the join, and the last reset asked for it
+    /// (build 23 kept one refusal as a driver field for the process).
+    reset_since: Option<Instant>,
+    reset_at: Option<Instant>,
+    /// `join_rebuild`: since when a released or invalid holder holds the join.
+    recover_since: Option<Instant>,
 }
 
 impl Req {
@@ -6473,6 +7105,9 @@ impl Req {
             id_since: None,
             told_wait: false,
             told_id: false,
+            reset_since: None,
+            reset_at: None,
+            recover_since: None,
         }
     }
 }
@@ -6508,10 +7143,15 @@ struct JoinInputs {
     handle: u32,
     f1a: u8,
     ceremony: bool,
-    /// A failed attempt's lobby state could not be reset.
+    /// Build 23 (`join_rebuild` off): a failed attempt's lobby state could not be reset.
     lobby_stuck: bool,
     holder: HolderGate,
     ever_client: bool,
+    /// `join_rebuild` on; the reset's bytes read as charted at boot (`RESET_OK`); the transport standup's steps 1-5
+    /// failed (no socket layer can be built in this process).
+    rebuild: bool,
+    reset_ok: bool,
+    socket_dead: bool,
     /// [`session_gone`], and why this game is not settled at home (`None`: it is).
     gone: Result<(), &'static str>,
     unsettled: Option<&'static str>,
@@ -6525,27 +7165,32 @@ enum JoinSay {
     NotOpenYet,
     JoinWaits,
     JoinFailed,
+    /// Build 23 only (`join_rebuild` off): "Joining again needs a game restart."
     CannotJoin,
+    /// `join_rebuild` on: the join bytes differ ("Joining is not available with this game version.").
+    Unsupported,
 }
 
 /// What `on_frame_repeat` carries out for a step, in order.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum JoinFx {
-    /// Lobby Client outside `InSession`: count and log the session (`id` = the lobby joined, 0 unknown).
-    BecameClient { id: u64 },
+    /// Lobby Client outside `InSession`: count and log the session (`id` = the lobby joined, 0 unknown); request
+    /// `serial` ended [`JoinEnd::Joined`].
+    BecameClient { id: u64, serial: u32 },
     /// The request in [`JOIN_INTENT`] was taken: mark it, log it.
     Taken { serial: u32, generation: u64, adopted: bool },
     /// A new request with no join in flight: the per-session log caps start over.
     Rearm,
     /// Logged when the reason changes.
     Waiting(String),
-    RequestEnded { serial: u32, why: &'static str },
+    /// The request ended: its reason is logged and kept for [`last_join_end`].
+    RequestEnded { serial: u32, end: JoinEnd },
     Say(JoinSay),
-    /// No further join in this process: set the flag, log the snapshot, say it.
+    /// Build 23 only (`join_rebuild` off): no further join in this process: set the flag, log the snapshot, say it.
     Block(&'static str),
     /// `coop::leave_quiet()`.
     LeaveQuiet,
-    /// Lobby 2 / 5 before a join: call [`reset_failed_attempt`].
+    /// Lobby 2 / 5 before a join: call [`reset_failed_attempt`] (with `join_rebuild` once a second, per request).
     TryReset,
     /// Log every reading of the gates.
     ClearToJoin { serial: u32 },
@@ -6555,8 +7200,8 @@ enum JoinFx {
     AttemptFailed { attempt: u8, why: &'static str },
     /// Lobby TryToJoinSession for 45 s (logged once per join).
     StillJoining,
-    /// The session this game was a Client of ended.
-    SessionEnded { since: Instant },
+    /// The session this game was a Client of ended (request `serial`): own leave or the game ([`session_end_reason`]).
+    SessionEnded { serial: u32, since: Instant },
 }
 
 /// One frame of the join driver, as a pure function of its phase and the frame's readings.
@@ -6571,12 +7216,19 @@ fn join_step(phase: JoinPhase, i: &JoinInputs) -> (JoinPhase, Vec<JoinFx>) {
             _ => (0, i.coop_generation, 0),
         };
         phase = JoinPhase::InSession { serial, generation, id, since: i.now };
-        fx.push(JoinFx::BecameClient { id });
+        fx.push(JoinFx::BecameClient { id, serial });
     }
     // A new request.
     if !i.intent.taken {
         let new = Req::new(i.intent.serial, i.intent.generation);
         let adopted = matches!(phase, JoinPhase::Joining(..));
+        // `join_rebuild` (spec 05 D): a request still wanted or joining that a newer one replaces ends too, with its reason.
+        if i.rebuild
+            && let JoinPhase::Wanted(old) | JoinPhase::Joining(old, _, _) = phase
+            && old.serial != new.serial
+        {
+            fx.push(JoinFx::RequestEnded { serial: old.serial, end: JoinEnd::Superseded });
+        }
         phase = match phase {
             JoinPhase::Idle | JoinPhase::Wanted(_) => JoinPhase::Wanted(new),
             // A join is in flight: the new request adopts it (and its attempt count).
@@ -6611,7 +7263,7 @@ fn join_step(phase: JoinPhase, i: &JoinInputs) -> (JoinPhase, Vec<JoinFx>) {
         },
         JoinPhase::InSession { serial, generation, id, since } => {
             if i.lobby == LOBBY_NONE {
-                fx.push(JoinFx::SessionEnded { since });
+                fx.push(JoinFx::SessionEnded { serial, since });
                 // After an own leave the generation has moved on and nothing is called; after the host's
                 // close the side channel is dropped here, so a new join can be asked for at once.
                 if i.coop_generation == generation {
@@ -6631,22 +7283,29 @@ fn wanted_step(mut req: Req, i: &JoinInputs, fx: &mut Vec<JoinFx>) -> JoinPhase 
     let serial = req.serial;
     // 1. Is the request still wanted?
     let over = if req.cancelled {
-        Some("cancelled")
+        Some(JoinEnd::Cancelled)
     } else if i.coop_generation != req.generation {
-        Some("a newer side-channel session")
+        Some(JoinEnd::Superseded)
     } else if !i.coop_in_session {
-        Some("the side channel is off")
+        Some(JoinEnd::SideChannelOff)
     } else {
         None
     };
-    if let Some(why) = over {
-        fx.push(JoinFx::RequestEnded { serial, why });
+    if let Some(end) = over {
+        fx.push(JoinFx::RequestEnded { serial, end });
         return JoinPhase::Idle;
     }
-    // 2. May this process join at all?
-    if i.joins_blocked || !i.join_ok {
-        let why = if i.joins_blocked { "joins are blocked in this game process" } else { "the join wrapper does not read as expected" };
-        fx.push(JoinFx::RequestEnded { serial, why });
+    // 2. May this process join at all? With `join_rebuild` only bytes that differ refuse (on any serial), with the
+    // version sentence; build 23 also refused a process its own block latched, with the restart sentence.
+    if i.rebuild {
+        if !i.join_ok {
+            fx.push(JoinFx::RequestEnded { serial, end: JoinEnd::Unsupported });
+            fx.push(JoinFx::Say(JoinSay::Unsupported));
+            return JoinPhase::Idle;
+        }
+    } else if i.joins_blocked || !i.join_ok {
+        let end = if i.joins_blocked { JoinEnd::Blocked } else { JoinEnd::Unsupported };
+        fx.push(JoinFx::RequestEnded { serial, end });
         fx.push(JoinFx::Say(JoinSay::CannotJoin));
         return JoinPhase::Idle;
     }
@@ -6667,7 +7326,7 @@ fn wanted_step(mut req: Req, i: &JoinInputs, fx: &mut Vec<JoinFx>) -> JoinPhase 
     // good (the guest's side channel never ends by itself on a silent host), and the request would wait for ever
     // in a view where the connect key does nothing.
     if req.linked_at.is_some_and(|at| i.now.saturating_duration_since(at) >= JOIN_LINKED_MAX) {
-        fx.push(JoinFx::RequestEnded { serial, why: "not joined 60 s after the link" });
+        fx.push(JoinFx::RequestEnded { serial, end: JoinEnd::NotJoinedAfterLink });
         fx.push(JoinFx::LeaveQuiet);
         fx.push(JoinFx::Say(JoinSay::JoinFailed));
         return JoinPhase::Idle;
@@ -6678,14 +7337,35 @@ fn wanted_step(mut req: Req, i: &JoinInputs, fx: &mut Vec<JoinFx>) -> JoinPhase 
     }
     // 4. The inner join's own tests (it answers "true" without acting in some of these states).
     if i.lobby == LOBBY_FAILED_CREATE || i.lobby == LOBBY_FAILED_JOIN {
+        if i.rebuild {
+            // Spec 05 A3: per request. The reset's bytes must read as charted; it is asked once a second (the game's
+            // update task resets a failed lobby itself after its own poll), and the request ends after 20 s.
+            if !i.reset_ok {
+                fx.push(JoinFx::RequestEnded { serial, end: JoinEnd::Unsupported });
+                fx.push(JoinFx::Say(JoinSay::Unsupported));
+                return JoinPhase::Idle;
+            }
+            let since = *req.reset_since.get_or_insert(i.now);
+            if i.now.saturating_duration_since(since) >= JOIN_STUCK_MAX {
+                return request_failed(req, JoinEnd::LobbyStuck, i, fx);
+            }
+            if req.reset_at.is_none_or(|at| i.now.saturating_duration_since(at) >= JOIN_RESET_GAP) {
+                req.reset_at = Some(i.now);
+                fx.push(JoinFx::TryReset);
+            }
+            return gate_wait(req, i, format!("lobby {} of a failed attempt", i.lobby), fx);
+        }
         if i.lobby_stuck {
             fx.push(JoinFx::Block("a failed attempt's lobby state cannot be reset"));
-            fx.push(JoinFx::RequestEnded { serial, why: "joins are blocked in this game process" });
+            fx.push(JoinFx::RequestEnded { serial, end: JoinEnd::Blocked });
             return JoinPhase::Idle;
         }
         fx.push(JoinFx::TryReset);
         return gate_wait(req, i, format!("lobby {} of a failed attempt", i.lobby), fx);
     }
+    // The lobby left its failed state: the request's stuck clock starts over.
+    req.reset_since = None;
+    req.reset_at = None;
     let inner = if i.lobby != LOBBY_NONE {
         Some(format!("lobby {}", i.lobby))
     } else if i.handle != 0 {
@@ -6701,15 +7381,30 @@ fn wanted_step(mut req: Req, i: &JoinInputs, fx: &mut Vec<JoinFx>) -> JoinPhase 
         return gate_wait(req, i, reason, fx);
     }
     // 5. The socket holder.
-    let blocked = match i.holder {
-        HolderGate::NullAfterLever => Some("the socket holder is null after the first lever"),
-        HolderGate::Unexpected { .. } if i.ever_client => Some("the socket holder is not the one the first join left"),
-        _ => None,
-    };
-    if let Some(why) = blocked {
-        fx.push(JoinFx::Block(why));
-        fx.push(JoinFx::RequestEnded { serial, why: "joins are blocked in this game process" });
-        return JoinPhase::Idle;
+    if i.rebuild {
+        // Spec 05 A2/A3: not landed, ours and game-owned go on; released and invalid wait for the rebuild, at most 30 s.
+        match i.holder {
+            HolderGate::Released | HolderGate::Invalid => {
+                let since = *req.recover_since.get_or_insert(i.now);
+                if i.now.saturating_duration_since(since) >= JOIN_RECOVER_MAX {
+                    return request_failed(req, JoinEnd::RecoveryTimedOut, i, fx);
+                }
+                return gate_wait(req, i, "rebuilding the socket layer".to_string(), fx);
+            }
+            HolderGate::NotLanded if i.socket_dead => return request_failed(req, JoinEnd::NoSocketLayer, i, fx),
+            _ => req.recover_since = None,
+        }
+    } else {
+        let blocked = match i.holder {
+            HolderGate::NullAfterLever => Some("the socket holder is null after the first lever"),
+            HolderGate::Unexpected { .. } if i.ever_client => Some("the socket holder is not the one the first join left"),
+            _ => None,
+        };
+        if let Some(why) = blocked {
+            fx.push(JoinFx::Block(why));
+            fx.push(JoinFx::RequestEnded { serial, end: JoinEnd::Blocked });
+            return JoinPhase::Idle;
+        }
     }
     // 6. After a session: the old one fully gone, this game settled at home.
     if i.ever_client {
@@ -6742,6 +7437,17 @@ fn wanted_step(mut req: Req, i: &JoinInputs, fx: &mut Vec<JoinFx>) -> JoinPhase 
     JoinPhase::Wanted(req)
 }
 
+/// A request that ends without a session for a reason the next F9 (or spec 06's retry) may start over from: the side
+/// channel of its generation is dropped (so the connect key works again) and "Could not join" is said.
+fn request_failed(req: Req, end: JoinEnd, i: &JoinInputs, fx: &mut Vec<JoinFx>) -> JoinPhase {
+    fx.push(JoinFx::RequestEnded { serial: req.serial, end });
+    if i.coop_generation == req.generation {
+        fx.push(JoinFx::LeaveQuiet);
+    }
+    fx.push(JoinFx::Say(JoinSay::JoinFailed));
+    JoinPhase::Idle
+}
+
 /// A gate of steps 4 or 6 holds the join: note since when, and say so on screen once after 3 s.
 fn gate_wait(mut req: Req, i: &JoinInputs, reason: String, fx: &mut Vec<JoinFx>) -> JoinPhase {
     let since = *req.gate_since.get_or_insert(i.now);
@@ -6769,16 +7475,11 @@ fn join_after_call(req: Req, id: u64, lobby_after: u32, i: &JoinInputs) -> (Join
 fn failed_attempt(req: Req, why: &'static str, i: &JoinInputs, fx: &mut Vec<JoinFx>) -> JoinPhase {
     fx.push(JoinFx::AttemptFailed { attempt: req.attempt, why });
     if req.cancelled {
-        fx.push(JoinFx::RequestEnded { serial: req.serial, why: "cancelled" });
+        fx.push(JoinFx::RequestEnded { serial: req.serial, end: JoinEnd::Cancelled });
         return JoinPhase::Idle;
     }
     if req.attempt >= JOIN_ATTEMPTS_PER_REQUEST {
-        fx.push(JoinFx::RequestEnded { serial: req.serial, why: "two attempts failed" });
-        if i.coop_generation == req.generation {
-            fx.push(JoinFx::LeaveQuiet);
-        }
-        fx.push(JoinFx::Say(JoinSay::JoinFailed));
-        return JoinPhase::Idle;
+        return request_failed(req, JoinEnd::TwoAttemptsFailed, i, fx);
     }
     JoinPhase::Wanted(Req { failed_at: Some(i.now), ..req })
 }
@@ -6875,6 +7576,9 @@ const SOCKMGR_LOCAL8_OFFSET: usize = 0x23f6d20;
 pub struct TransportStandupDriver {
     /// Phase 1 done: the transport (service/manager/connection) has been constructed.
     built: bool,
+    /// `join_rebuild`: steps 1-5 ran (once per process, whatever they answered; a second connection creator would
+    /// register the Steam P2P callbacks twice).
+    stepped: bool,
     /// The resolved `ISteamNetworking006` interface pointer (0 until phase 1 resolves it).
     iface: usize,
     /// Phase 2: the peer `AcceptP2PSessionWithUser` was called for (0 = none yet): once per peer, and again
@@ -6936,6 +7640,9 @@ pub struct TransportStandupDriver {
     type5_ticket: Option<Vec<u8>>,
     /// Throttle the native type-5 send (~1s) so a run's log stays legible and we don't flood the peer.
     type5_send_throttle: FrameThrottle,
+    /// Spec 2026-12-07b/06 (`link_lifecycle`, C2): the peer the probe ping last went to (0 = none, or its channel was
+    /// closed since).
+    last_target: u64,
 }
 
 impl TransportStandupDriver {
@@ -6955,6 +7662,7 @@ impl TransportStandupDriver {
     ) -> Self {
         Self {
             built: false,
+            stepped: false,
             iface: 0,
             accepted_for: 0,
             ping_throttle: FrameThrottle::every(120),
@@ -6974,6 +7682,7 @@ impl TransportStandupDriver {
             send_type5,
             type5_ticket: None,
             type5_send_throttle: FrameThrottle::every(60),
+            last_target: 0,
         }
     }
 
@@ -6998,6 +7707,20 @@ const ISTEAM_READ_SLOT: usize = 0x10;
 const ISTEAM_ACCEPT_SLOT: usize = 0x18;
 /// `GetP2PSessionState` (+0x30; after `CloseP2PSessionWithUser` +0x20 and `CloseP2PChannelWithUser` +0x28).
 const ISTEAM_STATE_SLOT: usize = 0x30;
+/// Spec 2026-12-07b/06: `CloseP2PChannelWithUser(peer, channel) -> bool` (+0x28), for the probe ping's channel 0 only
+/// (never `CloseP2PSessionWithUser`, which would end the game's own channels too).
+const ISTEAM_CLOSE_CHANNEL_SLOT: usize = 0x28;
+/// The ping channel's close lines, 20 a session.
+static P2P_CLOSE_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// Spec 2026-12-07b/06 (C2): the peer whose ping channel is closed now (pure): the last target, when the target went
+/// (none, or another peer) or its link ended; `None` with no last target.
+fn ping_close(last_target: u64, target: Option<u64>, last_link_ended: bool) -> Option<u64> {
+    if last_target == 0 {
+        return None;
+    }
+    (target != Some(last_target) || last_link_ended).then_some(last_target)
+}
 
 /// The game's own Steam P2P link to the partner, as Steam reports it: (peer, linked at, last state, lines logged).
 type P2pLinkState = (u64, std::time::Instant, [u8; 4], u32);
@@ -7080,14 +7803,31 @@ impl Feature for TransportStandupDriver {
         if crate::sdk::with_active_main_player(|_| ()).is_none() {
             return;
         }
-        self.built = true;
+        if self.stepped {
+            // `join_rebuild`: steps 1-5 ran and resolved no interface; step 6 is build_socket_layer's.
+            return;
+        }
+        // Spec 05 decision 3 (`join_rebuild`): steps 1-5 once (`stepped`), step 6 through build_socket_layer; `built`
+        // only when step 1 resolved the interface (drive_p2p as before).
+        let rebuild = crate::solo_rules::live_join_rebuild();
+        if rebuild {
+            self.stepped = true;
+        } else {
+            self.built = true;
+        }
         let exe_base = match unsafe { GetModuleHandleA(PCSTR::null()) } {
             Ok(h) => h.0 as usize,
             Err(e) => {
                 log::error!("session-probe: transport-standup — GetModuleHandle(NULL) failed: {e}");
+                if rebuild {
+                    *STANDUP_FAILED_AT.lock().unwrap_or_else(|e| e.into_inner()) = "the game image";
+                    STANDUP_STEPS.store(2, Ordering::Relaxed);
+                }
                 return;
             }
         };
+        let mut steps_done = false;
+        let mut failed_at: &'static str = "";
         // Captured out of the build closure so phase 2 (drive_p2p) can drive the resolved interface.
         let mut resolved_iface = 0usize;
         // Captured for the SEAM: the built SteamConnection, and the peer we bind onto it (+0x128) so a
@@ -7193,6 +7933,7 @@ impl Feature for TransportStandupDriver {
             );
             if mgr_buf == 0 {
                 log::error!("session-probe: transport-standup — manager alloc returned NULL; aborting");
+                failed_at = "the connection manager's allocation";
                 return;
             }
             let mgr_ctor: extern "win64" fn(usize, usize) -> usize =
@@ -7224,6 +7965,7 @@ impl Feature for TransportStandupDriver {
                 log::error!(
                     "session-probe: transport-standup — connection-creator returned false; array not built"
                 );
+                failed_at = "the connection creator";
                 return;
             }
             // First connection slot: [manager+0x78] holds the array base; slot 0 = *(manager+0x78) + 0.
@@ -7232,6 +7974,7 @@ impl Feature for TransportStandupDriver {
                 log::error!(
                     "session-probe: transport-standup — manager connection array [+0x78] null; aborting"
                 );
+                failed_at = "the connection array";
                 return;
             }
             let conn = array_base;
@@ -7258,6 +8001,12 @@ impl Feature for TransportStandupDriver {
                 crate::privacy::word(peer_field as u64),
             );
 
+            if rebuild {
+                // `join_rebuild`: step 6 is build_socket_layer's (after this closure, and again whenever a landing
+                // needs a spare).
+                steps_done = true;
+                return;
+            }
             // 6. Build the socket-manager WRAPPER the SocketManagerHolder actually holds (see the
             // SOCKMGR_* chart above). Host-setup dispatches `wrapper->[+8]socketmgr->vtable[3]`, so
             // [holder+0x10] must be this wrapper, NOT the raw connection. Ctor-only socket-manager
@@ -7297,6 +8046,19 @@ impl Feature for TransportStandupDriver {
             conn_out = wrapper;
         }));
         self.iface = resolved_iface;
+        GAME_P2P_IFACE.store(resolved_iface, Ordering::Relaxed);
+        if rebuild {
+            if steps_done {
+                STANDUP_STEPS.store(1, Ordering::Relaxed);
+                build_socket_layer();
+            } else {
+                let at = if failed_at.is_empty() { "a step that panicked" } else { failed_at };
+                *STANDUP_FAILED_AT.lock().unwrap_or_else(|e| e.into_inner()) = at;
+                STANDUP_STEPS.store(2, Ordering::Relaxed);
+                log::warn!("session-probe: rejoin — transport standup failed at {at}; no socket layer this process");
+            }
+            self.built = resolved_iface != 0;
+        }
         // Publish the built socket-manager WRAPPER for the seam (`land_socket_holder` wraps it into a
         // SocketManagerHolder at [container+0x708], so [holder+0x10]=wrapper — the object host-setup
         // dispatches on). 0 if a build step bailed before the wrapper.
@@ -7326,9 +8088,47 @@ impl TransportStandupDriver {
         if self.iface == 0 {
             return;
         }
-        let Some(peer) = self.target_peer() else {
+        // Spec 2026-12-07b/06 (`link_lifecycle`, C2): the probe ping's channel 0 to a player whose link ended (or who is
+        // no longer the target) is closed once, and accepted again only with the next link; nothing is sent to a player
+        // whose link ended (test 8: the survivor's pings opened a new Steam connection to a gone player).
+        let lifecycle = crate::solo_rules::live_link_lifecycle();
+        let target = self.target_peer();
+        if lifecycle {
+            let last = self.last_target;
+            let ended = if last == 0 { None } else { crate::coop::link_ended_ago(last) };
+            if let Some(gone) = ping_close(last, target, ended.is_some()) {
+                let iface = self.iface;
+                // SAFETY: `iface` is the resolved ISteamNetworking006 pointer (as below); slot +0x28 is
+                // CloseP2PChannelWithUser(iface, peer, channel) -> bool. A Rust panic is caught.
+                let closed = std::panic::catch_unwind(|| unsafe {
+                    let vtable = (iface as *const usize).read_volatile();
+                    let close: extern "win64" fn(usize, u64, i32) -> bool =
+                        std::mem::transmute(((vtable + ISTEAM_CLOSE_CHANNEL_SLOT) as *const usize).read_volatile());
+                    close(iface, gone, P2P_PROBE_CHANNEL)
+                })
+                .unwrap_or(false);
+                self.accepted_for = 0;
+                self.last_target = 0;
+                if crate::door_watch::take_line(&P2P_CLOSE_LINES, REJOIN_LINES_MAX, "session-probe: game-p2p channel closed") {
+                    let why = match ended {
+                        Some(ago) => format!("link ended {:.1} s ago", ago.as_secs_f64()),
+                        None => "no longer the target".to_string(),
+                    };
+                    log::info!(
+                        "session-probe: game-p2p — closed channel {P2P_PROBE_CHANNEL} to {} ({why}) = {closed}; accept again next link",
+                        unseamless_core::diagnostics::peer_tag(gone),
+                    );
+                }
+            }
+        }
+        let Some(peer) = target else {
             return; // no linked peer and no usable override yet
         };
+        // No accept and no ping to a player whose link ended, until the next link to it.
+        let link_gone = lifecycle && crate::coop::link_ended_ago(peer).is_some();
+        if lifecycle && !link_gone {
+            self.last_target = peer;
+        }
         if self.send_type5 {
             TYPE5_PEER_ID.store(peer, Ordering::Relaxed);
         }
@@ -7345,11 +8145,11 @@ impl TransportStandupDriver {
                  callbacks (watch p2p-evt-*)"
             );
         }
-        let do_accept = self.accepted_for != peer;
+        let do_accept = self.accepted_for != peer && !link_gone;
         // Under unmask the host must be FULLY silent on legacy P2P: run 3 (2026-07-05) showed that
         // skipping Accept alone is defeated by our own outbound pings — SendP2PPacket implicitly opens
         // the P2P session, so the peer's packets flow and P2PSessionRequest is never raised.
-        let do_ping = self.ping_throttle.tick() && !unmask;
+        let do_ping = self.ping_throttle.tick() && !unmask && !link_gone;
         let seq = self.ping_seq.wrapping_add(1);
         let suppress_drain = self.suppress_drain;
         let is_host = self.is_host;
@@ -7453,6 +8253,19 @@ impl TransportStandupDriver {
                     "session-probe: game-p2p — SendP2PPacket #{seq} to peer {} = {ok}",
                     unseamless_core::diagnostics::peer_tag(peer),
                 );
+                // Rejoin probe (`rejoin_watch`): this ping went out after the side channel's link to that player
+                // ended (test 8: the survivor's sends after a goodbye opened a new Steam connection to a gone player).
+                if crate::solo_rules::live_rejoin_watch()
+                    && let Some(ago) = crate::coop::link_ended_ago(peer)
+                    && crate::door_watch::take_line(&P2P_AFTER_END_LINES, REJOIN_LINES_MAX, "session-probe: game-p2p ping after the link")
+                {
+                    log::info!(
+                        "session-probe: game-p2p ping to {} {:.1} s after the side channel's link ended (last state {})",
+                        unseamless_core::diagnostics::peer_tag(peer),
+                        ago.as_secs_f64(),
+                        last_p2p_state_text(peer),
+                    );
+                }
             }
         }));
         if let Some(payload) = type5_payload {
@@ -7687,9 +8500,1302 @@ pub fn probe_features(config: &Config) -> Vec<Box<dyn Feature>> {
     features
 }
 
+// ---- Rejoin probe (docs/plans/2026-12-07b/01-rejoin-without-restart.md, PORT item 120) -----------------------
+//
+// Log only, live switch `rejoin_watch`. Test 8 (build 22, guest runs 2 and 3): about 119.5 s after the world load,
+// with no join running, the game called the veto method itself (no create-gate4 line: not through the session
+// readiness 0x142401750). The veto hook took that call for this mod's join: it landed its holder on that container
+// and latched `VETO_FIELD_READ` for the process, and the next F9 found `[G+0x60]+0x708` null and blocked every join
+// until a restart. This build names such calls (who called, on which container, against `[G+0x60]`) and the
+// container's cleanup and establish handlers. Cross review of the merged batch: the planned fix's first step (A1) is
+// built here under its own switch `veto_levers_own_calls`: the levers and the latch run only with this mod's join or
+// create in flight on the container it read before the call ([`levers_skip`]); the rest of the planned fix (a fresh
+// standup after the game released the holder, no permanent block) stays for the next plan.
+
+/// Set around the join wrapper call in [`SessionJoinDriver::call_join`]. The veto hook's foreign-call line prints it and,
+/// with `veto_levers_own_calls`, the levers run only while it (or [`CREATE_IN_FLIGHT`]) is set.
+static JOIN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Set around the create wrapper call in [`SessionCreateDriver::call_create`] (the create wrapper reaches the veto method
+/// too: it is also the create veto). As [`JOIN_IN_FLIGHT`].
+static CREATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Holds a flag set for its own life: cleared on every way out of its scope (a return, the end, a panic unwinding).
+struct FlagGuard(&'static AtomicBool);
+
+impl FlagGuard {
+    fn set(flag: &'static AtomicBool) -> Self {
+        flag.store(true, Ordering::Relaxed);
+        FlagGuard(flag)
+    }
+}
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Whether a veto call is not this mod's own join or create (pure): neither wrapper call in flight, or a container other
+/// than `[G+0x60]` (`g60`; 0 when it could not be read).
+fn foreign_veto(in_join: bool, in_create: bool, container: usize, g60: usize) -> bool {
+    !(in_join || in_create) || container != g60
+}
+
+/// `[G+0x60]` as this mod's own join or create read it right before its wrapper call (0: unread): the container whose
+/// veto call is this mod's own (cross review; `veto_levers_own_calls`). Live, test 8: the guest's join OR-ed bit 2 into
+/// `[G+0x60]` and its veto call came on that container (G1); the host's create forced `[G+0x60]+0x710+0x10` and its leg B
+/// and veto calls came on `[G+0x60]+0x710` and `[G+0x60]` (host runs 1 and 2, three older host runs alike).
+static OWN_CONTAINER: AtomicUsize = AtomicUsize::new(0);
+/// The "left to the game" line: 20 a session.
+static LEVER_SKIP_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the veto hook leaves this call to the game (pure): with `gate_on` (`veto_levers_own_calls`), every call but
+/// this mod's own join or create on the container it read ([`foreign_veto`] with [`OWN_CONTAINER`]; an unread one is
+/// never taken for ours). Off: build 22 (the first call of the process, whoever made it, runs the levers and latches).
+fn levers_skip(gate_on: bool, in_join: bool, in_create: bool, container: usize, own_container: usize) -> bool {
+    gate_on && foreign_veto(in_join, in_create, container, own_container)
+}
+
+/// Note the container this mod's own join or create is about to use (`base` = `G`), right before its wrapper call.
+fn note_own_container(base: usize) {
+    OWN_CONTAINER.store(g_field::<usize>(base, 0x60).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// The veto hook's verdict (pure but for `read_g60`): whether the call is foreign, and `[G+0x60]` when it was read.
+/// `[G+0x60]` is read only with this mod's own join or create in flight: with neither, the call is foreign without it,
+/// so the hook asks nothing on a call it may never log.
+fn veto_verdict(in_join: bool, in_create: bool, container: usize, read_g60: impl FnOnce() -> Option<usize>) -> (bool, Option<usize>) {
+    if !(in_join || in_create) {
+        return (true, None);
+    }
+    let g60 = read_g60();
+    (foreign_veto(in_join, in_create, container, g60.unwrap_or(0)), g60)
+}
+
+/// At most one line per gap and a number of lines in all (pure: the time is passed in).
+struct GapCap {
+    last: Option<Instant>,
+    lines: u32,
+}
+
+impl GapCap {
+    const fn new() -> Self {
+        GapCap { last: None, lines: 0 }
+    }
+
+    fn take(&mut self, now: Instant, gap: Duration, max: u32) -> bool {
+        if self.lines >= max || self.last.is_some_and(|t| now.saturating_duration_since(t) < gap) {
+            return false;
+        }
+        self.last = Some(now);
+        self.lines += 1;
+        true
+    }
+}
+
+/// The foreign-call line: once a minute, 20 a session.
+const VETO_LINE_GAP: Duration = Duration::from_secs(60);
+const VETO_LINES_MAX: u32 = 20;
+static VETO_LINES: Mutex<GapCap> = Mutex::new(GapCap::new());
+/// Every other rejoin line kind: 20 a session ([`crate::door_watch::take_line`]).
+const REJOIN_LINES_MAX: u32 = 20;
+static P2P_AFTER_END_LINES: AtomicU32 = AtomicU32::new(0);
+/// Stack bytes above the return address scanned for return-address candidates, and how many are printed.
+const VETO_STACK_SCAN: usize = 0x200;
+const VETO_STACK_RETURNS: usize = 4;
+/// `G` (the session manager) as the last frame read it: the veto hook may run off the game thread.
+static REJOIN_G: AtomicUsize = AtomicUsize::new(0);
+/// This game's last finished world load as this probe saw it: (`world_load::seq`, when).
+static LAST_LOAD: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+/// [`rejoin_tick`]'s frame count: an entry note is finished (its "after" read) on a later tick than its entry.
+static REJOIN_FRAME: AtomicU64 = AtomicU64::new(0);
+/// The legacy `ISteamNetworking006` the transport standup resolved (0 = not yet), for [`game_p2p_state`].
+static GAME_P2P_IFACE: AtomicUsize = AtomicUsize::new(0);
+
+/// The container cleanup `0x1423F6EE0` (static, PORT item 120). With `[C+0x41]` set it drops one reference of the
+/// holder at `[C+0x708]` (destroying it when it held the last one, which destroys the socket-manager wrapper the holder
+/// wraps: the mod's `STANDUP_CONNECTION` when the holder is the mod's) and writes `[C+0x708]` = 0; with `+0x41` clear it
+/// touches neither. Callers: the container shutdown `0x1423F6480` (from the container destroy `0x1423F57A0` and the
+/// network facade's `0x1423F66E0`), the facade's `0x1423F6560`, and the establish handler's own bail. Entry: mov
+/// rax,rsp; push rbp; lea rbp,[rax-68h]; sub rsp,160h: the 15 bytes the hook moves, whole instructions, no relative
+/// operand; no branch in the image lands inside them.
+const CONTAINER_CLEANUP_OFFSET: usize = 0x1_423f_6ee0 - 0x1_4000_0000;
+const CONTAINER_CLEANUP_PROLOGUE: [u8; 15] = [0x48, 0x8B, 0xC4, 0x55, 0x48, 0x8D, 0x68, 0x98, 0x48, 0x81, 0xEC, 0x60, 0x01, 0x00, 0x00];
+/// The connection-establish handler [`ESTABLISH_HANDLER_OFFSET`]'s entry: mov rax,rsp; push rbp; push rdi; push r14;
+/// lea rbp,[rax-5Fh]; sub rsp,0B0h: the 18 bytes the hook moves (whole instructions, no relative operand; no branch in
+/// the image lands inside them). The mod's own drive (`drive_establish_handler`) passes through the hook too.
+const ESTABLISH_HANDLER_PROLOGUE: [u8; 18] =
+    [0x48, 0x8B, 0xC4, 0x55, 0x57, 0x41, 0x56, 0x48, 0x8D, 0x68, 0xA1, 0x48, 0x81, 0xEC, 0xB0, 0x00, 0x00, 0x00];
+/// The session-established handler [`SESSION_ESTABLISHED_OFFSET`] (`ManagerImplSteam@DLNR3D` vtable slot +0x68)'s
+/// entry: mov rax,rsp; push rbp; push rdi; push r14; lea rbp,[rax-28h]; sub rsp,110h: the 18 bytes the hook moves
+/// (whole instructions, no relative operand; no branch in the image lands inside them).
+const SESSION_ESTABLISHED_PROLOGUE: [u8; 18] =
+    [0x48, 0x8B, 0xC4, 0x55, 0x57, 0x41, 0x56, 0x48, 0x8D, 0x68, 0xD8, 0x48, 0x81, 0xEC, 0x10, 0x01, 0x00, 0x00];
+
+/// The three hooked container entries.
+#[derive(Clone, Copy, Debug)]
+enum EntryKind {
+    Cleanup = 0,
+    Establish = 1,
+    Established = 2,
+}
+
+static ENTRY_LINES: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+/// One container entry seen by a hook, finished (its "after" read and its line) by [`rejoin_tick`].
+struct EntryNote {
+    kind: EntryKind,
+    caller: usize,
+    container: usize,
+    holder: Option<usize>,
+    refs: Option<u32>,
+    f41: Option<u8>,
+    f7c0: Option<u32>,
+    frame: u64,
+}
+
+static ENTRY_NOTES: Mutex<Vec<EntryNote>> = Mutex::new(Vec::new());
+const ENTRY_NOTES_MAX: usize = 8;
+/// Entry notes not kept because [`ENTRY_NOTES_MAX`] were already waiting (reported by [`rejoin_tick`], so a missing line
+/// is not read as a missing call), and that report's own cap.
+static ENTRY_DROPPED: AtomicU32 = AtomicU32::new(0);
+static ENTRY_DROP_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// Whether an entry kind still takes notes: its lines, and then the one cap line [`crate::door_watch::take_line`] writes
+/// at its first call over the cap (a cheaper gate than `take_line`'s own, so the cap line is still reached).
+fn entry_open(counter: &AtomicU32) -> bool {
+    crate::door_watch::cap_open(counter, REJOIN_LINES_MAX)
+}
+
+/// A read of `T` at `addr` when it is at least 0x10000 and readable (door_watch's budgeted check), else None.
+fn checked<T: Copy + Default>(addr: usize) -> Option<T> {
+    (addr >= 0x10000 && crate::door_watch::readable(addr, std::mem::size_of::<T>())).then(|| peek::<T>(addr))
+}
+
+/// A read of `T` inside `G` (the session manager, which lives for the process): checked without door_watch's OS budget,
+/// so a refused ask never turns this mod's own veto call into a foreign one. Asked only with a join or create in flight
+/// or for a line that passed its cap.
+fn g_field<T: Copy + Default>(g: usize, off: usize) -> Option<T> {
+    (g >= 0x10000 && crate::door_watch::readable_always(g + off, std::mem::size_of::<T>())).then(|| peek::<T>(g + off))
+}
+
+fn opt_hex<T: std::fmt::LowerHex>(v: Option<T>) -> String {
+    v.map_or_else(|| "?".to_string(), |v| format!("{v:#x}"))
+}
+
+/// A return address in words (pure): its rva inside the game image `[image, image + size)`, else this mod's (or another
+/// module's) code.
+fn entry_caller_text(addr: usize, image: usize, size: usize) -> String {
+    if addr == 0 {
+        "caller unknown".to_string()
+    } else if image != 0 && addr >= image && addr - image < size {
+        format!("caller rva {:#x}", addr - image)
+    } else {
+        format!("caller: this mod ({addr:#x}, outside the game image)")
+    }
+}
+
+/// The rvas of the first `max` values inside the game image `[image, image + size)` (pure; return-address candidates
+/// from a stack).
+fn image_returns(values: &[usize], image: usize, size: usize, max: usize) -> Vec<usize> {
+    values.iter().filter(|v| image != 0 && **v >= image && **v - image < size).map(|v| v - image).take(max).collect()
+}
+
+/// The veto hook's foreign-call line (see the section note): at most once a minute and 20 a session.
+fn note_veto_call(r: &Registers) {
+    let container = r.rcx as usize;
+    let g = REJOIN_G.load(Ordering::Relaxed);
+    let in_join = JOIN_IN_FLIGHT.load(Ordering::Relaxed);
+    let in_create = CREATE_IN_FLIGHT.load(Ordering::Relaxed);
+    let (foreign, g60) = veto_verdict(in_join, in_create, container, || g_field::<usize>(g, 0x60));
+    if !foreign {
+        return;
+    }
+    if !VETO_LINES.lock().unwrap_or_else(|e| e.into_inner()).take(Instant::now(), VETO_LINE_GAP, VETO_LINES_MAX) {
+        return;
+    }
+    let g60 = if in_join || in_create { g60 } else { g_field::<usize>(g, 0x60) };
+    let (image, size) = (IMAGE.load(Ordering::Relaxed), IMAGE_SIZE.load(Ordering::Relaxed));
+    let rsp = r.rsp as usize;
+    // SAFETY: the hooked thread's own stack at and above its stack pointer: [rsp] is this call's return address and
+    // the next 0x200 bytes are its callers' frames (as `caller_of` reads them).
+    let slots: Vec<usize> = if rsp >= 0x10000 {
+        (0..=VETO_STACK_SCAN / 8).map(|i| unsafe { ((rsp + i * 8) as *const usize).read_volatile() }).collect()
+    } else {
+        Vec::new()
+    };
+    let caller = slots.first().copied().unwrap_or(0);
+    let stack = image_returns(slots.get(1..).unwrap_or(&[]), image, size, VETO_STACK_RETURNS);
+    let stack = if stack.is_empty() { "none".to_string() } else { stack.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>().join(" ") };
+    let holder = checked::<usize>(container + 0x708);
+    let field = checked::<u32>(container + VETO_FIELD_OFF);
+    let since_load = LAST_LOAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map_or_else(|| "no load seen yet".to_string(), |(_, at)| format!("{:.1} s after the load", at.elapsed().as_secs_f64()));
+    let lobby = g_field::<u32>(g, 0x0c);
+    log::info!(
+        "session-probe: veto call outside our join — {}, stack {stack}; container {container:#x} ([G+0x60] {}, same {}), +0x708 {}, +0x7c0 {}; {since_load}; lobby {}; first lever {}; in our join {}; in our create {}",
+        entry_caller_text(caller, image, size),
+        opt_hex(g60),
+        if g60 == Some(container) { "yes" } else { "no" },
+        opt_hex(holder),
+        opt_hex(field),
+        lobby.map_or_else(|| "?".to_string(), |l| l.to_string()),
+        if VETO_FIELD_READ.load(Ordering::Relaxed) { "done" } else { "not yet" },
+        if in_join { "yes" } else { "no" },
+        if in_create { "yes" } else { "no" },
+    );
+}
+
+/// Place the three log-only container entry hooks (`rejoin_watch` on at start), or with `cleanup_only` the cleanup's
+/// alone (`join_rebuild` on at start, `rejoin_watch` off).
+fn install_rejoin_hooks(exe_base: usize, cleanup_only: bool) {
+    type Body = fn(&'static str, *mut Registers);
+    let hooks: [(&'static str, usize, &[u8], Body); 3] = [
+        ("container-cleanup", CONTAINER_CLEANUP_OFFSET, &CONTAINER_CLEANUP_PROLOGUE, log_container_cleanup),
+        ("establish-handler", ESTABLISH_HANDLER_OFFSET, &ESTABLISH_HANDLER_PROLOGUE, log_establish_handler),
+        ("session-established", SESSION_ESTABLISHED_OFFSET, &SESSION_ESTABLISHED_PROLOGUE, log_session_established),
+    ];
+    for (name, offset, prologue, body) in hooks {
+        if cleanup_only && offset != CONTAINER_CLEANUP_OFFSET {
+            continue;
+        }
+        let at = exe_base + offset;
+        if prologue_ok(name, at, prologue) {
+            install_offset_hook(name, at, body);
+        }
+    }
+}
+
+fn log_container_cleanup(_name: &'static str, regs: *mut Registers) {
+    note_entry(EntryKind::Cleanup, regs);
+    note_cleaned(regs);
+}
+
+fn log_establish_handler(_name: &'static str, regs: *mut Registers) {
+    note_entry(EntryKind::Establish, regs);
+}
+
+fn log_session_established(_name: &'static str, regs: *mut Registers) {
+    note_entry(EntryKind::Established, regs);
+}
+
+/// At a container entry (any thread): what it holds now; [`rejoin_tick`] reads it again a frame later and writes the
+/// line. Read only; every read checked.
+fn note_entry(kind: EntryKind, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !crate::solo_rules::live_rejoin_watch() || !entry_open(&ENTRY_LINES[kind as usize]) {
+            return;
+        }
+        // SAFETY: ilhook's saved registers of this call (read only).
+        let r = unsafe { &*regs };
+        let container = r.rcx as usize;
+        let rsp = r.rsp as usize;
+        // SAFETY: at a function entry [rsp] is the call's return address, on the hooked thread's own stack.
+        let caller = if rsp >= 0x10000 { unsafe { (rsp as *const usize).read_volatile() } } else { 0 };
+        let holder = checked::<usize>(container + 0x708);
+        let refs = holder.and_then(|h| if h >= 0x10000 { checked::<u32>(h + 8) } else { None });
+        let note = EntryNote {
+            kind,
+            caller,
+            container,
+            holder,
+            refs,
+            f41: checked::<u8>(container + 0x41),
+            f7c0: checked::<u32>(container + VETO_FIELD_OFF),
+            frame: REJOIN_FRAME.load(Ordering::Relaxed),
+        };
+        let mut notes = ENTRY_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+        if notes.len() < ENTRY_NOTES_MAX {
+            notes.push(note);
+        } else {
+            ENTRY_DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }));
+}
+
+/// Every frame on the game thread (the session-actions feature, after `world_load::tick`), `rejoin_watch` on: keep `G`
+/// and the last load's time for the veto hook, and finish the container entry notes of earlier frames.
+pub(crate) fn rejoin_tick() {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !crate::solo_rules::live_rejoin_watch() {
+            return;
+        }
+        let frame = REJOIN_FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        let g = crate::sdk::with_instance::<CSSessionManager, _>(|s| s as *const CSSessionManager as usize).unwrap_or(0);
+        REJOIN_G.store(g, Ordering::Relaxed);
+        let seq = crate::world_load::seq();
+        {
+            let mut last = LAST_LOAD.lock().unwrap_or_else(|e| e.into_inner());
+            if seq != 0 && last.is_none_or(|(s, _)| s != seq) {
+                *last = Some((seq, Instant::now()));
+            }
+        }
+        let dropped = ENTRY_DROPPED.swap(0, Ordering::Relaxed);
+        if dropped > 0 && crate::door_watch::take_line(&ENTRY_DROP_LINES, REJOIN_LINES_MAX, "session-probe: container entry notes dropped") {
+            log::info!(
+                "session-probe: {dropped} container entry note(s) dropped ({ENTRY_NOTES_MAX} were already waiting for a frame): those calls ran, their lines are missing"
+            );
+        }
+        let due: Vec<EntryNote> = {
+            let mut notes = ENTRY_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+            if notes.is_empty() {
+                return;
+            }
+            let (due, keep): (Vec<EntryNote>, Vec<EntryNote>) = std::mem::take(&mut *notes).into_iter().partition(|n| n.frame < frame);
+            *notes = keep;
+            due
+        };
+        let (image, size) = (IMAGE.load(Ordering::Relaxed), IMAGE_SIZE.load(Ordering::Relaxed));
+        for n in due {
+            let caller = entry_caller_text(n.caller, image, size);
+            let after = checked::<usize>(n.container + 0x708);
+            match n.kind {
+                EntryKind::Cleanup => {
+                    if crate::door_watch::take_line(&ENTRY_LINES[0], REJOIN_LINES_MAX, "session-probe: container cleanup") {
+                        log::info!(
+                            "session-probe: container cleanup ({caller}) on {:#x}: +0x41 {}, +0x708 {} -> {}, holder refs {}",
+                            n.container,
+                            opt_hex(n.f41),
+                            opt_hex(n.holder),
+                            opt_hex(after),
+                            n.refs.map_or_else(|| "?".to_string(), |r| r.to_string()),
+                        );
+                    }
+                }
+                EntryKind::Establish | EntryKind::Established => {
+                    let (name, counter) = match n.kind {
+                        EntryKind::Establish => ("connection-establish 0x1423f67d0", &ENTRY_LINES[1]),
+                        _ => ("session-established 0x1423f8820", &ENTRY_LINES[2]),
+                    };
+                    if crate::door_watch::take_line(counter, REJOIN_LINES_MAX, "session-probe: establish handler") {
+                        log::info!(
+                            "session-probe: establish handler {name} ({caller}) on {:#x}: +0x708 {} -> {}, +0x7c0 {} -> {}",
+                            n.container,
+                            opt_hex(n.holder),
+                            opt_hex(after),
+                            opt_hex(n.f7c0),
+                            opt_hex(checked::<u32>(n.container + VETO_FIELD_OFF)),
+                        );
+                    }
+                }
+            }
+        }
+    }));
+}
+
+// ---- Rejoin in place, the game side (docs/plans/2026-12-07b/05-rejoin-in-place-game.md, PORT item 124) -----------
+//
+// Live switches `join_rebuild` (the guest's join, A2-A4 and D) and `host_repair` (the host's create, B). Owner, test 8:
+// "Is there a reason we are forced to restart to leave and rejoin or is there a way to fix this as well." The guest's
+// join lands its socket holder in its own join call and reads it back; a holder the game released is rebuilt (standup
+// step 6 only), one the game built over ours is used, an invalid one is replaced (never read or called); nothing
+// latches for the process, and every request ends with a reason ([`last_join_end`]). The host's create driver repairs
+// a torn-down or cleaned container with the game's own cleanup and then the first create's levers, backs off after
+// failed creates and lets a long drain wait. Only bytes that differ from the charted ones still refuse (a restart does
+// not cure those either).
+
+/// What this mod landed at `[C+0x708]`: the container, the holder and the socket-manager wrapper the holder wraps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Landed {
+    container: usize,
+    holder: usize,
+    wrapper: usize,
+    /// The socket manager the wrapper wraps (`[wrapper+8]`): an orphan is released only while it still reads so.
+    socketmgr: usize,
+}
+
+/// The holder gate's input with `join_rebuild` on, in place of `HOLDER_LANDED` (which stays written for the switch off).
+static LANDED: Mutex<Option<Landed>> = Mutex::new(None);
+/// A built socket layer (standup step 6: the socket manager and its wrapper) that was never landed (0 = none). An
+/// unlanded spare has no worker thread: the init that starts it runs at landing.
+static SPARE: AtomicUsize = AtomicUsize::new(0);
+/// The socket manager's config `[0x58..0xA0]`, copied once right after step 6's constructor: what
+/// [`drive_establish_handler`] seeds its descriptor from with `join_rebuild` on, so a freed wrapper is never read.
+const STANDUP_CONFIG_LEN: usize = 0x48;
+static STANDUP_CONFIG: Mutex<Option<[u8; STANDUP_CONFIG_LEN]>> = Mutex::new(None);
+/// Holders the game's cleanup released (seen at its entry with `+0x41` 1): never read again. At most [`CLEANED_MAX`].
+/// A holder this mod lands is taken out again (the game's heap may hand a released holder's address out again).
+static CLEANED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+const CLEANED_MAX: usize = 8;
+/// The container whose `+0x7C0` bit 2 the veto hook took back for our own holderless create although the game had set
+/// it (0 = none): put back when that create call returns ([`restore_taken_bit2`]).
+static BIT2_TAKEN: AtomicUsize = AtomicUsize::new(0);
+/// The last wrapper pointer the holder gate asked the OS about, and the answer (one unbudgeted ask per pointer).
+static WRAPPER_ASKED: Mutex<(usize, bool)> = Mutex::new((0, false));
+/// The container cleanup's and the establish handler's entries read as charted at boot (before any hook): a repair may
+/// call them.
+static REPAIR_OK: AtomicBool = AtomicBool::new(false);
+/// The holder's delete (its vtable slot +8) reads as charted at boot: an orphaned holder may be released the game's way.
+static HOLDER_DELETE_OK: AtomicBool = AtomicBool::new(false);
+/// Standup steps 1-5 (the interface, the service, the heap, the manager, the connection creator): 0 not run yet, 1 done,
+/// 2 failed ([`STANDUP_FAILED_AT`] names the step). They run once per process: the creator registers the Steam P2P
+/// callbacks, and a second one would register them twice.
+static STANDUP_STEPS: AtomicU8 = AtomicU8::new(0);
+static STANDUP_FAILED_AT: Mutex<&'static str> = Mutex::new("");
+/// The last failed try of [`build_socket_layer`] (the next try waits [`SOCKET_BUILD_GAP`]). Shorter than the join's 3 s
+/// retry ([`JOIN_RETRY_GAP`]), so a request's second attempt can always build.
+static SOCKET_BUILD_AT: Mutex<Option<Instant>> = Mutex::new(None);
+const SOCKET_BUILD_GAP: Duration = Duration::from_secs(2);
+
+/// Whether [`build_socket_layer`] may try now (pure): no failed try yet, or the last one [`SOCKET_BUILD_GAP`] ago.
+fn build_allowed(last_failed: Option<Instant>, now: Instant) -> bool {
+    last_failed.is_none_or(|t| now.saturating_duration_since(t) >= SOCKET_BUILD_GAP)
+}
+/// The establish handler's standalone readiness probe (an acquire that is never released) ran once in this process.
+static GATE_PROBED: AtomicBool = AtomicBool::new(false);
+/// How the last join request ended: (its serial, the reason, when).
+static LAST_JOIN_END: Mutex<Option<(u32, JoinEnd, Instant)>> = Mutex::new(None);
+/// The world load the facade line was written for.
+static FACADE_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Line caps, 20 a session each ([`REJOIN_LINES_MAX`]).
+static SOCKET_BUILD_LINES: AtomicU32 = AtomicU32::new(0);
+static LANDING_LINES: AtomicU32 = AtomicU32::new(0);
+static GATE_LINES: AtomicU32 = AtomicU32::new(0);
+static ORPHAN_LINES: AtomicU32 = AtomicU32::new(0);
+static INVALID_LINES: AtomicU32 = AtomicU32::new(0);
+static FACADE_LINES: AtomicU32 = AtomicU32::new(0);
+static VETO_CLEAR_LINES: AtomicU32 = AtomicU32::new(0);
+static ESTABLISH_SKIP_LINES: AtomicU32 = AtomicU32::new(0);
+static PLAN_LINES: AtomicU32 = AtomicU32::new(0);
+static REPAIR_LINES: AtomicU32 = AtomicU32::new(0);
+static REHOST_FAIL_LINES: AtomicU32 = AtomicU32::new(0);
+static DRAIN_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// The holder's delete `0x1423FB1C0` (its vtable `0x1431FE7E0` slot +8; research 1): test rcx; owning-heap lookup
+/// `0x141EC9340`; the destructor `0x1423FB160` (slot 0) with no free; the heap's free (its slot +0x68). The destructor
+/// terminates the wrapped socket manager (its worker thread joined) and frees the wrapper and the socket manager. The
+/// cleanup calls it with the holder alone once `lock xadd [holder+8], -1` returned 1 or less. Not hooked: these bytes
+/// are only checked before a call.
+const HOLDER_DELETE_OFFSET: usize = 0x1_423f_b1c0 - 0x1_4000_0000;
+const HOLDER_DELETE_PROLOGUE: [u8; 10] = [0x48, 0x85, 0xC9, 0x74, 0x37, 0x57, 0x48, 0x83, 0xEC, 0x20];
+
+/// A recovery of the socket layer (a released or invalid holder) that is not done this long after it began ends the
+/// request; a failed attempt's lobby state that stays this long ends it too.
+const JOIN_RECOVER_MAX: Duration = Duration::from_secs(30);
+const JOIN_STUCK_MAX: Duration = Duration::from_secs(20);
+/// A failed attempt's lobby is reset at most once a second while a request waits on it.
+const JOIN_RESET_GAP: Duration = Duration::from_secs(1);
+/// An invalid holder is replaced this long after it was first seen with the old session gone.
+const INVALID_REPLACE_AFTER: Duration = Duration::from_secs(10);
+
+/// How a join request ended (spec 05 D). Spec 06's automatic retry reads it through [`last_join_end`] to tell a
+/// retryable end from a final one; nothing here decides on it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum JoinEnd {
+    /// This game became the session's Client.
+    Joined,
+    /// The session this game was a Client of ended without an own leave.
+    SessionEndedByGame,
+    OwnLeave,
+    TwoAttemptsFailed,
+    NotJoinedAfterLink,
+    /// A released or invalid holder was not rebuilt within [`JOIN_RECOVER_MAX`].
+    RecoveryTimedOut,
+    /// A failed attempt's lobby state stayed for [`JOIN_STUCK_MAX`].
+    LobbyStuck,
+    /// The transport standup failed (steps 1-5 run once per process).
+    NoSocketLayer,
+    /// The join wrapper's (or, with a failed lobby to reset, the reset's) bytes differ from the charted ones.
+    Unsupported,
+    SideChannelOff,
+    Superseded,
+    Cancelled,
+    /// `join_rebuild` off only: build 23's block for the process.
+    Blocked,
+}
+
+impl std::fmt::Display for JoinEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            JoinEnd::Joined => "joined",
+            JoinEnd::SessionEndedByGame => "the session ended (by the game)",
+            JoinEnd::OwnLeave => "own leave",
+            JoinEnd::TwoAttemptsFailed => "two attempts failed",
+            JoinEnd::NotJoinedAfterLink => "not joined 60 s after the link",
+            JoinEnd::RecoveryTimedOut => "the socket layer was not rebuilt within 30 s",
+            JoinEnd::LobbyStuck => "a failed attempt's lobby state stayed 20 s",
+            JoinEnd::NoSocketLayer => "no socket layer (the transport standup failed)",
+            JoinEnd::Unsupported => "the join bytes differ (not available with this game version)",
+            JoinEnd::SideChannelOff => "the side channel is off",
+            JoinEnd::Superseded => "a newer side-channel session",
+            JoinEnd::Cancelled => "cancelled",
+            JoinEnd::Blocked => "joins are blocked in this game process",
+        })
+    }
+}
+
+/// How the last join request ended: its serial, the reason and when (`None`: none ended yet in this process). Spec
+/// 06's retry reads it.
+pub(crate) fn last_join_end() -> Option<(u32, JoinEnd, Instant)> {
+    *LAST_JOIN_END.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_last_join_end(serial: u32, end: JoinEnd) {
+    *LAST_JOIN_END.lock().unwrap_or_else(|e| e.into_inner()) = Some((serial, end, Instant::now()));
+}
+
+/// The standup step a [`JoinEnd::NoSocketLayer`] end names in its line (pure): `STANDUP_FAILED_AT`'s step.
+fn no_socket_step(failed_at: &str) -> String {
+    if failed_at.is_empty() { " (the failed step is not known)".to_string() } else { format!(" (failed at {failed_at})") }
+}
+
+/// The end of the session this game was a Client of (pure): an own leave within the last 10 s, or the game.
+fn session_end_reason(own_leave: bool) -> JoinEnd {
+    if own_leave { JoinEnd::OwnLeave } else { JoinEnd::SessionEndedByGame }
+}
+
+/// Take the spare socket layer (pure but for the atomic): at most once; a second take finds none.
+fn take_spare(spare: &AtomicUsize) -> Option<usize> {
+    Some(spare.swap(0, Ordering::Relaxed)).filter(|&w| w != 0)
+}
+
+/// The `+0x7C0` value for our own create when the holder slot still reads 0 after the levers (pure): bit 2 cleared
+/// whoever set it, so the veto method returns false and the game fails the create before its unchecked read of the
+/// slot; `None` when it is already clear.
+fn bit2_for_holderless_create(field: u32) -> Option<u32> {
+    (field & 0b100 != 0).then_some(field & !0b100)
+}
+
+/// After our own create call returned: put back bit 2 the veto hook took for that call when the game had set it
+/// ([`BIT2_TAKEN`]). Game thread.
+fn restore_taken_bit2() {
+    let container = BIT2_TAKEN.swap(0, Ordering::Relaxed);
+    if container >= 0x10000 {
+        let field = (container + VETO_FIELD_OFF) as *mut u32;
+        // SAFETY: the live container the veto hook was called with during this create; an in-bounds dword.
+        unsafe { field.write_volatile(field.read_volatile() | 0b100) };
+    }
+}
+
+/// Whether the holder gate may read the wrapper at `conn` (one unbudgeted OS ask per pointer, kept until the slot's
+/// holder wraps another one): a refused budget must never turn a game-owned holder into an invalid one.
+fn wrapper_readable(conn: usize) -> bool {
+    let mut asked = WRAPPER_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.0 != conn {
+        *asked = (conn, crate::door_watch::readable_always(conn, 8));
+    }
+    asked.1
+}
+
+/// What a landing did.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Landing {
+    /// A holder was written to `[C+0x708]`: the socket manager's init returned true and its service reads non-zero.
+    Landed { holder: usize, service: usize },
+    /// The slot already holds a holder (never clobbered without the overwrite flag).
+    AlreadySet,
+    /// Nothing was written; the slot is as it was.
+    Failed(String),
+}
+
+/// Whether a spare may be landed after its socket manager's init (pure): the init returned true and the service
+/// `[sm+0x38]` reads non-zero. Otherwise the wrapper is dropped (leaked: the sub-init refuses a second init) and the
+/// slot stays 0.
+fn landing_verdict(init_ok: bool, service: usize) -> Result<(), String> {
+    match (init_ok, service) {
+        (true, s) if s != 0 => Ok(()),
+        (ok, s) => Err(format!("socketmgr init returned {}, service {s:#x}", u8::from(ok))),
+    }
+}
+
+/// The join preflight's answer (pure): the join wrapper is called only when `[G+0x60]+0x708` reads non-zero after the
+/// landing; otherwise the attempt fails without a call (retried 3 s later).
+fn join_preflight(slot_after: usize, landing: &Landing) -> Result<(), String> {
+    if slot_after != 0 {
+        return Ok(());
+    }
+    Err(match landing {
+        Landing::Failed(why) => why.clone(),
+        _ => "the holder slot still reads 0".to_string(),
+    })
+}
+
+/// What [`SessionJoinDriver::call_join`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JoinCall {
+    /// The wrapper was called; the lobby state after it (`None` when it could not be read).
+    Called(Option<u32>),
+    /// `join_rebuild`: no holder could be landed; the wrapper was not called.
+    NoHolder,
+}
+
+/// The holder gate's follow-up (pure): forget a released holder once the old session is gone; replace an invalid one
+/// once the old session is gone and it has been seen for [`INVALID_REPLACE_AFTER`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HolderDo {
+    Nothing,
+    Forget,
+    Replace,
+}
+
+/// `freed`: the slot's value cannot be a live holder (not a pointer, a wrong vtable or no reference); an invalid gate
+/// for any other reason (its wrapper unreadable or not the wrapper's) waits and is never written over.
+fn holder_action(gate: HolderGate, gone: Result<(), &'static str>, invalid_for: Option<Duration>, freed: bool) -> HolderDo {
+    match gate {
+        HolderGate::Released if gone.is_ok() => HolderDo::Forget,
+        HolderGate::Invalid if freed && gone.is_ok() && invalid_for.is_some_and(|d| d >= INVALID_REPLACE_AFTER) => {
+            HolderDo::Replace
+        }
+        _ => HolderDo::Nothing,
+    }
+}
+
+/// Whether [`LANDED`] is forgotten before the gate (pure): our holder is in [`CLEANED`] (the game released it) and the
+/// slot holds a value again, which can only be a holder the game built since.
+fn forget_released(released: bool, slot: usize) -> bool {
+    released && slot != 0
+}
+
+/// The container cleanup's entry hook is in place (it records the holders the game releases into [`CLEANED`]).
+fn cleanup_watched() -> bool {
+    let image = IMAGE.load(Ordering::Relaxed);
+    image != 0 && HOOKED.lock().unwrap_or_else(|e| e.into_inner()).contains(&(image + CONTAINER_CLEANUP_OFFSET))
+}
+
+/// Our old holder once a game-owned one sits in the slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Orphan {
+    /// The game's cleanup released it: forgotten, never read.
+    Cleaned,
+    /// The establish handler wrote over it without a release; its vtable still reads the holder's and its count 1:
+    /// released the game's way (its socket manager would otherwise keep a second worker thread on the game's channel).
+    Release,
+    /// Anything else: left alone (leaked, never called).
+    LeaveAlone { refs: Option<u32> },
+}
+
+/// What happens to our old holder (pure): `read` (it still reads as ours: the holder's vtable, our wrapper and socket
+/// manager; its count) is asked only when the game's cleanup did not release it and that cleanup is `watched` (its
+/// entry hook records every release); unwatched, it is left alone unread.
+fn orphan_fate(old: usize, cleaned: &[usize], watched: bool, read: impl FnOnce() -> (bool, Option<u32>)) -> Orphan {
+    if cleaned.contains(&old) {
+        return Orphan::Cleaned;
+    }
+    if !watched {
+        return Orphan::LeaveAlone { refs: None };
+    }
+    match read() {
+        (true, Some(1)) => Orphan::Release,
+        (_, refs) => Orphan::LeaveAlone { refs },
+    }
+}
+
+impl std::fmt::Display for Orphan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Orphan::Cleaned => write!(f, "released by the game"),
+            Orphan::Release => write!(f, "released (refs 1)"),
+            Orphan::LeaveAlone { refs } => write!(f, "left alone (refs {})", refs.map_or_else(|| "?".to_string(), |r| r.to_string())),
+        }
+    }
+}
+
+/// Seed the establish handler's descriptor from the socket manager's config `[0x58..0xA0]` (pure; `cfg` holds it from
+/// `0x58` on) in the handler's own layout (static, 2.7.2.0, `0x1423F688B..0x1423F68E2`): `[0x58..0x70]` ->
+/// `desc[0x00..0x18]`, `[0x78..0x8C]` -> `desc[0x18..0x2C]`, `[0x90..0x9C]` -> `desc[0x2C..0x38]`, byte `[0x9C]` ->
+/// `desc[0x3C]`.
+fn seed_descriptor(cfg: &[u8; STANDUP_CONFIG_LEN], desc: &mut [u8]) {
+    desc[0..0x18].copy_from_slice(&cfg[0..0x18]);
+    desc[0x18..0x2c].copy_from_slice(&cfg[0x20..0x34]);
+    desc[0x2c..0x38].copy_from_slice(&cfg[0x38..0x44]);
+    desc[0x3c] = cfg[0x44];
+}
+
+/// Standup step 6 only (spec 05 decision 3): a 0x150-byte socket manager (constructor `0x14263C0F0`) and its 0x10-byte
+/// wrapper (`0x142042660`, vtable `0x14327BF80`) from the game heap, published as [`SPARE`]; the socket manager's config
+/// is copied once into [`STANDUP_CONFIG`]. No init here (it starts the worker thread; it runs at landing). Needs steps
+/// 1-5 done (once per process). Game thread, in game with a player; a failed try waits 2 s before the next (a built
+/// spare never waits); each failure one line.
+/// Returns whether a spare is ready.
+fn build_socket_layer() -> bool {
+    if SPARE.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
+    let image = IMAGE.load(Ordering::Relaxed);
+    if image == 0 || STANDUP_STEPS.load(Ordering::Relaxed) != 1 {
+        return false;
+    }
+    if !crate::playstate::current().in_game() || crate::sdk::with_active_main_player(|_| ()).is_none() {
+        return false;
+    }
+    if !build_allowed(*SOCKET_BUILD_AT.lock().unwrap_or_else(|e| e.into_inner()), Instant::now()) {
+        return false;
+    }
+    let fail = |step: &str, why: &str| {
+        // Only a failed build starts the gap: a built spare whose landing then failed is built again at once.
+        *SOCKET_BUILD_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        if crate::door_watch::take_line(&SOCKET_BUILD_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — socket layer builds") {
+            log::warn!("session-probe: rejoin — socket layer rebuild failed at {step} ({why})");
+        }
+        false
+    };
+    let heap = peek::<usize>(image + HEAP_GLOBAL_OFFSET);
+    if heap < 0x10000 {
+        return fail("the game heap", "its global reads 0");
+    }
+    // SAFETY: the game allocator, the socket manager's constructor and the wrapper's init at the live image base (the
+    // standup's own step 6, PORT item 124), win64 ABI, on the game thread; each result is checked before use.
+    let alloc: extern "win64" fn(usize, usize, usize) -> usize = unsafe { std::mem::transmute(image + GAME_ALLOC_OFFSET) };
+    let sm_buf = alloc(SOCKMGR_SIZE, 8, heap);
+    if sm_buf == 0 {
+        return fail("the socket manager", "its allocation returned 0");
+    }
+    let sm_ctor: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(image + SOCKMGR_CTOR_OFFSET) };
+    let socketmgr = sm_ctor(sm_buf);
+    if socketmgr < 0x10000 {
+        return fail("the socket manager", "its constructor returned 0");
+    }
+    {
+        let mut cfg = STANDUP_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        if cfg.is_none() {
+            let mut copy = [0u8; STANDUP_CONFIG_LEN];
+            // SAFETY: the socket manager is 0x150 bytes; `[0x58..0xA0]` is its config region, read once.
+            unsafe { std::ptr::copy_nonoverlapping((socketmgr + 0x58) as *const u8, copy.as_mut_ptr(), STANDUP_CONFIG_LEN) };
+            *cfg = Some(copy);
+        }
+    }
+    let wrap_buf = alloc(WRAPPER_SIZE, 8, heap);
+    if wrap_buf == 0 {
+        return fail("the wrapper", "its allocation returned 0 (the socket manager is left unused)");
+    }
+    let wrap_init: extern "win64" fn(usize, usize) -> usize = unsafe { std::mem::transmute(image + WRAPPER_INIT_OFFSET) };
+    let wrapper = wrap_init(wrap_buf, socketmgr);
+    if wrapper < 0x10000 {
+        return fail("the wrapper", "its init returned 0");
+    }
+    // The builder overwrites the init's transient vtable with the final one (step 6 as the standup did it).
+    // SAFETY: `wrapper` is the 0x10-byte object just made; its vtable is its first qword.
+    unsafe { (wrapper as *mut usize).write_volatile(image + WRAPPER_VTABLE_OFFSET) };
+    SPARE.store(wrapper, Ordering::Relaxed);
+    if crate::door_watch::take_line(&SOCKET_BUILD_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — socket layer builds") {
+        log::info!("session-probe: rejoin — socket layer rebuilt (step 6): wrapper {wrapper:#x}");
+    }
+    true
+}
+
+/// Land the spare socket layer at `[container+0x708]` (`join_rebuild`; build 23's landing is
+/// [`land_socket_holder_build_23`]): the spare is taken (once), its socket manager's init runs, and the holder is
+/// written only when the init returned true and the service reads non-zero ([`landing_verdict`]); otherwise the
+/// wrapper is dropped and the slot stays 0. A slot that holds a value is never clobbered unless `overwrite` (an invalid
+/// holder, never read or called). On success [`LANDED`] records it. Game thread.
+fn land_socket_holder(container: usize, overwrite: bool) -> Landing {
+    // Every read here is plain (review of spec 05): the container is the live `[G+0x60]` (or the veto hook's own
+    // `rcx`), read as [`snapshot`] reads it every frame, and the wrapper and the socket manager are this mod's own
+    // fresh allocations. A budgeted check could refuse and drop a good spare, or throw away a socket manager whose
+    // init already started its worker thread.
+    if container < 0x10000 {
+        return Landing::Failed("no container".into());
+    }
+    let slot_now = peek::<usize>(container + 0x708);
+    if slot_now != 0 && !overwrite {
+        return Landing::AlreadySet;
+    }
+    let (image, ctor_fn, alloc_fn) =
+        (IMAGE.load(Ordering::Relaxed), HOLDER_CTOR_FN.load(Ordering::Relaxed), GAME_ALLOC_FN.load(Ordering::Relaxed));
+    if image == 0 || ctor_fn == 0 || alloc_fn == 0 {
+        return Landing::Failed("the holder constructor or the allocator is not resolved".into());
+    }
+    let heap = peek::<usize>(container + CONTAINER_HEAP_OFF);
+    if heap < 0x10000 {
+        return Landing::Failed("the container heap [+0x48] reads 0".into());
+    }
+    let Some(wrapper) = take_spare(&SPARE) else {
+        return Landing::Failed("no spare socket layer".into());
+    };
+    let socketmgr = peek::<usize>(wrapper + 8);
+    if socketmgr < 0x10000 {
+        return Landing::Failed(format!("the spare wrapper {wrapper:#x} holds no socket manager (dropped)"));
+    }
+    // SAFETY: the game allocator and the holder constructor at the live image base (resolved at install), win64 ABI.
+    let alloc: extern "win64" fn(usize, usize, usize) -> usize = unsafe { std::mem::transmute(alloc_fn) };
+    let buf = alloc(0x18, 8, heap);
+    if buf == 0 {
+        // Not initialised yet: the spare can still be landed later.
+        SPARE.store(wrapper, Ordering::Relaxed);
+        return Landing::Failed("the holder allocation returned 0".into());
+    }
+    // The init's descriptor as build 23 seeds it (the socket manager's post-constructor state, then the three
+    // pointers the constructor left null: the owner, the non-null second check, the container).
+    let desc: &'static mut [u8] = vec![0u8; 0x60].leak();
+    let dp = desc.as_mut_ptr() as usize;
+    // SAFETY: `dp` is a fresh 0x60-byte buffer; the source is the socket manager's in-bounds config region.
+    unsafe {
+        std::ptr::copy_nonoverlapping((socketmgr + 0x40) as *const u8, dp as *mut u8, 0x60);
+        (dp as *mut usize).write_volatile(heap);
+        ((dp + 8) as *mut usize).write_volatile(image + SOCKMGR_LOCAL8_OFFSET);
+        ((dp + 0x10) as *mut usize).write_volatile(container);
+    }
+    // SAFETY: the socket manager's init `0x14263E980(this, descriptor) -> bool` at the live image base.
+    let init: extern "win64" fn(usize, usize) -> u8 = unsafe { std::mem::transmute(image + SOCKMGR_INIT_OFFSET) };
+    let ok = init(socketmgr, dp) != 0;
+    let service = peek::<usize>(socketmgr + 0x38);
+    if let Err(why) = landing_verdict(ok, service) {
+        return Landing::Failed(format!("{why}; the wrapper is dropped"));
+    }
+    // SAFETY: the holder constructor `fn(buf, wrapper) -> holder` (vtable, count 0, the wrapper at +0x10).
+    let ctor: extern "win64" fn(usize, usize) -> usize = unsafe { std::mem::transmute(ctor_fn) };
+    let holder = ctor(buf, wrapper);
+    // SAFETY: the holder just made (0x18 bytes): its count at +8 is 1 as the establish handler leaves it; then the slot.
+    unsafe {
+        ((holder + 8) as *mut u32).write_volatile(1);
+        ((container + 0x708) as *mut usize).write_volatile(holder);
+    }
+    *LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Landed { container, holder, wrapper, socketmgr });
+    HOLDER_LANDED.store(holder, Ordering::Relaxed);
+    // A released holder's address handed out again: this one is ours and live, never "released by the game".
+    CLEANED.lock().unwrap_or_else(|e| e.into_inner()).retain(|&h| h != holder);
+    Landing::Landed { holder, service }
+}
+
+/// Release `holder` the game's way (research 1): `lock xadd [holder+8], -1`, and at the last reference the holder's
+/// vtable slot +8 with the holder alone, as the cleanup does. Only when its vtable is the holder's, that slot is the
+/// charted delete and its bytes read as charted at boot. Returns whether it ran. Game thread.
+fn release_holder(holder: usize) -> bool {
+    let image = IMAGE.load(Ordering::Relaxed);
+    if image == 0 || !HOLDER_DELETE_OK.load(Ordering::Relaxed) {
+        return false;
+    }
+    // Unbudgeted (review of spec 05): a release is rare and decides whether a socket manager keeps running.
+    if !crate::door_watch::readable_always(holder, 0x18) {
+        return false;
+    }
+    // The vtable is checked against the image's before its slot (in the image) is read.
+    let vt = peek::<usize>(holder);
+    if vt != image + SOCKET_HOLDER_VTABLE_OFFSET || peek::<usize>(vt + 8) != image + HOLDER_DELETE_OFFSET {
+        return false;
+    }
+    // SAFETY: the holder's count is the dword at +8 (the game decrements it with `lock xadd`); 8-byte aligned object.
+    let old = unsafe { &*((holder + 8) as *const AtomicU32) }.fetch_sub(1, Ordering::SeqCst);
+    if old <= 1 {
+        // SAFETY: the charted delete (byte-checked at boot), win64 ABI, the holder alone, on the game thread.
+        let delete: extern "win64" fn(usize) = unsafe { std::mem::transmute(image + HOLDER_DELETE_OFFSET) };
+        delete(holder);
+    }
+    true
+}
+
+/// Forget [`LANDED`] (and what pointed into its wrapper: the standup's `STANDUP_CONNECTION`, `HOLDER_LANDED`).
+fn forget_landed() {
+    let old = LANDED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(l) = old {
+        let _ = STANDUP_CONNECTION.compare_exchange(l.wrapper, 0, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = HOLDER_LANDED.compare_exchange(l.holder, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// The container cleanup's entry (any thread), `join_rebuild` on: the holder it is about to release (`+0x41` 1) is
+/// recorded in [`CLEANED`]. A store only; no lever.
+fn note_cleaned(regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !crate::solo_rules::live_join_rebuild() {
+            return;
+        }
+        // SAFETY: ilhook's saved registers of this call (read only).
+        let container = unsafe { (*regs).rcx } as usize;
+        // Plain reads (review of spec 05): `rcx` is the live container the cleanup is about to read these same fields
+        // of; a budget refusal here would lose the only record that the game freed our holder.
+        if container < 0x10000 || peek::<u8>(container + 0x41) != 1 {
+            return;
+        }
+        let holder = peek::<usize>(container + 0x708);
+        if holder == 0 {
+            return;
+        }
+        let mut cleaned = CLEANED.lock().unwrap_or_else(|e| e.into_inner());
+        if !cleaned.contains(&holder) {
+            if cleaned.len() >= CLEANED_MAX {
+                cleaned.remove(0);
+            }
+            cleaned.push(holder);
+        }
+    }));
+}
+
+/// Once per world load (`join_rebuild` or `host_repair` on): the network facade's state `[G+0x58]` and its "network
+/// allowed" byte `[G+0x68]` (research 4: the facade sits at `G+0x48`; its connect stores state 9 and builds nothing
+/// with the byte 0, else runs the establish handler).
+fn log_facade_on_load(g: usize) {
+    let seq = crate::world_load::seq();
+    if seq == 0 || FACADE_SEQ.swap(seq, Ordering::Relaxed) == seq {
+        return;
+    }
+    if crate::door_watch::take_line(&FACADE_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — load facade lines") {
+        log::info!(
+            "session-probe: rejoin — load: facade state {} network allowed {}",
+            g_field::<u32>(g, 0x58).map_or_else(|| "?".to_string(), |v| v.to_string()),
+            g_field::<u8>(g, 0x68).map_or_else(|| "?".to_string(), |v| v.to_string()),
+        );
+    }
+}
+
+/// The network container's plan before a later create (spec 05 B1; read only after [`session_gone`] is Ok).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Plan {
+    /// [`ContainerState::Established`]: create as before.
+    Ready,
+    /// The boot state (no holder, `+0x41` 0, `+0x40` 1): fire the create as create #1 does; its own veto levers
+    /// establish the container.
+    Levers,
+    /// A holder with one reference, `+0x41` 1 and bit 2 clear (the teardown ran alone): the game's cleanup, then
+    /// [`Plan::Levers`].
+    CleanThenLevers,
+    /// A holder with a wrong vtable or no reference, holder 0 with `+0x41` 1, or a holder `+0x41` 0 never releases:
+    /// the slot is put to 0 (a valid holder with one reference is released the game's way first, any other is leaked
+    /// and never called), then the cleanup when `+0x41` reads 1, then [`Plan::Levers`].
+    Broken,
+    /// Not now.
+    Wait(&'static str),
+}
+
+impl std::fmt::Display for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Plan::Ready => write!(f, "ready"),
+            Plan::Levers => write!(f, "levers (the first create's path)"),
+            Plan::CleanThenLevers => write!(f, "clean then levers"),
+            Plan::Broken => write!(f, "broken"),
+            Plan::Wait(why) => write!(f, "wait: {why}"),
+        }
+    }
+}
+
+/// The container's plan (pure). `f40` = `[C+0x40]`; `logged_on` = Steam's sign-in (`None`: not known); `levers_armed`:
+/// this process can establish a container inside its own create (`drive_establish_handler` or `land_socket_holder`,
+/// with the veto hook's levers not latched).
+fn container_plan(s: &SessionSnapshot, f40: u8, logged_on: Option<bool>, levers_armed: bool) -> Plan {
+    if container_state(s) == ContainerState::Established {
+        return Plan::Ready;
+    }
+    let signed_out = logged_on == Some(false);
+    if s.holder == 0 {
+        return if s.est != 0 {
+            Plan::Broken
+        } else if f40 != 1 {
+            Plan::Wait("+0x40 reads 0 (the container is not set up)")
+        } else if signed_out {
+            Plan::Wait("Steam is not signed in")
+        } else if !levers_armed {
+            Plan::Wait("no lever armed for a new container")
+        } else {
+            Plan::Levers
+        };
+    }
+    if s.holder < 0x10000 || !s.holder_vt_ok || s.holder_refs == 0 {
+        return Plan::Broken;
+    }
+    if s.holder_refs > 1 {
+        return Plan::Wait("a session still holds the socket holder");
+    }
+    if s.est == 0 {
+        // A holder the game's cleanup would not release (+0x41 0) and no established bit: released the game's way.
+        return Plan::Broken;
+    }
+    if signed_out { Plan::Wait("Steam is not signed in") } else { Plan::CleanThenLevers }
+}
+
+/// Which reading a false create left (pure): the first of the lobby, the holder, bit 2, the registry's ready flag and
+/// its count against its capacity; for the create's failure line. The snapshot is taken before the reset, so a false
+/// create's own lobby 2 is expected: it never hides the other readings and is named after them.
+fn failed_reading(s: &SessionSnapshot) -> String {
+    let reading = failed_field(s);
+    if s.lobby == LOBBY_FAILED_CREATE { format!("{reading}; lobby 2") } else { reading }
+}
+
+fn failed_field(s: &SessionSnapshot) -> String {
+    if s.lobby != LOBBY_NONE && s.lobby != LOBBY_FAILED_CREATE {
+        format!("lobby {}", s.lobby)
+    } else if s.holder == 0 {
+        "holder 0".to_string()
+    } else if s.status & 0x4 == 0 {
+        "bit 2 clear".to_string()
+    } else if s.ready == 0 {
+        "registry not ready".to_string()
+    } else if s.cap != 0 && s.count >= s.cap {
+        format!("registry full ({}/{})", s.count, s.cap)
+    } else {
+        "no reading failed (the game refused)".to_string()
+    }
+}
+
+/// Whether a long drain may reset the session manager (pure): lobby 2, 5 or 7 with no create, join or leave request,
+/// handle 0 and no players (the leave `0x140CB1560` itself makes the same call when its registry leave returns 0).
+fn drain_reset_allowed(s: &SessionSnapshot) -> bool {
+    matches!(s.lobby, LOBBY_FAILED_CREATE | LOBBY_FAILED_JOIN | LOBBY_ON_LEAVE)
+        && s.create_req == 0
+        && s.join_req == 0
+        && s.leave_req == 0
+        && s.handle == 0
+        && s.players == 0
+}
+
+/// The game's reset `0x140CB69B0(G, 1)` after a 120 s drain (`host_repair`). Game thread; the reset's entry was
+/// byte-checked at boot (`RESET_OK`). Returns the lobby state after it.
+fn drain_reset(g: usize) -> u32 {
+    let reset = IMAGE.load(Ordering::Relaxed) + SESSION_RESET_OFFSET;
+    // SAFETY: as [`reset_failed_attempt`]: the live manager and a flag byte, as the game's update task passes them.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, u8)>(reset)(g, 1) };
+    peek::<u32>(g + 0x0c)
+}
+
+/// Clear every static that may point into the old connection (spec 05 B3): their features are off in every release;
+/// cleared anyway. Our landed holder is forgotten when the slot no longer holds it.
+fn clear_connection_statics(container: usize) {
+    for s in [&LIVE_SESSION, &TYPE5_PEER_MEMBER, &REGISTERED_PEER_CONNECTION, &PEER_NATIVE_FSDP_CONNECTION, &STALLB_SESSION] {
+        s.store(0, Ordering::Relaxed);
+    }
+    *PENDING_PEER_REGISTRATION.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let landed = *LANDED.lock().unwrap_or_else(|e| e.into_inner());
+    if landed.is_some_and(|l| l.container == container && peek::<usize>(container + 0x708) != l.holder) {
+        forget_landed();
+    }
+}
+
+/// Carry out a repair (spec 05 B1, decision 4: the game's own cleanup `0x1423F6EE0(C)`, called directly, never the
+/// disconnect `0x1423F6560` that posts another event). `s` is the snapshot the plan came from. Returns the cleanup's
+/// part in words. Game thread; the entries were byte-checked at boot (`REPAIR_OK`).
+fn repair_container(container: usize, plan: Plan, s: &SessionSnapshot) -> &'static str {
+    let image = IMAGE.load(Ordering::Relaxed);
+    if image == 0 || container < 0x10000 {
+        return "not run (no image or container)";
+    }
+    // SAFETY: the cleanup at the live image base (`fn(container)`; it takes the container's own lock and acts only
+    // with `+0x41` 1), win64 ABI, on the game thread with the old session gone (registry count 0).
+    let cleanup: extern "win64" fn(usize) = unsafe { std::mem::transmute(image + CONTAINER_CLEANUP_OFFSET) };
+    match plan {
+        Plan::CleanThenLevers => {
+            cleanup(container);
+            "ran"
+        }
+        Plan::Broken => {
+            if s.holder != 0 {
+                // A holder the cleanup would not release (+0x41 0) but valid with one reference: the game's way. Any
+                // other value is leaked, never read or called.
+                if s.est == 0 && s.holder >= 0x10000 && s.holder_vt_ok && s.holder_refs == 1 {
+                    release_holder(s.holder);
+                }
+                // SAFETY: the container's holder slot (in-bounds qword); research 2: the cleanup skips its release with
+                // the slot 0.
+                unsafe { ((container + 0x708) as *mut usize).write_volatile(0) };
+            }
+            if peek::<u8>(container + 0x41) == 1 {
+                cleanup(container);
+                "ran (the slot put to 0 first)"
+            } else {
+                "not needed (+0x41 0; the slot put to 0)"
+            }
+        }
+        _ => "not needed",
+    }
+}
+
+/// The host's create state for `session_flow` (pure). With `host_repair` on only the bytes stops read Stopped (the
+/// version sentence); repairs, waits and backoffs read Waiting.
+fn create_state_of(phase: CreatePhase, lobby: Option<u32>, repair: bool) -> CreateState {
+    match phase {
+        CreatePhase::Idle | CreatePhase::Draining { .. } => CreateState::Waiting,
+        CreatePhase::Up { .. } if lobby == Some(LOBBY_TRY_CREATE) => CreateState::InFlight,
+        CreatePhase::Up { .. } => CreateState::Up,
+        CreatePhase::Stopped(why) if repair && !matches!(why, STOP_WRAPPER | STOP_RESET_BYTES | STOP_REPAIR_BYTES) => {
+            CreateState::Waiting
+        }
+        CreatePhase::Stopped(_) => CreateState::Stopped,
+    }
+}
+
+/// Frames before a later create after `fails` false creates in a row (pure): 600 (10 s) up to the third, then 1800 (30
+/// s), then 3600 (60 s).
+fn create_backoff(fails: u32) -> u64 {
+    match fails {
+        0..=3 => CREATE_RETRY_FRAMES,
+        4 => 1800,
+        _ => 3600,
+    }
+}
+
+/// The game's legacy Steam P2P session with `peer` in words, for the side channel's "before the first send" line
+/// (read only: a query; it opens nothing). Any thread.
+pub(crate) fn game_p2p_state(peer: u64) -> String {
+    let iface = GAME_P2P_IFACE.load(Ordering::Relaxed);
+    if iface == 0 {
+        return "not read (the transport standup has not resolved the interface)".to_string();
+    }
+    let mut st = [0u8; 32];
+    // SAFETY: `iface` is the resolved ISteamNetworking006; slot +0x30 is
+    // `bool GetP2PSessionState(CSteamID, P2PSessionState_t*)` (20-byte struct; the buffer is larger).
+    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let vtable = (iface as *const usize).read_volatile();
+        let f: extern "win64" fn(usize, u64, *mut u8) -> bool =
+            std::mem::transmute(((vtable + ISTEAM_STATE_SLOT) as *const usize).read_volatile());
+        f(iface, peer, st.as_mut_ptr())
+    }))
+    .unwrap_or(false);
+    if !got {
+        return "no session".to_string();
+    }
+    format!(
+        "session known active {} connecting {} error {} relay {} queued {} B",
+        st[0],
+        st[1],
+        st[2],
+        st[3],
+        i32::from_le_bytes([st[4], st[5], st[6], st[7]])
+    )
+}
+
+/// The game link's last state [`log_p2p_state`] read for `peer`, in words.
+fn last_p2p_state_text(peer: u64) -> String {
+    let state = P2P_STATE.lock().ok().and_then(|g| g.as_ref().filter(|e| e.0 == peer).map(|e| e.2));
+    match state {
+        Some([0xff, ..]) | None => "not read yet".to_string(),
+        Some([0xfe, ..]) => "no session".to_string(),
+        Some(s) => format!("active {} connecting {} error {} relay {}", s[0], s[1], s[2], s[3]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-07b/06 (C2): the ping channel closes once when the target goes, changes or its link ended.
+    #[test]
+    fn the_ping_channel_closes_when_the_target_goes() {
+        const A: u64 = 0x1100_0010_0000_0001;
+        const B: u64 = 0x1100_0010_0000_0002;
+        // No ping went yet: nothing to close.
+        assert_eq!(ping_close(0, Some(A), false), None);
+        assert_eq!(ping_close(0, None, true), None);
+        // The same target, its link on: kept.
+        assert_eq!(ping_close(A, Some(A), false), None);
+        // The target went, or is another player: the old one's channel closes.
+        assert_eq!(ping_close(A, None, false), Some(A));
+        assert_eq!(ping_close(A, Some(B), false), Some(A));
+        // The same target whose link ended: closed.
+        assert_eq!(ping_close(A, Some(A), true), Some(A));
+        assert_eq!(ISTEAM_CLOSE_CHANNEL_SLOT, 0x28);
+        assert_eq!(P2P_PROBE_CHANNEL, 0);
+    }
+
+    /// Spec 2026-12-07b/01 (rejoin probe): the in-flight label is set for the guard's life and cleared on every way out:
+    /// an early return, the end, and a panic unwinding.
+    #[test]
+    fn join_in_flight_is_cleared_on_every_return() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        fn call(early: bool) -> bool {
+            let _g = FlagGuard::set(&FLAG);
+            if early {
+                return FLAG.load(Ordering::Relaxed);
+            }
+            FLAG.load(Ordering::Relaxed)
+        }
+        assert!(call(true), "set inside");
+        assert!(!FLAG.load(Ordering::Relaxed), "cleared after an early return");
+        assert!(call(false));
+        assert!(!FLAG.load(Ordering::Relaxed), "cleared after a normal return");
+        let unwound = std::panic::catch_unwind(|| {
+            let _g = FlagGuard::set(&FLAG);
+            panic!("a join that panics");
+        });
+        assert!(unwound.is_err());
+        assert!(!FLAG.load(Ordering::Relaxed), "cleared after a panic");
+        assert!(!JOIN_IN_FLIGHT.load(Ordering::Relaxed), "the real label is clear outside a join");
+    }
+
+    /// Spec 2026-12-07b/01: a veto call is this mod's own only with its join or its create in flight AND on `[G+0x60]`.
+    #[test]
+    fn a_foreign_veto_call_is_named() {
+        let g60 = 0x7ff7_f4ee_44a0;
+        assert!(!foreign_veto(true, false, g60, g60), "our own join on [G+0x60]");
+        assert!(foreign_veto(false, false, g60, g60), "test 8: the game's own call, no join running");
+        assert!(foreign_veto(true, false, 0x7ff7_f4ee_33a0, g60), "a join running, another container");
+        assert!(foreign_veto(false, false, 0x7ff7_f4ee_33a0, g60));
+        assert!(foreign_veto(true, false, g60, 0), "[G+0x60] unread: never taken for ours");
+        // Review: build 22 host run 1 wrote a veto-field line inside its drive-create call: the host's own create.
+        assert!(!foreign_veto(false, true, g60, g60), "our own create on [G+0x60]");
+        assert!(foreign_veto(false, true, 0x7ff7_f4ee_33a0, g60), "a create running, another container");
+    }
+
+    /// Cross review of the merged batch (`veto_levers_own_calls`): test 8's G2/G3 call (no join running, 119.5 s after the
+    /// load) is left to the game and latches nothing, so the next F9's own call on `[G+0x60]` still runs the levers (the
+    /// G1 path); the host's own create runs them; a call on another container during a join is left alone; the switch
+    /// off is build 22 (every call reaches the levers until the latch).
+    #[test]
+    fn only_our_own_join_or_create_runs_the_levers() {
+        let g60 = 0x7ff7_f4ee_44a0;
+        assert!(levers_skip(true, false, false, 0x7ff7_f4ee_33a0, g60), "G2: the game's own call at +119.5 s");
+        assert!(levers_skip(true, false, false, g60, g60), "the game's own call on [G+0x60], nothing in flight");
+        assert!(!levers_skip(true, true, false, g60, g60), "G1: our own join");
+        assert!(!levers_skip(true, false, true, g60, g60), "the host's own create");
+        assert!(levers_skip(true, true, false, 0x7ff7_f4ee_33a0, g60), "another container during our join");
+        assert!(levers_skip(true, true, false, g60, 0), "[G+0x60] unread before the call: never ours");
+        assert!(!levers_skip(false, false, false, 0x7ff7_f4ee_33a0, g60), "switch off: build 22");
+    }
+
+    /// Review of spec 2026-12-07b/01: `[G+0x60]` is read only with this mod's own join or create in flight (no read, so
+    /// no OS question, on a call that is foreign anyway); a read that fails leaves the call foreign.
+    #[test]
+    fn the_veto_verdict_reads_g60_only_for_our_own_calls() {
+        let g60 = 0x7ff7_f4ee_44a0;
+        assert_eq!(veto_verdict(false, false, g60, || panic!("read with nothing in flight")), (true, None));
+        assert_eq!(veto_verdict(true, false, g60, || Some(g60)), (false, Some(g60)));
+        assert_eq!(veto_verdict(false, true, g60, || Some(g60)), (false, Some(g60)), "the host's own create");
+        assert_eq!(veto_verdict(true, false, 0x7ff7_f4ee_33a0, || Some(g60)), (true, Some(g60)));
+        assert_eq!(veto_verdict(true, false, g60, || None), (true, None));
+    }
+
+    /// Review of spec 2026-12-07b/01: an entry kind keeps taking notes until its cap line is written, so the 21st call
+    /// writes "line cap reached" (a missing line is never read as a missing call), and then stops.
+    #[test]
+    fn an_entry_kind_reaches_its_cap_line() {
+        let counter = AtomicU32::new(0);
+        let mut lines = 0;
+        let mut notes = 0;
+        for _ in 0..30 {
+            if !entry_open(&counter) {
+                continue;
+            }
+            notes += 1;
+            if crate::door_watch::take_line(&counter, REJOIN_LINES_MAX, "test entry") {
+                lines += 1;
+            }
+        }
+        assert_eq!(lines, REJOIN_LINES_MAX);
+        assert_eq!(notes, REJOIN_LINES_MAX + 1, "the 21st note reaches take_line's cap line");
+        assert!(!entry_open(&counter), "then no more notes");
+    }
+
+    /// Spec 2026-12-07b/01: the foreign-call line at most once a minute and 20 a session.
+    #[test]
+    fn the_foreign_line_is_capped() {
+        let t0 = Instant::now();
+        let mut cap = GapCap::new();
+        assert!(cap.take(t0, VETO_LINE_GAP, VETO_LINES_MAX));
+        assert!(!cap.take(t0 + Duration::from_secs(59), VETO_LINE_GAP, VETO_LINES_MAX), "within the minute");
+        assert!(cap.take(t0 + Duration::from_secs(60), VETO_LINE_GAP, VETO_LINES_MAX));
+        let mut written = 2;
+        for minute in 2..40u64 {
+            if cap.take(t0 + Duration::from_secs(60 * minute), VETO_LINE_GAP, VETO_LINES_MAX) {
+                written += 1;
+            }
+        }
+        assert_eq!(written, 20, "20 a session");
+        assert!(!cap.take(t0 + Duration::from_secs(3600), VETO_LINE_GAP, VETO_LINES_MAX));
+    }
+
+    /// Spec 2026-12-07b/01: callers are named by their rva in the game image, else as this mod's; the stack scan keeps
+    /// the first values inside the image.
+    #[test]
+    fn rejoin_callers_are_named_by_rva() {
+        let (image, size) = (0x7ff7_f311_0000, 0x0500_0000);
+        assert_eq!(entry_caller_text(image + 0x3f_6947, image, size), "caller rva 0x3f6947");
+        assert_eq!(entry_caller_text(0x7ff9_0000_1234, image, size), "caller: this mod (0x7ff900001234, outside the game image)");
+        assert_eq!(entry_caller_text(image + size, image, size), format!("caller: this mod ({:#x}, outside the game image)", image + size));
+        assert_eq!(entry_caller_text(0, image, size), "caller unknown");
+        let stack = [7, image + 0x10, 0x1234, image + 0x20, image + size, image + 0x30, image + 0x40, image + 0x50];
+        assert_eq!(image_returns(&stack, image, size, 4), vec![0x10, 0x20, 0x30, 0x40]);
+        assert_eq!(image_returns(&stack, 0, size, 4), Vec::<usize>::new(), "no image known: nothing");
+    }
 
     fn role(toml: &str) -> (bool, bool) {
         rung3_role(&Config::from_toml_str(toml).unwrap().0)
@@ -7839,6 +9945,14 @@ mod tests {
             quiet: None,
             container: Some(ContainerState::Established),
             left_by_mod: false,
+            repair: false,
+            plan: None,
+            repair_bytes_ok: true,
+            reset_bytes_ok: true,
+            drain_reset_ok: false,
+            host_holder: None,
+            est: None,
+            clean_ok: false,
         }
     }
 
@@ -8056,6 +10170,9 @@ mod tests {
             lobby_stuck: false,
             holder: HolderGate::NotLanded,
             ever_client: false,
+            rebuild: false,
+            reset_ok: true,
+            socket_dead: false,
             gone: Ok(()),
             unsettled: None,
             id: LOBBY_ID,
@@ -8157,20 +10274,20 @@ mod tests {
         let none = SessionSnapshot::default();
         let landed = SessionSnapshot { holder, holder_vt_ok: true, holder_refs: 1, holder_conn: conn, ..none };
         // Null before the first lever: the first join lands it. Null after it: the game would read through null.
-        assert_eq!(holder_gate(&none, false, 0, 0), HolderGate::NotLanded);
-        assert_eq!(holder_gate(&none, true, holder, conn), HolderGate::NullAfterLever);
+        assert_eq!(holder_gate_build_23(&none, false, 0, 0), HolderGate::NotLanded);
+        assert_eq!(holder_gate_build_23(&none, true, holder, conn), HolderGate::NullAfterLever);
         // The landed holder, with one reference or two.
-        assert_eq!(holder_gate(&landed, true, holder, conn), HolderGate::Ok { refs: 1 });
-        assert_eq!(holder_gate(&SessionSnapshot { holder_refs: 2, ..landed }, true, holder, conn), HolderGate::Ok { refs: 2 });
+        assert_eq!(holder_gate_build_23(&landed, true, holder, conn), HolderGate::Ok { refs: 1 });
+        assert_eq!(holder_gate_build_23(&SessionSnapshot { holder_refs: 2, ..landed }, true, holder, conn), HolderGate::Ok { refs: 2 });
         // A real holder the mod did not land (nothing landed) passes too.
-        assert_eq!(holder_gate(&landed, true, 0, 0), HolderGate::Ok { refs: 1 });
+        assert_eq!(holder_gate_build_23(&landed, true, 0, 0), HolderGate::Ok { refs: 1 });
         // Foreign, a count of 0, another vtable, another connection: unexpected.
-        let foreign = holder_gate(&SessionSnapshot { holder: 0x50_0000, ..landed }, true, holder, conn);
+        let foreign = holder_gate_build_23(&SessionSnapshot { holder: 0x50_0000, ..landed }, true, holder, conn);
         assert_eq!(foreign, HolderGate::Unexpected { vt_ok: true, refs: 1, landed: false, conn: true });
-        let empty = holder_gate(&SessionSnapshot { holder_refs: 0, ..landed }, true, holder, conn);
+        let empty = holder_gate_build_23(&SessionSnapshot { holder_refs: 0, ..landed }, true, holder, conn);
         assert_eq!(empty, HolderGate::Unexpected { vt_ok: true, refs: 0, landed: true, conn: true });
-        assert!(matches!(holder_gate(&SessionSnapshot { holder_vt_ok: false, ..landed }, true, holder, conn), HolderGate::Unexpected { .. }));
-        assert!(matches!(holder_gate(&SessionSnapshot { holder_conn: 0x60_0000, ..landed }, true, holder, conn), HolderGate::Unexpected { conn: false, .. }));
+        assert!(matches!(holder_gate_build_23(&SessionSnapshot { holder_vt_ok: false, ..landed }, true, holder, conn), HolderGate::Unexpected { .. }));
+        assert!(matches!(holder_gate_build_23(&SessionSnapshot { holder_conn: 0x60_0000, ..landed }, true, holder, conn), HolderGate::Unexpected { conn: false, .. }));
 
         // What the join makes of them.
         let now = Instant::now();
@@ -8221,7 +10338,7 @@ mod tests {
         for (start, serial, id) in [(JoinPhase::Idle, 0, 0), (JoinPhase::Wanted(req), 1, 0), (joining, 1, LOBBY_ID)] {
             let (phase, fx) = join_step(start, &client);
             assert_eq!(phase, JoinPhase::InSession { serial, generation: 7, id, since: now });
-            assert_eq!(fx, vec![JoinFx::BecameClient { id }]);
+            assert_eq!(fx, vec![JoinFx::BecameClient { id, serial }]);
         }
         let in_session = JoinPhase::InSession { serial: 1, generation: 7, id: LOBBY_ID, since: now };
         assert_eq!(join_step(in_session, &client), (in_session, vec![]));
@@ -8233,7 +10350,7 @@ mod tests {
         // A request, then a cancel before the driver saw either: the request ends, nothing is joined.
         let (phase, fx) = join_step(JoinPhase::Idle, &JoinInputs { intent: untaken(1, 7, true), ..base });
         assert_eq!(phase, JoinPhase::Idle);
-        assert!(fx.contains(&JoinFx::RequestEnded { serial: 1, why: "cancelled" }));
+        assert!(fx.contains(&JoinFx::RequestEnded { serial: 1, end: JoinEnd::Cancelled }));
         assert_eq!(attempt_of(&fx), None);
 
         // A request while a join is in flight adopts that join (and its attempt count); no second call.
@@ -8253,7 +10370,7 @@ mod tests {
         assert!(fx.is_empty());
         let (phase, fx) = join_step(leaving, &JoinInputs { intent: left, coop_generation: 8, ..base });
         assert_eq!(phase, JoinPhase::Idle);
-        assert!(fx.contains(&JoinFx::RequestEnded { serial: 1, why: "cancelled" }));
+        assert!(fx.contains(&JoinFx::RequestEnded { serial: 1, end: JoinEnd::Cancelled }));
         assert!(!fx.contains(&JoinFx::LeaveQuiet) && !fx.iter().any(|f| matches!(f, JoinFx::Say(_))));
         // ... or it reaches Client first (the held leave then ends that session).
         let (phase, _) = join_step(leaving, &JoinInputs { lobby: LOBBY_CLIENT, intent: left, coop_generation: 8, ..base });
@@ -8279,7 +10396,7 @@ mod tests {
             fx,
             vec![
                 JoinFx::AttemptFailed { attempt: 2, why: "the join ended without a session" },
-                JoinFx::RequestEnded { serial: 1, why: "two attempts failed" },
+                JoinFx::RequestEnded { serial: 1, end: JoinEnd::TwoAttemptsFailed },
                 JoinFx::LeaveQuiet,
                 JoinFx::Say(JoinSay::JoinFailed),
             ]
@@ -8292,17 +10409,17 @@ mod tests {
         assert!(!fx.contains(&JoinFx::LeaveQuiet));
         let (phase, fx) = join_step(JoinPhase::Wanted(Req::new(1, 7)), &newer);
         assert_eq!(phase, JoinPhase::Idle);
-        assert_eq!(fx, vec![JoinFx::RequestEnded { serial: 1, why: "a newer side-channel session" }]);
+        assert_eq!(fx, vec![JoinFx::RequestEnded { serial: 1, end: JoinEnd::Superseded }]);
         // The side channel gave up (no world found): the request ends, the co-op driver's own sentence is said.
         let (phase, fx) = join_step(JoinPhase::Wanted(Req::new(1, 7)), &JoinInputs { coop_in_session: false, ..base });
-        assert_eq!((phase, fx), (JoinPhase::Idle, vec![JoinFx::RequestEnded { serial: 1, why: "the side channel is off" }]));
+        assert_eq!((phase, fx), (JoinPhase::Idle, vec![JoinFx::RequestEnded { serial: 1, end: JoinEnd::SideChannelOff }]));
 
         // The session ends. The host closed: the side channel of that session is dropped so a new join can be
         // asked for. An own leave already moved the generation on: nothing is called.
         let (phase, fx) = join_step(in_session, &base);
-        assert_eq!((phase, fx), (JoinPhase::Idle, vec![JoinFx::SessionEnded { since: now }, JoinFx::LeaveQuiet]));
+        assert_eq!((phase, fx), (JoinPhase::Idle, vec![JoinFx::SessionEnded { serial: 1, since: now }, JoinFx::LeaveQuiet]));
         let (phase, fx) = join_step(in_session, &newer);
-        assert_eq!((phase, fx), (JoinPhase::Idle, vec![JoinFx::SessionEnded { since: now }]));
+        assert_eq!((phase, fx), (JoinPhase::Idle, vec![JoinFx::SessionEnded { serial: 1, since: now }]));
         // Leaving (lobby 7) is still the session.
         assert_eq!(join_step(in_session, &JoinInputs { lobby: LOBBY_ON_LEAVE, ..base }).0, in_session);
 
@@ -8319,7 +10436,7 @@ mod tests {
         assert_eq!(
             fx,
             vec![
-                JoinFx::RequestEnded { serial: 1, why: "not joined 60 s after the link" },
+                JoinFx::RequestEnded { serial: 1, end: JoinEnd::NotJoinedAfterLink },
                 JoinFx::LeaveQuiet,
                 JoinFx::Say(JoinSay::JoinFailed),
             ]
@@ -8336,7 +10453,7 @@ mod tests {
         assert_eq!(
             fx,
             vec![
-                JoinFx::RequestEnded { serial: 1, why: "not joined 60 s after the link" },
+                JoinFx::RequestEnded { serial: 1, end: JoinEnd::NotJoinedAfterLink },
                 JoinFx::LeaveQuiet,
                 JoinFx::Say(JoinSay::JoinFailed),
             ]
@@ -8382,5 +10499,636 @@ mod tests {
         assert_eq!(hook_allowed(&[], addr, jump(0x7000_0000), (image.0, 0)), Ok(()));
         assert_eq!(hook_allowed(&[], addr, [0xFF, 0x25, 0, 0, 0, 0], (0, 0)), Ok(()));
         assert_eq!(hook_allowed(&[addr], addr, plain, (0, 0)), Err("already hooked"));
+    }
+
+    // --- Spec 2026-12-07b/05: the guest's join never blocks (`join_rebuild`) -------------------------------------------
+
+    const C60: usize = 0x7ff7_f4ee_44a0;
+
+    fn rebuild_inputs(now: Instant) -> JoinInputs {
+        JoinInputs { rebuild: true, ..join_inputs(now) }
+    }
+
+    fn ends(fx: &[JoinFx]) -> Vec<JoinEnd> {
+        fx.iter()
+            .filter_map(|f| match f {
+                JoinFx::RequestEnded { end, .. } => Some(*end),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn held_snapshot(holder: usize, wrapper: usize, refs: u32) -> SessionSnapshot {
+        SessionSnapshot { holder, holder_vt_ok: true, holder_refs: refs, holder_conn: wrapper, ..gone_snapshot() }
+    }
+
+    /// A1 + A2: the game's own veto call is left to it and latches nothing; the next own join lands on `[G+0x60]` (the
+    /// preflight reads the slot back) and is attempted.
+    #[test]
+    fn a_foreign_veto_then_a_join_attempts() {
+        assert!(levers_skip(true, false, false, C60, C60), "the foreign call is left to the game");
+        let now = Instant::now();
+        // Nothing of ours on the container: not landed (build 23 would read "null after the first lever").
+        assert_eq!(holder_gate(&gone_snapshot(), None, C60, false), HolderGate::NotLanded);
+        let (_, fx) = join_step(JoinPhase::Wanted(Req::new(1, 7)), &rebuild_inputs(now));
+        assert_eq!(attempt_of(&fx), Some((LOBBY_ID, 1)));
+        let landing = Landing::Landed { holder: 0x20_0000, service: 0x30_0000 };
+        assert_eq!(join_preflight(0x20_0000, &landing), Ok(()));
+        assert_eq!(join_preflight(0x20_0000, &Landing::AlreadySet), Ok(()));
+    }
+
+    /// A failed landing writes nothing and the wrapper is not called: the attempt fails without a call, and the next
+    /// attempt 3 s later goes ahead (nothing latched).
+    #[test]
+    fn a_failed_landing_latches_nothing_and_skips_the_wrapper() {
+        let now = Instant::now();
+        assert_eq!(join_preflight(0, &Landing::Failed("no spare socket layer".into())), Err("no spare socket layer".into()));
+        assert_eq!(join_preflight(0, &Landing::AlreadySet), Err("the holder slot still reads 0".into()));
+        let i = rebuild_inputs(now);
+        let req = Req { attempt: 1, ..Req::new(1, 7) };
+        let mut fx = Vec::new();
+        let phase = failed_attempt(req, "no socket holder could be landed", &i, &mut fx);
+        assert_eq!(fx, vec![JoinFx::AttemptFailed { attempt: 1, why: "no socket holder could be landed" }]);
+        assert!(!fx.iter().any(|f| matches!(f, JoinFx::Block(_))));
+        // The gate still reads "not landed" (no latch), and 3 s later attempt 2 is made.
+        assert_eq!(holder_gate(&gone_snapshot(), None, C60, false), HolderGate::NotLanded);
+        let (_, fx) = join_step(phase, &JoinInputs { now: now + Duration::from_secs(3), ..i });
+        assert_eq!(attempt_of(&fx), Some((LOBBY_ID, 2)));
+    }
+
+    #[test]
+    fn the_landing_needs_init_and_a_service() {
+        assert_eq!(landing_verdict(true, 0x30_0000), Ok(()));
+        assert!(landing_verdict(true, 0).is_err(), "init true, no service");
+        assert!(landing_verdict(false, 0x30_0000).is_err(), "a service, init false");
+        assert_eq!(landing_verdict(false, 0), Err("socketmgr init returned 0, service 0x0".into()));
+    }
+
+    #[test]
+    fn a_spare_is_landed_once_and_never_twice() {
+        let spare = AtomicUsize::new(0x40_0000);
+        assert_eq!(take_spare(&spare), Some(0x40_0000));
+        assert_eq!(take_spare(&spare), None, "a second take finds none");
+        assert_eq!(spare.load(Ordering::Relaxed), 0);
+        assert_eq!(take_spare(&AtomicUsize::new(0)), None);
+    }
+
+    /// Review of spec 05: an own create with no holder clears bit 2 for its call whoever set it (the game's logon path
+    /// too), so the create fails cleanly instead of reading through the null slot.
+    #[test]
+    fn a_holderless_own_create_clears_bit_2_whoever_set_it() {
+        assert_eq!(bit2_for_holderless_create(0xce), Some(0xca), "the game's bit");
+        assert_eq!(bit2_for_holderless_create(0x4), Some(0));
+        assert_eq!(bit2_for_holderless_create(0xa), None, "already clear");
+    }
+
+    /// Review of spec 05: only a failed build waits (2 s, under the join's 3 s retry); a built spare whose landing failed
+    /// is built again at once by the next attempt.
+    #[test]
+    fn only_a_failed_socket_build_waits_and_less_than_a_retry() {
+        let now = Instant::now();
+        assert!(build_allowed(None, now));
+        assert!(!build_allowed(Some(now), now + Duration::from_secs(1)));
+        assert!(build_allowed(Some(now), now + SOCKET_BUILD_GAP));
+        assert!(SOCKET_BUILD_GAP < JOIN_RETRY_GAP, "a request's second attempt can always build");
+    }
+
+    /// Review of spec 05: a request that ends for want of a socket layer names the standup step that failed.
+    #[test]
+    fn no_socket_layer_names_the_step() {
+        assert_eq!(no_socket_step("the connection creator"), " (failed at the connection creator)");
+        assert_eq!(no_socket_step(""), " (the failed step is not known)");
+    }
+
+    /// `Released` (the game's cleanup released our holder) waits for the old session, is forgotten, and the join goes
+    /// on from `NotLanded`; a recovery not done in 30 s ends the request.
+    #[test]
+    fn released_waits_for_the_old_session_then_rebuilds() {
+        let now = Instant::now();
+        let ours = Landed { container: C60, holder: 0x20_0000, wrapper: 0x21_0000, socketmgr: 0x22_0000 };
+        let gate = holder_gate(&gone_snapshot(), Some(ours), C60, false);
+        assert_eq!(gate, HolderGate::Released);
+        // Our landing on another container is not this one's.
+        let elsewhere = Landed { container: 0x1234_0000, ..ours };
+        assert_eq!(holder_gate(&gone_snapshot(), Some(elsewhere), C60, false), HolderGate::NotLanded);
+        assert_eq!(holder_action(gate, Err("registry count"), None, false), HolderDo::Nothing);
+        assert_eq!(holder_action(gate, Ok(()), None, false), HolderDo::Forget);
+        let (phase, fx) = join_step(JoinPhase::Wanted(Req::new(1, 7)), &JoinInputs { holder: gate, ..rebuild_inputs(now) });
+        assert!(attempt_of(&fx).is_none() && waits(&fx, "rebuilding the socket layer"));
+        assert!(matches!(phase, JoinPhase::Wanted(r) if r.recover_since == Some(now)));
+        // Forgotten: not landed, the join is made.
+        let (_, fx) = join_step(phase, &JoinInputs { now: now + Duration::from_secs(1), ..rebuild_inputs(now) });
+        assert_eq!(attempt_of(&fx), Some((LOBBY_ID, 1)));
+        // Still released 30 s on: the request ends, "Could not join" is said.
+        let late = JoinInputs { now: now + JOIN_RECOVER_MAX, holder: gate, ..rebuild_inputs(now) };
+        let (phase, fx) = join_step(phase, &late);
+        assert_eq!(phase, JoinPhase::Idle);
+        assert_eq!(ends(&fx), vec![JoinEnd::RecoveryTimedOut]);
+        assert!(fx.contains(&JoinFx::Say(JoinSay::JoinFailed)) && fx.contains(&JoinFx::LeaveQuiet));
+    }
+
+    #[test]
+    fn a_game_owned_holder_is_used_and_our_orphan_released_only_at_one_ref() {
+        let now = Instant::now();
+        let ours = Landed { container: C60, holder: 0x20_0000, wrapper: 0x21_0000, socketmgr: 0x22_0000 };
+        let game = held_snapshot(0x50_0000, 0x51_0000, 2);
+        assert_eq!(holder_gate(&game, Some(ours), C60, true), HolderGate::GameOwned { refs: 2 });
+        assert_eq!(holder_gate(&game, None, C60, true), HolderGate::GameOwned { refs: 2 });
+        // Our own holder, wrapping our wrapper.
+        let mine = held_snapshot(0x20_0000, 0x21_0000, 1);
+        assert_eq!(holder_gate(&mine, Some(ours), C60, false), HolderGate::Ours { refs: 1 });
+        // The join uses it.
+        let used = JoinInputs { holder: HolderGate::GameOwned { refs: 2 }, ..rebuild_inputs(now) };
+        let (_, fx) = join_step(JoinPhase::Wanted(Req::new(1, 7)), &used);
+        assert_eq!(attempt_of(&fx), Some((LOBBY_ID, 1)));
+        // Our old holder: released only with the holder's vtable and exactly one reference.
+        assert_eq!(orphan_fate(ours.holder, &[], true, || (true, Some(1))), Orphan::Release);
+        assert_eq!(orphan_fate(ours.holder, &[], true, || (true, Some(2))), Orphan::LeaveAlone { refs: Some(2) });
+        assert_eq!(orphan_fate(ours.holder, &[], true, || (false, Some(1))), Orphan::LeaveAlone { refs: Some(1) });
+        assert_eq!(orphan_fate(ours.holder, &[], true, || (true, None)), Orphan::LeaveAlone { refs: None });
+        assert_eq!(Orphan::Release.to_string(), "released (refs 1)");
+        assert_eq!(Orphan::LeaveAlone { refs: Some(2) }.to_string(), "left alone (refs 2)");
+    }
+
+    #[test]
+    fn a_holder_the_game_cleaned_is_never_read() {
+        let fate = orphan_fate(0x20_0000, &[0x10_0000, 0x20_0000], true, || panic!("a released holder was read"));
+        assert_eq!(fate, Orphan::Cleaned);
+        assert_eq!(fate.to_string(), "released by the game");
+        // Review of spec 05: without the cleanup's entry hook a release by the game cannot be told apart: left alone,
+        // never read.
+        let fate = orphan_fate(0x20_0000, &[], false, || panic!("an unwatched orphan was read"));
+        assert_eq!(fate, Orphan::LeaveAlone { refs: None });
+    }
+
+    /// Review of spec 05: our holder the game released, and a holder in the slot again (the game's, possibly at the
+    /// same recycled address with another wrapper): our record is forgotten first, so the gate reads it as the game's
+    /// and never as invalid (never written over).
+    #[test]
+    fn a_released_holders_address_reused_by_the_game_is_game_owned() {
+        let ours = Landed { container: C60, holder: 0x20_0000, wrapper: 0x21_0000, socketmgr: 0x22_0000 };
+        let reused = held_snapshot(0x20_0000, 0x61_0000, 1);
+        // Kept, the record would make the game's new holder "invalid".
+        assert_eq!(holder_gate(&reused, Some(ours), C60, false), HolderGate::Invalid);
+        assert!(forget_released(true, reused.holder));
+        assert_eq!(holder_gate(&reused, None, C60, true), HolderGate::GameOwned { refs: 1 });
+        // A slot at 0 keeps `Released` (the rebuild waits for the old session); a holder never released is kept.
+        assert!(!forget_released(true, 0));
+        assert!(!forget_released(false, reused.holder));
+    }
+
+    #[test]
+    fn an_invalid_holder_is_replaced_never_called() {
+        let now = Instant::now();
+        let ours = Landed { container: C60, holder: 0x20_0000, wrapper: 0x21_0000, socketmgr: 0x22_0000 };
+        let good = held_snapshot(0x50_0000, 0x51_0000, 1);
+        for (s, why) in [
+            (SessionSnapshot { holder_vt_ok: false, ..good }, "wrong vtable"),
+            (SessionSnapshot { holder_refs: 0, ..good }, "no reference"),
+            (SessionSnapshot { holder: 0x100, ..good }, "not a pointer"),
+        ] {
+            assert_eq!(holder_gate(&s, Some(ours), C60, true), HolderGate::Invalid, "{why}");
+        }
+        assert_eq!(holder_gate(&good, None, C60, false), HolderGate::Invalid, "its wrapper is not the wrapper's");
+        assert_eq!(holder_action(HolderGate::Invalid, Ok(()), Some(Duration::from_secs(9)), true), HolderDo::Nothing);
+        assert_eq!(holder_action(HolderGate::Invalid, Ok(()), Some(INVALID_REPLACE_AFTER), true), HolderDo::Replace);
+        let not_gone = holder_action(HolderGate::Invalid, Err("registry count"), Some(Duration::from_secs(60)), true);
+        assert_eq!(not_gone, HolderDo::Nothing);
+        assert_eq!(holder_action(HolderGate::Invalid, Ok(()), None, true), HolderDo::Nothing);
+        for gate in [HolderGate::NotLanded, HolderGate::Ours { refs: 1 }, HolderGate::GameOwned { refs: 1 }] {
+            assert_eq!(holder_action(gate, Ok(()), Some(Duration::from_secs(60)), true), HolderDo::Nothing);
+        }
+        // Review of spec 05: a holder with the holder's vtable and a reference is never written over, whatever its
+        // wrapper reads (an unreadable or foreign wrapper waits; the request's recovery ends it after 30 s).
+        assert_eq!(holder_action(HolderGate::Invalid, Ok(()), Some(Duration::from_secs(60)), false), HolderDo::Nothing);
+        // The join waits (it is never attempted through an invalid holder).
+        let invalid = JoinInputs { holder: HolderGate::Invalid, ..rebuild_inputs(now) };
+        let (_, fx) = join_step(JoinPhase::Wanted(Req::new(1, 7)), &invalid);
+        assert!(attempt_of(&fx).is_none() && waits(&fx, "rebuilding the socket layer"));
+    }
+
+    #[test]
+    fn a_stuck_lobby_waits_per_request_and_ends_after_20_s() {
+        let now = Instant::now();
+        let stuck = JoinInputs { lobby: LOBBY_FAILED_JOIN, ..rebuild_inputs(now) };
+        let reason = format!("lobby {LOBBY_FAILED_JOIN} of a failed attempt");
+        let (phase, fx) = join_step(JoinPhase::Wanted(Req::new(1, 7)), &stuck);
+        assert!(fx.contains(&JoinFx::TryReset) && waits(&fx, &reason) && attempt_of(&fx).is_none());
+        // Once a second.
+        let at = |ms: u64| JoinInputs { now: now + Duration::from_millis(ms), ..stuck };
+        let (phase, fx) = join_step(phase, &at(500));
+        assert!(!fx.contains(&JoinFx::TryReset));
+        let (phase, fx) = join_step(phase, &at(1000));
+        assert!(fx.contains(&JoinFx::TryReset));
+        // The lobby back to None: the clock starts over and the join is made.
+        let (cleared, fx) = join_step(phase, &JoinInputs { now: now + Duration::from_secs(2), ..rebuild_inputs(now) });
+        assert_eq!(attempt_of(&fx), Some((LOBBY_ID, 1)));
+        assert!(matches!(cleared, JoinPhase::Wanted(r) if r.reset_since.is_none()));
+        // Stuck for 20 s: the request ends with a reason; nothing is blocked.
+        let (phase, fx) = join_step(phase, &at(20_000));
+        assert_eq!(phase, JoinPhase::Idle);
+        assert_eq!(ends(&fx), vec![JoinEnd::LobbyStuck]);
+        assert!(fx.contains(&JoinFx::Say(JoinSay::JoinFailed)) && !fx.iter().any(|f| matches!(f, JoinFx::Block(_))));
+        // The next request starts with its own clock.
+        let (_, fx) = join_step(JoinPhase::Wanted(Req::new(2, 7)), &at(20_500));
+        assert!(fx.contains(&JoinFx::TryReset) && ends(&fx).is_empty());
+    }
+
+    #[test]
+    fn only_differing_join_bytes_refuse_with_the_version_sentence() {
+        let now = Instant::now();
+        for serial in [1, 2] {
+            let refused = JoinInputs { join_ok: false, ..rebuild_inputs(now) };
+            let (phase, fx) = join_step(JoinPhase::Wanted(Req::new(serial, 7)), &refused);
+            assert_eq!(phase, JoinPhase::Idle);
+            assert_eq!(ends(&fx), vec![JoinEnd::Unsupported]);
+            assert!(fx.contains(&JoinFx::Say(JoinSay::Unsupported)));
+            assert!(!fx.contains(&JoinFx::Say(JoinSay::CannotJoin)));
+        }
+        // A latched block of build 23 is not read with the switch on.
+        let latched = JoinInputs { joins_blocked: true, lobby_stuck: true, ..rebuild_inputs(now) };
+        let (_, fx) = join_step(JoinPhase::Wanted(Req::new(1, 7)), &latched);
+        assert_eq!(attempt_of(&fx), Some((LOBBY_ID, 1)));
+        // The reset's bytes differ and a failed lobby needs it: the same version sentence.
+        let no_reset = JoinInputs { lobby: LOBBY_FAILED_JOIN, reset_ok: false, ..rebuild_inputs(now) };
+        let (_, fx) = join_step(JoinPhase::Wanted(Req::new(1, 7)), &no_reset);
+        assert_eq!(ends(&fx), vec![JoinEnd::Unsupported]);
+        assert!(fx.contains(&JoinFx::Say(JoinSay::Unsupported)));
+    }
+
+    #[test]
+    fn every_request_end_has_a_reason() {
+        let now = Instant::now();
+        let base = rebuild_inputs(now);
+        let wanted = JoinPhase::Wanted(Req::new(1, 7));
+        let mut seen = Vec::new();
+        let mut run = |phase: JoinPhase, i: JoinInputs| {
+            let (_, fx) = join_step(phase, &i);
+            let e = ends(&fx);
+            assert_eq!(e.len(), 1, "{fx:?}");
+            seen.push(e[0]);
+        };
+        let cancelled = JoinIntent { serial: 1, generation: 7, cancelled: true, taken: false };
+        run(JoinPhase::Idle, JoinInputs { intent: cancelled, ..base });
+        run(wanted, JoinInputs { coop_generation: 8, ..base });
+        run(wanted, JoinInputs { coop_in_session: false, ..base });
+        run(wanted, JoinInputs { join_ok: false, ..base });
+        run(JoinPhase::Wanted(Req { linked_at: Some(now), ..Req::new(1, 7) }), JoinInputs { now: now + JOIN_LINKED_MAX, ..base });
+        run(
+            JoinPhase::Wanted(Req { reset_since: Some(now), ..Req::new(1, 7) }),
+            JoinInputs { now: now + JOIN_STUCK_MAX, lobby: LOBBY_FAILED_JOIN, ..base },
+        );
+        run(
+            JoinPhase::Wanted(Req { recover_since: Some(now), ..Req::new(1, 7) }),
+            JoinInputs { now: now + JOIN_RECOVER_MAX, holder: HolderGate::Released, ..base },
+        );
+        run(wanted, JoinInputs { socket_dead: true, ..base });
+        run(JoinPhase::Joining(Req { attempt: 2, ..Req::new(1, 7) }, LOBBY_ID, now), base);
+        // The ends that come from a session: Client (the request's serial with it), then own leave or the game.
+        let (session, fx) = join_step(wanted, &JoinInputs { lobby: LOBBY_CLIENT, ..base });
+        assert!(fx.contains(&JoinFx::BecameClient { id: 0, serial: 1 }));
+        seen.push(JoinEnd::Joined);
+        let (_, fx) = join_step(session, &base);
+        assert!(fx.contains(&JoinFx::SessionEnded { serial: 1, since: now }));
+        seen.push(session_end_reason(true));
+        seen.push(session_end_reason(false));
+        // Review of spec 05: a request still wanted or joining that a newer one replaces ends too (its serial, Superseded),
+        // before the newer one is taken; with the switch off, as build 23 (no end line for it).
+        let newer = JoinIntent { serial: 2, generation: 8, cancelled: false, taken: false };
+        let replaced = JoinInputs { intent: newer, coop_generation: 8, ..base };
+        let (phase, fx) = join_step(wanted, &replaced);
+        assert_eq!(fx.first(), Some(&JoinFx::RequestEnded { serial: 1, end: JoinEnd::Superseded }));
+        assert!(matches!(phase, JoinPhase::Wanted(r) if r.serial == 2));
+        let joining = JoinPhase::Joining(Req::new(1, 7), LOBBY_ID, now);
+        let (_, fx) = join_step(joining, &JoinInputs { lobby: LOBBY_TRY_JOIN, ..replaced });
+        assert_eq!(fx.first(), Some(&JoinFx::RequestEnded { serial: 1, end: JoinEnd::Superseded }));
+        let (_, fx) = join_step(wanted, &JoinInputs { rebuild: false, ..replaced });
+        assert!(!fx.iter().any(|f| matches!(f, JoinFx::RequestEnded { serial: 1, .. })), "{fx:?}");
+        let (_, fx) = join_step(JoinPhase::Wanted(Req::new(2, 8)), &replaced);
+        assert!(!fx.iter().any(|f| matches!(f, JoinFx::RequestEnded { .. })), "the same request again ends nothing: {fx:?}");
+        use JoinEnd::*;
+        let all = [
+            Joined,
+            SessionEndedByGame,
+            OwnLeave,
+            TwoAttemptsFailed,
+            NotJoinedAfterLink,
+            RecoveryTimedOut,
+            LobbyStuck,
+            NoSocketLayer,
+            Unsupported,
+            SideChannelOff,
+            Superseded,
+            Cancelled,
+        ];
+        for end in all {
+            assert!(seen.contains(&end), "{end:?} has a path");
+        }
+        let texts: std::collections::HashSet<String> = all.iter().chain([&Blocked]).map(|e| e.to_string()).collect();
+        assert_eq!(texts.len(), all.len() + 1, "every reason reads differently");
+    }
+
+    #[test]
+    fn the_switch_off_keeps_build_23s_join() {
+        let now = Instant::now();
+        let off = join_inputs(now);
+        assert!(!off.rebuild);
+        let wanted = JoinPhase::Wanted(Req::new(2, 7));
+        let (_, fx) = join_step(wanted, &JoinInputs { joins_blocked: true, ..off });
+        assert_eq!(ends(&fx), vec![JoinEnd::Blocked]);
+        assert!(fx.contains(&JoinFx::Say(JoinSay::CannotJoin)));
+        let (_, fx) = join_step(wanted, &JoinInputs { join_ok: false, ..off });
+        assert!(fx.contains(&JoinFx::Say(JoinSay::CannotJoin)) && !fx.contains(&JoinFx::Say(JoinSay::Unsupported)));
+        let (_, fx) = join_step(wanted, &JoinInputs { holder: HolderGate::NullAfterLever, ..off });
+        assert!(fx.iter().any(|f| matches!(f, JoinFx::Block(_))));
+        let (_, fx) = join_step(wanted, &JoinInputs { lobby: LOBBY_FAILED_JOIN, lobby_stuck: true, ..off });
+        assert!(fx.iter().any(|f| matches!(f, JoinFx::Block(_))));
+        // The switch-on gates mean nothing with it off.
+        let (_, fx) = join_step(wanted, &JoinInputs { socket_dead: true, ..off });
+        assert_eq!(attempt_of(&fx), Some((LOBBY_ID, 1)));
+        assert_eq!(holder_gate_build_23(&gone_snapshot(), true, 0, 0), HolderGate::NullAfterLever);
+    }
+
+    // --- Spec 2026-12-07b/05: the host's create never stops for a state it can rebuild (`host_repair`) --------------
+
+    #[test]
+    fn container_plan_table() {
+        let ready = SessionSnapshot { status: 0x4, ..held_snapshot(0x20_0000, 0x21_0000, 1) };
+        assert_eq!(container_plan(&ready, 1, None, false), Plan::Ready);
+        let boot = gone_snapshot();
+        assert_eq!(container_plan(&boot, 1, Some(true), true), Plan::Levers);
+        assert_eq!(container_plan(&boot, 1, None, true), Plan::Levers);
+        assert_eq!(container_plan(&boot, 1, Some(true), false), Plan::Wait("no lever armed for a new container"));
+        assert_eq!(container_plan(&boot, 0, Some(true), true), Plan::Wait("+0x40 reads 0 (the container is not set up)"));
+        assert_eq!(container_plan(&boot, 1, Some(false), true), Plan::Wait("Steam is not signed in"));
+        let torn = SessionSnapshot { est: 1, ..held_snapshot(0x20_0000, 0x21_0000, 1) };
+        assert_eq!(container_plan(&torn, 1, Some(true), true), Plan::CleanThenLevers);
+        assert_eq!(container_plan(&torn, 1, Some(false), true), Plan::Wait("Steam is not signed in"));
+        assert_eq!(
+            container_plan(&SessionSnapshot { holder_refs: 2, ..torn }, 1, Some(true), true),
+            Plan::Wait("a session still holds the socket holder")
+        );
+        for (s, why) in [
+            (SessionSnapshot { holder_vt_ok: false, ..torn }, "a wrong vtable"),
+            (SessionSnapshot { holder_refs: 0, ..torn }, "no reference"),
+            (SessionSnapshot { holder: 0x100, ..torn }, "not a pointer"),
+            (SessionSnapshot { est: 1, ..boot }, "holder 0 with +0x41 1"),
+            (SessionSnapshot { est: 0, ..torn }, "a holder +0x41 0 never releases"),
+        ] {
+            assert_eq!(container_plan(&s, 1, Some(true), true), Plan::Broken, "{why}");
+        }
+        assert_eq!(Plan::CleanThenLevers.to_string(), "clean then levers");
+    }
+
+    fn repair_inputs(frame: u64, plan: Plan) -> CreateInputs {
+        CreateInputs { repair: true, plan: Some(plan), container: Some(ContainerState::Broken), ..create_inputs(frame) }
+    }
+
+    fn later() -> CreateCore {
+        CreateCore { fires: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn a_torn_down_container_is_repaired_not_stopped() {
+        use CreatePhase::*;
+        for plan in [Plan::CleanThenLevers, Plan::Broken] {
+            let (c, what) = create_step(later(), &repair_inputs(100, plan));
+            assert_eq!((c.phase, what), (Idle, CreateDo::Repair(plan)));
+        }
+        // After the repair: Levers, the settle, the create.
+        let (c, what) = create_step(later(), &repair_inputs(100, Plan::Levers));
+        assert_eq!(what, CreateDo::Armed);
+        let (c, what) = create_step(c, &repair_inputs(100 + LINK_SETTLE_FRAMES, Plan::Levers));
+        assert_eq!((what, c.fires), (CreateDo::Fire, 2));
+        // Wait plans wait.
+        let (c, what) = create_step(later(), &repair_inputs(100, Plan::Wait("Steam is not signed in")));
+        assert_eq!((c.phase, what), (Idle, CreateDo::Wait("Steam is not signed in".into())));
+        // Build 23 stopped here.
+        let off = CreateInputs { container: Some(ContainerState::Broken), ..create_inputs(100) };
+        assert_eq!(create_step(later(), &off).0.phase, Stopped(STOP_CONTAINER));
+    }
+
+    #[test]
+    fn repairs_pause_after_three_in_two_minutes() {
+        let mut c = later();
+        for frame in [100, 200, 300] {
+            let (next, what) = create_step(c, &repair_inputs(frame, Plan::Broken));
+            assert_eq!(what, CreateDo::Repair(Plan::Broken), "frame {frame}");
+            c = next;
+        }
+        let three = c;
+        let (c, what) = create_step(c, &repair_inputs(400, Plan::Broken));
+        assert_eq!(what, CreateDo::RepairsPaused);
+        let (c, what) = create_step(c, &repair_inputs(500, Plan::Broken));
+        assert_eq!(what, CreateDo::Wait("repairs paused (3 in 2 min)".into()));
+        assert_eq!(c.phase, CreatePhase::Idle, "never stopped");
+        let (_, what) = create_step(c, &repair_inputs(400 + REPAIR_PAUSE_FRAMES, Plan::Broken));
+        assert_eq!(what, CreateDo::Repair(Plan::Broken));
+        // Repairs older than 2 min no longer count.
+        assert_eq!(create_step(three, &repair_inputs(100 + REPAIR_WINDOW_FRAMES, Plan::Broken)).1, CreateDo::Repair(Plan::Broken));
+        // Opening the world again (F9) starts the count over.
+        let (_, what) = create_step(three, &CreateInputs { reopened: true, ..repair_inputs(400, Plan::Broken) });
+        assert_eq!(what, CreateDo::Repair(Plan::Broken));
+    }
+
+    #[test]
+    fn a_false_create_with_no_reset_drains() {
+        use CreatePhase::*;
+        let up = CreateCore { fires: 2, ..Default::default() };
+        let c = create_after_fire_repair(up, 1000, false, false, true, Some(LOBBY_FAILED_CREATE));
+        assert_eq!(c.phase, Draining { since: 1000, warned: false });
+        assert_eq!((c.fails, c.retry_after), (1, 1000 + CREATE_RETRY_FRAMES));
+        assert_eq!(create_after_fire_repair(up, 1000, false, true, true, Some(LOBBY_NONE)).phase, Idle);
+        assert_eq!(create_after_fire_repair(up, 1000, true, false, true, None).phase, Up { host_frames: 0 });
+        // Build 23 stopped.
+        assert_eq!(create_after_fire(up, 1000, false, false).phase, Stopped(STOP_NO_RESET));
+        // Which reading failed is named.
+        // Review of spec 05: a false create's own lobby 2 (read before the reset) never hides the other readings.
+        assert_eq!(failed_reading(&SessionSnapshot { lobby: LOBBY_FAILED_CREATE, ..gone_snapshot() }), "holder 0; lobby 2");
+        let held2 = SessionSnapshot { lobby: LOBBY_FAILED_CREATE, ..held_snapshot(0x20_0000, 0x21_0000, 1) };
+        assert_eq!(failed_reading(&held2), "bit 2 clear; lobby 2");
+        assert_eq!(failed_reading(&SessionSnapshot { lobby: LOBBY_FAILED_JOIN, ..gone_snapshot() }), "lobby 5");
+        assert_eq!(failed_reading(&gone_snapshot()), "holder 0");
+        let held = held_snapshot(0x20_0000, 0x21_0000, 1);
+        assert_eq!(failed_reading(&held), "bit 2 clear");
+        assert_eq!(failed_reading(&SessionSnapshot { status: 0x4, ..held }), "registry not ready");
+        let full = SessionSnapshot { status: 0x4, ready: 1, cap: 4, count: 4, ..held };
+        assert_eq!(failed_reading(&full), "registry full (4/4)");
+    }
+
+    #[test]
+    fn failed_creates_back_off_10_30_60_s() {
+        assert_eq!([1, 2, 3, 4, 5, 9].map(create_backoff), [600, 600, 600, 1800, 3600, 3600]);
+        let mut c = later();
+        let mut gaps = Vec::new();
+        for n in 0..6u64 {
+            let frame = 10_000 * (n + 1);
+            c = create_after_fire_repair(c, frame, false, true, true, Some(LOBBY_NONE));
+            assert_eq!(c.phase, CreatePhase::Idle, "never stopped");
+            gaps.push(c.retry_after - frame);
+        }
+        assert_eq!(gaps, vec![600, 600, 600, 1800, 3600, 3600]);
+        // Before every third retry a Ready container with +0x41 1 is cleaned once (at most once in 2 min).
+        let third = CreateCore { fails: 3, ..later() };
+        let ready = CreateInputs { est: Some(1), clean_ok: true, ..repair_inputs(20_000, Plan::Ready) };
+        let (c, what) = create_step(third, &ready);
+        assert_eq!(what, CreateDo::Repair(Plan::CleanThenLevers));
+        assert_eq!(create_step(c, &CreateInputs { frame: 20_100, ..ready }).1, CreateDo::Armed, "not twice in 2 min");
+        assert_eq!(create_step(CreateCore { fails: 4, ..later() }, &ready).1, CreateDo::Armed, "not before the 4th");
+        assert_eq!(create_step(third, &CreateInputs { est: Some(0), ..ready }).1, CreateDo::Armed);
+        // Review of spec 05: without refs 1, an armed lever and Steam signed in (`clean_ok`), the intact container is
+        // kept and the create retried on it.
+        assert_eq!(create_step(third, &CreateInputs { clean_ok: false, ..ready }).1, CreateDo::Armed, "never cleaned without clean_ok");
+        // Three sessions that ended by themselves: the same backoff, no stop.
+        let up = CreateCore { phase: CreatePhase::Up { host_frames: 10 }, self_ended: 2, ..later() };
+        let (c, _) = create_step(up, &CreateInputs { lobby: Some(LOBBY_NONE), ..repair_inputs(30_000, Plan::Ready) });
+        assert_eq!((c.phase, c.retry_after), (CreatePhase::Draining { since: 30_000, warned: false }, 30_000 + 600));
+    }
+
+    #[test]
+    fn a_long_drain_never_stops() {
+        use CreatePhase::*;
+        let draining = CreateCore { phase: Draining { since: 0, warned: true }, ..later() };
+        let at = |frame| CreateInputs { gone: Some(Err("registry count")), ..repair_inputs(frame, Plan::Ready) };
+        let (c, what) = create_step(draining, &at(DRAIN_STOP_FRAMES));
+        assert_eq!(what, CreateDo::DrainAt { frames: 1800, field: "registry count" });
+        assert!(matches!(c.phase, Draining { .. }));
+        let (c, what) = create_step(c, &at(2000));
+        assert_eq!(what, CreateDo::Nothing);
+        let (c, what) = create_step(c, &at(3600));
+        assert_eq!(what, CreateDo::DrainAt { frames: 3600, field: "registry count" });
+        let (c, _) = create_step(c, &at(100_000));
+        assert!(matches!(c.phase, Draining { .. }));
+        // Build 23 stopped after 1800 frames.
+        let off = CreateInputs { gone: Some(Err("registry count")), ..create_inputs(DRAIN_STOP_FRAMES) };
+        assert_eq!(create_step(draining, &off).0.phase, Stopped(STOP_NEVER_GONE));
+    }
+
+    #[test]
+    fn the_drain_reset_only_for_an_empty_failed_or_leaving_lobby() {
+        let empty = gone_snapshot();
+        for lobby in [LOBBY_FAILED_CREATE, LOBBY_FAILED_JOIN, LOBBY_ON_LEAVE] {
+            assert!(drain_reset_allowed(&SessionSnapshot { lobby, ..empty }), "lobby {lobby}");
+        }
+        let failed = SessionSnapshot { lobby: LOBBY_FAILED_CREATE, ..empty };
+        assert!(!drain_reset_allowed(&SessionSnapshot { lobby: LOBBY_NONE, ..empty }));
+        assert!(!drain_reset_allowed(&SessionSnapshot { lobby: LOBBY_HOST, ..empty }));
+        for (s, why) in [
+            (SessionSnapshot { create_req: 1, ..failed }, "a create request"),
+            (SessionSnapshot { join_req: 1, ..failed }, "a join request"),
+            (SessionSnapshot { leave_req: 1, ..failed }, "a leave request"),
+            (SessionSnapshot { handle: 1, ..failed }, "a handle"),
+            (SessionSnapshot { players: 1, ..failed }, "a player"),
+        ] {
+            assert!(!drain_reset_allowed(&s), "{why}");
+        }
+        // After 120 s, once a minute, and only when allowed.
+        let draining = CreateCore { phase: CreatePhase::Draining { since: 0, warned: true }, ..later() };
+        let at = |frame, ok| CreateInputs { gone: Some(Err("lobby")), drain_reset_ok: ok, ..repair_inputs(frame, Plan::Ready) };
+        assert_ne!(create_step(draining, &at(DRAIN_RESET_AFTER - 1, true)).1, CreateDo::DrainReset);
+        assert_ne!(create_step(draining, &at(DRAIN_RESET_AFTER, false)).1, CreateDo::DrainReset);
+        let (c, what) = create_step(draining, &at(DRAIN_RESET_AFTER, true));
+        assert_eq!(what, CreateDo::DrainReset);
+        assert_ne!(create_step(c, &at(DRAIN_RESET_AFTER + 60, true)).1, CreateDo::DrainReset);
+        assert_eq!(create_step(c, &at(DRAIN_RESET_AFTER + DRAIN_RESET_EVERY, true)).1, CreateDo::DrainReset);
+        // The reset's bytes differ: never.
+        let no_bytes = CreateInputs { reset_bytes_ok: false, ..at(DRAIN_RESET_AFTER, true) };
+        assert_ne!(create_step(draining, &no_bytes).1, CreateDo::DrainReset);
+    }
+
+    #[test]
+    fn only_differing_bytes_stop_the_create_driver() {
+        use CreatePhase::*;
+        let (c, _) = create_step(later(), &CreateInputs { repair_bytes_ok: false, ..repair_inputs(100, Plan::Broken) });
+        assert_eq!(c.phase, Stopped(STOP_REPAIR_BYTES));
+        let (c, _) = create_step(later(), &CreateInputs { create_ok: false, ..repair_inputs(100, Plan::Ready) });
+        assert_eq!(c.phase, Stopped(STOP_WRAPPER));
+        let c = create_after_fire_repair(later(), 100, false, false, false, Some(LOBBY_FAILED_CREATE));
+        assert_eq!(c.phase, Stopped(STOP_RESET_BYTES));
+        // The reset's bytes differ with no failed lobby to reset: a drain, not a stop.
+        let c = create_after_fire_repair(later(), 100, false, false, false, Some(LOBBY_ON_LEAVE));
+        assert!(matches!(c.phase, Draining { .. }));
+        for why in [STOP_WRAPPER, STOP_RESET_BYTES, STOP_REPAIR_BYTES] {
+            assert_eq!(create_state_of(Stopped(why), None, true), CreateState::Stopped, "{why}");
+            let held = CreateCore { phase: Stopped(why), ..later() };
+            assert_eq!(create_step(held, &repair_inputs(100, Plan::Ready)).0.phase, Stopped(why));
+        }
+        // A stop of build 23 left from the switch off goes on with it on.
+        for why in [STOP_CONTAINER, STOP_NEVER_GONE, STOP_NO_RESET, STOP_CREATES_FAILED, STOP_SELF_ENDED] {
+            assert_eq!(create_state_of(Stopped(why), None, true), CreateState::Waiting, "{why}");
+            let held = CreateCore { phase: Stopped(why), ..later() };
+            assert_ne!(create_step(held, &repair_inputs(100, Plan::Ready)).0.phase, Stopped(why), "{why}");
+        }
+        // The first create's skip: once the foreign session ends it is followed as this driver's own.
+        let skipped = CreateCore { phase: Stopped(STOP_SKIPPED), ..Default::default() };
+        let (c, _) = create_step(skipped, &CreateInputs { lobby: Some(LOBBY_HOST), ..repair_inputs(100, Plan::Ready) });
+        assert_eq!(c.phase, Stopped(STOP_SKIPPED));
+        let (c, _) = create_step(skipped, &repair_inputs(100, Plan::Ready));
+        assert_eq!((c.phase, c.fires), (Idle, 1));
+        // The view: waits, drains and backoffs read Waiting.
+        assert_eq!(create_state_of(Idle, None, true), CreateState::Waiting);
+        assert_eq!(create_state_of(Draining { since: 0, warned: false }, None, true), CreateState::Waiting);
+        assert_eq!(create_state_of(Up { host_frames: 0 }, Some(LOBBY_TRY_CREATE), true), CreateState::InFlight);
+        assert_eq!(create_state_of(Up { host_frames: 0 }, Some(LOBBY_HOST), true), CreateState::Up);
+    }
+
+    #[test]
+    fn a_host_session_with_no_holder_is_ended_host_alone() {
+        let mut c = CreateCore { phase: CreatePhase::Up { host_frames: 0 }, ..later() };
+        let host =
+            |frame, holder| CreateInputs { lobby: Some(LOBBY_HOST), host_holder: holder, ..repair_inputs(frame, Plan::Ready) };
+        for frame in 1..HOST_ALONE_FRAMES as u64 {
+            let (next, what) = create_step(c, &host(frame, Some(0)));
+            assert_ne!(what, CreateDo::HostAlone, "frame {frame}");
+            c = next;
+        }
+        let (c, what) = create_step(c, &host(HOST_ALONE_FRAMES as u64, Some(0)));
+        assert_eq!(what, CreateDo::HostAlone);
+        assert_ne!(create_step(c, &host(500, Some(0))).1, CreateDo::HostAlone, "once");
+        // A holder resets the count.
+        let fresh = CreateCore { phase: CreatePhase::Up { host_frames: 0 }, host_zero: 100, ..later() };
+        assert_eq!(create_step(fresh, &host(7, Some(0x20_0000))).0.host_zero, 0);
+        // The session ends: armed again for the next.
+        let (c, _) = create_step(c, &CreateInputs { lobby: Some(LOBBY_NONE), ..repair_inputs(601, Plan::Ready) });
+        assert!(!c.host_alone_done);
+    }
+
+    #[test]
+    fn the_switch_off_keeps_build_23s_stops() {
+        use CreatePhase::*;
+        assert_eq!(create_after_fire(later(), 100, false, false).phase, Stopped(STOP_NO_RESET));
+        let two = CreateCore { fails: 2, ..later() };
+        assert_eq!(create_after_fire(two, 100, false, true).phase, Stopped(STOP_CREATES_FAILED));
+        let up = CreateCore { phase: Up { host_frames: 10 }, self_ended: 2, ..later() };
+        let ended = CreateInputs { lobby: Some(LOBBY_NONE), ..create_inputs(100) };
+        assert_eq!(create_step(up, &ended).0.phase, Stopped(STOP_SELF_ENDED));
+        for why in [STOP_CONTAINER, STOP_NEVER_GONE, STOP_SELF_ENDED] {
+            assert_eq!(create_state_of(Stopped(why), None, false), CreateState::Stopped);
+        }
+        // No zombie guard with the switch off.
+        let mut c = CreateCore { phase: Up { host_frames: 0 }, ..later() };
+        for frame in 1..=200u64 {
+            let alone = CreateInputs { lobby: Some(LOBBY_HOST), host_holder: Some(0), ..create_inputs(frame) };
+            let (next, what) = create_step(c, &alone);
+            assert_ne!(what, CreateDo::HostAlone);
+            c = next;
+        }
+    }
+
+    #[test]
+    fn the_saved_config_seeds_the_descriptor_in_the_handlers_layout() {
+        let mut cfg = [0u8; STANDUP_CONFIG_LEN];
+        for (k, b) in cfg.iter_mut().enumerate() {
+            *b = k as u8 + 1;
+        }
+        let mut desc = [0u8; 0x140];
+        seed_descriptor(&cfg, &mut desc);
+        // socketmgr [0x58..0x70] (cfg 0x00..0x18) -> desc [0x00..0x18].
+        assert_eq!(&desc[0..0x18], &cfg[0..0x18]);
+        // [0x78..0x8C] (cfg 0x20..0x34) -> [0x18..0x2C]; [0x90..0x9C] (cfg 0x38..0x44) -> [0x2C..0x38]; [0x9C] -> [0x3C].
+        assert_eq!(&desc[0x18..0x2c], &cfg[0x20..0x34]);
+        assert_eq!(&desc[0x2c..0x38], &cfg[0x38..0x44]);
+        assert_eq!(desc[0x3c], cfg[0x44]);
+        assert!(desc[0x38..0x3c].iter().chain(&desc[0x3d..]).all(|b| *b == 0), "nothing else is written");
     }
 }

@@ -1,10 +1,16 @@
 # Publish a new test build to friends, in one go:
 #
-#   powershell -File scripts\win\publish.ps1 [-Label "what changed"] [-CargoHome <folder>]
+#   powershell -File scripts\win\publish.ps1 [-Label "what changed"] [-CargoHome <folder>] [-AllowDirty]
 #   (or double-click "Publish build.cmd" in the repo)
 #
 #  1. stops at once if ELDEN RING is running, and if a launcher is still open after 90 s (a launcher
 #     outlives its game by some seconds while it sends that session's logs: that is waited for);
+#     and stops when what the build is made of has uncommitted changes (`git status --porcelain
+#     --untracked-files=all` over crates\, scripts\, the workspace's Cargo files, rust-toolchain.toml,
+#     .cargo\ and "Publish build.cmd" not empty; docs\ and other notes do not count), naming the
+#     files: a published build is always a committed one (docs/plans/2026-12-07b/
+#     04-session-side-fixes.md item 5; build 22 was published from a "-dirty" tree). -AllowDirty
+#     publishes anyway and says so in the release description's label;
 #  2. takes the next build number (dist\last-serial.txt + 1);
 #  3. builds the release with that number stamped into the mod (UNSEAMLESS_RELEASE_SERIAL, set only
 #     around this one build), from a cargo home OUTSIDE the user profile and into its own target
@@ -41,7 +47,7 @@
 # Friends' launchers install it at their next start. dist\friend-<N>.zip is the first install for a
 # new friend (it holds the co-op password: send it privately, never publish it).
 
-param([string]$Label = '', [string]$CargoHome = '')
+param([string]$Label = '', [string]$CargoHome = '', [switch]$AllowDirty)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -106,6 +112,20 @@ function Stop-IfRunning($tail) {
 # 1. Nothing is built next to a running game or an open launcher.
 Step 'guards'
 Stop-IfRunning 'nothing was built or published'
+#    Only a committed tree is published (the build id would read "-dirty" and no commit would hold its sources).
+#    The check covers what the build is made of (every crate cargo builds here, the scripts it runs and includes, the
+#    workspace files): a change under docs\ cannot change a published file and does not stop a publish.
+$buildInputs = @('crates', 'scripts', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo', 'Publish build.cmd')
+$changed = @(& git -C $root status --porcelain --untracked-files=all -- @buildInputs)
+if ($LASTEXITCODE -ne 0) { throw 'git status failed; nothing was built or published' }
+if ($changed.Count -gt 0) {
+    $names = ($changed | ForEach-Object { $_.Substring([Math]::Min(3, $_.Length)) }) -join ', '
+    if (-not $AllowDirty) {
+        throw "publish.ps1: the working tree has uncommitted changes: $names; commit first or pass -AllowDirty"
+    }
+    Write-Host "publish.ps1: publishing with uncommitted changes (-AllowDirty): $names" -ForegroundColor Yellow
+    $Label = if ($Label) { "$Label (built from uncommitted changes)" } else { 'built from uncommitted changes' }
+}
 
 # 2. The build number this publish makes.
 $serialFile = Join-Path $root 'dist\last-serial.txt'

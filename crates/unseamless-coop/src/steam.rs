@@ -27,7 +27,7 @@
 //! Present thread. The only shared state is one [`AtomicU64`].
 
 use std::ffi::{CString, c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use unseamless_core::build_check::{self, Partner};
@@ -286,6 +286,39 @@ pub fn get_auth_session_ticket() -> Option<Vec<u8>> {
     Some(buf[..n].to_vec())
 }
 
+/// The resolved `SteamAPI_SteamUser_vNNN` accessor and `SteamAPI_ISteamUser_BLoggedOn`, kept once both
+/// resolved (0 = not yet), so a caller that asks every frame makes no `GetProcAddress` call after the first.
+static LOGGED_ON_ACCESSOR: AtomicUsize = AtomicUsize::new(0);
+static LOGGED_ON_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// Is this game's Steam user signed in to Steam's servers (`ISteamUser::BLoggedOn`)? `None` while Steam is
+/// not up (the module, an export or the user interface missing). Fork, 2026-12-07 (spec 05, the host's
+/// container repair waits for it): the installed DLL's `SteamAPI_ISteamUser_BLoggedOn` stub is shared with
+/// `SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel` (folded identical thunks: load the vtable,
+/// jump through slot +0x08), so it is only ever called with the ISteamUser pointer the accessor returns.
+pub(crate) fn logged_on() -> Option<bool> {
+    type BLoggedOnFn = unsafe extern "C" fn(*mut c_void) -> bool;
+    let mut accessor = LOGGED_ON_ACCESSOR.load(Ordering::Relaxed);
+    let mut logged = LOGGED_ON_FN.load(Ordering::Relaxed);
+    if accessor == 0 || logged == 0 {
+        let module = unsafe { GetModuleHandleA(s!("steam_api64.dll")) }.ok()?;
+        let (acc, _version) = resolve_user_accessor(module)?;
+        logged = proc_addr(module, s!("SteamAPI_ISteamUser_BLoggedOn"))?;
+        accessor = acc as usize;
+        LOGGED_ON_ACCESSOR.store(accessor, Ordering::Relaxed);
+        LOGGED_ON_FN.store(logged, Ordering::Relaxed);
+    }
+    // SAFETY: both are resolved flat exports, transmuted to their documented signatures (as
+    // `query_self` does); the accessor takes no args and a null interface means Steam is not up.
+    let accessor: SteamUserAccessor = unsafe { std::mem::transmute::<usize, SteamUserAccessor>(accessor) };
+    let user = unsafe { accessor() };
+    if user.is_null() {
+        return None;
+    }
+    let blogged_on: BLoggedOnFn = unsafe { std::mem::transmute::<usize, BLoggedOnFn>(logged) };
+    Some(unsafe { blogged_on(user) })
+}
+
 // ===================================================================================================
 // Rung 2: ISteamNetworkingMessages — the poll-based Steam P2P side-channel.
 //
@@ -312,8 +345,15 @@ const SIDE_CHANNEL: i32 = 0x5543;
 /// arrive (handshake, config sync); the reliable lane retransmits and auto-opens the session. The
 /// host-tested `Peer` still tolerates loss/dup/reorder, so this is belt-and-suspenders, not a crutch.
 const SEND_RELIABLE: i32 = 8;
+/// `k_nSteamNetworkingSend_AutoRestartBrokenSession` (steamnetworkingtypes.h): a send on a session that failed or was
+/// closed starts a new one instead of being refused. Cross review of the merged batch (live switch `send_auto_restart`,
+/// planned fix C4 of docs/plans/2026-12-07b/01 moved into this batch): test 8 (host runs 1 and 2) left a session to a
+/// player who had quit in state 5 (ProblemDetectedLocally), opened by sends after the goodbye and never closed; every
+/// send of the next link then came back refused (EResult 35) for the whole handshake ("Couldn't reach your friend" on
+/// both games). The header's own cure is this flag or CloseSessionWithUser.
+const SEND_AUTO_RESTART: i32 = 32;
 /// `k_EResultOK` — `SendMessageToUser`'s success return.
-const RESULT_OK: i32 = 1;
+pub(crate) const RESULT_OK: i32 = 1;
 /// `k_ESteamNetworkingIdentityType_SteamID` — the identity-union discriminant we set/expect.
 const IDENTITY_TYPE_STEAM_ID: i32 = 16;
 /// How many messages to pull per `ReceiveMessagesOnChannel` call, and a hard cap on calls per poll
@@ -417,6 +457,11 @@ type ReceiveMessagesFn =
     unsafe extern "C" fn(*mut c_void, i32, *mut *mut SteamNetworkingMessage, i32) -> i32;
 /// `bool AcceptSessionWithUser(self, const SteamNetworkingIdentity&)`.
 type AcceptSessionFn = unsafe extern "C" fn(*mut c_void, *const SteamNetworkingIdentity) -> bool;
+/// `bool CloseSessionWithUser(self, const SteamNetworkingIdentity&)` (docs/plans/2026-12-07b/06-rejoin-in-place-link.md,
+/// PORT item 125, live switch `link_lifecycle`). The installed `steam_api64.dll`'s flat export is a two-instruction stub
+/// through slot +0x18 of its first argument; the linker folded it with every other +0x18 stub (ISteamNetworking's
+/// AcceptP2PSessionWithUser among them), so it is only ever called with the `ISteamNetworkingMessages` pointer.
+type CloseSessionFn = unsafe extern "C" fn(*mut c_void, *const SteamNetworkingIdentity) -> bool;
 
 /// `SteamNetConnectionRealTimeStatus_t` (`steamnetworkingtypes.h`, 120 bytes): the live status of a
 /// connection. Fork (2026-12-02): read for the connection logs.
@@ -440,12 +485,72 @@ struct RealTimeStatus {
 }
 const _: () = assert!(size_of::<RealTimeStatus>() == 120);
 
+/// `SteamNetConnectionInfo_t` (`steamnetworkingtypes.h`, 696 bytes, 8-byte packing on Windows): who a connection is
+/// with, its state and, once it ended or failed, why. Fork (2026-12-07, docs/plans/2026-12-07b/01-rejoin-without-
+/// restart.md, PORT item 120, live switch `rejoin_watch`): read for the rejoin probe's lines (`m_eState`,
+/// `m_eEndReason`, `m_szEndDebug`). The game's `steam_api64.dll` exports `SteamNetworkingSockets009` and
+/// `SteamNetworkingUtils003` (SDK 1.5x); this struct's layout is the same in every SDK since 1.46 (the newer
+/// `m_nFlags` took one of the reserved dwords).
+#[repr(C, align(8))]
+struct ConnInfo {
+    identity_remote: SteamNetworkingIdentity, // m_identityRemote @0 (136)
+    user_data: i64,                           // m_nUserData      @136
+    listen_socket: u32,                       // m_hListenSocket  @144
+    addr_remote: [u8; 18],                    // m_addrRemote     @148 (16-byte address + port, packed)
+    pad1: u16,                                // m__pad1          @166
+    pop_remote: u32,                          // m_idPOPRemote    @168
+    pop_relay: u32,                           // m_idPOPRelay     @172
+    state: i32,                               // m_eState         @176
+    end_reason: i32,                          // m_eEndReason     @180
+    end_debug: [u8; 128],                     // m_szEndDebug     @184
+    description: [u8; 128],                   // m_szConnectionDescription @312
+    flags: i32,                               // m_nFlags         @440
+    reserved: [u32; 63],                      // reserved         @444
+}
+
+impl ConnInfo {
+    fn zeroed() -> Self {
+        ConnInfo {
+            identity_remote: SteamNetworkingIdentity { e_type: 0, cb_size: 0, union_data: [0; 128] },
+            user_data: 0,
+            listen_socket: 0,
+            addr_remote: [0; 18],
+            pad1: 0,
+            pop_remote: 0,
+            pop_relay: 0,
+            state: 0,
+            end_reason: 0,
+            end_debug: [0; 128],
+            description: [0; 128],
+            flags: 0,
+            reserved: [0; 63],
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<ConnInfo>() == 696);
+    assert!(std::mem::offset_of!(ConnInfo, state) == 176);
+    assert!(std::mem::offset_of!(ConnInfo, end_reason) == 180);
+    assert!(std::mem::offset_of!(ConnInfo, end_debug) == 184);
+    assert!(std::mem::offset_of!(ConnInfo, description) == 312);
+    assert!(std::mem::offset_of!(ConnInfo, flags) == 440);
+};
+
+/// Steam's end text of a connection (`m_szEndDebug`): up to the first NUL, at most 127 bytes, scrubbed like any text a
+/// statement prints (it can name the other player).
+fn end_debug_text(raw: &[u8]) -> String {
+    let len = raw.iter().position(|b| *b == 0).unwrap_or(raw.len()).min(127);
+    crate::privacy::text(&String::from_utf8_lossy(&raw[..len]))
+}
+
 /// `ESteamNetworkingConnectionState GetSessionConnectionInfo(self, const SteamNetworkingIdentity&,
 /// SteamNetConnectionInfo_t* (optional), SteamNetConnectionRealTimeStatus_t* (optional))`.
 type GetSessionInfoFn = unsafe extern "C" fn(*mut c_void, *const SteamNetworkingIdentity, *mut c_void, *mut RealTimeStatus) -> i32;
 
 /// Fork (2026-12-02): read-only status of our side channel's Steam session with a peer (ping, quality,
 /// queues) for the connection logs. Owned by the co-op driver thread like [`Networking`].
+#[derive(Clone, Copy)]
 pub struct LinkStatus {
     iface: *mut c_void,
     get: GetSessionInfoFn,
@@ -479,20 +584,72 @@ impl LinkStatus {
         // SAFETY: the resolved flat method; `identity` is a valid SteamID identity; info is optional
         // (null); `st` is ours, written by Steam.
         let state = unsafe { (self.get)(self.iface, &identity, std::ptr::null_mut(), &mut st) };
+        format!("state {state} {}", status_text(&st))
+    }
+
+    /// [`describe`](Self::describe) with the connection info read too (rejoin probe, live switch `rejoin_watch`): the
+    /// state, Steam's end reason and end text, then `describe`'s fields. Read only: the same query.
+    pub fn describe_full(&self, peer: u64) -> String {
+        let (state, info, st) = self.query_full(peer);
         format!(
-            "state {state} ping {} ms quality here {:.2} there {:.2} | out {:.1} pk/s {:.0} B/s in {:.1} pk/s {:.0} B/s | pending {} B reliable {} B unreliable, queue {} us",
-            st.ping,
-            st.quality_local,
-            st.quality_remote,
-            st.out_packets_per_sec,
-            st.out_bytes_per_sec,
-            st.in_packets_per_sec,
-            st.in_bytes_per_sec,
-            st.pending_reliable,
-            st.pending_unreliable,
-            st.queue_time_us
+            "state {state} end reason {} end debug \"{}\" | {}",
+            info.end_reason,
+            end_debug_text(&info.end_debug),
+            status_text(&st)
         )
     }
+
+    /// The state, the connection info and the live status in one query (read only).
+    fn query_full(&self, peer: u64) -> (i32, ConnInfo, RealTimeStatus) {
+        let identity = SteamNetworkingIdentity::for_steam_id(peer);
+        let mut st = RealTimeStatus::default();
+        let mut info = ConnInfo::zeroed();
+        // SAFETY: the resolved flat method; `identity` is a valid SteamID identity; `info` (696 bytes, the SDK's
+        // `SteamNetConnectionInfo_t`, size and offsets asserted above) and `st` are ours, written by Steam.
+        let state = unsafe { (self.get)(self.iface, &identity, &mut info as *mut ConnInfo as *mut c_void, &mut st) };
+        (state, info, st)
+    }
+
+    /// The session's send queue (docs/plans/2026-12-07b/06-rejoin-in-place-link.md, live switch `link_lifecycle`): its
+    /// state, the reliable bytes not sent yet and the reliable bytes sent but not acknowledged. Both counts at 0 = every
+    /// reliable message sent was acknowledged (our goodbye is flushed before a close).
+    pub fn queue(&self, peer: u64) -> (i32, i32, i32) {
+        let identity = SteamNetworkingIdentity::for_steam_id(peer);
+        let mut st = RealTimeStatus::default();
+        // SAFETY: as `describe`: the resolved flat method, a valid identity, info null, `st` ours.
+        let state = unsafe { (self.get)(self.iface, &identity, std::ptr::null_mut(), &mut st) };
+        (state, st.pending_reliable, st.sent_unacked_reliable)
+    }
+
+    /// The session's state, Steam's end reason and end text (the query of [`describe_full`](Self::describe_full)); read
+    /// before a close, which erases them.
+    pub fn end_of(&self, peer: u64) -> (i32, i32, String) {
+        let (state, info, _) = self.query_full(peer);
+        (state, info.end_reason, end_debug_text(&info.end_debug))
+    }
+}
+
+/// `describe`'s fields after the state: ping, quality both ends, rates, queues.
+fn status_text(st: &RealTimeStatus) -> String {
+    format!(
+        "ping {} ms quality here {:.2} there {:.2} | out {:.1} pk/s {:.0} B/s in {:.1} pk/s {:.0} B/s | pending {} B reliable {} B unreliable, queue {} us",
+        st.ping,
+        st.quality_local,
+        st.quality_remote,
+        st.out_packets_per_sec,
+        st.out_bytes_per_sec,
+        st.in_packets_per_sec,
+        st.in_bytes_per_sec,
+        st.pending_reliable,
+        st.pending_unreliable,
+        st.queue_time_us
+    )
+}
+
+/// The flags of every side-channel send (pure): reliable, plus AutoRestartBrokenSession with `send_auto_restart` on.
+/// Off: build 22 (reliable only).
+fn send_flags(auto_restart: bool) -> i32 {
+    if auto_restart { SEND_RELIABLE | SEND_AUTO_RESTART } else { SEND_RELIABLE }
 }
 
 /// The resolved `ISteamNetworkingMessages` interface plus the flat methods we use. Created once on
@@ -503,14 +660,21 @@ pub struct Networking {
     send: SendMessageToUserFn,
     receive: ReceiveMessagesFn,
     accept: AcceptSessionFn,
+    /// `CloseSessionWithUser`, optional: a DLL without it runs the links unclosed (the send flag still restarts a broken
+    /// session, live switch `send_auto_restart`).
+    close: Option<CloseSessionFn>,
 }
+
+/// Whether the "no close" line was written (once per process).
+static CLOSE_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 
 impl Networking {
     /// Resolve the interface accessor + flat methods against the already-loaded `steam_api64.dll`.
-    /// `None` (with a logged reason) if Steam isn't up yet or an export is missing — the caller treats
-    /// that as "side-channel unavailable" and degrades, never aborts. (We deliberately do **not** bind
-    /// `CloseSessionWithUser`: there's no session teardown in rung 2 — the channel lives for the
-    /// process — so resolving it would be dead weight; add it when teardown lands.)
+    /// `None` (with a logged reason) if Steam isn't up yet or a required export is missing — the caller treats
+    /// that as "side-channel unavailable" and degrades, never aborts. `CloseSessionWithUser` is bound too since
+    /// docs/plans/2026-12-07b/06-rejoin-in-place-link.md (every link end closes the session it opened, live switch
+    /// `link_lifecycle`; test 8 left a failed session to a partner who had quit, and every send of the next link to
+    /// that partner was refused); it is optional: missing, one line and the links run unclosed.
     pub fn resolve() -> Option<Networking> {
         let module = match unsafe { GetModuleHandleA(s!("steam_api64.dll")) } {
             Ok(m) => m,
@@ -540,8 +704,16 @@ impl Networking {
         let accept: AcceptSessionFn = unsafe {
             std::mem::transmute(resolve_method(module, "AcceptSessionWithUser", s!("SteamAPI_ISteamNetworkingMessages_AcceptSessionWithUser"))?)
         };
+        // SAFETY: the resolved address has the documented flat-API signature on the type (as the three above).
+        let close = proc_addr(module, s!("SteamAPI_ISteamNetworkingMessages_CloseSessionWithUser"))
+            .map(|addr| unsafe { std::mem::transmute::<usize, CloseSessionFn>(addr) });
+        if close.is_none() && !CLOSE_MISSING_LOGGED.swap(true, Ordering::Relaxed) {
+            log::warn!(
+                "steam: networking export ISteamNetworkingMessages_CloseSessionWithUser not found; links are not closed (the send flag still restarts a broken session)"
+            );
+        }
         log::info!("steam: networking ready (SteamAPI_SteamNetworkingMessages_SteamAPI_v{version:03})");
-        Some(Networking { iface, send, receive, accept })
+        Some(Networking { iface, send, receive, accept, close })
     }
 
     /// Proactively accept a P2P session with a known peer, so an incoming message establishes without
@@ -552,15 +724,27 @@ impl Networking {
         unsafe { (self.accept)(self.iface, &identity) }
     }
 
-    /// Send one encoded frame to `peer` on our channel (reliable). Returns whether Steam accepted it
-    /// for delivery; a non-OK result is logged at `debug` (the `Peer` self-heals) so a transient
+    /// Close our side-channel session with `peer` (`CloseSessionWithUser`; live switch `link_lifecycle`): Steam frees
+    /// it, and the next send or accept starts a new one. False when the export is not bound (or Steam answered false).
+    pub fn close_session(&self, peer: u64) -> bool {
+        let Some(close) = self.close else { return false };
+        let identity = SteamNetworkingIdentity::for_steam_id(peer);
+        // SAFETY: the resolved flat method, called with the ISteamNetworkingMessages pointer it belongs to (the folded
+        // stub dispatches on that pointer's vtable); `identity` is a valid SteamID identity.
+        unsafe { close(self.iface, &identity) }
+    }
+
+    /// Send one encoded frame to `peer` on our channel (reliable). Returns Steam's answer, the `EResult` of
+    /// `SendMessageToUser` ([`RESULT_OK`] = accepted for delivery; the rejoin probe, live switch `rejoin_watch`, reads
+    /// the failures' codes); a non-OK result is logged at `debug` (the `Peer` self-heals) so a transient
     /// failure can't spam the log or feed back into log-forwarding.
-    pub fn send_to(&self, peer: u64, bytes: &[u8]) -> bool {
+    pub fn send_code(&self, peer: u64, bytes: &[u8]) -> i32 {
         // Our control frames are tiny; a >4 GiB frame (impossible here) would truncate the u32 length
         // below. Pin the invariant so a future caller that hands in a huge buffer fails loudly in diag
         // rather than silently corrupting the frame length.
         debug_assert!(bytes.len() <= u32::MAX as usize, "side-channel frame exceeds u32 length");
         let identity = SteamNetworkingIdentity::for_steam_id(peer);
+        let flags = send_flags(crate::solo_rules::live_send_auto_restart());
         // SAFETY: resolved flat method; `identity` outlives the call, `bytes` is a valid slice.
         let result = unsafe {
             (self.send)(
@@ -568,16 +752,16 @@ impl Networking {
                 &identity,
                 bytes.as_ptr() as *const c_void,
                 bytes.len() as u32,
-                SEND_RELIABLE,
+                flags,
                 SIDE_CHANNEL,
             )
         };
         if result != RESULT_OK {
             log::debug!("steam: SendMessageToUser -> EResult {result} (peer {})", peer_tag(peer));
-            return false;
+            return result;
         }
         crate::net_trace::on_side_frame(false, peer, bytes);
-        true
+        result
     }
 
     /// Drain pending frames on our channel, each tagged with its real sender's SteamID. Copies every
@@ -812,9 +996,17 @@ enum HostExists {
 /// How long a host's existence check waits for a listed lobby to go away. Valve's list keeps a lobby
 /// for a few seconds after its owner left it: 2026-12-02 host log, twice "already open" in the frame after a leave.
 const HOST_EXISTS_WAIT: Duration = Duration::from_secs(8);
+/// The same wait for a host whose own lobby was lost within [`OWN_LOBBY_LOST_RECENT`] (docs/plans/2026-12-07b/06-rejoin-
+/// in-place-link.md, live switch `rejoin_retry`): the listed lobby is most likely its old one, which Steam may hand to
+/// the guest for a while before it goes.
+const HOST_EXISTS_WAIT_AFTER_LOSS: Duration = Duration::from_secs(30);
+/// How recent an own lost lobby makes the longer wait.
+const OWN_LOBBY_LOST_RECENT: Duration = Duration::from_secs(60);
 
-fn host_exists_verdict(first_seen: Instant, now: Instant) -> HostExists {
-    if now.saturating_duration_since(first_seen) >= HOST_EXISTS_WAIT { HostExists::Fail } else { HostExists::Wait }
+/// `own_lost_recently`: `rejoin_retry` on and this process's own lobby lost within [`OWN_LOBBY_LOST_RECENT`].
+fn host_exists_verdict(first_seen: Instant, now: Instant, own_lost_recently: bool) -> HostExists {
+    let wait = if own_lost_recently { HOST_EXISTS_WAIT_AFTER_LOSS } else { HOST_EXISTS_WAIT };
+    if now.saturating_duration_since(first_seen) >= wait { HostExists::Fail } else { HostExists::Wait }
 }
 /// Fork (2026-12-01): hook the game's `SteamAPI_Shutdown` call so the side channel stops (its driver
 /// threads exit) **before** Steam shuts down. A game closed with the side channel open (window X, Return
@@ -1164,6 +1356,50 @@ pub struct LobbyDiscovery {
     build_changes: u32,
     /// The last reading of the partner's build.
     partner_build: Partner,
+    /// Host (live switch `link_lifecycle`): a member whose link just ended at its goodbye or a give-up, passed over in
+    /// our member list until it was seen gone once (or [`SKIP_MAX`] passed) — a leaving guest leaves our lobby only after
+    /// its goodbye, and would otherwise be resolved again at once.
+    skip: Option<Skip>,
+    /// Joiner: a list returned this password's lobby at least once (a search that ends without entering it was
+    /// refused, not empty).
+    listed_once: bool,
+}
+
+/// A member of a host's lobby passed over until it is seen gone ([`LobbyDiscovery::skip_peer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Skip {
+    peer: u64,
+    since: Instant,
+}
+
+/// A skipped member is passed over at most this long.
+const SKIP_MAX: Duration = Duration::from_secs(30);
+/// The skip lines (start, seen gone, 30 s passed), 20 a session per kind (door_watch::take_line).
+const SKIP_LINES_MAX: u32 = 20;
+static SKIP_START_LINES: AtomicU32 = AtomicU32::new(0);
+static SKIP_GONE_LINES: AtomicU32 = AtomicU32::new(0);
+static SKIP_TIMED_OUT_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// What a host's member scan does with its skipped member (pure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipVerdict {
+    /// Still listed, under 30 s: passed over.
+    Skip,
+    /// Not in the member list: the skip ends, a later entry of that player is a new partner.
+    SeenGone,
+    /// Listed for 30 s: the skip ends (a member Steam keeps listed may be a returning guest).
+    TimedOut,
+}
+
+/// `present`: the skipped member is in this reading of the member list.
+fn host_skip(skip: &Skip, present: bool, now: Instant) -> SkipVerdict {
+    if !present {
+        SkipVerdict::SeenGone
+    } else if now.saturating_duration_since(skip.since) >= SKIP_MAX {
+        SkipVerdict::TimedOut
+    } else {
+        SkipVerdict::Skip
+    }
 }
 
 /// Leaving the Steam lobby is tied to the value's lifetime: the co-op driver owns the `LobbyDiscovery`
@@ -1223,7 +1459,32 @@ impl LobbyDiscovery {
             build_blank: 0,
             build_changes: 0,
             partner_build: Partner::Unknown,
+            skip: None,
+            listed_once: false,
         })
+    }
+
+    /// Host (live switch `link_lifecycle`): pass over `peer` in our member list until it was seen gone once, or for
+    /// [`SKIP_MAX`] (docs/plans/2026-12-07b/06-rejoin-in-place-link.md): its link ended at its goodbye or a give-up.
+    pub fn skip_peer(&mut self, peer: u64) {
+        self.skip = Some(Skip { peer, since: Instant::now() });
+        if crate::door_watch::take_line(&SKIP_START_LINES, SKIP_LINES_MAX, "coop: skipping a member") {
+            log::info!("coop: skipping {} in our lobby until it is seen gone (or 30 s)", peer_tag(peer));
+        }
+    }
+
+    /// Joiner: whether a list returned this password's lobby at least once in this search.
+    pub fn listed_once(&self) -> bool {
+        self.listed_once
+    }
+
+    /// Whether the lobby this discovery holds is owned by this player (`GetLobbyOwner`): `None` with no lobby, or when
+    /// Steam answers no owner (it does when this player is no longer a member).
+    pub fn owner_is_self(&self) -> Option<bool> {
+        let (Role::Hosting { lobby } | Role::Joined { lobby }) = self.role else { return None };
+        // SAFETY: resolved flat method; `iface` read-only.
+        let owner = unsafe { (self.mm.get_lobby_owner)(self.mm.iface, lobby) };
+        (owner != 0).then_some(owner == self.self_id)
     }
 
     /// Host: whether `peer` is still a member of our lobby (any other role: true, there is nothing to ask).
@@ -1773,8 +2034,11 @@ impl LobbyDiscovery {
                     self.start_create();
                     None
                 } else if session_repeat()
-                    && host_exists_verdict(*self.host_match_since.get_or_insert_with(Instant::now), Instant::now())
-                        == HostExists::Wait
+                    && host_exists_verdict(
+                        *self.host_match_since.get_or_insert_with(Instant::now),
+                        Instant::now(),
+                        crate::solo_rules::live_rejoin_retry() && crate::coop::lobby_lost_within(OWN_LOBBY_LOST_RECENT),
+                    ) == HostExists::Wait
                 {
                     // Most likely our own lobby of a moment ago, still on Valve's list: list again on the 2 s
                     // pace (the role stays `HostChecking`) before telling the user to Join instead.
@@ -1794,6 +2058,7 @@ impl LobbyDiscovery {
                 // Existing lobby ⇒ join the lowest-id one (deterministic if several match); none ⇒ keep
                 // listing on the cadence until one appears or the driver's join timeout fires.
                 if let Some(lobby) = lobbies.iter().copied().min() {
+                    self.listed_once = true;
                     self.start_join(lobby);
                 }
                 None
@@ -1868,13 +2133,37 @@ impl LobbyDiscovery {
         LobbyResult::Pending
     }
 
-    /// Host: scan our lobby's members for the non-self entry — that's the joiner, our rung-2 peer.
-    fn poll_host_members(&self, lobby: u64) -> Option<(u64, bool)> {
+    /// Host: scan our lobby's members for the non-self entry — that's the joiner, our rung-2 peer. A member skipped
+    /// after its link ended ([`skip_peer`](Self::skip_peer)) is passed over until it was seen gone or 30 s passed.
+    fn poll_host_members(&mut self, lobby: u64) -> Option<(u64, bool)> {
         // SAFETY: resolved flat methods; `iface` read-only.
         let count = unsafe { (self.mm.get_num_members)(self.mm.iface, lobby) };
-        for i in 0..count {
-            let member = unsafe { (self.mm.get_member_by_index)(self.mm.iface, lobby, i) };
-            if member != 0 && member != self.self_id {
+        let members: Vec<u64> =
+            (0..count.max(0)).map(|i| unsafe { (self.mm.get_member_by_index)(self.mm.iface, lobby, i) }).collect();
+        if let Some(skip) = self.skip {
+            match host_skip(&skip, members.contains(&skip.peer), Instant::now()) {
+                SkipVerdict::Skip => {}
+                SkipVerdict::SeenGone => {
+                    self.skip = None;
+                    if crate::door_watch::take_line(&SKIP_GONE_LINES, SKIP_LINES_MAX, "coop: a skipped member seen gone") {
+                        log::info!(
+                            "coop: skipping {} in our lobby until it is seen gone (or 30 s): seen gone after {} ms",
+                            peer_tag(skip.peer),
+                            skip.since.elapsed().as_millis()
+                        );
+                    }
+                }
+                SkipVerdict::TimedOut => {
+                    self.skip = None;
+                    if crate::door_watch::take_line(&SKIP_TIMED_OUT_LINES, SKIP_LINES_MAX, "coop: a skipped member's 30 s") {
+                        log::info!("coop: skipping {} in our lobby until it is seen gone (or 30 s): 30 s passed", peer_tag(skip.peer));
+                    }
+                }
+            }
+        }
+        let skipped = self.skip.map(|s| s.peer);
+        for member in members {
+            if member != 0 && member != self.self_id && Some(member) != skipped {
                 // We are the host, so the host id (ours) is trivially known; stamp it resolved now that
                 // the joiner (`member`, the non-self entry) has appeared — that's our rung-2 peer.
                 crate::coop::note_lobby_host_resolved();
@@ -2251,12 +2540,111 @@ mod tests {
         assert_eq!(from_host_in(&(0, 5, None, 1), 0), (0, None, u32::MAX));
     }
 
+    /// Cross review of the merged batch (`send_auto_restart`): sends ask Steam to restart a broken session (the header's
+    /// value 32) on top of reliable (8); off is build 22's reliable only.
+    #[test]
+    fn sends_restart_a_broken_session() {
+        assert_eq!(send_flags(true), 8 | 32);
+        assert_eq!(send_flags(false), 8);
+    }
+
+    /// Spec 2026-12-07b/01 (rejoin probe): the connection info is the SDK's 696-byte struct with the state, the end
+    /// reason and the end text where the SDK puts them (also asserted at compile time).
+    #[test]
+    fn conn_info_size_matches_the_sdk() {
+        assert_eq!(size_of::<ConnInfo>(), 696);
+        assert_eq!(std::mem::align_of::<ConnInfo>(), 8);
+        assert_eq!(std::mem::offset_of!(ConnInfo, identity_remote), 0);
+        assert_eq!(std::mem::offset_of!(ConnInfo, user_data), 136);
+        assert_eq!(std::mem::offset_of!(ConnInfo, listen_socket), 144);
+        assert_eq!(std::mem::offset_of!(ConnInfo, addr_remote), 148);
+        assert_eq!(std::mem::offset_of!(ConnInfo, pop_remote), 168);
+        assert_eq!(std::mem::offset_of!(ConnInfo, state), 176);
+        assert_eq!(std::mem::offset_of!(ConnInfo, end_reason), 180);
+        assert_eq!(std::mem::offset_of!(ConnInfo, end_debug), 184);
+        assert_eq!(std::mem::offset_of!(ConnInfo, reserved), 444);
+        let info = ConnInfo::zeroed();
+        assert_eq!((info.state, info.end_reason, info.end_debug[0]), (0, 0, 0));
+    }
+
+    #[test]
+    fn end_debug_text_stops_at_nul_and_is_scrubbed() {
+        let mut raw = [0u8; 128];
+        raw[..9].copy_from_slice(b"timed out");
+        raw[10..14].copy_from_slice(b"junk");
+        assert_eq!(end_debug_text(&raw), "timed out");
+        // No NUL at all: at most 127 bytes.
+        assert_eq!(end_debug_text(&[b'a'; 128]).len(), 127);
+        assert_eq!(end_debug_text(&[0u8; 128]), "");
+        // A Steam id in Steam's text is never printed as it is.
+        let id = 0x0110_0001_0000_0001u64.to_string();
+        let mut raw = [0u8; 128];
+        let text = format!("peer steamid:{id} gone");
+        raw[..text.len()].copy_from_slice(text.as_bytes());
+        let out = end_debug_text(&raw);
+        assert!(!out.contains(&id), "{out}");
+        assert!(out.starts_with("peer "), "{out}");
+    }
+
     #[test]
     fn a_listed_lobby_fails_the_host_only_after_8_s() {
         let first = Instant::now();
-        assert_eq!(host_exists_verdict(first, first), HostExists::Wait);
-        assert_eq!(host_exists_verdict(first, first + Duration::from_millis(7900)), HostExists::Wait);
-        assert_eq!(host_exists_verdict(first, first + Duration::from_secs(8)), HostExists::Fail);
-        assert_eq!(host_exists_verdict(first, first + Duration::from_secs(60)), HostExists::Fail);
+        assert_eq!(host_exists_verdict(first, first, false), HostExists::Wait);
+        assert_eq!(host_exists_verdict(first, first + Duration::from_millis(7900), false), HostExists::Wait);
+        assert_eq!(host_exists_verdict(first, first + Duration::from_secs(8), false), HostExists::Fail);
+        assert_eq!(host_exists_verdict(first, first + Duration::from_secs(60), false), HostExists::Fail);
+    }
+
+    /// Spec 2026-12-07b/06 (`rejoin_retry`): a host whose own lobby was lost within 60 s waits 30 s (not 8 s) for a
+    /// listed lobby to go before "already open": it is most likely its old one.
+    #[test]
+    fn a_listed_lobby_waits_30_s_after_our_lobby_was_lost() {
+        let first = Instant::now();
+        assert_eq!(host_exists_verdict(first, first + Duration::from_secs(8), true), HostExists::Wait);
+        assert_eq!(host_exists_verdict(first, first + Duration::from_millis(29_900), true), HostExists::Wait);
+        assert_eq!(host_exists_verdict(first, first + Duration::from_secs(30), true), HostExists::Fail);
+        assert_eq!(host_exists_verdict(first, first + Duration::from_secs(8), false), HostExists::Fail, "no loss: 8 s");
+    }
+
+    /// Spec 2026-12-07b/06 (`link_lifecycle`): a member whose link just ended is passed over until one reading of the
+    /// member list (every 250 ms) no longer has it, or for 30 s.
+    #[test]
+    fn the_skipped_peer_waits_until_seen_gone_or_30_s() {
+        let t0 = Instant::now();
+        let skip = Skip { peer: 7, since: t0 };
+        assert_eq!(host_skip(&skip, true, t0), SkipVerdict::Skip);
+        assert_eq!(host_skip(&skip, true, t0 + Duration::from_millis(29_750)), SkipVerdict::Skip);
+        assert_eq!(host_skip(&skip, false, t0 + Duration::from_millis(250)), SkipVerdict::SeenGone);
+        assert_eq!(host_skip(&skip, true, t0 + Duration::from_secs(30)), SkipVerdict::TimedOut);
+        assert_eq!(host_skip(&skip, false, t0 + Duration::from_secs(31)), SkipVerdict::SeenGone, "gone wins");
+    }
+
+    unsafe extern "C" fn fake_send(_: *mut c_void, _: *const SteamNetworkingIdentity, _: *const c_void, _: u32, _: i32, _: i32) -> i32 {
+        RESULT_OK
+    }
+    unsafe extern "C" fn fake_receive(_: *mut c_void, _: i32, _: *mut *mut SteamNetworkingMessage, _: i32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn fake_accept(_: *mut c_void, _: *const SteamNetworkingIdentity) -> bool {
+        true
+    }
+    unsafe extern "C" fn fake_close(_: *mut c_void, identity: *const SteamNetworkingIdentity) -> bool {
+        // SAFETY: the test passes its own identity.
+        unsafe { (*identity).steam_id() == Some(42) }
+    }
+
+    /// Spec 2026-12-07b/06: `CloseSessionWithUser` is optional; unbound, a close answers false and calls nothing.
+    #[test]
+    fn close_is_optional_when_unbound() {
+        let net = |close: Option<CloseSessionFn>| Networking {
+            iface: std::ptr::null_mut(),
+            send: fake_send,
+            receive: fake_receive,
+            accept: fake_accept,
+            close,
+        };
+        assert!(!net(None).close_session(42));
+        assert!(net(Some(fake_close)).close_session(42));
+        assert!(!net(Some(fake_close)).close_session(43), "Steam's own answer is passed on");
     }
 }

@@ -338,6 +338,8 @@ pub(super) fn on_count(e: &crate::progress::ProgressEvent) {
     let (Ok(block), Ok(m), Ok(c)) = (block.parse::<u32>(), m.parse::<u32>(), c.parse::<i32>()) else {
         return;
     };
+    // Review of build 23: the sender's copy may not be in this game's world yet (learned before a line prints it).
+    crate::privacy::learn_name(name);
     let new_item = with_state(|s| {
         let p = s.partners.entry(e.from).or_insert_with(|| Partner { name: name.to_string(), at: Instant::now(), items: HashMap::new() });
         p.name = name.to_string();
@@ -367,6 +369,8 @@ pub(super) fn on_handin(e: &crate::progress::ProgressEvent) {
     else {
         return;
     };
+    // Review of build 23: as in on_count.
+    crate::privacy::learn_name(name);
     let goods = e.id;
     if !live() || category as u32 != GOODS || npc_block_of(block) != Some(block) || n <= 0 {
         log::info!("flag_sync: {name} handed in item {goods} — not taken here (switch off or not a quest item)");

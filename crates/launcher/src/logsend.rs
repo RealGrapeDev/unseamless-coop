@@ -20,6 +20,9 @@
 //! `launcher.log`, which is never truncated, only this session's part is staged
 //! ([`session_tail`]). Player tags are keyed with the co-op password read at send time, the way
 //! the mod keys them; a run log written under another key gets its leftovers masked instead.
+//! Character names (docs/plans/2026-12-07b/04-session-side-fixes.md item 4): the mod writes one
+//! `privacy: character name to mask: {name}` line per name its game knows; those names are read
+//! from this session's mod logs first and masked as `char-<tag>` in every staged copy.
 
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -88,6 +91,8 @@ pub struct Staged {
     pub key_mismatch: u32,
     /// Inputs that could not be read and were left out.
     pub skipped: u32,
+    /// Character names the mod logs named (their `privacy: character name to mask:` lines).
+    pub names_known: usize,
 }
 
 impl Staged {
@@ -106,6 +111,29 @@ impl Staged {
             self.skipped
         )
     }
+
+    /// The line for `launcher.log` about the character names (spec 2026-12-07b/04 item 4).
+    pub fn names_note(&self) -> String {
+        format!(
+            "logsend: masked {} character name(s) ({} name(s) named by the mod log)",
+            self.hits.names, self.names_known
+        )
+    }
+}
+
+/// The character names this session's mod logs name (their [`scrub::NAME_LINE`] lines), each once. An input that
+/// cannot be read names none (it is left out of the upload anyway).
+fn session_names(paths: &[PathBuf]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for path in paths {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        for name in scrub::names_in_log(&bytes) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// How many lines of `launcher.log` are sent at most (live maximum between two starts: about 50).
@@ -219,10 +247,32 @@ pub fn stage(folder: &Path, game_pid: u32, password: Option<&str>) -> Result<Sta
         None => (Tags::Mask, "none".to_string()),
     };
     let keyed = password.is_some();
-    let scrubber = Scrubber::from_env(tags);
-    let masker = Scrubber::from_env(Tags::Mask);
+    let mut scrubber = Scrubber::from_env(tags);
+    let mut masker = Scrubber::from_env(Tags::Mask);
 
-    let mut staged = Staged { folder: staging.clone(), names: Vec::new(), hits: Hits::default(), withheld: 0, key, key_mismatch: 0, skipped: 0 };
+    // The mod log(s) of this game process.
+    let suffix = format!("-{game_pid}.log");
+    let mut names: Vec<String> = std::fs::read_dir(folder.join("logs"))
+        .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(&suffix)).collect())
+        .unwrap_or_default();
+    names.sort();
+    // The character names those logs name, masked in every copy (launcher.log too).
+    let characters = session_names(&names.iter().map(|name| folder.join("logs").join(name)).collect::<Vec<_>>());
+    for name in &characters {
+        scrubber.add_character_name(name);
+        masker.add_character_name(name);
+    }
+
+    let mut staged = Staged {
+        folder: staging.clone(),
+        names: Vec::new(),
+        hits: Hits::default(),
+        withheld: 0,
+        key,
+        key_mismatch: 0,
+        skipped: 0,
+        names_known: scrubber.name_count(),
+    };
     let take = |staged: &mut Staged, name: String, copied: Copied| match copied {
         Copied::Staged(stats) => {
             staged.names.push(name);
@@ -244,12 +294,7 @@ pub fn stage(folder: &Path, game_pid: u32, password: Option<&str>) -> Result<Sta
         Err(_) => staged.skipped += 1,
     }
 
-    // The mod's log(s) of this game process.
-    let suffix = format!("-{game_pid}.log");
-    let mut names: Vec<String> = std::fs::read_dir(folder.join("logs"))
-        .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(&suffix)).collect())
-        .unwrap_or_default();
-    names.sort();
+    // The mod's log(s) of this game process (listed above).
     for name in names {
         let path = folder.join("logs").join(&name);
         if !path.is_file() {
@@ -303,6 +348,11 @@ pub fn send(dir: &Path, session: &Session, note: &dyn Fn(&str)) -> Result<String
     // Scrubbed copies of this session's files; the originals are never zipped.
     let staged = stage(&folder, session.game_pid, crate::update::config_password(dir).as_deref())?;
     note(&staged.note());
+    note(&staged.names_note());
+    // Read from the originals of the staged mod logs (the same names under `folder`), not the scrubbed copies: a
+    // character named like a word of a flag line (a lowercase `session`, `coop`, `join`) is masked there as a whole word
+    // and its flag would be lost (review of build 23). The flags are fixed words; nothing of the originals leaves.
+    let flags = staged_flags(&folder, &staged.names);
     let zip = folder.join(format!("session-{}.zip", session.game_pid));
     let _ = std::fs::remove_file(&zip);
     let mut tar = Command::new(r"C:\Windows\System32\tar.exe");
@@ -326,7 +376,7 @@ pub fn send(dir: &Path, session: &Session, note: &dyn Fn(&str)) -> Result<String
     let dump = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("CrashDumps").join(format!("eldenring.exe.{}.dmp", session.game_pid)))
         .is_some_and(|p| p.is_file());
-    let text = summary(session, dump, staged.withheld);
+    let text = with_flags(summary(session, dump, staged.withheld), &flags);
     let boundary = format!("unseamless{:016x}", session.game_pid as u64 ^ (bytes.len() as u64).rotate_left(17));
     let mut body = Vec::new();
     body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n").as_bytes());
@@ -362,6 +412,98 @@ pub fn summary(s: &Session, crash_dump: bool, withheld: u64) -> String {
         s.label,
         if crash_dump { "; Windows wrote a crash dump on that PC" } else { "" }
     )
+}
+
+/// What the summary line flags from a mod log (docs/plans/2026-12-07b/01-rejoin-without-restart.md, the rejoin probe):
+/// the mod's own line that names it, and the flag's words. Words only: no counts, no ids.
+/// - `veto outside our join`: session_probe's foreign-call line (the game called the join veto method with no join of
+///   this mod in flight, or on another container).
+/// - `EResult 35 on first send`: coop's first-failure line for a send Steam refused with 35 at the link's very start
+///   (under 0.05 s, which reads 0.0 s).
+/// - `joins blocked`: session_probe's block line (the join driver stopped joining for the process).
+/// - `join rebuilt` (docs/plans/2026-12-07b/05-rejoin-in-place-game.md): session_probe's lines for a socket holder the
+///   game released, one it built over ours (game-owned) or an invalid one (each then rebuilt or used in place).
+/// - `create repaired` (same spec): session_probe's host repair line (a torn-down or cleaned container repaired).
+const VETO_FLAG_LINE: &str = "session-probe: veto call outside our join";
+const FIRST_FAIL_LINE: &str = "coop: first failed send to ";
+const FIRST_FAIL_35: &str = "(EResult 35) ";
+const FIRST_FAIL_SINCE: &str = " s after the link start";
+const BLOCK_LINE: &str = "session-probe: rejoin — joins blocked:";
+const REBUILT_LINES: [&str; 5] = [
+    "session-probe: rejoin — holder released",
+    "session-probe: rejoin — holder game-owned",
+    "session-probe: rejoin — game-owned holder",
+    "session-probe: rejoin — holder invalid",
+    "session-probe: rejoin — invalid holder",
+];
+const REPAIR_LINE: &str = "session-probe: rehost — repair ";
+/// Spec 2026-12-07b/06: the side channel's repair, and the guest's retry series.
+const LINK_REPAIR_LINE: &str = "coop: repairing the side channel to ";
+const RETRY_LINE: &str = "auto-session: retry series armed";
+
+/// The summary flags one mod log's text raises, in a fixed order (pure).
+pub fn log_flags(text: &str) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if text.contains(VETO_FLAG_LINE) {
+        flags.push("veto outside our join");
+    }
+    let first_35 = text.lines().any(|line| {
+        line.contains(FIRST_FAIL_LINE)
+            && line.split_once(FIRST_FAIL_35).is_some_and(|(_, rest)| {
+                rest.split_once(FIRST_FAIL_SINCE).and_then(|(secs, _)| secs.trim().parse::<f64>().ok()).is_some_and(|s| s < 0.05)
+            })
+    });
+    if first_35 {
+        flags.push("EResult 35 on first send");
+    }
+    if text.contains(BLOCK_LINE) {
+        flags.push("joins blocked");
+    }
+    if REBUILT_LINES.iter().any(|line| text.contains(line)) {
+        flags.push("join rebuilt");
+    }
+    if text.contains(REPAIR_LINE) {
+        flags.push("create repaired");
+    }
+    if text.contains(LINK_REPAIR_LINE) {
+        flags.push("link repaired");
+    }
+    if text.contains(RETRY_LINE) {
+        flags.push("retried by itself");
+    }
+    flags
+}
+
+/// The flags of every staged mod log (`logs/...` of `names`, read under `root`: the originals' folder, see [`send`]),
+/// each once, in [`log_flags`]' order. A file that cannot be read adds nothing.
+fn staged_flags(root: &Path, names: &[String]) -> Vec<&'static str> {
+    let mut flags: Vec<&'static str> = Vec::new();
+    for name in names.iter().filter(|n| n.starts_with("logs/")) {
+        let Ok(bytes) = std::fs::read(root.join(name)) else {
+            continue;
+        };
+        for flag in log_flags(&String::from_utf8_lossy(&bytes)) {
+            if !flags.contains(&flag) {
+                flags.push(flag);
+            }
+        }
+    }
+    let order = [
+        "veto outside our join",
+        "EResult 35 on first send",
+        "joins blocked",
+        "join rebuilt",
+        "create repaired",
+        "link repaired",
+        "retried by itself",
+    ];
+    flags.sort_by_key(|f| order.iter().position(|o| o == f));
+    flags
+}
+
+/// The summary line with its flags after it (unchanged without any).
+fn with_flags(text: String, flags: &[&str]) -> String {
+    if flags.is_empty() { text } else { format!("{text} Flags: {}.", flags.join(", ")) }
 }
 
 /// A JSON string literal.
@@ -472,6 +614,130 @@ mod tests {
         folder
     }
 
+    /// Spec 2026-12-07b/01: the summary's flags come from the staged mod log, each from its own line, and only from it.
+    #[test]
+    fn the_summary_flags_come_from_the_staged_log() {
+        let veto = "10:00 [INFO] session-probe: veto call outside our join — caller rva 0x1234, stack none; container 0x1 ([G+0x60] 0x2, same no)";
+        let first_35 = "10:01 [INFO] coop: first failed send to peer-k1 (EResult 35) 0.000 s after the link start, no goodbye from it seen in this game: state 5";
+        let late_35 = "10:01 [INFO] coop: first failed send to peer-k1 (EResult 35) 31.200 s after the link start, 4.0 s after its last goodbye: state 5";
+        let first_3 = "10:01 [INFO] coop: first failed send to peer-k1 (EResult 3) 0.000 s after the link start, no goodbye: state 1";
+        let blocked = "10:02 [WARN] session-probe: rejoin — joins blocked: the socket holder is null after the first lever | lobby 0";
+        assert_eq!(log_flags(""), Vec::<&str>::new());
+        assert_eq!(log_flags("10:00 [INFO] session-probe: veto-field — container=0x1 [+0x7c0]=0x0 bit2=0"), Vec::<&str>::new());
+        assert_eq!(log_flags(veto), ["veto outside our join"]);
+        assert_eq!(log_flags(first_35), ["EResult 35 on first send"]);
+        assert_eq!(log_flags(late_35), Vec::<&str>::new(), "a refusal later in the link is not the first send's");
+        assert_eq!(log_flags(first_3), Vec::<&str>::new(), "another code");
+        assert_eq!(log_flags(blocked), ["joins blocked"]);
+        let all = format!("{blocked}\r\n{first_35}\r\n{veto}\r\n");
+        assert_eq!(log_flags(&all), ["veto outside our join", "EResult 35 on first send", "joins blocked"]);
+
+        // From the staged copies: the mod logs only (not the launcher log), each flag once.
+        let folder = temp_folder("flags");
+        std::fs::write(folder.join("launcher.log"), format!("{veto}\n")).unwrap();
+        std::fs::write(folder.join("logs").join("a.log"), format!("{blocked}\n{first_35}\n")).unwrap();
+        std::fs::write(folder.join("logs").join("b.log"), format!("{blocked}\n")).unwrap();
+        let staged = Staged {
+            folder: folder.clone(),
+            names: vec!["launcher.log".into(), "logs/a.log".into(), "logs/b.log".into(), "logs/missing.log".into()],
+            hits: Hits::default(),
+            withheld: 0,
+            key: "none".into(),
+            key_mismatch: 0,
+            skipped: 0,
+            names_known: 0,
+        };
+        assert_eq!(staged_flags(&staged.folder, &staged.names), ["EResult 35 on first send", "joins blocked"]);
+        std::fs::write(folder.join("logs").join("b.log"), format!("{veto}\n")).unwrap();
+        assert_eq!(staged_flags(&staged.folder, &staged.names), ["veto outside our join", "EResult 35 on first send", "joins blocked"]);
+        let s = Session { game_pid: 1, exit_code: 0, ran_for: Duration::from_secs(125), label: "Partner".into() };
+        assert_eq!(with_flags(summary(&s, false, 0), &[]), "Session log from **Partner**: the game closed normally after 2 min 5 s.");
+        assert_eq!(
+            with_flags(summary(&s, false, 0), &staged_flags(&staged.folder, &staged.names)),
+            "Session log from **Partner**: the game closed normally after 2 min 5 s. Flags: veto outside our join, EResult 35 on first send, joins blocked."
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Spec 2026-12-07b/05: `join rebuilt` comes from a released, game-owned or invalid holder's line, `create repaired`
+    /// from the host's repair line; neither from the ordinary holder lines, and both after the older flags.
+    #[test]
+    fn the_link_repair_and_retry_flags_come_from_their_lines() {
+        let repair = "12:00:01 INFO coop: repairing the side channel to peer-ab12: send EResult 35, state 4, end reason 1001 \"x\"; closed, accepted, hello again";
+        let retry = "12:00:02 INFO auto-session: retry series armed (gave up); try 1 in 3 s";
+        let other = "12:00:03 INFO auto-session: retry 1 (gave up)";
+        assert_eq!(log_flags(other), Vec::<&str>::new(), "a try alone is no series line");
+        assert_eq!(log_flags("coop: link to x ended (lost)"), Vec::<&str>::new());
+        assert_eq!(log_flags(repair), ["link repaired"]);
+        assert_eq!(log_flags(retry), ["retried by itself"]);
+        assert_eq!(log_flags(&format!("{retry}\n{other}\n{repair}\n")), ["link repaired", "retried by itself"]);
+
+        let folder = temp_folder("flags-link");
+        std::fs::write(folder.join("logs").join("a.log"), format!("{retry}\n")).unwrap();
+        std::fs::write(folder.join("logs").join("b.log"), format!("{repair}\n")).unwrap();
+        let staged = Staged {
+            folder: folder.clone(),
+            names: vec!["logs/a.log".into(), "logs/b.log".into()],
+            hits: Hits::default(),
+            withheld: 0,
+            key: "none".into(),
+            key_mismatch: 0,
+            skipped: 0,
+            names_known: 0,
+        };
+        assert_eq!(staged_flags(&staged.folder, &staged.names), ["link repaired", "retried by itself"]);
+        std::fs::write(folder.join("logs").join("a.log"), format!("{other}\n")).unwrap();
+        std::fs::write(folder.join("logs").join("b.log"), "nothing\n").unwrap();
+        assert_eq!(staged_flags(&staged.folder, &staged.names), Vec::<&str>::new());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_rebuild_and_repair_flags_come_from_their_lines() {
+        let released = "10:00 [INFO] session-probe: rejoin — holder released on 0x1 (landed 0x2 wraps 0x3; cleaned by the game: yes)";
+        let game_owned = "10:00 [INFO] session-probe: rejoin — game-owned holder 0x4 (refs 1); our old holder 0x2 released (refs 1)";
+        let gate_owned = "10:00 [INFO] session-probe: rejoin — holder game-owned (refs 2) on 0x1 (landed 0x2 wraps 0x3; cleaned by the game: no)";
+        let invalid = "10:00 [WARN] session-probe: rejoin — invalid holder 0x5 replaced after 10 s (old value never read)";
+        let repair = "10:01 [WARN] session-probe: rehost — repair clean then levers: cleanup ok, then lobby 0";
+        let ours = "10:00 [INFO] session-probe: rejoin — holder ours (refs 1) on 0x1 (landed 0x2 wraps 0x3; cleaned by the game: no)";
+        let plan = "10:01 [INFO] session-probe: rehost — container plan ready | lobby 0";
+        let blocked = "10:02 [WARN] session-probe: rejoin — joins blocked: the socket holder is null after the first lever | lobby 0";
+        for line in [released, game_owned, gate_owned, invalid] {
+            assert_eq!(log_flags(line), ["join rebuilt"], "{line}");
+        }
+        assert_eq!(log_flags(repair), ["create repaired"]);
+        assert_eq!(log_flags(ours), Vec::<&str>::new());
+        assert_eq!(log_flags(plan), Vec::<&str>::new(), "a plan line alone is no repair");
+        assert_eq!(log_flags(&format!("{repair}
+{invalid}
+{blocked}
+")), ["joins blocked", "join rebuilt", "create repaired"]);
+
+        let folder = temp_folder("flags-rebuild");
+        std::fs::write(folder.join("logs").join("a.log"), format!("{repair}
+")).unwrap();
+        std::fs::write(folder.join("logs").join("b.log"), format!("{released}
+{ours}
+")).unwrap();
+        let staged = Staged {
+            folder: folder.clone(),
+            names: vec!["logs/a.log".into(), "logs/b.log".into()],
+            hits: Hits::default(),
+            withheld: 0,
+            key: "none".into(),
+            key_mismatch: 0,
+            skipped: 0,
+            names_known: 0,
+        };
+        assert_eq!(staged_flags(&staged.folder, &staged.names), ["join rebuilt", "create repaired"]);
+        std::fs::write(folder.join("logs").join("a.log"), format!("{plan}
+")).unwrap();
+        std::fs::write(folder.join("logs").join("b.log"), format!("{ours}
+")).unwrap();
+        assert_eq!(staged_flags(&staged.folder, &staged.names), Vec::<&str>::new());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn staging_never_copies_an_original() {
         let folder = temp_folder("stage");
@@ -572,6 +838,65 @@ mod tests {
         std::fs::remove_file(folder.join("launcher.log")).unwrap();
         assert_eq!(stage(&folder, 31337, Some(password)).err().as_deref(), Some("no log files to send"));
         assert!(!folder.join("send-31337").exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Spec 2026-12-07b/04 item 4: the names the mod log's name lines name are masked in every staged copy (the
+    /// launcher log too), keyed like the mod's tags; the originals keep them. Made-up names only.
+    #[test]
+    fn the_upload_has_no_character_name() {
+        let folder = temp_folder("names");
+        let pid = 5151u32;
+        let password = "a made-up password";
+        let key = unseamless_core::crypto::peer_tag_key(password);
+        std::fs::write(folder.join("launcher.log"), "[1] launcher start (build for ELDEN RING 2.7.2.0)\n[2] Merrow Vane joined\n").unwrap();
+        let run = format!(
+            "10:00 {line}Merrow Vane\r\n10:01 {line}Tobb\r\n10:02 revive_players: Merrow Vane's copy is drawn again\r\n10:03 flag_sync: Tobb accepted; Tobbler stays\r\n",
+            line = scrub::NAME_LINE
+        );
+        let run_name = format!("unseamless_coop-1-{pid}.log");
+        std::fs::write(folder.join("logs").join(&run_name), &run).unwrap();
+        let staged = stage(&folder, pid, Some(password)).unwrap();
+        assert_eq!(staged.names_known, 2);
+        let (merrow, tobb) = (scrub::char_tag_with(&key, "Merrow Vane"), scrub::char_tag_with(&key, "Tobb"));
+        let sent = std::fs::read_to_string(staged.folder.join(format!("logs/{run_name}"))).unwrap();
+        assert_eq!(
+            sent,
+            format!(
+                "10:00 {line}{merrow}\r\n10:01 {line}{tobb}\r\n10:02 revive_players: {merrow}'s copy is drawn again\r\n10:03 flag_sync: {tobb} accepted; Tobbler stays\r\n",
+                line = scrub::NAME_LINE
+            )
+        );
+        let launcher = std::fs::read_to_string(staged.folder.join("launcher.log")).unwrap();
+        assert!(launcher.contains(&format!("[2] {merrow} joined")), "{launcher}");
+        for name in &staged.names {
+            let text = std::fs::read_to_string(staged.folder.join(name)).unwrap();
+            assert!(!text.contains("Merrow Vane") && !text.contains("Tobb "), "{name}: {text}");
+        }
+        assert_eq!(staged.hits.names, 5);
+        assert_eq!(staged.names_note(), "logsend: masked 5 character name(s) (2 name(s) named by the mod log)");
+        assert_eq!(std::fs::read_to_string(folder.join("logs").join(&run_name)).unwrap(), run, "the original keeps them");
+        let _ = std::fs::remove_dir_all(&staged.folder);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Review of build 23: a character named like a word of a flag line is masked in the staged copy, as a whole word;
+    /// the summary's flags still come, read from the originals as `send` does. Made-up names only.
+    #[test]
+    fn a_name_like_a_flag_word_keeps_the_flags() {
+        let folder = temp_folder("flag-name");
+        let pid = 6262u32;
+        let blocked = "10:02 [WARN] session-probe: rejoin — joins blocked: the socket holder is null after the first lever | lobby 0";
+        let repair = "10:03 [INFO] coop: repairing the side channel to peer-ab12: send EResult 35, state 4";
+        let run = format!("10:00 {line}session\r\n10:01 {line}coop\r\n{blocked}\r\n{repair}\r\n", line = scrub::NAME_LINE);
+        let run_name = format!("unseamless_coop-1-{pid}.log");
+        std::fs::write(folder.join("logs").join(&run_name), &run).unwrap();
+        let staged = stage(&folder, pid, Some("a made-up password")).unwrap();
+        let sent = std::fs::read_to_string(staged.folder.join(format!("logs/{run_name}"))).unwrap();
+        assert!(!sent.contains(BLOCK_LINE) && !sent.contains(LINK_REPAIR_LINE), "the copy has the words masked: {sent}");
+        assert_eq!(log_flags(&sent), Vec::<&str>::new(), "the scrubbed copy alone loses the flags");
+        assert_eq!(staged_flags(&folder, &staged.names), ["joins blocked", "link repaired"]);
+        let _ = std::fs::remove_dir_all(&staged.folder);
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

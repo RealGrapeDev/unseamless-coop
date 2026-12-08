@@ -461,6 +461,13 @@ fn name_of(chr: usize) -> String {
     if name.is_empty() { "another player".to_string() } else { name }
 }
 
+/// 2026-12-07b (follow_host's "moved on" message): the character name this game last read for a player's copy, by its
+/// Steam id (`None`: no record, or the state busy).
+pub(crate) fn name_of_player(steam_id: u64) -> Option<String> {
+    let guard = lock_state()?;
+    guard.as_ref()?.records.values().find(|r| r.steam_id == steam_id).map(|r| r.name.clone())
+}
+
 /// Every other player's copy in this game's player set at entry status 2 or 4 (the stuck copy of test 7 read status 2
 /// for its whole held time; 4 is the normal one), with a session entry (a Steam id).
 fn copies() -> Vec<Now> {

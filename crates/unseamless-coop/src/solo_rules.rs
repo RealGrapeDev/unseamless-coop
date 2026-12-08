@@ -16,7 +16,11 @@
 //!    `0x14059E490`), Failed_BossAreaMission_LeaveMap and the death restart. While the local player is
 //!    alive and this game is in a co-op session (lobby Host or Client), the call is skipped and reports
 //!    success. A dead player still goes home this round (the next step is the game's own
-//!    reload-but-stay mode, protocol 7, for deaths).
+//!    reload-but-stay mode, protocol 7, for deaths). 2026-12-07b (live switch `death_restart_runs`,
+//!    docs/plans/2026-12-07b/03-death-restart-never-skipped.md, PORT item 122): a death restart is never
+//!    skipped, whatever the HP reads (the Chapel holds the world owner at 1 HP): a call from a charted death
+//!    site (the host's death kick, the phantom death go-home) or after this player's own death sequence
+//!    (boss_rules::own_death_restart) runs, and its warp is not a living player's trip.
 //!
 //! Each patch is landmark-checked like the other boot patches and fails safe (logged, no-op) on drift.
 
@@ -36,6 +40,29 @@ const GO_HOME_PROLOGUE: [u8; 9] = [0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x2A, 0x0
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 static SKIPPED: AtomicU32 = AtomicU32::new(0);
+/// 2026-12-07b (PORT item 122): each charted death site (unseamless_core::death_restart::DEATH_SITE_RVAS, same order)
+/// reads as a call of the go-home wrapper inside its function (checked at install, before any hook goes onto those
+/// functions, each site on its own; false: that site is not used, the own-death signal still is).
+static DEATH_SITES_OK: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// A death restart's go-home is running its warp (set around the original call, on the game thread): the warp core's
+/// hook does not send it as a living player's trip.
+static DEATH_WARP: AtomicBool = AtomicBool::new(false);
+/// The go-home decision lines written this session, per kind (death restart runs, another go-home runs).
+static RESTART_LINES: AtomicU32 = AtomicU32::new(0);
+static RUN_LINES: AtomicU32 = AtomicU32::new(0);
+/// The last go-home decision (0 none, 1 skipped, 2 ran as a death restart, 3 ran for another reason) and its caller's
+/// rva, for boss_rules' "death restart stuck" line.
+static LAST_GO_HOME: AtomicU32 = AtomicU32::new(0);
+static LAST_GO_HOME_RVA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Cross review of the merged batch: the load (`world_load::seq() + 1`; 0 none) in which a death restart's go-home last
+/// ran. respawn_target sends this player's place as dead only after that (a bare HP-floor mark is not a restart).
+static RESTART_RAN_LOAD: AtomicU32 = AtomicU32::new(0);
+/// The host's death kick (`0x1405A89A0`) and the phantom death go-home (`0x1405A9330`): the functions the charted death
+/// sites lie in (unseamless_core::death_restart::DEATH_SITE_FN_RVAS), checked by their entries at install.
+const DEATH_KICK_OFFSET: usize = 0x1_405a_89a0 - 0x1_4000_0000;
+const DEATH_KICK_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x40];
+const PHANTOM_GO_HOME_OFFSET: usize = 0x1_405a_9330 - 0x1_4000_0000;
+const PHANTOM_GO_HOME_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20];
 
 /// Apply the boot patches and install the go-home hook (once, at boot, when `gameplay.solo_rules`).
 pub fn install(config: &unseamless_core::config::Config) {
@@ -200,6 +227,9 @@ pub fn install(config: &unseamless_core::config::Config) {
         }
     };
     IMAGE_BASE.store(base, Ordering::Relaxed);
+    // 2026-12-07b (review of spec 03): the death sites' functions are read before any hook goes in (boss_rules hooks the
+    // phantom death go-home's entry as its "death step (guest)"; read after it, the check failed on every run).
+    check_death_sites(base);
     match crate::patch::resolve_landmark("solo_rules: talk client flag", TALK_CLIENT_FLAG_SITE, 8, 0x74) {
         Some(p) => TALK_JE.store(p as usize, Ordering::Relaxed),
         None => log::warn!("solo_rules: talk client flag site not found; guests keep the grace block"),
@@ -245,6 +275,7 @@ pub fn install(config: &unseamless_core::config::Config) {
     crate::join_speed::install(base);
     crate::horse_watch::install(base);
     crate::net_trace::install(base);
+    crate::boss_clear::install(base);
     crate::instant_join::install(base);
     crate::instant_leave::install(base);
     crate::leave_watch::install(base);
@@ -527,6 +558,8 @@ fn gate_multiplay_state(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: `ori` is the trampoline of a one-argument (rcx) function whose result lands in [rcx+0x18].
     let ori_fn: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
     let ret = ori_fn(r.rcx, r.rdx, r.r8, r.r9);
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
+    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::MultiplayState);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // Host: the player-count states (2, 3, 4) read "solo" (brought the grace NPC back on the host).
         // Guest: only state 1 (Client) reads false. On the guest the NPC and the Tree Sentinel stayed
@@ -597,6 +630,8 @@ fn gate_coop_count(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: the trampoline of the count function (register arguments only, an integer in eax).
     let ori_fn: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
     let count = ori_fn(r.rcx, r.rdx, r.r8, r.r9);
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
+    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::OtherCondition);
     if live(Live::CoopCountZero) && catch_unwind(in_session).unwrap_or(false) {
         let n = COOP_COUNT_LIFTS.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 10 || n.is_multiple_of(10_000) {
@@ -645,6 +680,8 @@ fn gate_chr_type(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let ret = call_original(r, ori);
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
+    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::CharType);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let this = r.rcx as usize;
         if this < 0x10000 {
@@ -862,6 +899,8 @@ fn log_client_count(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let ret = call_original(r, ori);
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
+    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::OtherCondition);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let this = r.rcx as usize;
         if this >= 0x10000 {
@@ -891,6 +930,8 @@ fn log_my_world(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let ret = call_original(r, ori);
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
+    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::OtherCondition);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let this = r.rcx as usize;
         if this >= 0x10000 {
@@ -917,6 +958,8 @@ fn log_my_world_now(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let mut ret = call_original(r, ori);
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
+    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::OtherCondition);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let operand = r.rdx as u8;
         // A script on the own-world list (door / fog) gets the single-player answer on a guest: world type 0.
@@ -1225,6 +1268,8 @@ fn log_map_owner(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let ret = call_original(r, ori);
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
+    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::OtherCondition);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let this = r.rcx as usize;
         if this >= 0x10000 {
@@ -1290,6 +1335,8 @@ fn talk_question_id(question: usize) -> Option<u32> {
 fn log_talk_env(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`, review): this hook's own parts, before and after the original.
+    let started = crate::net_watch::hook_clock();
     // One talker at a time: while the other player talks to this NPC, this game's player cannot start a
     // conversation with it (the area check and the press are not run, so no prompt). Attacks are not
     // talk questions: hitting the NPC still interrupts the talker's conversation.
@@ -1318,9 +1365,14 @@ fn log_talk_env(regs: *mut Registers, ori: usize) -> usize {
                 }
             }));
         }
+        if let Some(started) = started {
+            crate::net_watch::hook_time(crate::net_watch::HookSlot::OtherCondition, started);
+        }
         return result;
     }
+    let before = crate::net_watch::hook_part(started);
     let ret = call_original(r, ori);
+    let _timer = crate::net_watch::HookTimer::start_with(crate::net_watch::HookSlot::OtherCondition, before);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let (script, result, question) = (r.rcx as usize, r.rdx as usize, r.r8 as usize);
         if script < 0x10000 || result < 0x10000 || question < 0x10000 {
@@ -1416,11 +1468,15 @@ static GRACE_LIFTS: AtomicU32 = AtomicU32::new(0);
 fn gate_grace_check(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`, review): this hook's own parts, before and after the original.
+    let started = crate::net_watch::hook_clock();
     let repair = catch_unwind(|| grace_repair_before(r.rcx as usize)).unwrap_or(None);
     if live(Live::GraceMap) {
         crate::grace_map::on_grace_check(r.rcx as usize);
     }
+    let before = crate::net_watch::hook_part(started);
     let ret = call_original(r, ori);
+    let _timer = crate::net_watch::HookTimer::start_with(crate::net_watch::HookSlot::GraceUsable, before);
     if let Some((entity, flag, before)) = repair {
         let _ = catch_unwind(|| grace_repair_after(entity, flag, before));
     }
@@ -1744,6 +1800,8 @@ fn log_grace_usable(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let ret = call_original(r, ori);
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
+    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::GraceUsable);
     let _ = catch_unwind(AssertUnwindSafe(|| log_grace("grace usable", r, ret)));
     ret as usize
 }
@@ -1752,6 +1810,8 @@ fn log_grace_level(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let ret = call_original(r, ori);
+    // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
+    let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::OtherCondition);
     let _ = catch_unwind(AssertUnwindSafe(|| log_grace("grace level", r, ret)));
     ret as usize
 }
@@ -2553,15 +2613,19 @@ fn code_reads(site: usize, expected: &[u8]) -> bool {
 }
 
 /// For a dead guest in an Ingame session: switch to the stay-in-session reload (see 12). Returns
-/// whether it did.
-fn dead_guest_stays() -> bool {
+/// whether it did. 2026-12-07b (`death_restart_runs`): a death restart counts as dead whatever the HP reads (a guest's
+/// HP-floor death would otherwise take the session-leaving go-home); HP 0 still counts as before.
+fn dead_guest_stays(death_restart: bool) -> bool {
     let base = IMAGE_BASE.load(Ordering::Relaxed);
     let Some(manager) = crate::sdk::with_instance::<CSSessionManager, _>(|s| s as *const CSSessionManager as usize)
     else {
         return false;
     };
     // Lobby Client (6) and protocol Ingame (6), the local player dead.
-    if base == 0 || peek::<u32>(manager + 0xc) != 6 || peek::<u32>(manager + 0x10) != 6 || player_alive() != Some(false)
+    if base == 0
+        || peek::<u32>(manager + 0xc) != 6
+        || peek::<u32>(manager + 0x10) != 6
+        || !(death_restart || player_alive() == Some(false))
     {
         return false;
     }
@@ -2589,36 +2653,148 @@ fn dead_guest_stays() -> bool {
     true
 }
 
+/// 2026-12-07b (PORT item 122): each charted death site (unseamless_core::death_restart::DEATH_SITE_RVAS) must read as an
+/// `E8` call of the go-home wrapper, and its function's entry as charted; otherwise that site is not used (one warn line
+/// naming what failed) and the own-death signal still tells a death restart there. Review of spec 03: called from
+/// `install` before any hook goes in (boss_rules' "death step (guest)" hook sits on `0x1405A9330`'s entry), and each
+/// site keeps its own flag (one failure never turns off the host's death kick).
+fn check_death_sites(base: usize) {
+    use unseamless_core::death_restart::{DEATH_SITE_FN_RVAS, DEATH_SITE_RVAS, site_calls_go_home, site_check_failure};
+    let entries = [(DEATH_KICK_OFFSET, &DEATH_KICK_PROLOGUE), (PHANTOM_GO_HOME_OFFSET, &PHANTOM_GO_HOME_PROLOGUE)];
+    for (i, ret) in DEATH_SITE_RVAS.iter().enumerate() {
+        let (entry, prologue) = entries[i];
+        let at = base + ret - 5;
+        // SAFETY: reads of the mapped image's .text at a charted call (5 bytes before its return address).
+        let (op, rel) = unsafe { ((at as *const u8).read_volatile(), ((at + 1) as *const i32).read_unaligned()) };
+        let call = site_calls_go_home(op, base + ret, rel, base + GO_HOME_OFFSET);
+        let entry_ok = entry == DEATH_SITE_FN_RVAS[i] && code_reads(base + entry, prologue);
+        let failure = site_check_failure(call, entry_ok);
+        DEATH_SITES_OK[i].store(failure.is_none(), Ordering::Relaxed);
+        match failure {
+            None => log::info!("solo_rules: the death site at {ret:#x} reads as a call of the go-home wrapper inside {entry:#x}"),
+            Some("call") => {
+                // SAFETY: as above, the same five bytes.
+                let bytes: Vec<u8> = (0..5).map(|k| unsafe { ((at + k) as *const u8).read_volatile() }).collect();
+                log::warn!(
+                    "solo_rules: the death sites read {bytes:02x?} at {ret:#x}, expected a call of the go-home wrapper — only the own-death signal is used there"
+                );
+            }
+            Some(_) => log::warn!(
+                "solo_rules: the death site at {ret:#x} reads as a call of the go-home wrapper, but its function's entry at {entry:#x} does not read as charted — only the own-death signal is used there"
+            ),
+        }
+    }
+}
+
+/// The death sites' install checks as the go-home gate reads them (one flag per site).
+fn death_sites_ok() -> [bool; 2] {
+    [DEATH_SITES_OK[0].load(Ordering::Relaxed), DEATH_SITES_OK[1].load(Ordering::Relaxed)]
+}
+
+/// This game's player's HP (`None` = no active player).
+pub(crate) fn own_hp() -> Option<i32> {
+    crate::sdk::with_active_main_player(|p| p.superclass().modules.data.hp)
+}
+
+/// The last go-home decision for boss_rules' watchdog line: its text and its caller's rva.
+pub(crate) fn last_go_home() -> (&'static str, usize) {
+    let text = match LAST_GO_HOME.load(Ordering::Relaxed) {
+        1 => "skipped",
+        2 => "ran (a death restart)",
+        3 => "ran",
+        _ => "none",
+    };
+    (text, LAST_GO_HOME_RVA.load(Ordering::Relaxed))
+}
+
+/// Whether a death restart's go-home ran in the current load (respawn_target's "dead" place; cross review).
+pub(crate) fn death_restart_ran_this_load() -> bool {
+    RESTART_RAN_LOAD.load(Ordering::Relaxed) == crate::world_load::seq().wrapping_add(1)
+}
+
+/// The go-home's caller as an image offset (the return address at the hook's entry `rsp`; 0 unknown).
+fn go_home_caller_rva(rsp: u64) -> usize {
+    if rsp == 0 {
+        return 0;
+    }
+    // SAFETY: the hook's entry stack: [rsp] is the wrapper's return address.
+    let caller = unsafe { (rsp as *const usize).read_volatile() };
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    let base = if base != 0 { base } else { unsafe { GetModuleHandleA(PCSTR::null()) }.map(|h| h.0 as usize).unwrap_or(0) };
+    caller.wrapping_sub(base)
+}
+
+/// The decision of one go-home call (docs/plans/2026-12-07b/03): skipped, or run (with whether it is a death restart's
+/// warp and whether it is the host's story move). Writes the decision line.
+fn go_home_decide(rva: usize, restart: bool) -> (bool, bool) {
+    use unseamless_core::death_restart::{go_home_skip, run_reason};
+    let armed = ARMED.load(Ordering::Relaxed);
+    let session = in_session();
+    let alive = player_alive() == Some(true);
+    // A pseudo-multiplayer fight's own return trip (docs/PORT-2.7.2.0.md item 59): skipping it would strand the
+    // player in the NPC's world. Asked only where build 22 asked it (it writes its own line).
+    let pseudo = armed && session && alive && crate::pseudo_multi::go_home_runs();
+    let mark = crate::boss_rules::own_death_mark_text();
+    if go_home_skip(armed, session, alive, pseudo, restart) {
+        LAST_GO_HOME.store(1, Ordering::Relaxed);
+        LAST_GO_HOME_RVA.store(rva, Ordering::Relaxed);
+        let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 20 {
+            let reason = if rva == unseamless_core::death_restart::BOSS_CLEAR_RET_RVA { "boss clear" } else { "a living player's go-home" };
+            log::info!("solo_rules: skipped a go-home (#{n}, caller rva {rva:#x}) — alive and in a co-op session ({reason}; death mark {mark})");
+        }
+        return (true, false);
+    }
+    LAST_GO_HOME.store(if restart { 2 } else { 3 }, Ordering::Relaxed);
+    LAST_GO_HOME_RVA.store(rva, Ordering::Relaxed);
+    if restart {
+        RESTART_RAN_LOAD.store(crate::world_load::seq().wrapping_add(1), Ordering::Relaxed);
+    }
+    // A death restart at HP > 0 (the floor) has its own line whatever else would also have let it run (review of spec 03:
+    // alone, with no lobby, test 9 row 2 expects this line, not "not in a session"); a dead player's keeps "dead" (row 5).
+    if restart && alive {
+        if crate::door_watch::take_line(&RESTART_LINES, 20, "solo_rules: death restart lines") {
+            let signal = if unseamless_core::death_restart::is_death_site(rva, death_sites_ok()) { "site" } else { "own death" };
+            log::info!(
+                "solo_rules: a death restart's go-home runs (HP {}, caller rva {rva:#x}, signal {signal}, death mark {mark})",
+                own_hp().map_or_else(|| "unknown".to_string(), |h| h.to_string())
+            );
+        }
+    } else if crate::door_watch::take_line(&RUN_LINES, 20, "solo_rules: go-home lines") {
+        log::info!("solo_rules: a go-home runs (caller rva {rva:#x}) — {}", run_reason(armed, session, alive, pseudo, restart));
+    }
+    // The host's death restart in a scripted-loss map is the story's move (owner rule 12-03; `death_move_follows`).
+    let story = restart
+        && live(Live::DeathMoveFollows)
+        && crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state == LobbyState::Host).unwrap_or(false)
+        && {
+            let (map, beaten, story) = crate::boss_rules::death_move_facts();
+            unseamless_core::death_restart::death_move(true, map, beaten, story) == unseamless_core::death_restart::DeathMove::HostStory
+        };
+    (false, story)
+}
+
 fn gate_go_home(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only); rcx is forwarded by value.
     let r = unsafe { &*regs };
-    if ARMED.load(Ordering::Relaxed) {
-        let _ = catch_unwind(dead_guest_stays);
-    }
-    let skip = catch_unwind(AssertUnwindSafe(|| {
-        if !ARMED.load(Ordering::Relaxed) || !in_session() || player_alive() != Some(true) {
-            return false;
-        }
-        // A pseudo-multiplayer fight's own return trip (docs/PORT-2.7.2.0.md item 59): skipping it would strand the
-        // player in the NPC's world.
-        if crate::pseudo_multi::go_home_runs() {
-            return false;
-        }
-        let caller = if r.rsp != 0 { unsafe { (r.rsp as *const usize).read_volatile() } } else { 0 };
-        let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 20 {
-            let base = unsafe { GetModuleHandleA(PCSTR::null()) }.map(|h| h.0 as usize).unwrap_or(0);
-            log::info!(
-                "solo_rules: skipped a go-home (#{n}, caller rva {:#x}) — alive and in a co-op session",
-                caller.wrapping_sub(base)
-            );
-        }
-        true
-    }))
+    // 2026-12-07b: the caller first (a death restart is told by where it was called from, or by this player's own death
+    // sequence); with `death_restart_runs` off never a restart (build 22).
+    let rva = catch_unwind(|| go_home_caller_rva(r.rsp)).unwrap_or(0);
+    let restart = catch_unwind(|| {
+        live(Live::DeathRestartRuns)
+            && unseamless_core::death_restart::death_restart(rva, death_sites_ok(), crate::boss_rules::own_death_restart())
+    })
     .unwrap_or(false);
+    if ARMED.load(Ordering::Relaxed) {
+        let _ = catch_unwind(|| dead_guest_stays(restart));
+    }
+    let (skip, story) = catch_unwind(AssertUnwindSafe(|| go_home_decide(rva, restart))).unwrap_or((false, false));
     if skip {
         // The wrapper returns `setne al` of the routine's result: report success.
         return 1;
+    }
+    if story {
+        let _ = catch_unwind(crate::follow_host::story_move_due);
     }
     // Review of spec 2026-12-05b/06: the wrapper's first bytes hold its call of the warp core, which the hook moved into
     // this trampoline, so the warp core's return address points here (the warp line names it).
@@ -2626,7 +2802,11 @@ fn gate_go_home(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: `ori` is ilhook's trampoline for the wrapper, which takes one argument (rcx) and returns a
     // bool in al; the extra register arguments are inert under win64.
     let ori_fn: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
-    ori_fn(r.rcx, r.rdx, r.r8, r.r9) as usize
+    // A death restart's warp is not a living player's trip (the warp core's hook reads this, on this thread).
+    DEATH_WARP.store(restart, Ordering::Relaxed);
+    let result = ori_fn(r.rcx, r.rdx, r.r8, r.r9) as usize;
+    DEATH_WARP.store(false, Ordering::Relaxed);
+    result
 }
 
 /// 22. **Live switches** (fork, 2026-12-01; owner: "reopening games takes a while"). The riskier session
@@ -2780,9 +2960,22 @@ pub(crate) enum Live {
     NoGraceGiftCopy,
     OsCheckBudget,
     MelinaShareGuestFirst,
+    RejoinWatch,
+    BossClearStays,
+    UnreadGuard,
+    BossClearWatch,
+    DeathRestartRuns,
+    DeathMoveFollows,
+    HookTiming,
+    VetoLeversOwnCalls,
+    SendAutoRestart,
+    JoinRebuild,
+    HostRepair,
+    LinkLifecycle,
+    RejoinRetry,
 }
 
-const LIVE_NAMES: [(&str, &str); 145] = [
+const LIVE_NAMES: [(&str, &str); 158] = [
     ("near_bits", "each game works out 'near a player' itself in a session (patch 0x140400DC9)"),
     ("host_sync", "a guest skips the host-sync wait for host-synced characters (patch 0x1403F37AD)"),
     ("claim_blocks", "the host claims its owner map's blocks as its own (0x140C96BB0)"),
@@ -2928,9 +3121,22 @@ const LIVE_NAMES: [(&str, &str); 145] = [
     ("no_grace_gift_copy", "an item the grace menu gives (a flask upgrade) is not copied to the other player as if an NPC gave it (flag_sync.rs)"),
     ("os_check_budget", "this mod's log probes ask the OS about memory at most twice a second; a probe that would have to ask more skips its line or asks again later; the checks that behaviour depends on and the once-a-load or once-a-session checks are not limited (door_watch.rs)"),
     ("melina_share_guest_first", "with melina_share: a guest's own acceptance of Melina's offer in another's world also reaches the host's own save whole (951, 953, 4680, 4681, the whistle once), taken once the host's own grace conversation is closed, and the host passes it on to its guests; the host's talk never gives a second whistle (flag_sync.rs)"),
+    ("rejoin_watch", "log only: every call of the join veto method outside our own join, the network container's cleanup and establish handlers, the Steam side channel's full state before the first send and on a failed send, sends after a goodbye (session_probe.rs, coop.rs, steam.rs)"),
+    ("boss_clear_stays", "after a boss kill in a session the guest's return home does not run and its departure event is not sent to the others (its reward and its own game's copy stay), and every game drops a member's departure event at the read, so nobody is hidden or starved (boss_clear.rs)"),
+    ("unread_guard", "a member's per-frame character sync, read steadily, unread for 3 s while its packets keep arriving and it is not loading: a warning and one re-arm of its copy (at most 3 a member a session); no discard (net_watch.rs)"),
+    ("boss_clear_watch", "log only: every 0x0e event in and out, and for 30 s after a boss flag the copies' draw state, read ages, the guest's helper-state fields and its item dialog (boss_clear.rs)"),
+    ("death_restart_runs", "a death restart's go-home always runs, whatever the HP (the Chapel holds the world owner at 1 HP); a death warp is not a living trip; respawn_target says dead once its go-home ran, while it is pending (solo_rules.rs, boss_rules.rs, respawn_target.rs)"),
+    ("death_move_follows", "the host's death restart in a scripted-loss map is the story's move: a living guest follows, a held guest is released there; a guest's own jump after a Scion win moves it on and the host is told (follow_host.rs, boss_rules.rs)"),
+    ("hook_timing", "log only: the time spent in the hot hooks (world conditions, the session's per-member read and send, the OS memory asks) per 2 s, and their share of any frame of 250 ms or more (net_watch.rs)"),
+    ("veto_levers_own_calls", "the join veto hook's levers (the socket holder, bit 2, the session-established handler) and its once-a-process latch run only for this mod's own join or create on its own container; the game's own calls (test 8: one about 2 minutes after a load) are left to the game, so joining needs no restart (session_probe.rs)"),
+    ("send_auto_restart", "the side channel's sends ask Steam to restart a broken session (a session left failed by a partner who quit) instead of being refused, so the next link reaches the friend without a restart (steam.rs)"),
+    ("join_rebuild", "the guest's join never blocks for the process: the socket holder is landed in our own join and read back, a holder the game released or replaced is rebuilt or used, a stuck lobby waits per request, and every request ends with a reason; only differing join bytes refuse, with a version sentence (session_probe.rs)"),
+    ("host_repair", "the host's create driver never stops for a state it can rebuild: a torn-down or cleaned network container is repaired with the game's own cleanup and the first create's levers, failed creates back off, a long drain waits; only differing bytes refuse (session_probe.rs)"),
+    ("link_lifecycle", "the side channel's link ends cleanly: a received goodbye ends it at once with no further send, every end closes the Steam session once the partner can take it, a link start closes a broken leftover, a refused send repairs itself, a lost link ends, the old game-link ping closes its channel (coop.rs, steam.rs, session_probe.rs drive_p2p)"),
+    ("rejoin_retry", "a guest whose join failed for a reason that can pass tries again by itself while its partner's world is listed (3 to 30 s apart, at most 5 minutes) and says it could not reach the partner only at the end; a host whose own lobby was lost waits longer for the old one to go (auto_session.rs, session_flow.rs, steam.rs)"),
 ];
 
-static LIVE_ON: [AtomicBool; 145] = [
+static LIVE_ON: [AtomicBool; 158] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -3058,6 +3264,19 @@ static LIVE_ON: [AtomicBool; 145] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -3079,7 +3298,7 @@ static LIVE_ON: [AtomicBool; 145] = [
 ];
 /// The defaults' stamp in the live switch file; bump it whenever a switch's default changes, so every install's file
 /// is rewritten from the new defaults (nobody edits it by hand on a friend's PC).
-const LIVE_FILE_STAMP: &str = "[defaults 2026-12-06m]";
+const LIVE_FILE_STAMP: &str = "[defaults 2026-12-07g]";
 static LIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 /// The co-op modules (travel ... coop_messages) were installed: their per-frame ticks may run. Without it (a config
 /// with `gameplay.solo_rules` off) their image base is 0 and a tick would read `0 + offset` (run 48: the second PC
@@ -3631,6 +3850,136 @@ pub fn live_melina_share_guest_first() -> bool {
     live(Live::MelinaShareGuestFirst)
 }
 
+/// Live switch `rejoin_watch` (docs/plans/2026-12-07b/01-rejoin-without-restart.md, PORT item 120; owner 2026-12-07: "Is
+/// there a reason we are forced to restart to leave and rejoin or is there a way to fix this as well"): log only. The
+/// join veto method's calls outside this mod's own join (session_probe.rs), the network container's cleanup and its two
+/// establish handlers (entry hooks, installed at start only with the switch on), the old game link's ping after the side
+/// channel's link ended, the side channel's full Steam state before a link's first send, on its first refused send and
+/// at its end, and the sends after a goodbye (coop.rs, steam.rs). Changes nothing. Off: build 22's picture (none of
+/// these lines; the three entry hooks are not installed when it is off at start).
+pub fn live_rejoin_watch() -> bool {
+    live(Live::RejoinWatch)
+}
+
+/// Live switch `boss_clear_stays` (boss_clear.rs, docs/plans/2026-12-07b/02-boss-clear-keeps-session.md): in a session a
+/// guest's boss-clear return (`BlockClear2_3`: GameDataMan+0x8C, the respawn target, the go-home) does not run, and its
+/// departure (`BlockClear_LeaveAction1`: event 4051, which fades the guest out on every other game) is not sent to the
+/// other games (its own game's copy runs, as in build 22); its reward runs; a game drops a session member's departure
+/// event 4051 at the read. Off: build 22 (the chain runs, only the go-home and the leaves are blocked); the `would skip`
+/// / `would drop` lines are still written.
+pub fn live_boss_clear_stays() -> bool {
+    live(Live::BossClearStays)
+}
+
+/// Live switch `unread_guard` (net_watch.rs, same spec): a member's per-frame character sync (0x01), read steadily for 6 s,
+/// unread for 3 s while its packets keep arriving and it is not loading gets a warning and one re-arm of its copy an
+/// episode (show_players::rearm, at most 3 a member a session). Off: the warning only. The discard of old messages is
+/// not built (R5 did not clear it; PORT item 121).
+pub fn live_unread_guard() -> bool {
+    live(Live::UnreadGuard)
+}
+
+/// Live switch `boss_clear_watch` (boss_clear.rs, net_trace.rs, same spec; log only): every 0x0e event in and out, and
+/// for 30 s after a boss defeat the copies' draw state and read ages (host) or the helper-state fields and the popup
+/// (guest), every second. Off: no samples; the 0x0e lines only with `net_watch`.
+pub fn live_boss_clear_watch() -> bool {
+    live(Live::BossClearWatch)
+}
+
+/// Live switch `death_restart_runs` (docs/plans/2026-12-07b/03-death-restart-never-skipped.md, PORT item 122; owner,
+/// test 8: "it kept me in the death falling screen until i pressed return to desktop"): a death restart's go-home is
+/// never skipped, whatever the HP reads (a charted death site, or this player's own death sequence in this load); a
+/// death warp is not a living player's trip; respawn_target sends this player as dead while its own death restart is
+/// pending and its go-home has run in this load (cross review: never for a bare HP-floor mark). Off: build 22 (HP > 0 in a session skips every go-home). The decision, watchdog and death-mark lines are
+/// written either way.
+pub fn live_death_restart_runs() -> bool {
+    live(Live::DeathRestartRuns)
+}
+
+/// Live switch `death_move_follows` (same spec; owner decisions 6 and 7): the host's death restart in a scripted-loss
+/// map with its own story move set is the story's move (follow_host reports it after the load: a living guest follows,
+/// a held guest is released there); a guest's own death after the scripted-loss boss was beaten, with its own story move
+/// set, is not held (it reloads at its new respawn point in the host's world and the host is told). Off: build 22 (the
+/// host's death warp is not sent; such a guest is held until the host moves).
+pub fn live_death_move_follows() -> bool {
+    live(Live::DeathMoveFollows)
+}
+
+/// Live switch `hook_timing` (net_watch.rs, docs/plans/2026-12-07b/04-session-side-fixes.md item 1; log only): the hot
+/// hooks (the world conditions 'character type', 'multiplay state', grace usable and the other logged conditions,
+/// net_trace's per-member read and send, door_watch's OS memory asks) are timed per call, read once per frame; one line
+/// per 2 s when a slot passes 2 ms or a frame of 250 ms or more happened, and the slow-frame line names the hooks' share
+/// of each such frame. Off: build 22 (no clock read in those hooks, no timing lines).
+pub fn live_hook_timing() -> bool {
+    live(Live::HookTiming)
+}
+
+/// Live switch `veto_levers_own_calls` (session_probe.rs; cross review of the merged 2026-12-07b batch, planned fix A1 of
+/// docs/plans/2026-12-07b/01-rejoin-without-restart.md; owner, test 8: "Is there a reason we are forced to restart to
+/// leave and rejoin or is there a way to fix this as well"): the join veto hook runs its levers and sets its process
+/// latch only with this mod's own join or create in flight, on the container it read right before the wrapper call.
+/// Any other call (test 8's G2/G3: the game's own call about 119.5 s after the load) goes to the game untouched and
+/// latches nothing, so the next F9 still lands the holder inside its own join. Off: build 22 (the first call of the
+/// process, whoever made it, runs the levers and latches).
+pub fn live_veto_levers_own_calls() -> bool {
+    live(Live::VetoLeversOwnCalls)
+}
+
+/// Live switch `send_auto_restart` (steam.rs; cross review of the merged batch, planned fix C4 of the same spec): every
+/// side-channel send carries `k_nSteamNetworkingSend_AutoRestartBrokenSession` (32) on top of reliable (8), so a
+/// session to a friend that failed (test 8: opened by sends after a goodbye to a player who had quit, state 5) is
+/// restarted by the next link's first send instead of refusing every send (EResult 35, "Couldn't reach your friend").
+/// Off: build 22 (reliable only).
+pub fn live_send_auto_restart() -> bool {
+    live(Live::SendAutoRestart)
+}
+
+/// Live switch `join_rebuild` (session_probe.rs, docs/plans/2026-12-07b/05-rejoin-in-place-game.md A2-A4 and D, PORT
+/// item 124; owner, test 8: "Is there a reason we are forced to restart to leave and rejoin or is there a way to fix
+/// this as well"): the guest's join lands the socket holder in its own join call and reads it back (no holder: the
+/// wrapper is not called, retried 3 s later); a holder the game released is rebuilt (standup step 6 only) once the old
+/// session is gone, one the game built over ours is used, an invalid one is replaced (never read or called); a stuck
+/// lobby waits per request; every request ends with a reason (`session_probe::last_join_end`) and nothing latches for
+/// the process. Only differing join bytes refuse, with a version sentence. Off: build 23 (the veto latch and the
+/// landed holder feed the gate, a block latches every later join, "Joining again needs a game restart.", the standup's
+/// one-shot, the in-veto landing only).
+pub fn live_join_rebuild() -> bool {
+    live(Live::JoinRebuild)
+}
+
+/// Live switch `host_repair` (session_probe.rs, same spec B): the host's create driver never stops for a state it can
+/// rebuild. A network container the game tore down or cleaned is repaired with the game's own cleanup and then the
+/// first create's veto levers, at most 3 repairs in 2 minutes; failed creates back off 10, 30, 60 s; a long drain
+/// waits (a reset after 120 s only for an empty failed or leaving lobby); a Host lobby with no holder is ended "host
+/// alone". Only differing bytes (the create, the reset, a repair's entry) stop it, with a version sentence. Off: build
+/// 23 (the six stops and "Restart the game").
+pub fn live_host_repair() -> bool {
+    live(Live::HostRepair)
+}
+
+/// Live switch `link_lifecycle` (coop.rs, steam.rs, session_probe.rs `drive_p2p`; docs/plans/2026-12-07b/06-rejoin-in-
+/// place-link.md, planned fix C1-C3, C5 and D's link part of spec 01): the side channel's link ends cleanly. A received
+/// goodbye mutes the link in the pump that read it and ends it (the host passes the leaving guest over in its lobby
+/// until it is seen gone); every end closes the Steam session (after our own goodbye was acknowledged; toward a partner
+/// without this fix only a broken session); a link start closes a broken leftover; a refused send closes, accepts and
+/// says hello again; a guest lost 30 s more and not joining ends its link; a host whose lobby is no longer its own ends
+/// it; the old game-link ping closes its channel 0. Off: build 23's link (a goodbye only recorded, "link kept", no
+/// close, no repair, the ping's channel left open, a host give-up leaves its lobby).
+pub fn live_link_lifecycle() -> bool {
+    live(Live::LinkLifecycle)
+}
+
+/// Live switch `rejoin_retry` (features/auto_session.rs, session_flow.rs, steam.rs; same spec, owner decision 4): a
+/// guest whose join failed for a reason that can pass (no answer, a lost link, a failed game join, a refused lobby)
+/// tries again by itself, F9's own call, 3, 5, 10, 20 s apart and then every 30 s, at most 5 minutes; never after a
+/// goodbye, an own leave, a build that differs or a world that is not listed. Its failure sentences are held for the
+/// series, which says "Couldn't reach your partner's world." only at its end. A host whose own lobby was lost within
+/// 60 s waits 30 s (not 8 s) for a listed lobby to go. Off: build 23 (every failure says its text, F9 is the only
+/// retry, the 8 s wait).
+pub fn live_rejoin_retry() -> bool {
+    live(Live::RejoinRetry)
+}
+
 pub(crate) fn live(which: Live) -> bool {
     LIVE_ON[which as usize].load(Ordering::Relaxed)
 }
@@ -3717,6 +4066,24 @@ pub(crate) fn door_watch_off_at_start() -> bool {
 pub(crate) fn sign_watch_off_at_start() -> bool {
     let Some(path) = live_file() else { return false };
     std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::SignWatch as usize].0) == Some(false))
+}
+
+/// Whether the switch file says `rejoin_watch` is off when the hooks are installed (read once, at install, as
+/// [`door_watch_off_at_start`]; session_probe installs before the first [`live_poll`], when `LIVE_ON` still holds the
+/// built-in default): the container cleanup and the two establish handlers are then not hooked at all (build 22's code).
+/// Any other answer (no file, older defaults, on) installs the three log-only entry hooks; the switch still gates every
+/// line.
+pub(crate) fn rejoin_watch_off_at_start() -> bool {
+    let Some(path) = live_file() else { return false };
+    std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::RejoinWatch as usize].0) == Some(false))
+}
+
+/// Whether the switch file says `join_rebuild` is off when the hooks are installed (read once, at install, as
+/// [`rejoin_watch_off_at_start`]): the container cleanup's entry hook, which records the holders the game released, is
+/// then installed only with `rejoin_watch` on. Any other answer (no file, older defaults, on) installs it.
+pub(crate) fn join_rebuild_off_at_start() -> bool {
+    let Some(path) = live_file() else { return false };
+    std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::JoinRebuild as usize].0) == Some(false))
 }
 
 /// Read the switch file (every ~4th tick) and apply changes; writes it when missing.
@@ -4203,8 +4570,11 @@ fn gate_warp_core(regs: *mut Registers, ori: usize) -> usize {
             GO_HOME_TRAMPOLINE.load(Ordering::Relaxed),
         );
         log::info!("solo_rules: warp requested ({who}, lobby {lobby}, protocol {protocol}, remote world {remote})");
-        // Travel together: a trip of a living player is offered to the partner once it arrives.
-        crate::travel::on_warp_requested(player_alive() == Some(true), caller);
+        // Travel together: a trip of a living player is offered to the partner once it arrives. 2026-12-07b
+        // (`death_restart_runs`): a death restart's warp is never one, whatever the HP reads (the host's HP-1 death in
+        // the Chapel went out as a living host's "A" trip; its story move is sent by follow_host after the load).
+        let death_warp = DEATH_WARP.load(Ordering::Relaxed);
+        crate::travel::on_warp_requested(unseamless_core::death_restart::warp_is_living_trip(player_alive() == Some(true), death_warp), caller);
         // A guest's warp that leaves the host's world (it stays only as a client in protocol 7, or 6 with
         // guest travel): its home point is where it stands now (owner: "The guest should spawn where they
         // ended in the host world").
@@ -4665,9 +5035,8 @@ mod live_default_tests {
     }
 
     /// docs/plans/2026-12-06/06-melina-shared-outcome.md, "Owner decision 2 reversed": `melina_share_guest_first` sits
-    /// right after spec 13's `os_check_budget` under its own name and starts on; the table ends with it under the stamp
-    /// `[defaults 2026-12-06m]` (the newest switch's test pins the table's end and the exact stamp: a later switch moves
-    /// both pins to its own test, so a default changed without a new stamp fails here).
+    /// right after spec 13's `os_check_budget` under its own name and starts on (the table's end and the stamp are pinned
+    /// by the newest switch's test, `hook_timing_sits_after_death_move_follows`).
     #[test]
     fn melina_share_guest_first_sits_after_os_check_budget() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -4678,9 +5047,189 @@ mod live_default_tests {
         assert!(LIVE_ON[Live::MelinaShareGuestFirst as usize].load(Ordering::Relaxed));
         assert!(live_melina_share_guest_first() && live_melina_share());
         assert_eq!(Live::MelinaShareGuestFirst as usize, 144);
-        assert_eq!(LIVE_NAMES.len(), 145);
-        assert_eq!(Live::MelinaShareGuestFirst as usize, LIVE_NAMES.len() - 1);
-        assert_eq!(LIVE_FILE_STAMP, "[defaults 2026-12-06m]");
+    }
+
+    /// docs/plans/2026-12-07b/01-rejoin-without-restart.md: `rejoin_watch` sits right after build 22's last switch
+    /// `melina_share_guest_first` under its own name, is log only and starts on (index 145). Its own build ended the
+    /// table with it under the stamp `[defaults 2026-12-07a]`; the batch's merge moved the table's end and the exact
+    /// stamp to the newest switch's test.
+    #[test]
+    fn rejoin_watch_sits_after_melina_share_guest_first() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::RejoinWatch as usize, Live::MelinaShareGuestFirst as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::RejoinWatch as usize].0, "rejoin_watch");
+        assert!(LIVE_NAMES[Live::RejoinWatch as usize].1.starts_with("log only"));
+        assert!(LIVE_NAMES[Live::RejoinWatch as usize].1.contains("session_probe.rs, coop.rs, steam.rs"));
+        assert!(LIVE_ON[Live::RejoinWatch as usize].load(Ordering::Relaxed));
+        assert!(live_rejoin_watch());
+        assert_eq!(Live::RejoinWatch as usize, 145);
+        // Review: the entry hooks follow the switch file read at install (rejoin_watch_off_at_start), not LIVE_ON, which
+        // still holds the built-in default then. Off in a current file keeps them out; an older file or no line: in.
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nrejoin_watch = off\n");
+        assert_eq!(live_file_value(&file, LIVE_NAMES[Live::RejoinWatch as usize].0), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "rejoin_watch"), None);
+        assert_eq!(live_file_value("# [defaults 2026-12-06m]\nrejoin_watch = off\n", "rejoin_watch"), None, "older defaults");
+    }
+
+    /// docs/plans/2026-12-07b/02-boss-clear-keeps-session.md: `boss_clear_stays`, `unread_guard` and `boss_clear_watch`
+    /// sit right after spec 01's `rejoin_watch` (the batch's merge order), in that order, under their own names, and start
+    /// on (indices 146-148). They ended the table under the stamp `[defaults 2026-12-07b]` in the merge until spec 03; the
+    /// newest switch's test now pins the table's end and the exact stamp.
+    #[test]
+    fn boss_clear_switches_sit_after_rejoin_watch() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::BossClearStays as usize, Live::RejoinWatch as usize + 1);
+        assert_eq!(Live::UnreadGuard as usize, Live::BossClearStays as usize + 1);
+        assert_eq!(Live::BossClearWatch as usize, Live::UnreadGuard as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::BossClearStays as usize].0, "boss_clear_stays");
+        assert_eq!(LIVE_NAMES[Live::UnreadGuard as usize].0, "unread_guard");
+        assert_eq!(LIVE_NAMES[Live::BossClearWatch as usize].0, "boss_clear_watch");
+        assert!(LIVE_NAMES[Live::BossClearStays as usize].1.contains("boss_clear.rs"));
+        assert!(LIVE_NAMES[Live::UnreadGuard as usize].1.contains("net_watch.rs"));
+        assert!(LIVE_NAMES[Live::BossClearWatch as usize].1.starts_with("log only"));
+        for which in [Live::BossClearStays, Live::UnreadGuard, Live::BossClearWatch] {
+            assert!(LIVE_ON[which as usize].load(Ordering::Relaxed));
+        }
+        assert!(live_boss_clear_stays() && live_unread_guard() && live_boss_clear_watch());
+        assert_eq!(Live::BossClearStays as usize, 146);
+    }
+
+    /// docs/plans/2026-12-07b/03-death-restart-never-skipped.md: `death_restart_runs` and `death_move_follows` sit right
+    /// after spec 02's `boss_clear_watch` (the batch's merge order), in that order, under their own names, and start
+    /// on (indices 149-150). They ended the table under the stamp `[defaults 2026-12-07c]` in the merge until spec 04;
+    /// the newest switch's test now pins the table's end and the exact stamp.
+    #[test]
+    fn death_restart_switches_sit_after_boss_clear_watch() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::DeathRestartRuns as usize, Live::BossClearWatch as usize + 1);
+        assert_eq!(Live::DeathMoveFollows as usize, Live::DeathRestartRuns as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::DeathRestartRuns as usize].0, "death_restart_runs");
+        assert_eq!(LIVE_NAMES[Live::DeathMoveFollows as usize].0, "death_move_follows");
+        assert!(LIVE_NAMES[Live::DeathRestartRuns as usize].1.contains("respawn_target.rs"));
+        assert!(LIVE_NAMES[Live::DeathMoveFollows as usize].1.contains("follow_host.rs"));
+        assert!(LIVE_ON[Live::DeathRestartRuns as usize].load(Ordering::Relaxed));
+        assert!(LIVE_ON[Live::DeathMoveFollows as usize].load(Ordering::Relaxed));
+        assert!(live_death_restart_runs() && live_death_move_follows());
+        assert_eq!(Live::DeathRestartRuns as usize, 149);
+    }
+
+    /// Review of spec 2026-12-07b/03 (finding 1): the death sites are checked in `install` before any hook goes onto
+    /// their functions. boss_rules hooks the phantom death go-home's entry (its "death step (guest)"); read after that
+    /// hook, the entry check failed on every run and signal (a) was off for both sites.
+    #[test]
+    fn the_death_sites_are_checked_before_any_hook() {
+        let src = include_str!("solo_rules.rs");
+        let install = src.find("pub fn install(config").expect("install");
+        let check = install + src[install..].find("    check_death_sites(base);").expect("the check in install");
+        let base_known = install + src[install..].find("IMAGE_BASE.store(base, Ordering::Relaxed);").expect("base");
+        assert!(base_known < check);
+        for hook in ["crate::boss_rules::install(base);", "install_retn(", "crate::travel::install(base);"] {
+            let at = install + src[install..].find(hook).expect(hook);
+            assert!(check < at, "{hook} comes before the death sites' check");
+        }
+        // Only once in install.
+        let end = install + src[install..].find("\nfn ").expect("next fn");
+        assert_eq!(src[install..end].matches("check_death_sites(base);").count(), 1);
+    }
+
+    /// docs/plans/2026-12-07b/04-session-side-fixes.md item 1: `hook_timing` sits right after spec 03's
+    /// `death_move_follows` (the batch's merge order) under its own name, is log only and starts on (the table's end and
+    /// the stamp moved to spec 05's switches, `join_rebuild_sits_after_send_auto_restart`).
+    #[test]
+    fn hook_timing_sits_after_death_move_follows() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::HookTiming as usize, Live::DeathMoveFollows as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::HookTiming as usize].0, "hook_timing");
+        assert!(LIVE_NAMES[Live::HookTiming as usize].1.starts_with("log only"));
+        assert!(LIVE_NAMES[Live::HookTiming as usize].1.contains("net_watch.rs"));
+        assert!(LIVE_ON[Live::HookTiming as usize].load(Ordering::Relaxed));
+        assert!(live_hook_timing());
+        assert_eq!(Live::HookTiming as usize, 151);
+    }
+
+    /// Cross review of the merged batch: `veto_levers_own_calls` sits right after `hook_timing` and `send_auto_restart`
+    /// after it, both behaviour switches (not "log only") that start on (the table's end and the stamp moved to spec 05's
+    /// switches, `join_rebuild_sits_after_send_auto_restart`).
+    #[test]
+    fn send_auto_restart_follows_veto_levers_own_calls() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::VetoLeversOwnCalls as usize, Live::HookTiming as usize + 1);
+        assert_eq!(Live::SendAutoRestart as usize, Live::VetoLeversOwnCalls as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::VetoLeversOwnCalls as usize].0, "veto_levers_own_calls");
+        assert_eq!(LIVE_NAMES[Live::SendAutoRestart as usize].0, "send_auto_restart");
+        assert!(LIVE_NAMES[Live::VetoLeversOwnCalls as usize].1.contains("session_probe.rs"));
+        assert!(LIVE_NAMES[Live::SendAutoRestart as usize].1.contains("steam.rs"));
+        for which in [Live::VetoLeversOwnCalls, Live::SendAutoRestart] {
+            assert!(!LIVE_NAMES[which as usize].1.starts_with("log only"));
+            assert!(LIVE_ON[which as usize].load(Ordering::Relaxed));
+        }
+        assert!(live_veto_levers_own_calls());
+        assert!(live_send_auto_restart());
+        assert_eq!(Live::SendAutoRestart as usize, 153);
+    }
+
+    /// docs/plans/2026-12-07b/05-rejoin-in-place-game.md: `join_rebuild` sits right after `send_auto_restart` and
+    /// `host_repair` after it, both behaviour switches (not "log only") that start on (the table's end and the stamp
+    /// moved to spec 06's switches, `rejoin_retry_ends_the_table`).
+    #[test]
+    fn join_rebuild_sits_after_send_auto_restart() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::JoinRebuild as usize, Live::SendAutoRestart as usize + 1);
+        assert_eq!(Live::HostRepair as usize, Live::JoinRebuild as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::JoinRebuild as usize].0, "join_rebuild");
+        assert_eq!(LIVE_NAMES[Live::HostRepair as usize].0, "host_repair");
+        for which in [Live::JoinRebuild, Live::HostRepair] {
+            assert!(LIVE_NAMES[which as usize].1.contains("session_probe.rs"));
+            assert!(!LIVE_NAMES[which as usize].1.starts_with("log only"));
+            assert!(LIVE_ON[which as usize].load(Ordering::Relaxed));
+        }
+        assert!(live_join_rebuild());
+        assert!(live_host_repair());
+        assert_eq!(Live::JoinRebuild as usize, 154);
+        assert_eq!(Live::HostRepair as usize, 155);
+    }
+
+    /// docs/plans/2026-12-07b/06-rejoin-in-place-link.md: `link_lifecycle` sits right after spec 05's `host_repair`, a
+    /// behaviour switch (not "log only") that starts on.
+    #[test]
+    fn link_lifecycle_sits_after_host_repair() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::LinkLifecycle as usize, Live::HostRepair as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::LinkLifecycle as usize].0, "link_lifecycle");
+        let what = LIVE_NAMES[Live::LinkLifecycle as usize].1;
+        assert!(what.contains("coop.rs") && what.contains("steam.rs") && what.contains("drive_p2p"));
+        assert!(!what.starts_with("log only"));
+        assert!(LIVE_ON[Live::LinkLifecycle as usize].load(Ordering::Relaxed));
+        assert!(live_link_lifecycle());
+        assert_eq!(Live::LinkLifecycle as usize, 156);
+    }
+
+    /// Same spec: `rejoin_retry` sits right after `link_lifecycle`, a behaviour switch that starts on; the table ends with
+    /// it under the stamp `[defaults 2026-12-07g]` (the newest switch's test pins the table's end and the exact stamp: a
+    /// later switch moves both pins to its own test, so a default changed without a new stamp fails here).
+    #[test]
+    fn rejoin_retry_ends_the_table() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::RejoinRetry as usize, Live::LinkLifecycle as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::RejoinRetry as usize].0, "rejoin_retry");
+        let what = LIVE_NAMES[Live::RejoinRetry as usize].1;
+        assert!(what.contains("auto_session.rs") && what.contains("session_flow.rs"));
+        assert!(!what.starts_with("log only"));
+        assert!(LIVE_ON[Live::RejoinRetry as usize].load(Ordering::Relaxed));
+        assert!(live_rejoin_retry());
+        assert_eq!(Live::RejoinRetry as usize, 157);
+        assert_eq!(LIVE_NAMES.len(), 158);
+        assert_eq!(Live::RejoinRetry as usize, LIVE_NAMES.len() - 1);
+        assert_eq!(LIVE_FILE_STAMP, "[defaults 2026-12-07g]");
+    }
+
+    /// Spec 05: the cleanup hook's install follows the switch file read at install for `join_rebuild` too (as
+    /// `rejoin_watch_off_at_start`): only an explicit `off` under the current stamp counts.
+    #[test]
+    fn join_rebuild_off_at_start_reads_only_an_explicit_off() {
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\njoin_rebuild = off\n");
+        assert_eq!(live_file_value(&file, LIVE_NAMES[Live::JoinRebuild as usize].0), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "join_rebuild"), None);
     }
 
     /// Spec 06 item 7 and its review: the warp line's caller. Inside the game image an rva; outside it "this mod":
