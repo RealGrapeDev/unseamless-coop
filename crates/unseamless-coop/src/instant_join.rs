@@ -136,20 +136,21 @@ pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     for (name, v, bytes) in CALLS.iter() {
         let site = va(base, *v);
-        if !(0..bytes.len()).all(|i| peek::<u8>(site + i) == bytes[i]) {
+        if !crate::patch::code_matches(site, bytes) {
             log::warn!("instant_join: {name} at {site:#x} does not read as expected; the instant join is off");
             return;
         }
     }
     let site = va(base, INGAME_UPDATE);
-    if !(0..INGAME_UPDATE_HEAD.len()).all(|i| peek::<u8>(site + i) == INGAME_UPDATE_HEAD[i]) {
+    if !crate::patch::code_matches(site, INGAME_UPDATE_HEAD) {
         log::warn!("instant_join: InGameStep's update at {site:#x} does not read as expected; the instant join is off");
         return;
     }
     // SAFETY: a byte-checked function entry whose stolen bytes hold no relative instruction; the callback
     // runs on the game thread, in the frame step where the game itself would start the join's load.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "instant_join: the in-game update",
             site,
             |regs: *mut ilhook::x64::Registers| {
                 // The map exit's state timing (join_speed), then the instant join.
@@ -285,7 +286,7 @@ pub(crate) fn loaded_blocks_checked(base: usize) -> bool {
     ["allocator", "loaded blocks"].iter().all(|name| {
         CALLS.iter().find(|(n, _, _)| n == name).is_some_and(|(_, v, bytes)| {
             let site = va(base, *v);
-            (0..bytes.len()).all(|i| peek::<u8>(site + i) == bytes[i])
+            crate::patch::code_matches(site, bytes)
         })
     })
 }

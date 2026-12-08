@@ -160,6 +160,11 @@ static TRIP: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
 static TRIP_YES: Mutex<Option<Instant>> = Mutex::new(None);
 static TRIP_MADE: Mutex<Option<Instant>> = Mutex::new(None);
 static ARRIVAL_LOAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// The load being checked for an arrival and its first in-world frame (spec 2026-12-08/08: the check retries for
+/// [`roundtable::ARRIVAL_WINDOW`]).
+static ARRIVAL_FIRST: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+static NO_ARRIVAL_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const NO_ARRIVAL_LINE_MAX: u32 = 30;
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if addr < 0x10000 {
@@ -170,13 +175,13 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 /// A function entry reads as charted, or as a hook's jump (this mod hooks the warp core itself).
 fn entry_ok(site: usize, expected: &[u8]) -> bool {
-    let (b0, b1) = (peek::<u8>(site), peek::<u8>(site + 1));
+    let [b0, b1] = crate::patch::live_code::<2>(site);
     code_reads(site, expected) || (b0 == 0xFF && b1 == 0x25) || b0 == 0xE9
 }
 
@@ -333,7 +338,8 @@ pub fn install(base: usize) {
     // SAFETY: a byte-checked function entry whose stolen bytes (15) hold no relative instruction; the hook only
     // answers our own message id and forwards every other one.
     match unsafe {
-        ilhook::x64::hook_closure_retn(
+        crate::hook::place_retn(
+            "travel: MAP_TEXT_OFFSET",
             base + MAP_TEXT_OFFSET,
             map_text_hook,
             ilhook::x64::CallbackOption::None,
@@ -604,18 +610,54 @@ fn make_trip() -> bool {
 }
 
 /// After each completed load: a guest in another's world that arrived in the Roundtable Hold gets the game's own
-/// arrival state in its own save.
+/// arrival state in its own save. Checked every frame for up to [`roundtable::ARRIVAL_WINDOW`] after the load's first
+/// in-world frame (spec 2026-12-08/08: build 24 checked that first frame only, probably before the block id updated);
+/// a guest whose own trip or followed trip went there and is not there by then logs the block it saw. The retry is what
+/// first lets the arrival writes run in play: live switch `roundtable_arrival_wait` (off: build 24's single check).
 fn arrival_tick() {
     let load = crate::world_load::seq();
     if ARRIVAL_LOAD.load(Ordering::Relaxed) == load || !player_in_world() {
         return;
     }
-    ARRIVAL_LOAD.store(load, Ordering::Relaxed);
     if !crate::solo_rules::live_roundtable_trip() || in_session().is_none() {
+        ARRIVAL_LOAD.store(load, Ordering::Relaxed);
         return;
     }
-    if !roundtable::arrived(crate::boss_rules::own_block(), crate::flag_sync::world_type_now()) {
-        return;
+    let first = {
+        let Ok(mut f) = ARRIVAL_FIRST.lock() else { return };
+        match *f {
+            Some((l, at)) if l == load => at,
+            _ => {
+                let now = Instant::now();
+                *f = Some((load, now));
+                now
+            }
+        }
+    };
+    let block = crate::boss_rules::own_block();
+    let world = crate::flag_sync::world_type_now();
+    let wait = crate::solo_rules::live_roundtable_arrival_wait();
+    match roundtable::arrival_check(roundtable::arrived(block, world), first.elapsed(), wait) {
+        roundtable::ArrivalCheck::Wait => return,
+        roundtable::ArrivalCheck::NotHere => {
+            ARRIVAL_LOAD.store(load, Ordering::Relaxed);
+            // Only a load meant to reach the Roundtable (review fix: ordinary loads never use up the cap).
+            let own_trip = TRIP_MADE.lock().ok().and_then(|m| *m).is_some_and(|t| t.elapsed() < TRIP_ARRIVAL);
+            let followed = LAST_FOLLOW
+                .lock()
+                .ok()
+                .and_then(|l| *l)
+                .is_some_and(|(t, b)| b == roundtable::ROUNDTABLE_BLOCK && t.elapsed() < TRIP_ARRIVAL);
+            if wait
+                && roundtable::no_arrival_logged(world, own_trip, followed)
+                && crate::door_watch::take_line(&NO_ARRIVAL_LINES, NO_ARRIVAL_LINE_MAX, "roundtable: no-arrival lines")
+            {
+                let seen = block.map_or_else(|| "none".to_string(), |b| format!("{b:#x}"));
+                log::info!("roundtable: no arrival: block {seen} ({:.1} s after the load)", first.elapsed().as_secs_f32());
+            }
+            return;
+        }
+        roundtable::ArrivalCheck::Arrived => ARRIVAL_LOAD.store(load, Ordering::Relaxed),
     }
     let own = TRIP_MADE.lock().ok().and_then(|m| *m).is_some_and(|t| t.elapsed() < TRIP_ARRIVAL);
     let missed: Vec<String> = roundtable::ARRIVAL_WRITES

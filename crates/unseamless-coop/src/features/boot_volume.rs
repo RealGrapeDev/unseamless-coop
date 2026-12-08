@@ -71,8 +71,7 @@ fn install_copy_hook() {
         Err(_) => return,
     };
     let site = base + COPY_OFFSET;
-    // SAFETY: reads of the mapped image's .text at a charted function entry.
-    let ok = (0..COPY_PROLOGUE.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == COPY_PROLOGUE[i]);
+    let ok = crate::patch::code_matches(site, &COPY_PROLOGUE);
     if !ok {
         log::warn!("boot volume: the settings copy at {site:#x} does not read as expected; using the 60 s window");
         return;
@@ -80,7 +79,7 @@ fn install_copy_hook() {
     // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the body
     // forwards to the original and, once, writes the master volume after it.
     match unsafe {
-        ilhook::x64::hook_closure_retn(site, after_settings_copy, ilhook::x64::CallbackOption::None, ilhook::x64::HookFlags::empty())
+        crate::hook::place_retn("boot_volume: COPY_OFFSET", site, after_settings_copy, ilhook::x64::CallbackOption::None, ilhook::x64::HookFlags::empty())
     } {
         Ok(h) => {
             std::mem::forget(h);

@@ -217,24 +217,10 @@ fn lobby() -> Option<LobbyState> {
 // ---------------------------------------------------------------------------------------------------------------
 // Places: comparable across the open world's map tiles.
 
-/// A place in metres a distance can be taken in: the open world's tiles (areas 60 and 61; block bytes area, x, z,
-/// level; tile size 256 m << level) share one grid, every other map only itself.
-fn grid(block: u32, pos: [f32; 3]) -> (u32, [f32; 3]) {
-    let area = block >> 24;
-    let level = block & 0xff;
-    if (area == 60 || area == 61) && level <= 2 {
-        let size = 256.0 * (1u32 << level) as f32;
-        let (x, z) = (((block >> 16) & 0xff) as f32, ((block >> 8) & 0xff) as f32);
-        return ((area << 8) | level, [x * size + pos[0], pos[1], z * size + pos[2]]);
-    }
-    (block, pos)
-}
-
-/// How far apart two places are (`None`: different maps, not comparable).
+/// How far apart two places are (`None`: different maps, not comparable): the open world's tiles share one grid
+/// (moved into core with `grid` by spec 2026-12-08/08, which reuses them for Melina's block bridge).
 fn apart(a: (u32, [f32; 3]), b: (u32, [f32; 3])) -> Option<f32> {
-    let (ga, pa) = grid(a.0, a.1);
-    let (gb, pb) = grid(b.0, b.1);
-    (ga == gb).then(|| ((pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) + (pa[2] - pb[2]).powi(2)).sqrt())
+    unseamless_core::melina_mirror::apart(a, b)
 }
 
 fn moved(before: (u32, [f32; 3]), after: (u32, [f32; 3])) -> bool {
@@ -379,6 +365,10 @@ struct Pending {
     at: Instant,
     load: u32,
     quiet_since: Option<Instant>,
+    /// The "offer held - own boss fight on" line was written for this move (spec 2026-12-08/04).
+    held_said: bool,
+    /// When the hold for this game's own fight began (spec 2026-12-08/04 review fix: at most `OFFER_HOLD_MAX`).
+    held_since: Option<Instant>,
 }
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
@@ -480,6 +470,10 @@ pub fn on_moved(from: u64, text: &str) {
         log::warn!("follow_host: unreadable move from another game: {text:?}");
         return;
     };
+    // 2026-12-08 (docs/plans/2026-12-08/01): the host's story move is one of the death driver's triggers.
+    if host {
+        crate::boss_rules::note_host_moved();
+    }
     // The held death's follow belongs to `respawn_near_living`, the living guest's warp to `follow_host_moves`
     // (review 2026-12-03: both were gated on the second).
     let moves = crate::solo_rules::live_follow_host_moves();
@@ -528,7 +522,7 @@ pub fn on_moved(from: u64, text: &str) {
         return;
     }
     if let Ok(mut p) = PENDING.lock() {
-        *p = Some(Pending { spot, at: Instant::now(), load: crate::world_load::seq(), quiet_since: None });
+        *p = Some(Pending { spot, at: Instant::now(), load: crate::world_load::seq(), quiet_since: None, held_said: false, held_since: None });
     }
 }
 
@@ -537,6 +531,24 @@ pub fn on_moved(from: u64, text: &str) {
 fn follow_pending() {
     let Ok(mut guard) = PENDING.lock() else { return };
     let Some(p) = guard.as_mut() else { return };
+    // Spec 2026-12-08/04 decision 11 (`intro_by_walker`): the host's move reaches a guest whose own boss fight is on only
+    // after that fight ends (the wait restarts from its end). Review fix: only a fight this guest walked into (the host's
+    // notice named it the walker this load; a move out of the host's own fight, as the Grafted Scion's scripted loss, is
+    // followed as build 24 did), and at most `OFFER_HOLD_MAX` in all.
+    let held_for = p.held_since.map_or(Duration::ZERO, |t| t.elapsed());
+    if crate::world_load::seq() == p.load
+        && crate::solo_rules::live_intro_by_walker()
+        && unseamless_core::boss_intro::offer_waits(crate::boss_rules::fight_on(), crate::boss_intro::walked_here(), held_for)
+    {
+        p.held_since.get_or_insert_with(Instant::now);
+        if !p.held_said {
+            p.held_said = true;
+            log::info!("follow_host: offer held - own boss fight on");
+        }
+        p.at = Instant::now();
+        p.quiet_since = None;
+        return;
+    }
     let give_up = if crate::world_load::seq() != p.load {
         Some("this game loaded by itself meanwhile")
     } else if crate::solo_rules::player_alive() != Some(true) || crate::boss_rules::held() {

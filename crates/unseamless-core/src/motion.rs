@@ -595,6 +595,278 @@ pub mod model {
     }
 }
 
+/// A partner who flickers between two places after a ride (docs/plans/2026-12-08/03-partners-never-blink-after-a-ride.md,
+/// live switches `copy_flip_watch`, `ride_end_resync`, `copy_flip_rebuild`; PORT item 145): the pure decisions.
+///
+/// Static analysis of 2.7.2.0 (research 1-2): a character's four block words (+0x30 current block, +0x34 the block
+/// before it, +0x38 current origin, +0x3C the origin before it) and its chunk position are changed by one step,
+/// `0x1403F67E0(chr, ground hit)`, which re-bases the character when the hit's map differs from the one it holds. On a
+/// remote copy two callers feed it: the sync reader `0x1404DA000` with the sample's own ground hit, and, while the
+/// copy's ride node is in raw state 5 (a rider still linked to its horse), the ride link `0x140479980` with the horse's
+/// ground hit, every frame (through the partner lookup `0x1404F0A60`). A ride end that leaves the rider linked to a horse
+/// copy standing in another block makes the two callers alternate: one re-base each way per frame.
+pub mod flip {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    /// A frame counts when the copy moved more than this (metres) while this game's own player moved less: a real
+    /// origin shift of the map moves both.
+    pub const STEP_M: f32 = 10.0;
+    /// Counted frames within [`WINDOW`] that make an episode (and, after a correction, "still flipping").
+    pub const FRAMES: usize = 6;
+    pub const WINDOW: Duration = Duration::from_millis(500);
+    /// After a correction, the episode is looked at again this much later.
+    pub const RECHECK: Duration = Duration::from_secs(2);
+    /// An episode ends after this long without a counted frame.
+    pub const QUIET: Duration = Duration::from_secs(1);
+    /// A copy is re-synced at most once in this long, and at most [`SESSION_MAX`] times a session.
+    pub const COPY_EVERY: Duration = Duration::from_secs(30);
+    pub const SESSION_MAX: u32 = 3;
+    /// Frames a rider's current block word must disagree with its horse's before the ride link counts as the flip's
+    /// second writer.
+    pub const WORDS_FRAMES: u32 = 5;
+    /// After a ride-end message, a rider copy still linked to its horse this long is unlinked (a normal dismount on a
+    /// copy ends well within it), and only within [`RIDE_END_WINDOW`] of the message.
+    pub const RIDE_END_SETTLE: Duration = Duration::from_secs(1);
+    /// After a dismount start (kind 6, node 5 -> 7) the dismount animation runs on the copy: it is left this long.
+    pub const DISMOUNT_SETTLE: Duration = Duration::from_secs(3);
+    pub const RIDE_END_WINDOW: Duration = Duration::from_secs(10);
+
+    /// Whether this frame counts as a flip (pure): the copy stepped more than [`STEP_M`] while this game's own player
+    /// stepped less. A non-finite step never counts.
+    pub fn flip_frame(copy_step_m: f32, own_step_m: f32) -> bool {
+        copy_step_m.is_finite() && own_step_m.is_finite() && copy_step_m > STEP_M && own_step_m < STEP_M
+    }
+
+    /// What one frame's note did to the watch.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FlipNote {
+        /// Nothing new.
+        Quiet,
+        /// The episode begins: [`FRAMES`] counted frames within [`WINDOW`].
+        Started,
+        /// One more counted frame of a running episode (or one not yet making an episode).
+        Counted,
+        /// The episode is over (no counted frame for [`QUIET`]); how long it lasted, and whether no counted frame came
+        /// after its correction (`corrected`: the correction ended it).
+        Ended { lasted: Duration, corrected: bool },
+    }
+
+    /// The next step for a flipping copy.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FlipAction {
+        None,
+        /// Run the ride-link correction once.
+        Correct,
+        /// Still flipping [`RECHECK`] after the correction: re-sync the copy.
+        Rebuild,
+        /// Still flipping, but the copy's or the session's re-syncs are used up.
+        GiveUp,
+    }
+
+    /// One remote copy's flip episodes (times on any monotonic clock).
+    #[derive(Debug, Clone, Default)]
+    pub struct FlipWatch {
+        counted: VecDeque<Duration>,
+        /// The episode's first counted frame (`None`: no episode).
+        pub episode_from: Option<Duration>,
+        pub last_counted: Option<Duration>,
+        /// Counted frames in this episode.
+        pub frames: u32,
+        pub corrected_at: Option<Duration>,
+        pub rebuild_at: Option<Duration>,
+        pub gave_up: bool,
+        /// The copy's last re-sync (kept across episodes: the per-copy limit).
+        pub last_rebuild: Option<Duration>,
+    }
+
+    impl FlipWatch {
+        /// One frame: `counted` from [`flip_frame`].
+        pub fn note(&mut self, counted: bool, now: Duration) -> FlipNote {
+            if counted {
+                self.counted.push_back(now);
+                while self.counted.front().is_some_and(|t| now.saturating_sub(*t) > WINDOW) {
+                    self.counted.pop_front();
+                }
+                self.last_counted = Some(now);
+                if self.episode_from.is_some() {
+                    self.frames += 1;
+                    return FlipNote::Counted;
+                }
+                if self.counted.len() >= FRAMES {
+                    self.episode_from = self.counted.front().copied();
+                    self.frames = self.counted.len() as u32;
+                    return FlipNote::Started;
+                }
+                return FlipNote::Counted;
+            }
+            match (self.episode_from, self.last_counted) {
+                (Some(from), Some(last)) if now.saturating_sub(last) >= QUIET => {
+                    let corrected = self.corrected_at.is_some_and(|c| last <= c);
+                    self.end();
+                    FlipNote::Ended { lasted: last.saturating_sub(from), corrected }
+                }
+                _ => FlipNote::Quiet,
+            }
+        }
+
+        /// The episode is over (by itself or at a load); the per-copy limit is kept.
+        pub fn end(&mut self) {
+            *self = Self { last_rebuild: self.last_rebuild, ..Self::default() };
+        }
+
+        /// At least [`FRAMES`] counted frames within the last [`WINDOW`].
+        pub fn flipping(&self, now: Duration) -> bool {
+            self.counted.iter().filter(|t| now.saturating_sub(**t) <= WINDOW).count() >= FRAMES
+        }
+
+        /// Records the action taken.
+        pub fn mark(&mut self, action: FlipAction, now: Duration) {
+            match action {
+                FlipAction::None => {}
+                FlipAction::Correct => self.corrected_at = Some(now),
+                FlipAction::Rebuild => {
+                    self.rebuild_at = Some(now);
+                    self.last_rebuild = Some(now);
+                }
+                FlipAction::GiveUp => self.gave_up = true,
+            }
+        }
+    }
+
+    /// The next step for a copy (pure): an episode is corrected once at its start; still flipping [`RECHECK`] later it
+    /// is re-synced, at most once per copy in [`COPY_EVERY`] and [`SESSION_MAX`] times a session (`session_used` so far),
+    /// else given up (once).
+    pub fn flip_action(w: &FlipWatch, now: Duration, session_used: u32) -> FlipAction {
+        if w.episode_from.is_none() || w.rebuild_at.is_some() || w.gave_up {
+            return FlipAction::None;
+        }
+        let Some(corrected) = w.corrected_at else { return FlipAction::Correct };
+        if now.saturating_sub(corrected) < RECHECK || !w.flipping(now) {
+            return FlipAction::None;
+        }
+        let recent = w.last_rebuild.is_some_and(|t| now.saturating_sub(t) < COPY_EVERY);
+        if recent || session_used >= SESSION_MAX { FlipAction::GiveUp } else { FlipAction::Rebuild }
+    }
+
+    /// Whether a copy's block words disagree with a block it should hold (pure): its current block (`words[0]`, +0x30)
+    /// differs from `sample_block` and has for at least [`WORDS_FRAMES`] frames. An unknown block (-1) never disagrees.
+    pub fn words_disagree(words: [u32; 4], sample_block: u32, frames: u32) -> bool {
+        sample_block != u32::MAX && words[0] != u32::MAX && words[0] != sample_block && frames >= WORDS_FRAMES
+    }
+
+    /// The 0x12 ride message kinds (byte +0x38) as the receive handler `0x140478580` acts on them (static, 2.7.2.0):
+    /// 3 mounts (both nodes to 1 / 2 then 3 / 4), 5 finishes the mount (the ride module's +0x19E: a rider node 3 -> 5,
+    /// in the saddle), 6 starts the dismount (+0x19F: 5 -> 7), 4 ends the ride (the end request +0x1A0 with both copies
+    /// active; with the horse copy parked only the pending pair is cleared).
+    pub const KIND_MOUNT: u8 = 3;
+    pub const KIND_END: u8 = 4;
+    pub const KIND_SADDLED: u8 = 5;
+    pub const KIND_DISMOUNT: u8 = 6;
+
+    /// One rider copy's ride messages since its last mount (times on any monotonic clock).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct RideEnds {
+        /// The open ride end (`None`: none since the last mount).
+        pub end_at: Option<Duration>,
+        /// The open end is a dismount start (kind 6 or a node seen in 7), not an end (kind 4).
+        pub dismount: bool,
+        /// A mount (kind 3 or 5) came after the open end.
+        pub mounted_since: bool,
+    }
+
+    impl RideEnds {
+        /// One ride message (or a node seen dismounting: `KIND_DISMOUNT`). Returns whether a new ride end opened (the
+        /// ride-end line is written once per end). A mount and its finish (3, 5) are never an end; an end (4) after a
+        /// dismount start keeps the end open and restarts its settle at the end's own (shorter) time.
+        pub fn note(&mut self, kind: u8, now: Duration) -> bool {
+            match kind {
+                KIND_MOUNT | KIND_SADDLED => {
+                    self.mounted_since = true;
+                    false
+                }
+                KIND_END | KIND_DISMOUNT => {
+                    let dismount = kind == KIND_DISMOUNT;
+                    if self.end_at.is_none() || self.mounted_since {
+                        *self = Self { end_at: Some(now), dismount, mounted_since: false };
+                        return true;
+                    }
+                    if self.dismount && !dismount {
+                        *self = Self { end_at: Some(now), dismount: false, mounted_since: false };
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+
+        /// The open end, unless a mount came after it: (when, a dismount start).
+        pub fn open(&self) -> Option<(Duration, bool)> {
+            self.end_at.filter(|_| !self.mounted_since).map(|t| (t, self.dismount))
+        }
+    }
+
+    /// A rider copy seen after a ride-end message.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct RideEndView {
+        /// Its ride node is still in a rider state (raw 1, 3, 5 or 7).
+        pub linked: bool,
+        /// Its ride node is in the saddle (raw 5) with its horse copy active: the owner may still ride; never unlinked.
+        pub riding: bool,
+        /// The open end is a dismount start: [`DISMOUNT_SETTLE`] instead of [`RIDE_END_SETTLE`].
+        pub dismount: bool,
+        /// Time since the ride-end message.
+        pub since_end: Duration,
+        /// A mount message came after it.
+        pub mounted_since: bool,
+        /// A mount is pending on the copy (its pending ride word 5).
+        pub pending_mount: bool,
+        /// [`words_disagree`] against its horse's block.
+        pub disagree: bool,
+    }
+
+    /// Whether the rider is to be unlinked from its horse now (pure): still linked after a ride end, not in the saddle
+    /// of an active horse copy, no mount since or pending, within [`RIDE_END_WINDOW`], and either settled
+    /// ([`RIDE_END_SETTLE`], [`DISMOUNT_SETTLE`] after a dismount start) or already flipping its words.
+    pub fn ride_end_resync_due(v: &RideEndView) -> bool {
+        let settle = if v.dismount { DISMOUNT_SETTLE } else { RIDE_END_SETTLE };
+        v.linked
+            && !v.riding
+            && !v.mounted_since
+            && !v.pending_mount
+            && v.since_end <= RIDE_END_WINDOW
+            && (v.since_end >= settle || v.disagree)
+    }
+
+    /// Whether a raw ride node state is a rider's (the game's table `0x142A3F520`: 1, 3, 5 and 7 are the rider's, 2, 4, 6
+    /// and 8 the horse's, 0 none).
+    pub fn rider_state(raw: i32) -> bool {
+        matches!(raw, 1 | 3 | 5 | 7)
+    }
+
+    /// F4 (send side): this game's own horse goes out in the 0x04 enemy positions at the game's own pace, not every
+    /// frame: in a forced pass it is left out while its last record went out less than this long ago.
+    pub const OWN_HORSE_EVERY: Duration = Duration::from_millis(67);
+
+    /// Whether this game's own horse is left out of a 0x04 pass: only a forced pass (fast enemy sync) skips it, and only
+    /// while its last record is younger than [`OWN_HORSE_EVERY`]; a horse never sent goes out.
+    pub fn own_horse_skip(forced_pass: bool, since_sent: Option<Duration>) -> bool {
+        forced_pass && since_sent.is_some_and(|d| d < OWN_HORSE_EVERY)
+    }
+
+    /// F4 (receive side): another player's horse records come at the game's own pace when the previous one was applied
+    /// at least this long ago (a build 25 sender paces its horse at [`OWN_HORSE_EVERY`]; a build 24 sender still sends it
+    /// every frame).
+    pub const HORSE_PACED: Duration = Duration::from_millis(50);
+
+    /// Whether another player's horse copy is left off the enemy floor for this apply: only when its records arrive at
+    /// the game's own pace (the previous apply [`HORSE_PACED`] or more ago, or none yet); a horse sent every frame (a
+    /// build 24 peer's fast sync) keeps build 24's floor.
+    pub fn remote_horse_floor_off(since_prev_apply: Option<Duration>) -> bool {
+        since_prev_apply.is_none_or(|d| d >= HORSE_PACED)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,5 +1336,204 @@ mod tests {
             let riding = model::run(&setup(16.0, 20.0, 0, seed));
             assert!(riding.snaps > 50, "{riding:?}");
         }
+    }
+
+    // docs/plans/2026-12-08/03-partners-never-blink-after-a-ride.md (PORT item 145).
+    use std::time::Duration;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A frame where both the copy and this game's own player jump (the map's origin moved) is not a flip.
+    #[test]
+    fn an_origin_shift_that_moves_both_is_not_a_flip() {
+        assert!(!flip::flip_frame(33.0, 33.0), "both moved by the shift");
+        assert!(flip::flip_frame(33.0, 0.1), "only the copy jumped");
+        assert!(!flip::flip_frame(9.9, 0.0), "a fast rider's step is not a flip");
+        assert!(!flip::flip_frame(f32::NAN, 0.0) && !flip::flip_frame(33.0, f32::INFINITY));
+        let mut w = flip::FlipWatch::default();
+        for i in 0..20 {
+            assert_ne!(w.note(flip::flip_frame(33.0, 33.0), ms(i * 16)), flip::FlipNote::Started);
+        }
+        assert!(w.episode_from.is_none());
+    }
+
+    /// Six counted frames within half a second start an episode; five do not, nor six spread over more than 0.5 s.
+    #[test]
+    fn six_flips_in_half_a_second_trigger() {
+        let mut w = flip::FlipWatch::default();
+        let notes: Vec<_> = (0..6).map(|i| w.note(true, ms(i * 33))).collect();
+        assert_eq!(notes[..5], [flip::FlipNote::Counted; 5]);
+        assert_eq!(notes[5], flip::FlipNote::Started);
+        assert_eq!(w.episode_from, Some(ms(0)));
+        assert_eq!(flip::flip_action(&w, ms(170), 0), flip::FlipAction::Correct);
+        // Spread out: one every 120 ms never has six within 0.5 s.
+        let mut slow = flip::FlipWatch::default();
+        assert!((0..20).all(|i| slow.note(true, ms(i * 120)) != flip::FlipNote::Started));
+        assert_eq!(flip::flip_action(&slow, ms(2400), 0), flip::FlipAction::None);
+        // The episode ends after a quiet second and says how long it lasted.
+        assert_eq!(w.note(false, ms(600)), flip::FlipNote::Quiet);
+        assert_eq!(w.note(false, ms(1165)), flip::FlipNote::Ended { lasted: ms(165), corrected: false });
+        assert!(w.episode_from.is_none());
+    }
+
+    /// The correction comes first, once; a re-sync only when the copy still flips two seconds after it.
+    #[test]
+    fn a_rebuild_only_after_a_failed_correction() {
+        let mut w = flip::FlipWatch::default();
+        let mut t = 0;
+        while w.episode_from.is_none() {
+            w.note(true, ms(t));
+            t += 16;
+        }
+        assert_eq!(flip::flip_action(&w, ms(t), 0), flip::FlipAction::Correct);
+        w.mark(flip::FlipAction::Correct, ms(t));
+        let corrected = t;
+        // Still flipping, but not yet two seconds on.
+        while t < corrected + 1900 {
+            w.note(true, ms(t));
+            assert_eq!(flip::flip_action(&w, ms(t), 0), flip::FlipAction::None, "at {t}");
+            t += 16;
+        }
+        while t < corrected + 2000 {
+            w.note(true, ms(t));
+            t += 16;
+        }
+        assert_eq!(flip::flip_action(&w, ms(t), 0), flip::FlipAction::Rebuild);
+        w.mark(flip::FlipAction::Rebuild, ms(t));
+        assert_eq!(flip::flip_action(&w, ms(t + 16), 0), flip::FlipAction::None, "once per episode");
+        // Flip frames after the correction: when it ends, the correction did not end it.
+        assert!(matches!(w.note(false, ms(t + 1100)), flip::FlipNote::Ended { corrected: false, .. }));
+        // A correction that worked: nothing more.
+        let mut ok = flip::FlipWatch::default();
+        for i in 0..6 {
+            ok.note(true, ms(i * 16));
+        }
+        ok.mark(flip::FlipAction::Correct, ms(100));
+        assert_eq!(ok.note(false, ms(2200)), flip::FlipNote::Ended { lasted: ms(80), corrected: true }, "ended by the correction");
+        assert_eq!(flip::flip_action(&ok, ms(2200), 0), flip::FlipAction::None);
+    }
+
+    fn flipping_after_correction(w: &mut flip::FlipWatch, from: u64) -> u64 {
+        let mut t = from;
+        for _ in 0..6 {
+            w.note(true, ms(t));
+            t += 16;
+        }
+        w.mark(flip::flip_action(w, ms(t), 0), ms(t));
+        let end = t + 2100;
+        while t < end {
+            w.note(true, ms(t));
+            t += 16;
+        }
+        t
+    }
+
+    /// At most one re-sync per copy in 30 s and three a session; past them the episode is given up once.
+    #[test]
+    fn rebuild_limits_per_copy_and_session() {
+        let mut w = flip::FlipWatch::default();
+        let t = flipping_after_correction(&mut w, 0);
+        assert_eq!(flip::flip_action(&w, ms(t), 0), flip::FlipAction::Rebuild);
+        w.mark(flip::FlipAction::Rebuild, ms(t));
+        // The episode ends, a new one starts 10 s later: the copy's 30 s are not over.
+        w.end();
+        let t2 = flipping_after_correction(&mut w, t + 10_000);
+        assert_eq!(flip::flip_action(&w, ms(t2), 1), flip::FlipAction::GiveUp);
+        w.mark(flip::FlipAction::GiveUp, ms(t2));
+        assert_eq!(flip::flip_action(&w, ms(t2 + 16), 1), flip::FlipAction::None, "given up once");
+        // 40 s on: allowed again, unless the session's three are used.
+        w.end();
+        let t3 = flipping_after_correction(&mut w, t + 40_000);
+        assert_eq!(flip::flip_action(&w, ms(t3), 2), flip::FlipAction::Rebuild);
+        assert_eq!(flip::flip_action(&w, ms(t3), 3), flip::FlipAction::GiveUp);
+    }
+
+    /// The words count as disagreeing only after five frames, never against an unknown block.
+    #[test]
+    fn disagreeing_words_need_5_frames() {
+        let rider = [0x3c29_2600, 0x0a00_0000, 0x3c29_2600, 0x0a00_0000];
+        assert!(!flip::words_disagree(rider, 0x0a00_0000, 4));
+        assert!(flip::words_disagree(rider, 0x0a00_0000, 5));
+        assert!(!flip::words_disagree(rider, 0x3c29_2600, 50), "the same block");
+        assert!(!flip::words_disagree(rider, u32::MAX, 50), "the horse's block unknown");
+        assert!(!flip::words_disagree([u32::MAX; 4], 0x0a00_0000, 50), "a fresh copy's words");
+    }
+
+    /// The ride-end rule: a rider still linked a second after the end (or flipping its words sooner) is unlinked, never
+    /// after a new mount, with a mount pending, unlinked already, or ten seconds on.
+    #[test]
+    fn a_rider_left_linked_after_a_ride_end_is_unlinked() {
+        let v = flip::RideEndView {
+            linked: true,
+            riding: false,
+            dismount: false,
+            since_end: ms(1000),
+            mounted_since: false,
+            pending_mount: false,
+            disagree: false,
+        };
+        assert!(flip::ride_end_resync_due(&v));
+        assert!(!flip::ride_end_resync_due(&flip::RideEndView { since_end: ms(400), ..v }), "a normal dismount ends sooner");
+        assert!(flip::ride_end_resync_due(&flip::RideEndView { since_end: ms(400), disagree: true, ..v }));
+        assert!(!flip::ride_end_resync_due(&flip::RideEndView { linked: false, ..v }));
+        assert!(!flip::ride_end_resync_due(&flip::RideEndView { mounted_since: true, ..v }));
+        assert!(!flip::ride_end_resync_due(&flip::RideEndView { pending_mount: true, ..v }));
+        assert!(!flip::ride_end_resync_due(&flip::RideEndView { since_end: ms(10_001), ..v }));
+        assert!([1, 3, 5, 7].iter().all(|s| flip::rider_state(*s)));
+        assert!([0, 2, 4, 6, 8, -1].iter().all(|s| !flip::rider_state(*s)));
+        // In the saddle of an active horse copy: never, whatever the words say.
+        assert!(!flip::ride_end_resync_due(&flip::RideEndView { riding: true, disagree: true, since_end: ms(5000), ..v }));
+        // A dismount start gets the dismount animation's time first.
+        let d = flip::RideEndView { dismount: true, ..v };
+        assert!(!flip::ride_end_resync_due(&flip::RideEndView { since_end: ms(2900), ..d }));
+        assert!(flip::ride_end_resync_due(&flip::RideEndView { since_end: ms(3000), ..d }));
+    }
+
+    /// A mount (3) and its finish (5, the rider in the saddle) are never a ride end, so a partner who just mounted is
+    /// never unlinked; a dismount start (6) or an end (4) opens one end, logged once.
+    #[test]
+    fn a_mount_then_its_finish_is_never_a_ride_end() {
+        let mut r = flip::RideEnds::default();
+        assert!(!r.note(flip::KIND_MOUNT, ms(0)));
+        assert!(!r.note(flip::KIND_SADDLED, ms(800)));
+        assert_eq!(r.open(), None, "3 then 5: riding, no end");
+        // The dismount: 6 opens a dismount end (one line), a following 4 keeps it open with the end's shorter settle.
+        assert!(r.note(flip::KIND_DISMOUNT, ms(10_000)));
+        assert_eq!(r.open(), Some((ms(10_000), true)));
+        assert!(!r.note(flip::KIND_DISMOUNT, ms(10_100)), "the same end: no second line");
+        assert!(!r.note(flip::KIND_END, ms(10_400)));
+        assert_eq!(r.open(), Some((ms(10_400), false)));
+        assert!(!r.note(flip::KIND_END, ms(10_500)), "an end already open: no second line");
+        assert_eq!(r.open(), Some((ms(10_400), false)));
+        // A new mount closes it; the next end opens a new one.
+        assert!(!r.note(flip::KIND_MOUNT, ms(20_000)));
+        assert_eq!(r.open(), None);
+        assert!(!r.note(flip::KIND_SADDLED, ms(20_800)));
+        assert!(r.note(flip::KIND_END, ms(30_000)));
+        assert_eq!(r.open(), Some((ms(30_000), false)));
+        assert!(!r.note(9, ms(30_100)), "an unknown kind changes nothing");
+        assert_eq!(r.open(), Some((ms(30_000), false)));
+    }
+
+    /// F4's receive side: a horse whose records come at the game's own pace leaves the floor; one sent every frame (a
+    /// build 24 peer's fast sync) keeps it.
+    #[test]
+    fn a_horse_sent_every_frame_keeps_the_floor() {
+        assert!(flip::remote_horse_floor_off(None), "the first record");
+        assert!(flip::remote_horse_floor_off(Some(ms(67))));
+        assert!(flip::remote_horse_floor_off(Some(ms(50))));
+        assert!(!flip::remote_horse_floor_off(Some(ms(17))), "every frame: build 24's floor");
+        assert!(!flip::remote_horse_floor_off(Some(ms(49))));
+    }
+
+    #[test]
+    fn the_own_horse_goes_out_at_the_games_pace_in_forced_passes() {
+        assert!(flip::own_horse_skip(true, Some(ms(17))));
+        assert!(flip::own_horse_skip(true, Some(ms(66))));
+        assert!(!flip::own_horse_skip(true, Some(ms(67))), "67 ms: the game's own pace");
+        assert!(!flip::own_horse_skip(true, None), "never sent: it goes out");
+        assert!(!flip::own_horse_skip(false, Some(ms(17))), "the game's own pass is never touched");
     }
 }

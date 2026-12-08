@@ -43,7 +43,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 const TEST_OFFSET: usize = 0x1_4057_7f90 - 0x1_4000_0000;
 const TEST_PROLOGUE: [u8; 18] =
@@ -478,6 +478,20 @@ pub(crate) fn readable_now(addr: usize, len: usize) -> Option<bool> {
 #[track_caller]
 pub(crate) fn readable_always(addr: usize, len: usize) -> bool {
     readable_with(addr, len, false, std::panic::Location::caller()).unwrap_or(false)
+}
+
+/// The run of readable pages a fresh answer (under [`REGION_TTL`]) holds `addr` in: `[base, end)`, None when none does.
+/// world_mirror.rs (spec 2026-12-08/10, live switch `mirror_cheap_reads`) learns its flag heap from it once per load,
+/// right after its one [`readable_now`] there; nothing is asked of the OS here.
+pub(crate) fn cached_span(addr: usize) -> Option<(usize, usize)> {
+    let now = std::time::Instant::now();
+    let regions = REGIONS.try_lock().ok()?;
+    regions
+        .slots
+        .iter()
+        .flatten()
+        .find(|r| addr >= r.base && addr < r.end && now.saturating_duration_since(r.at) < REGION_TTL)
+        .map(|r| (r.base, r.end))
 }
 
 /// `budgeted`: the caller is a budgeted one ([`readable`] / [`readable_now`] outside [`Known::check`]); which budgets
@@ -926,7 +940,8 @@ pub(crate) fn take_line(counter: &AtomicU32, max: u32, what: &str) -> bool {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    (0..expected.len()).all(|i| peek::<u8>(site + i) == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 /// Whether `len` bytes of the game's code at `site` read `expected` (the probes' hook check).
@@ -944,7 +959,7 @@ pub(crate) fn install_probe_retn(probe: &str, name: &str, site: usize, prologue:
     }
     // SAFETY: a byte-checked function entry whose stolen bytes hold no relative instruction; the body calls the
     // original with the same registers and only reads.
-    match unsafe { hook_closure_retn(site, body, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn(name, site, body, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!("{probe}: {name} hooked at {site:#x}");
@@ -994,7 +1009,7 @@ fn install_region(base: usize, on: bool) {
             let site = base + REGION_OFFSET;
             // SAFETY: a byte-checked function entry whose moved bytes (the 16 checked ones) hold no relative instruction;
             // its two callers and its stack reads were checked too; the body forwards every argument unchanged.
-            match unsafe { hook_closure_retn(site, region_hook, CallbackOption::None, HookFlags::empty()) } {
+            match unsafe { crate::hook::place_retn("door_watch: REGION_OFFSET", site, region_hook, CallbackOption::None, HookFlags::empty()) } {
                 Ok(h) => {
                     std::mem::forget(h);
                     REGION_HOOKED.store(true, Ordering::Relaxed);

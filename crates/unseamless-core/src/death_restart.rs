@@ -205,6 +205,258 @@ pub fn place_says_dead(switch_on: bool, own_death_pending: bool, restart_ran_thi
     switch_on && own_death_pending && restart_ran_this_load
 }
 
+// ---- 2026-12-08 (docs/plans/2026-12-08/01-guest-death-after-a-boss-kill.md, PORT item 143) --------------------------
+//
+// The guest death chain's stop byte and the respawn driver. Static analysis of 2.7.2.0 (read-only): the guest chain's
+// steps `0x1405A7800`, `0x1405A7950` and `0x1405A7A50` (and the second copy's `0x1405A3D90`, `0x1405A3EE0`,
+// `0x1405A3FE0`) return at once when the byte at the death object's owner +0xC (`[[rcx]+0xC]`) is not 0; the only writer
+// of 1 in the Lua-event region is `BlockClear2` on its phantom branch. Build 24 keeps a phantom in the same load after a
+// boss clear (boss_clear_stays), so that byte stays set and the guest's next death in that load stops after its 4042
+// send (the Scion's forced death, 2026-12-08 G1).
+
+/// The driver's trigger (a): this long after the chain's 4042 send with no step (normal 3.26-3.35 s).
+pub const DRIVE_AFTER_4042: Duration = Duration::from_secs(5);
+/// The driver's trigger (b): this long after the death began with no go-home (normal about 8.3 s), only while the
+/// chain has sent no 4042 and none of its sends for [`SENDS_QUIET`] (a slow chain that still sends is running).
+pub const DRIVE_AFTER_DEATH: Duration = Duration::from_secs(12);
+/// Decision 5: an event trigger (c) acts only this long after the chain's 4042 send with no step (the YOU DIED is never
+/// cut short). Review of spec 01: 3.5 s left 0.15-0.25 s over the normal 3.26-3.35 s gap, which the game's own
+/// game-time timer can lose to a few slow frames; 4.5 s leaves over a second.
+pub const TRIGGER_AFTER_4042: Duration = Duration::from_millis(4500);
+/// Review of spec 01: once this death's step ran (the guest step's go-home is in it; the host step's comes later from
+/// its functor), only a go-home still missing this long after the step counts as a stall (the host chain's whole run,
+/// release to go-home, is 5.3-5.4 s live).
+pub const DRIVE_AFTER_STEP: Duration = Duration::from_secs(8);
+/// Trigger (b) waits until the chain's last send is this old.
+pub const SENDS_QUIET: Duration = Duration::from_secs(5);
+/// A driver step with no go-home and no load this long after it: the next step ([`next_fallback`]).
+pub const FALLBACK_AFTER: Duration = Duration::from_secs(5);
+/// The guest chain's Lua events (family 0x36) as this game sends them: 4063, 4090, 4042.
+pub const CHAIN_IDS: [u32; 3] = [4063, 4090, 4042];
+
+/// Why the driver finished a death.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveWhy {
+    /// (a) The chain sent 4042 and no step came within [`DRIVE_AFTER_4042`].
+    StalledAfter4042,
+    /// (b) No go-home within [`DRIVE_AFTER_DEATH`] of the death's start (no 4042, the chain's sends quiet).
+    NoStepIn12s,
+    /// The death step ran and no go-home came within [`DRIVE_AFTER_STEP`] of it.
+    NoGoHomeAfterStep,
+    /// (c) A host rest or world reset.
+    HostRested,
+    /// (c) The host's "H|" story move.
+    HostStoryMove,
+    /// (c) The session ended.
+    SessionEnded,
+    /// (c) Every other player down or gone.
+    PartnerGone,
+}
+
+impl DriveWhy {
+    /// The words for the lines.
+    pub fn text(self) -> &'static str {
+        match self {
+            DriveWhy::StalledAfter4042 => "4042 sent, no step after 5 s",
+            DriveWhy::NoStepIn12s => "no go-home 12 s after the death began",
+            DriveWhy::NoGoHomeAfterStep => "the death step ran, no go-home 8 s after it",
+            DriveWhy::HostRested => "the host rested or reset the world",
+            DriveWhy::HostStoryMove => "the host's story move",
+            DriveWhy::SessionEnded => "the session ended",
+            DriveWhy::PartnerGone => "every other player is down or gone",
+        }
+    }
+
+    /// Whether this is an event trigger (c), which waits for the chain's 4042 send plus [`TRIGGER_AFTER_4042`].
+    pub fn is_event(self) -> bool {
+        !matches!(self, DriveWhy::StalledAfter4042 | DriveWhy::NoStepIn12s | DriveWhy::NoGoHomeAfterStep)
+    }
+}
+
+/// What the death start does with the stop byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateClear {
+    /// Write it back to 0 before the first step runs.
+    Clear,
+    /// Leave it (why, for P1).
+    Leave(&'static str),
+}
+
+/// Decision 1: at this player's own death start, the stop byte read at the death object's owner +0xC (`None`:
+/// unreadable) is cleared only on a Client with `boss_clear_stays` on and only from exactly 1. The host is never written
+/// (its BlockClear2 branch never sets the byte); a byte other than 0 or 1 is not ours to touch.
+pub fn gate_clear(client: bool, stays_on: bool, byte: Option<u8>) -> GateClear {
+    match byte {
+        None => GateClear::Leave("unreadable"),
+        Some(b) if b > 1 => GateClear::Leave("not 0 or 1"),
+        Some(0) => GateClear::Leave("already 0"),
+        Some(_) if !client => GateClear::Leave("not a guest: log only"),
+        Some(_) if !stays_on => GateClear::Leave("boss_clear_stays off: the game's own trip home rebuilds it"),
+        Some(_) => GateClear::Clear,
+    }
+}
+
+/// Research 2's fallback (the death window): a byte this death cleared is set back to 1 once this death's go-home ran
+/// or this player is alive again, in the same load, while this player's character is there (not loading: review of
+/// spec 01, the owner may be in a reload's teardown before the load sequence moves) and the byte still reads 0 (a load
+/// or another writer since is left alone). The driver's own step does not end the window (decision 6's "otherwise":
+/// the driver writes no byte).
+pub fn restore_due(cleared: bool, same_load: bool, player_active: bool, window_over: bool, byte_now: Option<u8>) -> bool {
+    cleared && same_load && player_active && window_over && byte_now == Some(0)
+}
+
+/// A step the driver can run from where the chain stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The phantom's death step `0x1405A9330` (r8 = 0).
+    GuestStep,
+    /// The host's death step `0x1405A8590`.
+    HostStep,
+    /// solo_rules' stay-in-the-host's-world reload through the go-home wrapper (a Client only).
+    StayReload,
+}
+
+impl Step {
+    pub fn text(self) -> &'static str {
+        match self {
+            Step::GuestStep => "guest step",
+            Step::HostStep => "host step",
+            Step::StayReload => "stay-in-session reload",
+        }
+    }
+}
+
+/// This player's own death as the driver sees it: times since the death began.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnDeathTrace {
+    /// The chain's sends of 4063, 4090 and 4042 ([`CHAIN_IDS`], first of each).
+    pub sends: [Option<Duration>; 3],
+    /// The death step's entry (the guest or host step: the "0x1B" step after the chain's timer).
+    pub step: Option<Duration>,
+    /// The go-home that ran for this death, and its caller's rva.
+    pub go_home: Option<(Duration, usize)>,
+    /// A load came.
+    pub loaded: bool,
+    /// The driver acted: why, and when.
+    pub driven: Option<(DriveWhy, Duration)>,
+    /// The steps the driver ran, in order, and when the last one ran.
+    pub tried: Vec<Step>,
+    pub last_try: Option<Duration>,
+    /// An event trigger (c) seen before it could act (remembered, decision 5), and when.
+    pub noted: Option<(DriveWhy, Duration)>,
+}
+
+impl OwnDeathTrace {
+    /// One of the chain's sends (family 0x36): the first of each id is kept.
+    pub fn note_send(&mut self, id: u32, at: Duration) {
+        if let Some(i) = CHAIN_IDS.iter().position(|c| *c == id) {
+            self.sends[i].get_or_insert(at);
+        }
+    }
+
+    /// The 4042 send.
+    pub fn sent_4042(&self) -> Option<Duration> {
+        self.sends[2]
+    }
+
+    /// The chain's newest send (any of [`CHAIN_IDS`]).
+    pub fn last_send(&self) -> Option<Duration> {
+        self.sends.iter().flatten().max().copied()
+    }
+
+    /// Whether this death is over for the driver (its go-home ran or a load came).
+    pub fn finished(&self) -> bool {
+        self.go_home.is_some() || self.loaded
+    }
+
+    /// P3: `4063 +{t}, 4090 +{t}, 4042 +{t}, 0x1B +{t}|none, go-home {rva}|none +{t}, driver no|{why}`.
+    pub fn line(&self) -> String {
+        let t = |d: Option<Duration>| d.map_or_else(|| "none".to_string(), |d| format!("+{:.2}", d.as_secs_f32()));
+        let go = match self.go_home {
+            Some((d, rva)) => format!("{rva:#x} +{:.2}", d.as_secs_f32()),
+            None => "none".to_string(),
+        };
+        let driver = match self.driven {
+            Some((why, d)) => {
+                let tried: Vec<&str> = self.tried.iter().map(|s| s.text()).collect();
+                format!("{} at +{:.2} ({})", why.text(), d.as_secs_f32(), tried.join(" -> "))
+            }
+            None => "no".to_string(),
+        };
+        format!(
+            "4063 {}, 4090 {}, 4042 {}, 0x1B {}, go-home {go}, load {}, driver {driver}",
+            t(self.sends[0]),
+            t(self.sends[1]),
+            t(self.sends[2]),
+            t(self.step),
+            if self.loaded { "yes" } else { "no" }
+        )
+    }
+}
+
+/// Whether the driver is due for this own death (`now`: since it began; HP at the floor or below and an own death in
+/// this load are the caller's): not held, no go-home or load yet, not driven yet (once per death), no cutscene (and 1 s
+/// after one: `cutscene_quiet_1s`), not loading, and:
+/// - the death step already ran: only its go-home missing [`DRIVE_AFTER_STEP`] after it (review of spec 01: a running
+///   chain is never overtaken, so the host step's pending go-home never gets a second one);
+/// - 4042 sent, no step: (c) an event trigger (`trigger` now, or one remembered in `d.noted`) once 4042 is
+///   [`TRIGGER_AFTER_4042`] old, else (a) once it is [`DRIVE_AFTER_4042`] old;
+/// - no 4042 yet: (b) [`DRIVE_AFTER_DEATH`] since the death began with the chain's sends quiet for [`SENDS_QUIET`]
+///   (decision 5: before 4042 only (b) applies).
+pub fn driver_due(
+    d: &OwnDeathTrace,
+    now: Duration,
+    held: bool,
+    cutscene_quiet_1s: bool,
+    loading: bool,
+    trigger: Option<DriveWhy>,
+) -> Option<DriveWhy> {
+    if held || d.finished() || d.driven.is_some() || !cutscene_quiet_1s || loading {
+        return None;
+    }
+    if let Some(s) = d.step {
+        return (now >= s + DRIVE_AFTER_STEP).then_some(DriveWhy::NoGoHomeAfterStep);
+    }
+    if let Some(t) = d.sent_4042() {
+        if now >= t + DRIVE_AFTER_4042 {
+            return Some(DriveWhy::StalledAfter4042);
+        }
+        let event = trigger.filter(|w| w.is_event()).or(d.noted.map(|(w, _)| w));
+        return event.filter(|_| now >= t + TRIGGER_AFTER_4042);
+    }
+    (now >= DRIVE_AFTER_DEATH && d.last_send().is_none_or(|s| now >= s + SENDS_QUIET)).then_some(DriveWhy::NoStepIn12s)
+}
+
+/// The first step the driver runs: a Client's guest step, else (the host, or no session) the host step.
+pub fn first_step(client: bool) -> Step {
+    if client { Step::GuestStep } else { Step::HostStep }
+}
+
+/// The next step after `tried` gave no go-home or load: on a Client guest step -> host step -> stay-in-session reload
+/// -> none; elsewhere the host step alone (a host never runs the phantom's step, which leaves a session).
+pub fn next_fallback(client: bool, tried: &[Step]) -> Option<Step> {
+    let order: &[Step] = if client { &[Step::GuestStep, Step::HostStep, Step::StayReload] } else { &[Step::HostStep] };
+    order.iter().copied().find(|s| !tried.contains(s))
+}
+
+/// Whether the driver's next step is due: driven, no go-home or load, and [`FALLBACK_AFTER`] since its last step.
+pub fn fallback_due(d: &OwnDeathTrace, now: Duration) -> bool {
+    d.driven.is_some() && !d.finished() && d.last_try.is_some_and(|t| now >= t + FALLBACK_AFTER)
+}
+
+/// Decision 5's remembered trigger: an event seen before it could act is kept (the first one) until it acts.
+pub fn note_trigger(noted: Option<(DriveWhy, Duration)>, trigger: Option<DriveWhy>, now: Duration) -> Option<(DriveWhy, Duration)> {
+    noted.or(trigger.filter(|w| w.is_event()).map(|w| (w, now)))
+}
+
+/// Whether a death step call is refused (decision 2): a step of ours (the driver's or a quiet release's) already reached
+/// the game's step for this own death, this call is not ours, and it comes while this player's own death is still on
+/// (review of spec 01: per death, not per load; a step for another player's death, or after this player is up again,
+/// is never refused).
+pub fn refuse_step(our_step_ran_this_death: bool, ours: bool, own_death_on: bool) -> bool {
+    our_step_ran_this_death && !ours && own_death_on
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +717,197 @@ mod tests {
         assert!(place_says_dead(true, true, true), "the host's fall: its restart's go-home ran");
         assert!(!place_says_dead(true, false, true), "the mark expired or a new load");
         assert!(!place_says_dead(false, true, true), "death_restart_runs off: build 22");
+    }
+
+    // ---- 2026-12-08 (spec 01, PORT item 143) ----
+
+    #[test]
+    fn the_stop_byte_is_cleared_only_on_a_client_with_stays_on() {
+        assert_eq!(gate_clear(true, true, Some(1)), GateClear::Clear);
+        assert!(matches!(gate_clear(false, true, Some(1)), GateClear::Leave(_)), "the host only logs");
+        assert!(matches!(gate_clear(true, false, Some(1)), GateClear::Leave(_)), "boss_clear_stays off");
+        assert!(matches!(gate_clear(false, false, Some(1)), GateClear::Leave(_)));
+        assert_eq!(gate_clear(true, true, Some(0)), GateClear::Leave("already 0"));
+    }
+
+    #[test]
+    fn a_byte_other_than_0_or_1_is_left() {
+        assert_eq!(gate_clear(true, true, Some(2)), GateClear::Leave("not 0 or 1"));
+        assert_eq!(gate_clear(true, true, Some(0xFF)), GateClear::Leave("not 0 or 1"));
+        assert_eq!(gate_clear(true, true, None), GateClear::Leave("unreadable"));
+    }
+
+    #[test]
+    fn a_cleared_byte_is_set_back_only_after_its_death_in_the_same_load() {
+        assert!(restore_due(true, true, true, true, Some(0)));
+        assert!(!restore_due(false, true, true, true, Some(0)), "not cleared by this death");
+        assert!(!restore_due(true, false, true, true, Some(0)), "a load came");
+        assert!(!restore_due(true, true, false, true, Some(0)), "loading: the owner may be in teardown");
+        assert!(!restore_due(true, true, true, false, Some(0)), "the death still runs");
+        assert!(!restore_due(true, true, true, true, Some(1)), "someone set it already");
+        assert!(!restore_due(true, true, true, true, None), "unreadable");
+    }
+
+    fn secs(s: f32) -> Duration {
+        Duration::from_secs_f32(s)
+    }
+
+    /// G1's stall: 4063 at +0, 4090 at +1.47, 4042 at +4.82, then nothing.
+    fn g1() -> OwnDeathTrace {
+        let mut d = OwnDeathTrace::default();
+        d.note_send(4063, secs(0.0));
+        d.note_send(4090, secs(1.47));
+        d.note_send(4042, secs(4.82));
+        d
+    }
+
+    #[test]
+    fn the_driver_is_due_after_4042_with_no_0x1b() {
+        let d = g1();
+        assert_eq!(driver_due(&d, secs(9.81), false, true, false, None), None);
+        assert_eq!(driver_due(&d, secs(9.83), false, true, false, None), Some(DriveWhy::StalledAfter4042));
+        // A normal chain: the step 3.3 s after 4042, its go-home.
+        let mut ok = g1();
+        ok.step = Some(secs(8.1));
+        assert_eq!(driver_due(&ok, secs(10.0), false, true, false, None), None);
+        ok.go_home = Some((secs(8.1), 0x5A_93CD));
+        assert_eq!(driver_due(&ok, secs(30.0), false, true, false, None), None);
+        // The first of each send is kept; another id is ignored.
+        let mut d2 = g1();
+        d2.note_send(4042, secs(20.0));
+        d2.note_send(4079, secs(1.0));
+        assert_eq!(d2.sent_4042(), Some(secs(4.82)));
+    }
+
+    #[test]
+    fn the_driver_is_due_12_s_after_the_death() {
+        let d = OwnDeathTrace::default();
+        assert_eq!(driver_due(&d, DRIVE_AFTER_DEATH - Duration::from_millis(1), false, true, false, None), None);
+        assert_eq!(driver_due(&d, DRIVE_AFTER_DEATH, false, true, false, None), Some(DriveWhy::NoStepIn12s));
+        // Out of a session (no sends): the same.
+        assert_eq!(driver_due(&d, secs(15.0), false, true, false, None), Some(DriveWhy::NoStepIn12s));
+    }
+
+    #[test]
+    fn a_host_rest_or_session_end_drives_only_after_4042_and_4_5_s() {
+        let d = g1();
+        for why in [DriveWhy::HostRested, DriveWhy::HostStoryMove, DriveWhy::SessionEnded, DriveWhy::PartnerGone] {
+            assert_eq!(driver_due(&d, secs(8.33), false, true, false, Some(why)), None, "{why:?} 3.5 s after 4042: the step may be late");
+            assert_eq!(driver_due(&d, secs(9.31), false, true, false, Some(why)), None, "{why:?} inside the margin");
+            assert_eq!(driver_due(&d, secs(9.33), false, true, false, Some(why)), Some(why), "{why:?}");
+        }
+        // The timed triggers are not events.
+        assert!(!DriveWhy::StalledAfter4042.is_event());
+        assert!(!DriveWhy::NoStepIn12s.is_event());
+        assert!(!DriveWhy::NoGoHomeAfterStep.is_event());
+        assert_eq!(driver_due(&d, secs(9.33), false, true, false, Some(DriveWhy::NoStepIn12s)), None);
+    }
+
+    #[test]
+    fn a_trigger_before_4042_waits() {
+        // A rest at +2 s: no 4042 yet, nothing acts; remembered, it acts at 4042 + 4.5 s.
+        let mut d = OwnDeathTrace::default();
+        d.note_send(4063, secs(0.0));
+        d.noted = note_trigger(d.noted, Some(DriveWhy::HostRested), secs(2.0));
+        assert_eq!(d.noted, Some((DriveWhy::HostRested, secs(2.0))));
+        assert_eq!(driver_due(&d, secs(2.0), false, true, false, None), None);
+        d.note_send(4042, secs(4.82));
+        assert_eq!(driver_due(&d, secs(9.0), false, true, false, None), None);
+        assert_eq!(driver_due(&d, secs(9.33), false, true, false, None), Some(DriveWhy::HostRested));
+        // The first trigger is kept.
+        assert_eq!(note_trigger(d.noted, Some(DriveWhy::SessionEnded), secs(3.0)), Some((DriveWhy::HostRested, secs(2.0))));
+        assert_eq!(note_trigger(None, Some(DriveWhy::NoStepIn12s), secs(3.0)), None);
+        assert_eq!(note_trigger(None, None, secs(3.0)), None);
+        // With no 4042 ever, only (b) applies.
+        let late = OwnDeathTrace { noted: Some((DriveWhy::SessionEnded, secs(1.0))), ..OwnDeathTrace::default() };
+        assert_eq!(driver_due(&late, secs(11.0), false, true, false, None), None);
+        assert_eq!(driver_due(&late, secs(12.0), false, true, false, None), Some(DriveWhy::NoStepIn12s));
+    }
+
+    #[test]
+    fn never_while_held_in_a_cutscene_or_loading() {
+        let d = g1();
+        let late = secs(30.0);
+        assert_eq!(driver_due(&d, late, true, true, false, None), None, "held");
+        assert_eq!(driver_due(&d, late, false, false, false, None), None, "a cutscene or within 1 s of one");
+        assert_eq!(driver_due(&d, late, false, true, true, None), None, "loading");
+        let mut loaded = g1();
+        loaded.loaded = true;
+        assert_eq!(driver_due(&loaded, late, false, true, false, None), None, "a load came");
+        assert_eq!(driver_due(&d, late, false, true, false, None), Some(DriveWhy::StalledAfter4042));
+    }
+
+    #[test]
+    fn once_per_death() {
+        let mut d = g1();
+        assert!(driver_due(&d, secs(10.0), false, true, false, None).is_some());
+        d.driven = Some((DriveWhy::StalledAfter4042, secs(10.0)));
+        d.tried.push(Step::GuestStep);
+        d.last_try = Some(secs(10.0));
+        assert_eq!(driver_due(&d, secs(30.0), false, true, false, Some(DriveWhy::SessionEnded)), None);
+        // Its fallbacks come 5 s apart while nothing came.
+        assert!(!fallback_due(&d, secs(14.9)));
+        assert!(fallback_due(&d, secs(15.0)));
+        d.go_home = Some((secs(12.0), 0x5A_93CD));
+        assert!(!fallback_due(&d, secs(20.0)), "the go-home came");
+        assert!(!fallback_due(&OwnDeathTrace::default(), secs(20.0)), "never driven");
+        // A late game step after ours for this death is refused; our own calls pass; another death's step passes.
+        assert!(refuse_step(true, false, true));
+        assert!(!refuse_step(true, true, true));
+        assert!(!refuse_step(false, false, true));
+        assert!(!refuse_step(true, false, false), "this player is up again, or the step is another player's death");
+        assert!(d.line().contains("driver 4042 sent, no step after 5 s"));
+        assert!(d.line().contains("go-home 0x5a93cd +12.00"));
+        assert!(g1().line().contains("0x1B none, go-home none, load no, driver no"));
+    }
+
+    #[test]
+    fn a_running_step_is_never_overtaken() {
+        // The game's step ran 3.3 s after 4042 (the host step's go-home comes later from its functor).
+        let mut d = g1();
+        d.step = Some(secs(8.12));
+        for why in [None, Some(DriveWhy::PartnerGone), Some(DriveWhy::HostRested)] {
+            assert_eq!(driver_due(&d, secs(9.33), false, true, false, why), None, "an event trigger after the step");
+            assert_eq!(driver_due(&d, secs(12.0), false, true, false, why), None, "(b) after the step");
+        }
+        d.noted = Some((DriveWhy::PartnerGone, secs(3.0)));
+        assert_eq!(driver_due(&d, secs(16.1), false, true, false, None), None);
+        assert_eq!(driver_due(&d, secs(16.12), false, true, false, None), Some(DriveWhy::NoGoHomeAfterStep));
+        d.go_home = Some((secs(9.0), 0x5A_8CDD));
+        assert_eq!(driver_due(&d, secs(30.0), false, true, false, None), None, "its go-home came");
+    }
+
+    #[test]
+    fn a_slow_chain_that_still_sends_is_not_cut_into() {
+        // 4042 at +8.5 (a slow chain): (b) does not act at 12 s; (a) acts at 4042 + 5 s.
+        let mut d = OwnDeathTrace::default();
+        d.note_send(4063, secs(0.0));
+        d.note_send(4090, secs(4.0));
+        d.note_send(4042, secs(8.5));
+        assert_eq!(driver_due(&d, secs(12.0), false, true, false, None), None);
+        assert_eq!(driver_due(&d, secs(12.9), false, true, false, Some(DriveWhy::SessionEnded)), None, "4042 + 4.4 s");
+        assert_eq!(driver_due(&d, secs(13.0), false, true, false, Some(DriveWhy::SessionEnded)), Some(DriveWhy::SessionEnded));
+        assert_eq!(driver_due(&d, secs(13.5), false, true, false, None), Some(DriveWhy::StalledAfter4042));
+        // No 4042 yet but a send at +9: (b) waits for the sends to be quiet 5 s.
+        let mut s = OwnDeathTrace::default();
+        s.note_send(4063, secs(0.0));
+        s.note_send(4090, secs(9.0));
+        assert_eq!(s.last_send(), Some(secs(9.0)));
+        assert_eq!(driver_due(&s, secs(12.0), false, true, false, None), None);
+        assert_eq!(driver_due(&s, secs(13.9), false, true, false, None), None);
+        assert_eq!(driver_due(&s, secs(14.0), false, true, false, None), Some(DriveWhy::NoStepIn12s));
+    }
+
+    #[test]
+    fn fallback_order_guest_host_stay() {
+        assert_eq!(first_step(true), Step::GuestStep);
+        assert_eq!(first_step(false), Step::HostStep);
+        assert_eq!(next_fallback(true, &[]), Some(Step::GuestStep));
+        assert_eq!(next_fallback(true, &[Step::GuestStep]), Some(Step::HostStep));
+        assert_eq!(next_fallback(true, &[Step::GuestStep, Step::HostStep]), Some(Step::StayReload));
+        assert_eq!(next_fallback(true, &[Step::GuestStep, Step::HostStep, Step::StayReload]), None);
+        // The host (or no session): its own step only.
+        assert_eq!(next_fallback(false, &[]), Some(Step::HostStep));
+        assert_eq!(next_fallback(false, &[Step::HostStep]), None);
     }
 }

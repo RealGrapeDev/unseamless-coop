@@ -40,7 +40,7 @@ use eldenring::cs::{
     BonfireWarpParam, CSSessionManager, GameAreaParam, GameDataMan, ItemLotParam_enemy, ItemLotParam_map, LobbyState,
     ShopLineupParam, ShopLineupParam_Recipe, SoloParamRepository,
 };
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::protocol::progress_kind;
 use unseamless_core::roundtable;
 
@@ -48,10 +48,25 @@ use crate::solo_rules::Live;
 
 mod grace_gift;
 mod handins;
+mod home_pending;
 mod melina_share;
 mod npc_steps;
 
 pub(crate) use grace_gift::note_grace_talk_esd;
+pub(crate) use home_pending::save_started;
+
+/// The talk ESD id of the talk command running now on the game thread (docs/plans/2026-12-08/06, research 6).
+pub(crate) fn talk_esd_running() -> Option<i32> {
+    grace_gift::talk_esd_now(BASE.load(Ordering::Relaxed))
+}
+
+/// docs/plans/2026-12-08/06-spirit-ashes-in-co-op.md decision 6 (live switch `spirit_stones`, the `note_grace_talk_esd`
+/// precedent): a Talk flag set while a rebirth monument's command runs stays this game's own (each player's stone is its
+/// own); BuddyGenerator's flag (tag kind 1) is `Other` and never shared either.
+fn stone_flag_stays_local(talk: bool, esd: Option<i32>, stone: impl Fn(u32) -> bool, on: bool) -> bool {
+    on && talk && esd.and_then(|e| u32::try_from(e).ok()).is_some_and(stone)
+}
+static STONE_FLAG_LOGS: AtomicU32 = AtomicU32::new(0);
 
 const SET_FLAG_OFFSET: usize = 0x1_405d_3410 - 0x1_4000_0000;
 const SET_FLAG_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x30];
@@ -612,8 +627,8 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 fn lobby() -> Option<LobbyState> {
@@ -780,7 +795,7 @@ pub fn install(base: usize) {
             continue;
         }
         // SAFETY: a byte-verified function entry; the body forwards to the original.
-        match unsafe { hook_closure_retn(site, body, CallbackOption::None, HookFlags::empty()) } {
+        match unsafe { crate::hook::place_retn(name, site, body, CallbackOption::None, HookFlags::empty()) } {
             Ok(h) => {
                 std::mem::forget(h);
                 log::info!("flag_sync: {name} hooked at {site:#x}");
@@ -801,7 +816,7 @@ pub fn install(base: usize) {
     let site = base + LOT_FILTER_OFFSET;
     if code_reads(site, &LOT_FILTER_PROLOGUE) {
         // SAFETY: a byte-verified function entry; the body forwards to the original.
-        match unsafe { hook_closure_retn(site, gate_lot_filter, CallbackOption::None, HookFlags::empty()) } {
+        match unsafe { crate::hook::place_retn("flag_sync: item-lot filter", site, gate_lot_filter, CallbackOption::None, HookFlags::empty()) } {
             Ok(h) => {
                 std::mem::forget(h);
                 log::info!("flag_sync: item-lot filter hooked at {site:#x} (a guest's drops roll as a single player's)");
@@ -818,7 +833,7 @@ pub fn install(base: usize) {
         return;
     }
     // SAFETY: a byte-verified function entry; the body forwards to the original.
-    match unsafe { hook_closure_retn(site, gate_give_item, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("flag_sync: direct item give", site, gate_give_item, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             GIVE_HOOKED.store(true, Ordering::Relaxed);
@@ -1084,6 +1099,8 @@ fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
     let applying = APPLYING.load(Ordering::Relaxed);
     let home = HOME_WRITING.load(Ordering::Relaxed);
     let _ = catch_unwind(|| temp_note(set_id, set_on, caller, applying, home));
+    // docs/plans/2026-12-08/11: a co-op write still waiting for a save, changed here since by something else.
+    let _ = catch_unwind(|| home_pending::setter_change(set_id, applying, caller));
     if let Some((id, Some(old))) = before {
         let tag_kind = peek::<u8>(r.r9 as usize);
         let _ = catch_unwind(|| learn_note(id, old, set_on, caller, tag_kind));
@@ -1300,7 +1317,9 @@ fn after_set(r: &Registers, id: u32, old: bool) {
         }
         sets.insert(id, std::time::Instant::now());
     }
-    if FLAG_LOGS.fetch_add(1, Ordering::Relaxed) < FLAG_LOG_MAX {
+    if flag_line_open(&FLAG_LINE_CAPS, id, "lines of one flag", unseamless_core::log_budget::FLAG_LINES)
+        && FLAG_LOGS.fetch_add(1, Ordering::Relaxed) < FLAG_LOG_MAX
+    {
         let name = if kind == 1 { c_string(peek::<usize>(tag + 8)) } else { String::new() };
         let on = if state { "on" } else { "off" };
         log::info!("flag: {id} {on} [{class:?}] tag kind {kind} {name} caller rva {ret:#x} world {}", world_type());
@@ -1336,6 +1355,14 @@ fn after_set(r: &Registers, id: u32, old: bool) {
     // its own; the award keeps the whole accepted state in its own save (melina_share.rs). The talk's own 4680 is also a
     // trigger of the guest's acceptance (live switch `melina_share_guest_first`).
     if melina_share::keeps_own(id, state, class == Class::Talk) {
+        return;
+    }
+    if class == Class::Talk
+        && stone_flag_stays_local(true, talk_esd_running(), crate::features::summons::is_stone_esd, crate::solo_rules::live_spirit_stones())
+    {
+        if capped(&STONE_FLAG_LOGS, 50) {
+            log::info!("flag_sync: talk flag {id} {} set by a rebirth monument stays this game's own", if state { "on" } else { "off" });
+        }
         return;
     }
     if !state {
@@ -1397,6 +1424,15 @@ fn after_set(r: &Registers, id: u32, old: bool) {
         note_remembrance(id);
         crate::progress::report(KIND_REMEMBRANCE, id, own_name());
     }
+    // docs/plans/2026-12-08/09-the-games-own-banners.md decision 4 (live switch `grace_banner_near`): a grace this game lit
+    // because the partner touched it (the guest's game lights a host's discovery silently) is the partner's discovery,
+    // not this player's: it is not sent back (build 24 echoed it). Its source is recorded for the partner's report.
+    if class == Class::Grace && !crate::game_banner::grace_lit(id) {
+        if keep_for_own_world(id) && settled_in_world() {
+            home_write(id, true);
+        }
+        return;
+    }
     let transient = matches!(class, Class::Emevd | Class::Talk) && note_on(id);
     let sync_kind = match class {
         Class::Grace => progress_kind::GRACE,
@@ -1407,6 +1443,8 @@ fn after_set(r: &Registers, id: u32, old: bool) {
         Class::Object => return,
         Class::Boss => {
             boss_defeated();
+            // Spec 09 decision 6: this game's own kill goes out as kind 68 too (its banner type and entity).
+            crate::game_banner::own_boss_flag(id);
             KIND_BOSS
         }
         Class::Death => KIND_DEATH,
@@ -1594,8 +1632,9 @@ fn gate_award_lot(regs: *mut Registers, ori: usize) -> usize {
     }
     if let Some(probe) = probe {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
-            probe.end(lot, r.r8 as u32, r.r9 as u32, caller);
+            // Spec 2026-12-08/14 decision 4: the absolute return address and the entry stack (item_popup names the module).
+            let ret = if r.rsp != 0 { peek::<usize>(r.rsp as usize) } else { 0 };
+            probe.end(lot, r.r8 as u32, r.r9 as u32, ret, r.rsp as usize);
         }));
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1820,6 +1859,12 @@ fn set_flag_raw(id: u32, on: bool, log: u8) -> bool {
     true
 }
 
+/// A grace's place name, or "a site of grace ({flag})" (the grace texts and the banner lines).
+pub(crate) fn grace_place(flag: u32) -> String {
+    let name = with_tables(|t| t.graces.get(&flag).copied()).flatten().and_then(place_name);
+    name.unwrap_or_else(|| format!("a site of grace ({flag})"))
+}
+
 pub(crate) fn place_name(text_id: i32) -> Option<String> {
     let base = BASE.load(Ordering::Relaxed);
     let repo = peek::<usize>(base + MSG_REPO_OFFSET);
@@ -1895,6 +1940,7 @@ pub fn tick() {
         track_load();
         world_flags_tick();
         melina_share::tick();
+        home_pending::tick();
     }));
 }
 
@@ -1978,10 +2024,13 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
             }
             // A grace is shared both ways (owner); on a guest the write above reached its own save (the grace groups are
             // its own in another's world), and the setter hook checks its era.
-            let name = with_tables(|t| t.graces.get(&e.id).copied()).flatten().and_then(place_name);
-            let place = name.unwrap_or_else(|| format!("a site of grace ({})", e.id));
-            if !already {
-                notice(format!("{} discovered {place}", e.who));
+            // docs/plans/2026-12-08/09-the-games-own-banners.md (owner ruling R2, live switch `grace_banner_near`): the
+            // game's own banner for a near player, our text for a far one, nothing when this player had its own banner
+            // or the grace was lit here before; decided 0.5 s later on game_banner's tick. Off: build 24's rule.
+            if crate::solo_rules::live_grace_banner_near() {
+                crate::game_banner::queue_grace(e.id, e.from, &e.who, already);
+            } else if !already {
+                notice(format!("{} discovered {}", e.who, grace_place(e.id)));
             }
         }
         // A flag this game changed in the last 90 s: no longer dropped (live switch `held_flags`); the two 90 s arms
@@ -2028,9 +2077,16 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
             if keep_for_own_world(e.id) {
                 home_write(e.id, true);
             }
+            // Owner ruling R3 (docs/plans/2026-12-08/09-the-games-own-banners.md, no switch): no text of ours for a boss
+            // on any path; the game's own felled banner covers it (game_banner.rs gives it to a player whose game did
+            // not show it).
             if e.kind == KIND_BOSS {
                 boss_defeated();
-                notice(format!("{} defeated a great enemy", e.who));
+                log::info!(
+                    "flag_sync: {}'s boss flag {} applied (the game's banner covers it)",
+                    unseamless_core::diagnostics::peer_tag(e.from),
+                    e.id
+                );
             }
             log::info!("flag_sync: applied {} flag {} from {}", kind_name(e.kind), e.id, e.who);
         }
@@ -2155,6 +2211,21 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         // (docs/plans/2026-12-07/04-parry-claims-dry-run.md).
         crate::claim_watch::KIND_PARRY_CLAIM => crate::claim_watch::on_claim_word(e.from, &e.who),
         crate::claim_watch::KIND_PARRY_ANSWER => crate::claim_watch::on_answer_word(e.from, &e.who),
+        // A boss intro by its walker (docs/plans/2026-12-08/04, kinds 62-66): the host's notice, a walker's skip and its
+        // scene's phases, the host's boss-start list, the far fight's word (reserved, logged).
+        crate::boss_intro::KIND_INTRO_NOTICE
+        | crate::boss_intro::KIND_SCENE_SKIP
+        | crate::boss_intro::KIND_SCENE_PHASE
+        | crate::boss_intro::KIND_BOSS_STARTS
+        | crate::boss_intro::KIND_FAR_FIGHT => crate::boss_intro::on_progress(e.from, e.kind, e.id, &e.who),
+        // docs/plans/2026-12-08/06-spirit-ashes-in-co-op.md (append-only, kind 67): a member has room for a create of
+        // this game's spirit that it dropped: that one create is sent again (id = its handle folded).
+        crate::spirit_share::KIND_SPIRIT_ROOM => crate::spirit_share::on_room(e.id),
+        // Spec 06 after its review (append-only, kind 69): the host's spirit slot for one guest.
+        crate::features::summons::KIND_SPIRIT_SLOT => crate::features::summons::on_slot(e.id, &e.who),
+        // Another game's own boss kill: its felled banner type for a player here that was not near (spec
+        // 2026-12-08/09 decision 6).
+        crate::game_banner::KIND_BOSS_BANNER => crate::game_banner::on_kill_word(e.from, e.id, &e.who),
         // A kind this build does not know (a newer build's): ignored, a few lines per kind and session (review of build
         // 24: a newer host's keepalives arrive every second).
         other => {
@@ -2298,6 +2369,8 @@ pub(crate) fn home_write(id: u32, on: bool) -> bool {
     // The persistence proof: every own-save write that read back, temp map flags left out (a load clears those).
     if ok && !reset_cleared(id) {
         proof_note(id, on);
+        // docs/plans/2026-12-08/11: kept until a save has it, and the save asked for (live switch `coop_write_saves`).
+        home_pending::note_write(id, on);
     }
     // The temp ones turned on are remembered instead, and read back once this game is home (log only).
     if ok && on && reset_cleared(id) {
@@ -2446,6 +2519,7 @@ fn gate_group_rebuild(regs: *mut Registers, ori: usize) -> usize {
                 retire_old_queue("in the load, before the map's scripts");
             }
             proof_check("in the load");
+            home_pending::first_load("in the load, before the map's scripts");
         }));
     }
     ret as usize
@@ -2458,7 +2532,7 @@ fn install_home_write(base: usize) {
         return;
     }
     // SAFETY: a byte-verified function entry (rcx = flagman, no stack arguments); the body forwards to the original.
-    match unsafe { hook_closure_retn(site, gate_group_rebuild, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("flag_sync: GROUP_REBUILD_OFFSET", site, gate_group_rebuild, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!(
@@ -2490,6 +2564,7 @@ fn own_world_tick(lobby: Option<LobbyState>) {
     }
     retire_old_queue("after the load");
     proof_check("after the load, its scripts may have run");
+    home_pending::first_load("after the load, its scripts may have run");
     // The temp map flags the last session wrote home: read once after the first load at home (log only).
     home_temp_read(HomeRead::FirstFrame { loaded: crate::join_speed::loads() != AWAY_LOADS.load(Ordering::Relaxed) });
     // This run's co-op writes so far were made before coming home: a later process must not judge "a save made in
@@ -2615,10 +2690,7 @@ static PROOF_DIRTY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// before.
 fn check_return_sites(base: usize) {
     let set = base + SET_FLAG_OFFSET;
-    let calls = |ret: usize| {
-        let site = base + ret - 5;
-        peek::<u8>(site) == 0xE8 && (base + ret).wrapping_add_signed(peek::<i32>(site + 1) as isize) == set
-    };
+    let calls = |ret: usize| crate::patch::call_target(base + ret - 5) == Some(set);
     let items = RET_NET_RECEIVED.iter().all(|ret| calls(*ret)) && calls(RET_ITEM_PICKUP);
     let resend = RET_EMEVD_NET.iter().all(|ret| calls(*ret));
     RET_SITES_OK.store(items, Ordering::Relaxed);
@@ -3535,6 +3607,35 @@ fn temp_answered(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) 
     }
 }
 
+/// docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md decision 1 (`log_budgets`): one flag's `flag:` lines and one
+/// temp flag's reset-watch lines, each at most 2 a load (build 24: 359 KB of `flag:` lines on the host; one guest temp
+/// flag, 18002023, alone wrote 666 reset-watch lines). A flag's first lines of a load are always written. Review: "a
+/// load" is [`crate::world_load::log_scope`], which also starts over when a session member joins or leaves.
+static FLAG_LINE_CAPS: std::sync::Mutex<Option<unseamless_core::log_budget::PerKey<u32>>> = std::sync::Mutex::new(None);
+static TEMP_LINE_CAPS: std::sync::Mutex<Option<unseamless_core::log_budget::PerKey<u32>>> = std::sync::Mutex::new(None);
+
+/// Whether flag `id`'s line is written under `caps` (one cap line a load; a busy lock writes the line, as build 24 did).
+fn flag_line_open(caps: &std::sync::Mutex<Option<unseamless_core::log_budget::PerKey<u32>>>, id: u32, what: &str, max: u32) -> bool {
+    use unseamless_core::log_budget::{Admit, Per, cap_line};
+    if !crate::solo_rules::live_log_budgets() {
+        return true;
+    }
+    // Review: the scope also moves when a member joins or leaves (a host stays in one load through a guest's rejoin).
+    let scope = crate::world_load::log_scope();
+    let step = match caps.try_lock() {
+        Ok(mut g) => g.get_or_insert_with(Default::default).admit(scope, id, max),
+        Err(_) => return true,
+    };
+    match step {
+        Admit::Write => true,
+        Admit::Cap => {
+            log::info!("{} (first: flag {id})", cap_line(what, max, Per::Load));
+            false
+        }
+        Admit::Skip => false,
+    }
+}
+
 /// Per frame: the reset watch (in or out of a session), and the time-out of a followed reset's ask.
 fn reset_tick(lobby: Option<LobbyState>) {
     if let Some(mut w) = RESET_WATCH.lock().ok().and_then(|mut w| w.take()) {
@@ -3547,7 +3648,9 @@ fn reset_tick(lobby: Option<LobbyState>) {
             }
             entry.1 = v;
             w.changes += 1;
-            if w.lines < RESET_WATCH_LINES {
+            if w.lines < RESET_WATCH_LINES
+                && flag_line_open(&TEMP_LINE_CAPS, id, "reset-watch lines of one temp flag", unseamless_core::log_budget::TEMP_FLAG_LINES)
+            {
                 w.lines += 1;
                 let ms = w.at.elapsed().as_millis();
                 match temp_touched(id).filter(|(t, _)| *t > w.sampled) {
@@ -4445,6 +4548,70 @@ mod sign_flag_tests {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// docs/plans/2026-12-08/06-spirit-ashes-in-co-op.md decision 6: a Talk flag set while a rebirth monument's command
+    /// runs stays local; any other talk's flag, a flag of another class, or the switch off (build 24) is shared as before.
+    #[test]
+    fn stone_flags_stay_local() {
+        let stone = |e: u32| unseamless_core::spirits::is_stone_esd(e, &[]);
+        assert!(stone_flag_stays_local(true, Some(2000), stone, true));
+        assert!(!stone_flag_stays_local(true, Some(2000), stone, false), "switch off: build 24");
+        assert!(!stone_flag_stays_local(false, Some(2000), stone, true), "not a Talk flag");
+        assert!(!stone_flag_stays_local(true, Some(1000), stone, true), "another talk");
+        assert!(!stone_flag_stays_local(true, None, stone, true), "the running talk is not known");
+        assert!(!stone_flag_stays_local(true, Some(-1), stone, true));
+    }
+
+    /// docs/plans/2026-12-08/09-the-games-own-banners.md decision 4: the setter's grace arm asks game_banner::grace_lit,
+    /// which reports a light only when the partner's own touch did not cause it (the core rule flag_sync follows).
+    #[test]
+    fn a_light_by_the_partners_touch_is_not_reported() {
+        use unseamless_core::banners::{LightSource, light_source, reported};
+        let ms = Duration::from_millis;
+        // The guest's game lit the host's discovery 16 ms after the host's 4079 arrived: not this player's discovery.
+        let source = light_source(None, Some(ms(16)));
+        assert_eq!(source, LightSource::PartnerTouch);
+        assert!(!reported(source, true));
+        // Its own touch, or a script, is still reported; with the switch off, build 24 reported every light.
+        assert!(reported(light_source(Some(ms(50)), Some(ms(16))), true));
+        assert!(reported(light_source(None, None), true));
+        assert!(reported(source, false));
+        // The arm is in the setter, before the report.
+        let text = include_str!("flag_sync.rs");
+        let arm = text.find("if class == Class::Grace && !crate::game_banner::grace_lit(id)").expect("the grace arm");
+        let report = text.find("crate::progress::report(sync_kind, id, own_name());").expect("the report");
+        assert!(arm < report);
+    }
+
+    /// Owner ruling R3: our boss text is gone on every path (no switch): no source file of the crate holds it, and the
+    /// boss arm and game_banner never call coop_messages for a boss.
+    #[test]
+    fn no_boss_text_on_any_path() {
+        let old = ["defeated a ", "great enemy"].concat();
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("src folder").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        for path in files {
+            let text = std::fs::read_to_string(&path).expect("source file");
+            assert!(!text.contains(&old), "{} still holds the old boss text", path.display());
+        }
+        let banner = include_str!("game_banner.rs");
+        let boss = &banner[banner.find("// ---- boss kills").expect("boss part")..banner.find("// ---- the frame tick").expect("tick part")];
+        assert!(!boss.contains("show_notice") && !boss.contains("coop_messages"), "a boss path shows a text");
+        let text = include_str!("flag_sync.rs");
+        let arm = &text[text.find("if e.kind == KIND_BOSS {").expect("boss arm")..];
+        let arm = &arm[..arm.find("log::info!(\"flag_sync: applied").expect("arm end")];
+        assert!(!arm.contains("notice("), "the boss arm shows a text");
+    }
 
     /// docs/plans/2026-12-07c/05 (decision 2): the wipe's reset clears every on flag of the fight's blocks (G 02:00:58:
     /// the 56 cap left 118 others on), and nothing of another block.

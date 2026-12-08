@@ -29,16 +29,28 @@
 //! grace_map does (a pointer check); the work (an ask, an answer, a push, an apply) checks memory through [`readable`]:
 //! an address the OS answered for is kept for the (mode switches, load, generation) key, else the last second's regions,
 //! else `os_check_budget`'s budgeted ask; over the budget the work waits for a later frame ([`BUSY`]).
+//!
+//! Build 25 (docs/plans/2026-12-08/10-world-mirror-without-hitches.md, PORT item 152, live switch `mirror_cheap_reads`):
+//! build 24's per-read checks cost the host 1285 OS queries of about 14 ms each (18.3 s), all in ONE committed run of
+//! the flag manager's heap. Now [`readable`] answers from that heap's range, learned once per (mode switches, load) with
+//! one budgeted OS query ([`in_heap`], at most `HEAP_RANGES_MAX`); an address outside it is not read. The host re-reads
+//! every 5 s (sooner after a load). And the per-world test: the game's own setup looks up 10,000 keys of the groups
+//! 90000-99999 in the `+0x158` tree, so build 24's walk (cap 8192) never finished and every group read "not per-world"
+//! (G2: 100 of 100 skipped); with the switch the walk's cap is `WORLD_TREE_MAX`, a whole walk is kept for the load and a
+//! partial one is never taken for the whole (switch off: build 24's walk, cap 8192, so off writes nothing build 24 did
+//! not). The learned ranges are trusted only while the player is active (a load starts them again).
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
 use unseamless_core::transport::PeerId;
-use unseamless_core::world_mirror::{self as wm, AskStep, GROUP_BYTES, QUEST_GROUPS, Skip, Thing, Why};
+use unseamless_core::world_mirror::{
+    self as wm, AskStep, GROUP_BYTES, GroupSkip, NodeRead, QUEST_GROUPS, Skip, Thing, TreeFail, TreeNode, TreeWalk, Why,
+};
 
 /// A guest's ask: `"{name}|{seq}.{part}.{parts}.{why}|{group},.."` (id: the ask's number).
 pub(crate) const KIND_MIRROR_ASK: u8 = 54;
@@ -57,8 +69,6 @@ const BLOCKS_EVERY: Duration = Duration::from_secs(2);
 const ROSTER_EVERY: Duration = Duration::from_secs(2);
 /// The per-world buffer list is read again after this long (and after every load or mode switch).
 const WORLD_TREE_EVERY: Duration = Duration::from_secs(2);
-/// Nodes of the per-world tree read at most.
-const WORLD_TREE_MAX: usize = 8192;
 /// Group halves waiting for their other half, at most.
 const HALVES_MAX: usize = 256;
 /// Whole groups waiting to be applied, at most (a newer answer of a group replaces the older one).
@@ -74,16 +84,29 @@ const CHECKED_MAX: usize = 8192;
 
 const LINE_MAX: u32 = 1500;
 const ASK_LINES_MAX: u32 = 200;
-const SKIP_LINES_MAX: u32 = 100;
 static LINES: AtomicU32 = AtomicU32::new(0);
 static ASK_LINES: AtomicU32 = AtomicU32::new(0);
-static SKIP_LINES: AtomicU32 = AtomicU32::new(0);
 static NO_CHR_SAID: AtomicBool = AtomicBool::new(false);
 static BAD_LAYOUT_SAID: AtomicBool = AtomicBool::new(false);
 static NO_BLOCKS_SAID: AtomicBool = AtomicBool::new(false);
 static SILENT_SAID: AtomicBool = AtomicBool::new(false);
 /// A memory check of the work in progress was over `os_check_budget` ([`readable`]): the work waits for a later frame.
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// `mirror_cheap_reads`: an address of the work in progress lay outside the learned flag heap and was not read (the skip
+/// line's reason).
+static OUTSIDE: AtomicBool = AtomicBool::new(false);
+/// Skip lines per load (build 24: 100 a session, used up in 8 minutes).
+const SKIP_LINES_PER_LOAD: u32 = 20;
+static SKIP_LOAD_LINES: AtomicU64 = AtomicU64::new(0);
+/// The flag heap's learn lines per load.
+const HEAP_LINES_PER_LOAD: u32 = 6;
+static HEAP_LOAD_LINES: AtomicU64 = AtomicU64::new(0);
+/// The per-world tree's read lines per load.
+const TREE_LINES_PER_LOAD: u32 = 3;
+static TREE_LOAD_LINES: AtomicU64 = AtomicU64::new(0);
+/// The host's "not read - outside the heap" lines per load.
+const HOST_SKIP_LINES_PER_LOAD: u32 = 20;
+static HOST_SKIP_LOAD_LINES: AtomicU64 = AtomicU64::new(0);
 
 struct Ask {
     seq: u32,
@@ -106,6 +129,10 @@ struct Guest {
     seq: u32,
     /// The join's first answer is named group by group (until its end marker came with every group).
     first_answer: bool,
+    /// Groups of the join's first answer applied, and how many of them were per-world (the summary line, once a stay).
+    first_groups: usize,
+    first_per_world: usize,
+    first_said: bool,
     /// (host send number, group) -> its halves.
     halves: HashMap<(u32, u32), [Option<Vec<u8>>; 2]>,
     /// Groups joined whole per host send number (the end marker's count is checked against it).
@@ -157,6 +184,8 @@ struct Host {
     /// The bits last sent, by group.
     sent: HashMap<u32, [u8; GROUP_BYTES]>,
     pushed_at: Option<Instant>,
+    /// The load of the last re-read (`mirror_cheap_reads`: a load re-reads sooner).
+    pushed_load: u32,
     roster_at: Option<Instant>,
     send_id: u32,
 }
@@ -169,6 +198,8 @@ struct WorldTree {
     key: (u32, u32),
     at: Instant,
     buffers: HashSet<usize>,
+    /// `mirror_cheap_reads`: the walk gave no whole tree (kept for [`TreeFail::retry_after`]).
+    fail: Option<TreeFail>,
 }
 static WORLD_TREE: Mutex<Option<WorldTree>> = Mutex::new(None);
 
@@ -187,18 +218,33 @@ struct Checked {
 }
 static CHECKED: Mutex<Option<Checked>> = Mutex::new(None);
 
-fn check_key() -> (u32, u32, u32) {
-    (crate::quest_watch::mode_switches(), crate::world_load::seq(), crate::draw_watch::generation())
+/// The memory answers' key: (mode switches, load), with draw_watch's generation only when `mirror_cheap_reads` is off
+/// (build 24's key, which a world reset cleared).
+fn check_key(cheap: bool) -> (u32, u32, u32) {
+    wm::cache_key(crate::quest_watch::mode_switches(), crate::world_load::seq(), crate::draw_watch::generation(), cheap)
 }
 
-/// Whether `len` bytes at `addr` can be read: the OS's answer kept for this key, else the last second's regions
+/// The flag heap's ranges learned for one key ([`in_heap`]).
+struct Heap {
+    key: (u32, u32, u32),
+    ranges: Vec<(usize, usize)>,
+    /// Learning steps taken for this key (one OS query each at most).
+    queries: usize,
+}
+static HEAP: Mutex<Option<Heap>> = Mutex::new(None);
+
+/// Whether `len` bytes at `addr` can be read. `mirror_cheap_reads` on: inside the learned flag heap ([`in_heap`]), never
+/// an OS query per read. Off (build 24): the OS's answer kept for this key, else the last second's regions
 /// (`door_watch::readable_cached`), else a budgeted ask (`door_watch::readable_now`). Over the budget: false and
 /// [`BUSY`] set (the caller's work waits for a later frame).
 fn readable(addr: usize, len: usize) -> bool {
     if addr < 0x10000 {
         return false;
     }
-    let key = check_key();
+    if crate::solo_rules::live_mirror_cheap_reads() {
+        return in_heap(addr, len);
+    }
+    let key = check_key(false);
     if let Ok(mut c) = CHECKED.lock() {
         let c = c.get_or_insert_with(|| Checked { key, answers: HashMap::new() });
         if c.key != key || c.answers.len() >= CHECKED_MAX {
@@ -229,6 +275,104 @@ fn readable(addr: usize, len: usize) -> bool {
     }
 }
 
+/// Spec 2026-12-08/10 decision 1: whether `len` bytes at `addr` lie inside the flag manager's heap as learned for this
+/// (mode switches, load). The flag manager, its group map (`+0x38`) and its per-world tree (`+0x158`) are game-owned
+/// structures that live for the load; PORT item 152: every slow query of build 24's world_mirror on one PC lay in ONE
+/// committed run. An address outside the learned ranges is learned with one budgeted OS query (the first of a load asks
+/// at the lowest of the address and the two heads, so the run reported reaches over them), at most
+/// `HEAP_RANGES_MAX` a load; after that it is not read ([`OUTSIDE`]). Over the OS budget: false and [`BUSY`] (a later
+/// frame tries again).
+fn in_heap(addr: usize, len: usize) -> bool {
+    // Spec 10 review: the ranges are trusted only while the player is active. A load, a reload or a respawn (a dead
+    // guest's reload in the host's world keeps flag mode 1, so its applies would go on) may release what the last load
+    // held, and the key changes only at the load's end: during one nothing is read, the work waits, and the ranges are
+    // learned again after it (door_watch's own research found no proof the game keeps these regions across one).
+    if !crate::world_load::active() {
+        if let Ok(mut guard) = HEAP.lock() {
+            *guard = None;
+        }
+        BUSY.store(true, Ordering::Relaxed);
+        return false;
+    }
+    let key = check_key(true);
+    let (at, first) = {
+        let Ok(mut guard) = HEAP.lock() else { return false };
+        let h = guard.get_or_insert_with(|| Heap { key, ranges: Vec::new(), queries: 0 });
+        if h.key != key {
+            *h = Heap { key, ranges: Vec::new(), queries: 0 };
+        }
+        if wm::in_ranges(&h.ranges, addr, len) {
+            return true;
+        }
+        if h.queries >= wm::HEAP_RANGES_MAX {
+            drop(guard);
+            // Research 2's fallback past the limit: the last second's regions another module asked about (no OS query).
+            if crate::door_watch::readable_cached(addr, len) {
+                return true;
+            }
+            OUTSIDE.store(true, Ordering::Relaxed);
+            return false;
+        }
+        let first = h.ranges.is_empty();
+        (if first { lowest_anchor(addr) } else { addr }, first)
+    };
+    let started = Instant::now();
+    let answer = crate::door_watch::readable_now(at, 1);
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let Some(ok) = answer else {
+        BUSY.store(true, Ordering::Relaxed);
+        return false;
+    };
+    let span = if ok { crate::door_watch::cached_span(at) } else { None };
+    let (kept, inside, queries, ranges) = {
+        let Ok(mut guard) = HEAP.lock() else { return false };
+        let Some(h) = guard.as_mut().filter(|h| h.key == key) else { return false };
+        h.queries += 1;
+        let kept = span.is_some_and(|(base, end)| wm::learn_range(&mut h.ranges, base, end));
+        (kept, wm::in_ranges(&h.ranges, addr, len), h.queries, h.ranges.clone())
+    };
+    let load = crate::world_load::seq();
+    if crate::door_watch::take_load_line(&HEAP_LOAD_LINES, load, HEAP_LINES_PER_LOAD, "world_mirror: flag heap lines") {
+        match (kept, span) {
+            (true, Some((base, end))) if first => {
+                log::info!("world_mirror: flag heap {base:#x}+{:#x} learned ({ms:.1} ms, 1 query)", end - base)
+            }
+            (true, _) => log::info!(
+                "world_mirror: flag heap now {} ({ms:.1} ms, query {queries} of this load, asked at {at:#x})",
+                ranges.iter().map(|(b, e)| format!("{b:#x}+{:#x}", e - b)).collect::<Vec<_>>().join(", ")
+            ),
+            (false, _) => {
+                let why = if !ok {
+                    "the OS calls it unreadable"
+                } else if span.is_none() {
+                    "its region was not kept"
+                } else {
+                    "the range limit"
+                };
+                let tail = if first { " - no reads this load until another address is learned" } else { "" };
+                log::info!("world_mirror: flag heap not learned at {at:#x} ({why}; query {queries} of this load){tail}");
+            }
+        }
+    }
+    if !inside {
+        // The anchor lay in another run: the address itself is learned on a later frame (the work waits); else it is
+        // outside the heap.
+        let flag = if at != addr && queries < wm::HEAP_RANGES_MAX { &BUSY } else { &OUTSIDE };
+        flag.store(true, Ordering::Relaxed);
+    }
+    inside
+}
+
+/// The first learning query's address: the lowest of `addr` and the flag manager's map and per-world tree heads (read
+/// as `mode_cheap` reads the manager), so the run the OS reports from there reaches over them.
+fn lowest_anchor(addr: usize) -> usize {
+    let fm = crate::flag_sync::flag_manager();
+    if fm < 0x10000 {
+        return addr;
+    }
+    [addr, peek::<usize>(fm + 0x38), peek::<usize>(fm + 0x158)].into_iter().filter(|a| *a >= 0x10000).min().unwrap_or(addr)
+}
+
 /// The flag manager's world mode for the per-frame "ready" test, read as grace_map reads the manager every frame (a
 /// pointer check, no OS ask); 0 when there is none or its groups are not 1000 flags of [`GROUP_BYTES`] bytes.
 fn mode_cheap() -> u32 {
@@ -244,7 +388,9 @@ fn lobby() -> Option<LobbyState> {
 /// The flag manager, when its groups are 1000 flags of [`GROUP_BYTES`] bytes (said once otherwise).
 fn flag_man() -> Option<usize> {
     let fm = crate::flag_sync::flag_manager();
-    if fm < 0x10000 || !readable(fm, 0x168) {
+    // `mirror_cheap_reads`: the manager itself is the game's live singleton, read unchecked every frame by `mode_cheap`
+    // (as grace_map does); its heap range is learned from its heads ([`in_heap`]).
+    if fm < 0x10000 || (!crate::solo_rules::live_mirror_cheap_reads() && !readable(fm, 0x168)) {
         return None;
     }
     if peek::<u32>(fm + 0x1c) != wm::GROUP_FLAGS || peek::<u32>(fm + 0x20) as usize != GROUP_BYTES {
@@ -283,65 +429,151 @@ fn node(fm: usize, group: u32) -> Option<usize> {
     (best != head && peek::<u32>(best + 0x20) == group && readable(best, 0x38)).then_some(best)
 }
 
-/// Whether `buffer` is one of the per-world tree's buffers (`+0x158`: the value at `+0x28`); the tree is read again
-/// after [`WORLD_TREE_EVERY`] and after every load or flag mode switch. False when the tree cannot be read.
-fn in_world_tree(fm: usize, buffer: usize) -> bool {
+/// Whether `buffer` is one of the per-world tree's buffers (`+0x158`: the value at `+0x28`; PORT item 152: the layout the
+/// game's own lookups use, `0x1405CE720` / `0x1405D1AF0` / `0x1405D24E0`, which hand that value to the type-2 node's
+/// `+0x30` through `0x1405FAE70`). None when the tree cannot be read whole. The tree is read again after every load or
+/// flag mode switch; with `mirror_cheap_reads` a buffer found stays found for the key, and a miss reads it again after
+/// [`WORLD_TREE_EVERY`] (build 24: any answer after [`WORLD_TREE_EVERY`]).
+fn in_world_tree(fm: usize, buffer: usize) -> Option<bool> {
     let key = (crate::quest_watch::mode_switches(), crate::world_load::seq());
+    let cheap = crate::solo_rules::live_mirror_cheap_reads();
     if let Ok(t) = WORLD_TREE.lock()
         && let Some(t) = t.as_ref()
         && t.key == key
-        && t.at.elapsed() < WORLD_TREE_EVERY
     {
-        return t.buffers.contains(&buffer);
+        match (t.fail, cheap) {
+            // Spec 10 review: a failed walk is kept too (each apply walked the whole tree again in build 24).
+            (Some(fail), true) => {
+                if fail.retry_after().is_none_or(|d| t.at.elapsed() < d) {
+                    fail_flag(fail);
+                    return None;
+                }
+            }
+            (Some(_), false) => {}
+            (None, _) => {
+                let found = t.buffers.contains(&buffer);
+                if (cheap && found) || t.at.elapsed() < WORLD_TREE_EVERY {
+                    return Some(found);
+                }
+            }
+        }
     }
-    world_buffers(fm).is_some_and(|b| b.contains(&buffer))
+    world_buffers(fm, cheap).map(|b| b.contains(&buffer))
 }
 
-/// Read every buffer of the per-world tree and keep the list. None when the tree cannot be read.
-fn world_buffers(fm: usize) -> Option<HashSet<usize>> {
+/// A kept failure's flag for the caller: over the budget waits ([`BUSY`]), outside the heap names that reason.
+fn fail_flag(fail: TreeFail) {
+    match fail {
+        TreeFail::Busy => BUSY.store(true, Ordering::Relaxed),
+        TreeFail::Outside => OUTSIDE.store(true, Ordering::Relaxed),
+        TreeFail::Unreadable | TreeFail::TooBig => {}
+    }
+}
+
+/// Read every buffer of the per-world tree and keep the list ([`wm::walk_tree`]). None when the tree cannot be read
+/// whole. `cheap` (`mirror_cheap_reads`): cap `WORLD_TREE_MAX`, the first node not read ends the walk (a partial tree is
+/// never kept as the whole one), and a failure is kept for its [`TreeFail::retry_after`]. Off: build 24's walk (cap 8192,
+/// unread nodes skipped, nothing kept but a whole walk).
+fn world_buffers(fm: usize, cheap: bool) -> Option<HashSet<usize>> {
     let key = (crate::quest_watch::mode_switches(), crate::world_load::seq());
+    let started = Instant::now();
     let head = peek::<usize>(fm + 0x158);
-    if !readable(head, 0x30) {
-        return None;
-    }
-    let mut buffers = HashSet::new();
-    let mut stack = vec![peek::<usize>(head + 8)];
-    let mut seen = 0;
-    while let Some(n) = stack.pop() {
-        if n == head || !readable(n, 0x30) || peek::<u8>(n + 0x19) != 0 {
-            continue;
+    // This walk's own budget refusals (a stale BUSY of earlier work is kept for the caller, not taken for this walk's).
+    let busy_before = BUSY.swap(false, Ordering::Relaxed);
+    let why_not = || {
+        if BUSY.load(Ordering::Relaxed) {
+            NodeRead::Busy
+        } else if OUTSIDE.load(Ordering::Relaxed) {
+            NodeRead::Outside
+        } else {
+            NodeRead::Unreadable
         }
-        seen += 1;
-        if seen > WORLD_TREE_MAX {
-            return None;
+    };
+    let walk = if readable(head, 0x30) {
+        let cap = if cheap { wm::WORLD_TREE_MAX } else { wm::WORLD_TREE_MAX_OLD };
+        wm::walk_tree(head, peek::<usize>(head + 8), cap, cheap, |n| {
+            if readable(n, 0x30) {
+                NodeRead::Read(TreeNode {
+                    nil: peek::<u8>(n + 0x19) != 0,
+                    left: peek::<usize>(n),
+                    right: peek::<usize>(n + 0x10),
+                    buffer: peek::<usize>(n + 0x28),
+                })
+            } else {
+                why_not()
+            }
+        })
+    } else {
+        TreeWalk::Failed(match why_not() {
+            NodeRead::Busy => TreeFail::Busy,
+            NodeRead::Outside => TreeFail::Outside,
+            _ => TreeFail::Unreadable,
+        })
+    };
+    let busy_now = BUSY.load(Ordering::Relaxed);
+    BUSY.store(busy_before || busy_now, Ordering::Relaxed);
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let load = crate::world_load::seq();
+    let take = || crate::door_watch::take_load_line(&TREE_LOAD_LINES, load, TREE_LINES_PER_LOAD, "world_mirror: per-world tree lines");
+    // PORT item 152's open check: the 10,000 keys of the groups 90000-99999 are in the tree when [flagman+0x190] is set
+    // (the manager read as `mode_cheap` reads it).
+    let wide = || if peek::<u64>(fm + 0x190) != 0 { "set" } else { "clear" };
+    match walk {
+        TreeWalk::Whole { buffers, nodes, unread } => {
+            if take() {
+                let wide = wide();
+                log::info!(
+                    "world_mirror: per-world tree read: {nodes} nodes, {} buffers, {unread} node(s) not read ({ms:.2} ms, flagman+0x190 {wide})",
+                    buffers.len()
+                );
+            }
+            if let Ok(mut t) = WORLD_TREE.lock() {
+                *t = Some(WorldTree { key, at: Instant::now(), buffers: buffers.clone(), fail: None });
+            }
+            Some(buffers)
         }
-        buffers.insert(peek::<usize>(n + 0x28));
-        stack.push(peek::<usize>(n));
-        stack.push(peek::<usize>(n + 0x10));
+        TreeWalk::Failed(fail) => {
+            if fail != TreeFail::Busy && take() {
+                log::info!("world_mirror: per-world tree not read whole - {} ({ms:.2} ms, flagman+0x190 {})", fail.word(), wide());
+            }
+            if cheap {
+                fail_flag(fail);
+                if let Ok(mut t) = WORLD_TREE.lock() {
+                    *t = Some(WorldTree { key, at: Instant::now(), buffers: HashSet::new(), fail: Some(fail) });
+                }
+            }
+            None
+        }
     }
-    // A walk with a check over the budget is not whole: not kept (the apply waits).
-    if BUSY.load(Ordering::Relaxed) {
-        return None;
-    }
-    if let Ok(mut t) = WORLD_TREE.lock() {
-        *t = Some(WorldTree { key, at: Instant::now(), buffers: buffers.clone() });
-    }
-    Some(buffers)
 }
 
 /// The per-world buffer a group points at on this game, when it is one (type 2, a buffer of the `+0x158` tree, not
-/// grace_map's overlay) and readable.
-fn view_buffer(fm: usize, group: u32) -> Option<usize> {
-    let n = node(fm, group)?;
-    let (kind, buffer) = (peek::<u32>(n + 0x28), peek::<usize>(n + 0x30));
-    let in_tree = kind == 2 && in_world_tree(fm, buffer);
-    (wm::per_world_node(kind, in_tree, crate::grace_map::is_overlaid(group)) && readable(buffer, GROUP_BYTES)).then_some(buffer)
+/// grace_map's overlay) and readable; else why not (the skip line's reason, decision 4).
+fn view_buffer(fm: usize, group: u32) -> Result<usize, GroupSkip> {
+    OUTSIDE.store(false, Ordering::Relaxed);
+    let found = node(fm, group).map(|n| (peek::<u32>(n + 0x28), peek::<usize>(n + 0x30)));
+    let overlaid = crate::grace_map::is_overlaid(group);
+    let in_tree = match found {
+        Some((2, buffer)) if !overlaid => in_world_tree(fm, buffer),
+        _ => Some(false),
+    };
+    if let Some(why) = wm::skip_reason(OUTSIDE.load(Ordering::Relaxed), found.map(|f| f.0), overlaid, in_tree) {
+        return Err(why);
+    }
+    let buffer = found.map_or(0, |f| f.1);
+    if readable(buffer, GROUP_BYTES) {
+        Ok(buffer)
+    } else if OUTSIDE.load(Ordering::Relaxed) {
+        Err(GroupSkip::OutsideHeap)
+    } else {
+        Err(GroupSkip::BufferUnreadable)
+    }
 }
 
 /// Whether a write to a flag of `group` reaches only this guest's view of another's world (flag_sync's
 /// `set_flag_quiet_view`): flag world mode 1 and a per-world group node.
 pub(crate) fn writable_here(group: u32) -> bool {
-    flag_man().is_some_and(|fm| mode(fm) == 1 && view_buffer(fm, group).is_some())
+    flag_man().is_some_and(|fm| mode(fm) == 1 && view_buffer(fm, group).is_ok())
 }
 
 /// A group's bits as this game holds them: its own save's block (type 1) or its buffer (type 2).
@@ -366,6 +598,25 @@ fn read_group(fm: usize, group: u32) -> Option<[u8; GROUP_BYTES]> {
         *b = peek::<u8>(at + i);
     }
     Some(out)
+}
+
+/// The host's read of a group ([`read_group`]); with `mirror_cheap_reads`, a group left out because an address lay
+/// outside the learned heap is named (spec 10 review; a few lines a load).
+fn host_read(fm: usize, group: u32) -> Option<[u8; GROUP_BYTES]> {
+    OUTSIDE.store(false, Ordering::Relaxed);
+    let bits = read_group(fm, group);
+    if bits.is_none()
+        && OUTSIDE.load(Ordering::Relaxed)
+        && crate::door_watch::take_load_line(
+            &HOST_SKIP_LOAD_LINES,
+            crate::world_load::seq(),
+            HOST_SKIP_LINES_PER_LOAD,
+            "world_mirror: groups not read on the host",
+        )
+    {
+        log::info!("world_mirror: group {group} not read on the host - {}", GroupSkip::OutsideHeap.word());
+    }
+    bits
 }
 
 /// The groups a guest asks for (pure): each loaded block's spot group, sorted, no repeats, then the quest groups.
@@ -603,18 +854,44 @@ fn guest_frame() {
     // The answers that came, a few groups a frame; a group whose memory checks are over the budget waits.
     let mut left: Vec<(u32, [u8; GROUP_BYTES], bool)> = Vec::new();
     let mut busy = false;
+    let (mut first_groups, mut first_per_world) = (0usize, 0usize);
     for (group, bits, first) in apply {
-        if busy || apply_group(group, &bits, first) == Applied::Busy {
-            busy = true;
+        if busy {
             left.push((group, bits, first));
+            continue;
+        }
+        match apply_group(group, &bits, first) {
+            Applied::Busy => {
+                busy = true;
+                left.push((group, bits, first));
+            }
+            Applied::Done { per_world } => {
+                if first {
+                    first_groups += 1;
+                    first_per_world += usize::from(per_world);
+                }
+            }
         }
     }
-    if !left.is_empty()
-        && let Ok(mut guard) = GUEST.lock()
+    let mut first_done: Option<(usize, usize)> = None;
+    if let Ok(mut guard) = GUEST.lock()
         && let Some(g) = guard.as_mut()
     {
-        left.append(&mut g.pending);
-        g.pending = left;
+        if !left.is_empty() {
+            left.append(&mut g.pending);
+            g.pending = left;
+        }
+        g.first_groups += first_groups;
+        g.first_per_world += first_per_world;
+        // Spec 2026-12-08/10: one line when the join's first answer is applied whole (its end marker came and no group
+        // of it waits).
+        if !g.first_answer && !g.first_said && g.first_groups > 0 && !g.pending.iter().any(|p| p.2) {
+            g.first_said = true;
+            first_done = Some((g.first_per_world, g.first_groups));
+        }
+    }
+    if let Some((per_world, groups)) = first_done {
+        log::info!("world_mirror: first answer after the join: {per_world} groups per-world (of {groups} applied)");
     }
     if diff_now {
         presence_diff();
@@ -660,13 +937,18 @@ fn host_frame() {
     let (union, names) = {
         let Ok(mut guard) = HOST.lock() else { return };
         let Some(h) = guard.as_mut() else { return };
-        if h.peers.is_empty()
-            || h.pushed_at.is_some_and(|t| now.duration_since(t) < wm::PUSH_EVERY)
-            || !all_asked(h.members.as_deref(), &h.asked_ever)
-        {
+        // Decision 3 (`mirror_cheap_reads`): every 5 s, sooner after a load; off: build 24's 0.5 s.
+        let load = crate::world_load::seq();
+        let due = if crate::solo_rules::live_mirror_cheap_reads() {
+            wm::host_reread_due(h.pushed_at.map(|t| now.duration_since(t)), h.pushed_load != load)
+        } else {
+            h.pushed_at.is_none_or(|t| now.duration_since(t) >= wm::PUSH_EVERY)
+        };
+        if h.peers.is_empty() || !due || !all_asked(h.members.as_deref(), &h.asked_ever) {
             return;
         }
         h.pushed_at = Some(now);
+        h.pushed_load = load;
         let mut union: Vec<u32> = h.peers.values().flat_map(|(_, g)| g.iter().copied()).collect();
         union.sort_unstable();
         union.dedup();
@@ -679,7 +961,7 @@ fn host_frame() {
     // A group whose memory checks are over the budget is compared on a later push.
     BUSY.store(false, Ordering::Relaxed);
     let Some(fm) = flag_man() else { return };
-    let read: Vec<(u32, [u8; GROUP_BYTES])> = union.iter().filter_map(|g| read_group(fm, *g).map(|b| (*g, b))).collect();
+    let read: Vec<(u32, [u8; GROUP_BYTES])> = union.iter().filter_map(|g| host_read(fm, *g).map(|b| (*g, b))).collect();
     let changed: Vec<(u32, [u8; GROUP_BYTES])> = {
         let Ok(mut guard) = HOST.lock() else { return };
         let Some(h) = guard.as_mut() else { return };
@@ -790,7 +1072,7 @@ fn host_asked(e: &crate::progress::ProgressEvent) {
 fn answer(o: &Owed) -> bool {
     BUSY.store(false, Ordering::Relaxed);
     let Some(fm) = flag_man() else { return !BUSY.load(Ordering::Relaxed) };
-    let read: Vec<(u32, [u8; GROUP_BYTES])> = o.groups.iter().filter_map(|g| read_group(fm, *g).map(|b| (*g, b))).collect();
+    let read: Vec<(u32, [u8; GROUP_BYTES])> = o.groups.iter().filter_map(|g| host_read(fm, *g).map(|b| (*g, b))).collect();
     if BUSY.load(Ordering::Relaxed) {
         return false;
     }
@@ -904,7 +1186,8 @@ fn guest_answered(e: &crate::progress::ProgressEvent) {
 /// What one apply did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Applied {
-    Done,
+    /// Done; `per_world`: the group was a per-world view here (its differing bits were looked at).
+    Done { per_world: bool },
     /// A memory check was over the budget: nothing written, tried again on a later frame.
     Busy,
 }
@@ -913,18 +1196,23 @@ enum Applied {
 fn apply_group(group: u32, host: &[u8; GROUP_BYTES], first: bool) -> Applied {
     BUSY.store(false, Ordering::Relaxed);
     let Some(fm) = flag_man() else {
-        return if BUSY.load(Ordering::Relaxed) { Applied::Busy } else { Applied::Done };
+        return if BUSY.load(Ordering::Relaxed) { Applied::Busy } else { Applied::Done { per_world: false } };
     };
     let m = mode(fm);
-    let buffer = (m == 1).then(|| view_buffer(fm, group)).flatten();
+    let buffer = if m == 1 { view_buffer(fm, group) } else { Err(GroupSkip::NotMode1) };
     if BUSY.load(Ordering::Relaxed) {
         return Applied::Busy;
     }
-    let Some(buffer) = buffer else {
-        if crate::door_watch::take_line(&SKIP_LINES, SKIP_LINES_MAX, "world_mirror: skipped groups") {
-            log::info!("world_mirror: group {group} node missing or not per-world - skipped (flag mode {m})");
+    let buffer = match buffer {
+        Ok(buffer) => buffer,
+        Err(why) => {
+            // Decision 4: the reason named, a few lines a load (build 24: 100 a session, "node missing or not per-world").
+            if crate::door_watch::take_load_line(&SKIP_LOAD_LINES, crate::world_load::seq(), SKIP_LINES_PER_LOAD, "world_mirror: skipped groups")
+            {
+                log::info!("world_mirror: group {group} skipped - {} (flag mode {m})", why.word());
+            }
+            return Applied::Done { per_world: false };
         }
-        return Applied::Done;
     };
     let mut here = [0u8; GROUP_BYTES];
     for (i, b) in here.iter_mut().enumerate() {
@@ -940,7 +1228,7 @@ fn apply_group(group: u32, host: &[u8; GROUP_BYTES], first: bool) -> Applied {
         );
     }
     if differs.is_empty() {
-        return Applied::Done;
+        return Applied::Done { per_world: true };
     }
     let (mut on, mut off) = (Vec::new(), Vec::new());
     let mut skipped: HashMap<Skip, u32> = HashMap::new();
@@ -980,7 +1268,7 @@ fn apply_group(group: u32, host: &[u8; GROUP_BYTES], first: bool) -> Applied {
             n(Skip::NotPerWorld)
         );
     }
-    Applied::Done
+    Applied::Done { per_world: true }
 }
 
 fn guest_presence(e: &crate::progress::ProgressEvent) {

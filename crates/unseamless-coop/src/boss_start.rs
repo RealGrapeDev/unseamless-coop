@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use eldenring::cs::{CSSessionManager, LobbyState, PlayerIns, WorldChrMan};
 use fromsoftware_shared::Subclass;
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::boss_start::{self as rule, Ask, CopySeen, CopyState, FogPhase, LineBudget, LinkMemo, Recognised, RegionTest, StartLog, Take};
 use unseamless_core::diagnostics::peer_tag;
 
@@ -107,7 +107,7 @@ pub fn install(base: usize, on: bool) {
     // SAFETY: a byte-checked function entry (its vtable slot checked too); the moved bytes are three plain instructions
     // and a relative call the hook library relocates (its displacement is part of the guard); the body calls the
     // original with the same registers first.
-    match unsafe { hook_closure_retn(test, region_test_hook, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("boss_start: REGION_SIDE_TEST_OFFSET", test, region_test_hook, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!(
@@ -166,6 +166,18 @@ fn after_test(this: usize, event: usize) {
     }
     if test.vanilla {
         host_follows(event);
+        // Spec 2026-12-08/04 decision 1: the host's own body made a recognised start's verdict true (the walker is the
+        // host unless a guest copy started it on an earlier frame). The kept answer only (no list read here).
+        if let Some((id, _)) = crate::door_watch::event_of(event) {
+            let load = crate::world_load::seq();
+            if recognised(id, load) == Some(Some(true)) && lobby() == Some(LobbyState::Host) {
+                crate::boss_intro::record_host_body(id, load);
+            }
+            // Review fix: a guest's own body made a test of one of the host's boss starts true: that guest walked in,
+            // whatever order the host's notice and 0x68 come in (boss_intro keeps only ids of the host's start list, read
+            // with no session read first; a host has no such list).
+            crate::boss_intro::record_own_walk(id);
+        }
         return;
     }
     if !test.player_inside_shape() {
@@ -178,6 +190,10 @@ fn after_test(this: usize, event: usize) {
     let Some(known) = recognised(id, load) else { return };
     if known == Some(false) || lobby() != Some(LobbyState::Host) {
         return;
+    }
+    // Spec 2026-12-08/04 decision 3: the host's running boss starts (event, map block) for its guests' 0x68 test.
+    if known == Some(true) {
+        crate::boss_intro::start_asked(id, peek::<u32>(event + 0x7c), load);
     }
     // The player set before the script: with no living guest copy nothing more is read (the recogniser reads an
     // event's instruction list only then, once per event id).
@@ -209,6 +225,12 @@ fn after_test(this: usize, event: usize) {
         // SAFETY: the live condition object the game's own test just evaluated (its flags byte, bit 0 the verdict).
         unsafe { flags.write_volatile(flags.read_volatile() | 1) };
         STARTED_LOAD.store(load.wrapping_add(1), Ordering::Relaxed);
+        // Spec 2026-12-08/04 decision 1: the walker of this start is the guest whose copy was inside.
+        if let Ask::CopyInside(i) = ask
+            && let Some(c) = copies.get(i)
+        {
+            crate::boss_intro::record_walker(id, load, c.steam_id);
+        }
     }
     let tag = |i: usize| copies.get(i).map_or_else(|| "?".to_string(), |c| peer_tag(c.steam_id));
     let what = || format!("event {id} region {region}");
@@ -269,6 +291,63 @@ fn after_test(this: usize, event: usize) {
         }
         _ => {}
     }
+}
+
+/// Whether event `id` is a recognised boss start (the kept answer for this load; None: not asked yet or busy).
+pub(crate) fn recognised_start(id: u32) -> Option<bool> {
+    recognised(id, crate::world_load::seq()).flatten()
+}
+
+/// The distance starts already logged (event, load), at most [`DISTANCE_SEEN_MAX`].
+static DISTANCE_SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+const DISTANCE_SEEN_MAX: usize = 64;
+
+/// Spec 2026-12-08/04 decision 5 (reserved `boss_start_distance`, PORT item 146): no game lookup of a distance test's
+/// other entity was proven, so a guest copy cannot be measured against it; the host's failed distance test of a boss
+/// start (an inside test with 10000 as one entity, vanilla false, a living guest copy) is logged once per event and
+/// load with the copies' distances to the host. Called from solo_rules' `STORY_DISTANCE_TEST` hook (`this` the
+/// condition, `event` the asking event); nothing is changed.
+pub(crate) fn distance_probe(this: usize, event: usize) {
+    if this < 0x10000 || peek::<u8>(this + 0x29) == 0 || peek::<u8>(this + 0x18) & 1 != 0 {
+        return;
+    }
+    let (a, b) = (peek::<u32>(this + 0x2c), peek::<u32>(this + 0x30));
+    if a != rule::LOCAL_PLAYER && b != rule::LOCAL_PLAYER {
+        return;
+    }
+    let Some((id, _)) = crate::door_watch::event_of(event) else { return };
+    let load = crate::world_load::seq();
+    let Some(known) = recognised(id, load) else { return };
+    if known == Some(false) || lobby() != Some(LobbyState::Host) {
+        return;
+    }
+    let found = copy_list();
+    let living = found.iter().filter(|c| c.2).count();
+    if living == 0 || (known.is_none() && !recognise(id, event, load)) {
+        return;
+    }
+    let new = DISTANCE_SEEN.try_lock().is_ok_and(|mut seen| {
+        let new = !seen.contains(&(id, load));
+        if new {
+            if seen.len() >= DISTANCE_SEEN_MAX {
+                seen.remove(0);
+            }
+            seen.push((id, load));
+        }
+        new
+    });
+    if !new {
+        return;
+    }
+    let other = if a == rule::LOCAL_PLAYER { b } else { a };
+    let radius = peek::<f32>(this + 0x34);
+    let start = unseamless_core::boss_intro::distance_start(true, true, true, false, false);
+    note_line(load, || {
+        format!(
+            "boss_start: distance start by another player: event {id} entity {other} r {radius:.1} m, {living} living peer copies - {} (boss_start_distance reserved: the other entity's place is not read)",
+            if start { "started" } else { "not started, the host's own body decides" }
+        )
+    });
 }
 
 /// The recogniser's kept answer for event `id`: `Some(None)` not asked yet, `Some(Some(yes))` kept; None when the memory

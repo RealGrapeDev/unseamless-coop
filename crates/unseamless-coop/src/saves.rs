@@ -37,7 +37,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::saves::{coop_save_path, isolates_saves, wide_has_vanilla_suffix};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::core::s;
@@ -155,7 +155,8 @@ unsafe fn install_one(
     // rare path is never silent.
     let logged_panic = AtomicBool::new(false);
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            name,
             addr,
             move |regs: *mut Registers| {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

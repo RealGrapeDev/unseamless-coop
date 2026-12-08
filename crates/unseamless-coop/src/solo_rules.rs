@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
 use fromsoftware_shared::Subclass;
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use windows::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows::core::PCSTR;
 
@@ -57,6 +57,8 @@ static LAST_GO_HOME_RVA: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// Cross review of the merged batch: the load (`world_load::seq() + 1`; 0 none) in which a death restart's go-home last
 /// ran. respawn_target sends this player's place as dead only after that (a bare HP-floor mark is not a restart).
 static RESTART_RAN_LOAD: AtomicU32 = AtomicU32::new(0);
+/// 2026-12-08 (spec 01, PORT item 143): go-homes that ran (not skipped), for boss_rules' death driver.
+static GO_HOME_RUNS: AtomicU32 = AtomicU32::new(0);
 /// docs/plans/2026-12-07c/05 (leave_watch's arm kinds, log only): the load (`world_load::seq() + 1`; 0 none) a living
 /// player's warp (a travel) was last requested in.
 static TRAVEL_LOAD: AtomicU32 = AtomicU32::new(0);
@@ -269,6 +271,8 @@ pub fn install(config: &unseamless_core::config::Config) {
     install_retn("warp core (a guest stays in the session)", base + WARP_CORE_OFFSET, &WARP_CORE_PROLOGUE, gate_warp_core);
     crate::travel::install(base);
     crate::talk_sync::install(base);
+    // Spec 2026-12-08/04: before cutscene_watch (the 0x68 send's bytes are read before its log hook goes on).
+    crate::boss_intro::install(base);
     crate::cutscene_watch::install(base);
     crate::net_watch::install(base);
     crate::boss_rules::install(base);
@@ -281,6 +285,12 @@ pub fn install(config: &unseamless_core::config::Config) {
     crate::horse_watch::install(base);
     crate::net_trace::install(base);
     crate::combat_watch::install(base, !combat_watch_off_at_start());
+    // One parry verdict (docs/plans/2026-12-08/05-one-parry-verdict.md): the parry test and the apply point, only with
+    // `parry_claims` on in the switch file at start.
+    crate::parry_sole::install(base, !parry_claims_off_at_start());
+    // Crit co-op's hit gate (PORT item 157): the damage apply's load of the victim's action-modifier word; the frame tick
+    // decides whether it opens anything (crit co-op on and `crit_every_enemy` on).
+    crate::features::crit_coop::install(base);
     // The 0x04 sender's timer check (docs/plans/2026-12-07/03-fast-enemy-sync.md): hooked only with `fast_enemy_sync` on
     // in the switch file at start.
     crate::enemy_sync::install(base, !fast_enemy_sync_off_at_start() && live(Live::FastEnemySync));
@@ -289,6 +299,7 @@ pub fn install(config: &unseamless_core::config::Config) {
     crate::instant_leave::install(base);
     crate::leave_watch::install(base);
     crate::spirit_share::install(base);
+    crate::features::summons::install(base);
     crate::pseudo_multi::install(base);
     crate::ending::install(base);
     crate::items_both::install(base);
@@ -296,6 +307,9 @@ pub fn install(config: &unseamless_core::config::Config) {
     crate::grace_map::install(base);
     crate::session_items::install(base);
     crate::flag_sync::install(base);
+    // The game's own banners for the other players (docs/plans/2026-12-08/09-the-games-own-banners.md): the observe
+    // hook on the banner request, the called functions byte-checked.
+    crate::game_banner::install(base);
     crate::coop_messages::install(base);
     // The region hook only with `door_watch` on in the switch file at start (docs/plans/2026-12-06/01-boss-fog-prompts.md):
     // off, the game's own region test runs untouched (no hook on 0x140A67800).
@@ -328,14 +342,13 @@ pub fn install(config: &unseamless_core::config::Config) {
     install_retn("grace log: usable", base + GRACE_QUERY_OFFSET, &GRACE_QUERY_PROLOGUE, log_grace_usable);
     install_retn("grace log: level", base + GRACE_LEVEL_OFFSET, &GRACE_QUERY_PROLOGUE, log_grace_level);
     let site = base + GO_HOME_OFFSET;
-    // SAFETY: a read of the mapped image's .text at a charted function entry.
-    let seen: Vec<u8> = (0..GO_HOME_PROLOGUE.len()).map(|i| unsafe { ((site + i) as *const u8).read_volatile() }).collect();
-    if seen != GO_HOME_PROLOGUE {
+    if !code_reads(site, &GO_HOME_PROLOGUE) {
+        let seen = crate::patch::code_view(site, GO_HOME_PROLOGUE.len());
         log::warn!("solo_rules: go-home wrapper at {site:#x} reads {seen:02x?}, expected {GO_HOME_PROLOGUE:02x?}; not hooked");
         return;
     }
     // SAFETY: a byte-verified function entry; the callback forwards to the original unless it skips.
-    let hook = unsafe { hook_closure_retn(site, gate_go_home, CallbackOption::None, HookFlags::empty()) };
+    let hook = unsafe { crate::hook::place_retn("solo_rules: GO_HOME_OFFSET", site, gate_go_home, CallbackOption::None, HookFlags::empty()) };
     match hook {
         Ok(h) => {
             std::mem::forget(h);
@@ -492,14 +505,15 @@ const SPEFFECT_LOGS_OLD_CAP: u32 = 600;
 
 fn install_speffect_log(base: usize) {
     let site = base + SET_SPEFFECT_OFFSET;
-    if !(0..SET_SPEFFECT_HEAD.len()).all(|i| peek::<u8>(site + i) == SET_SPEFFECT_HEAD[i]) {
+    if !code_reads(site, &SET_SPEFFECT_HEAD) {
         log::warn!("solo_rules: the event SpEffect apply at {site:#x} does not read as expected; not logged");
         return;
     }
     // SAFETY: a byte-checked function entry whose stolen bytes (17 to the call at +0x14) hold no relative
     // instruction; the callback only reads the arguments and logs.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "solo_rules: SET_SPEFFECT_OFFSET",
             site,
             |regs: *mut Registers| {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -547,9 +561,9 @@ fn npc_look_log(base: usize, chr: usize, look: i32) {
     if peek::<usize>(chr) == base + PLAYER_INS_VTABLE_OFFSET {
         return;
     }
-    let code_ok = (0..CHR_ROW_PROLOGUE.len()).all(|i| peek::<u8>(base + CHR_ROW_OFFSET + i) == CHR_ROW_PROLOGUE[i])
-        && (0..ROW_LOOK_HEAD.len()).all(|i| peek::<u8>(base + ROW_LOOK_OFFSET + i) == ROW_LOOK_HEAD[i])
-        && (0..ROW_LOOK_TAIL.len()).all(|i| peek::<u8>(base + ROW_LOOK_OFFSET + 11 + i) == ROW_LOOK_TAIL[i]);
+    let code_ok = code_reads(base + CHR_ROW_OFFSET, &CHR_ROW_PROLOGUE)
+        && code_reads(base + ROW_LOOK_OFFSET, &ROW_LOOK_HEAD)
+        && code_reads(base + ROW_LOOK_OFFSET + 11, &ROW_LOOK_TAIL);
     log_npc_look(base, chr, look, code_ok);
 }
 
@@ -558,14 +572,13 @@ static STATE_OVERRIDES: AtomicU32 = AtomicU32::new(0);
 
 /// Install a `Retn` hook at a byte-verified entry; logs the outcome.
 fn install_retn(name: &str, site: usize, prologue: &[u8], body: fn(*mut Registers, usize) -> usize) {
-    // SAFETY: a read of the mapped image's .text at a charted function entry.
-    let seen: Vec<u8> = (0..prologue.len()).map(|i| unsafe { ((site + i) as *const u8).read_volatile() }).collect();
-    if seen != prologue {
+    if !code_reads(site, prologue) {
+        let seen = crate::patch::code_view(site, prologue.len());
         log::warn!("solo_rules: {name} at {site:#x} reads {seen:02x?}, expected {prologue:02x?}; not hooked");
         return;
     }
     // SAFETY: a byte-verified function entry; the body forwards to the original.
-    match unsafe { hook_closure_retn(site, body, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn(name, site, body, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!("solo_rules: {name} hooked at {site:#x}");
@@ -776,9 +789,11 @@ const TALK_CAP_NAME: &str = "solo_rules: talk questions (whole session)";
 /// talk lines are budgeted per load ([`TALK_LOAD_LINES`]) and per talk script (ESD id and block, [`TALK_SCRIPT_LINES`]
 /// a load), and the [`TALK_WINDOW`] after any talk command 128 has its own [`TALK_WINDOW_LINES`] (Melina's and the grace
 /// talk's questions); the session total is only a safety cap ([`TALK_SAFETY_MAX`]).
-const TALK_LOAD_LINES: u32 = 400;
+/// docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md decision 1 (same switch): 100 a load and 100 a talk window
+/// (build 24: 400 and 300; the talk questions were 657 KB of build 24's host log).
+const TALK_LOAD_LINES: u32 = unseamless_core::log_budget::TALK_LOAD_LINES;
 const TALK_SCRIPT_LINES: u32 = 60;
-const TALK_WINDOW_LINES: u32 = 300;
+const TALK_WINDOW_LINES: u32 = unseamless_core::log_budget::TALK_WINDOW_LINES;
 const TALK_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 const TALK_SAFETY_MAX: u32 = 6000;
 
@@ -1034,6 +1049,9 @@ fn log_condition(kind: &'static str, event: usize, operands: u64, verdict: u64, 
         return;
     }
     drop(seen);
+    if kind != "talk question" && live(Live::LogBudgets) && !condition_budget(key, any_session()) {
+        return;
+    }
     if kind == "talk question" && !crate::door_watch::take_line(&TALK_LOGS, talk_log_max(), TALK_CAP_NAME) {
         return;
     }
@@ -1063,6 +1081,67 @@ fn write_condition(kind: &str, event: usize, ev: Option<(u32, u16)>, verdict: u6
         None => format!("caller object {event:#x}"),
     };
     log::info!("solo_rules: condition #{n} [{lobby:?}] {kind} ({}) from {asker} -> {verdict}", what());
+}
+
+/// docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md decision 1 (`log_budgets`): outside a session (the game's
+/// own solo scripts) a world condition writes at most
+/// [`CONDITION_KEY_LINES`](unseamless_core::log_budget::CONDITION_KEY_LINES) lines a load per key (a flapping verdict),
+/// and at most [`CONDITION_SOLO_LINES`](unseamless_core::log_budget::CONDITION_SOLO_LINES) a load in all. Each cap writes
+/// one line a load. In a session every change is written, as in build 24 ([`condition_steps`]). (outside-a-session
+/// lines, per key.)
+struct ConditionBudget {
+    solo: unseamless_core::log_budget::Lines,
+    keys: unseamless_core::log_budget::PerKey<ConditionKey>,
+}
+static CONDITION_BUDGET: std::sync::Mutex<Option<ConditionBudget>> = std::sync::Mutex::new(None);
+
+/// Whether a changed condition's line is written (game thread; a busy budget skips the line, never waits).
+fn condition_budget(key: ConditionKey, in_session: bool) -> bool {
+    use unseamless_core::log_budget::{Admit, CONDITION_KEY_LINES, CONDITION_SOLO_LINES, Per, cap_line};
+    // Review of spec 2026-12-08/14: in a session no budget applies, so a busy lock never drops a proof line either.
+    if in_session {
+        return true;
+    }
+    let load = u64::from(crate::world_load::seq());
+    let (solo, keyed) = {
+        let Ok(mut g) = CONDITION_BUDGET.try_lock() else { return false };
+        let b = g.get_or_insert_with(|| ConditionBudget { solo: Default::default(), keys: Default::default() });
+        condition_steps(b, key, in_session, load)
+    };
+    match (solo, keyed) {
+        (Admit::Cap, _) => {
+            log::info!("{}", cap_line("world-condition lines outside a session", CONDITION_SOLO_LINES, Per::Load));
+            false
+        }
+        (_, Admit::Cap) => {
+            log::info!("{} (each condition's later changes this load are not written)", cap_line("lines of one world condition outside a session", CONDITION_KEY_LINES, Per::Load));
+            false
+        }
+        (Admit::Write, Admit::Write) => true,
+        _ => false,
+    }
+}
+
+/// The two budgets' steps for one changed condition (pure): outside a session the load's solo budget first; then the
+/// key's own lines. In a session neither applies (review of spec 2026-12-08/14: the world-condition proofs of 07c/02 and
+/// 12-08/04, the 9005800 / 9005801 fog verdicts and a door's own-world answer, are a key's change at the moment of the
+/// walk or press, often its third or later change of a load; build 24's in-session lines capped this way would have
+/// saved about 4 KB a session). Build 24's session cap [`CONDITION_LOG_MAX`] still holds.
+fn condition_steps(
+    b: &mut ConditionBudget,
+    key: ConditionKey,
+    in_session: bool,
+    load: u64,
+) -> (unseamless_core::log_budget::Admit, unseamless_core::log_budget::Admit) {
+    use unseamless_core::log_budget::{Admit, CONDITION_KEY_LINES, CONDITION_SOLO_LINES};
+    if in_session {
+        return (Admit::Write, Admit::Write);
+    }
+    let solo = b.solo.admit(load, CONDITION_SOLO_LINES);
+    if solo != Admit::Write {
+        return (solo, Admit::Skip);
+    }
+    (solo, b.keys.admit(load, key, CONDITION_KEY_LINES))
 }
 
 /// A talk question's line under live switch `script_watch` ([`TalkBudget`]): once per (script, question, answer) and
@@ -1214,6 +1293,14 @@ fn log_my_world_now(regs: *mut Registers, ori: usize) -> usize {
                 || crate::solo_feel::boss_fog_own_world(id, r.rcx as usize, true))
         {
             ret = (ret & !0xff) | u64::from(operand == 0);
+        }
+        // Spec 2026-12-08/04 decision 4 (`intro_by_walker`): on the host, a guest walker's boss start answers "another
+        // world" at the test that guards its intro's warp (2002[11]/[12]): the host takes the no-warp scene, nobody is
+        // pulled in.
+        if let Some((id, _)) = event_of(r.rcx as usize)
+            && crate::boss_intro::another_world(r.rcx as usize, id)
+        {
+            ret = (ret & !0xff) | u64::from(operand == 1);
         }
         log_condition("is my world (now)", r.rcx as usize, u64::from(operand), ret & 0xff, || format!("operand {operand}"));
         dump_world_script(r.rcx as usize);
@@ -1465,6 +1552,8 @@ fn log_story_distance(regs: *mut Registers, ori: usize) -> usize {
             }
         }));
     }
+    // Spec 2026-12-08/04 decision 5 (reserved `boss_start_distance`): a boss start's failed distance test, logged.
+    let _ = catch_unwind(AssertUnwindSafe(|| crate::boss_start::distance_probe(r.rcx as usize, r.r8 as usize)));
     ret as usize
 }
 
@@ -1693,6 +1782,16 @@ fn log_talk_env(regs: *mut Registers, ori: usize) -> usize {
                 log::info!("solo_rules: a talk script asked whether this guest is a client: answered no — #{n}");
             }
         }
+        // docs/plans/2026-12-08/06-spirit-ashes-in-co-op.md decision 1 (live switch `spirit_stones`): a rebirth
+        // monument's env 234 ("a multiplayer session is on") reads 0 (the env 19 precedent); monuments are learned from
+        // their own questions, and other scripts asking env 234 are logged once per ESD id.
+        if live(Live::SpiritStones) {
+            let esd = peek::<i32>(script + 0x10);
+            if crate::features::summons::talk_answer(esd, id, peek::<i32>(result), || talk_script_id(script).1) {
+                // SAFETY: the dispatcher's result slot (i32 value), just written by the original the same way.
+                unsafe { (result as *mut i32).write_volatile(0) };
+            }
+        }
         let (value, kind) = (peek::<i32>(result), peek::<u32>(result + 8));
         // 2026-12-02: a grace script's env 1 (a number that changes every frame, type 1) and env 15 (asked with
         // two arguments in turn) filled the whole condition log 85 s into the session, and the door's
@@ -1909,6 +2008,16 @@ fn repair_item_text(item: Option<Option<[u8; 3]>>) -> String {
     }
 }
 
+/// The "missing" probe's database part with the repair off (pure, docs/plans/2026-12-08/13): whether the lookup finds
+/// the grace in this game's list and its three bytes.
+fn repair_probe_text(item: Option<Option<[u8; 3]>>) -> String {
+    match item {
+        Some(Some([list, usable, level])) => format!("in this game's list: yes, +0x10 {list} +0x11 usable {usable} +0x12 {}", level as i8),
+        Some(None) => "in this game's list: no".to_string(),
+        None => "in this game's list: ? (no grace list or the lookup does not read as expected)".to_string(),
+    }
+}
+
 /// The read-back line's level text: the level, or why there is none.
 fn readback_level_text(level: Option<u8>, database_ready: bool) -> String {
     match (level, database_ready) {
@@ -1927,11 +2036,17 @@ fn readback_level_text(level: Option<u8>, database_ready: bool) -> String {
 /// list level is 0 gets the touch request for its entity, so the check lights it the game's own way (list, flag,
 /// the own save through grace_map's mirror); the request is put back right after. Once per grace per load.
 /// Returns (entity, flag, the request before) when the request was set.
+///
+/// docs/plans/2026-12-08/13 decision 2 (PORT item 155): the switch ships off. The test is still made and its "missing"
+/// line written (once per grace per load, with the database item's bytes), but nothing is written: +0x10, which the
+/// game's level function returns, is not the list level (build 24: graces in the list, usable 1, +0x12 at 2 or 4, read 0
+/// there), so the repair "did not take" after every load.
 fn grace_repair_before(this: usize) -> Option<(u32, u32, u32)> {
     let base = IMAGE_BASE.load(Ordering::Relaxed);
-    if this < 0x10000 || base == 0 || !live(Live::GraceListRepair) || !in_session() {
+    if this < 0x10000 || base == 0 || !in_session() {
         return None;
     }
+    let write = live(Live::GraceListRepair);
     let entity = peek::<u32>(this + 0x20);
     if entity == 0 || entity == u32::MAX {
         return None;
@@ -1964,6 +2079,16 @@ fn grace_repair_before(this: usize) -> Option<(u32, u32, u32)> {
             *done = (load, Vec::new());
         }
         done.1.push(entity);
+    }
+    if !write {
+        if GRACE_REPAIR_LOGS.fetch_add(1, Ordering::Relaxed) < 200 {
+            log::info!(
+                "solo_rules: grace {flag} (entity {entity}) read lit with its +0x10 byte at 0 (the old \"missing\" test; +0x10 is not the list level, PORT item 155) (list {}) — {}; grace_list_repair is off: no touch request",
+                crate::leave_watch::grace_list_text(grace_database()),
+                repair_probe_text(grace_db_item(entity))
+            );
+        }
+        return None;
     }
     // SAFETY: the game's touch-request word (a u32 global the talk script writes), on the game thread.
     unsafe { ((base + GRACE_TOUCH_REQUEST_OFFSET) as *mut u32).write_volatile(entity) };
@@ -2262,7 +2387,7 @@ fn wander_caller_row(r: &Registers, caller: usize) -> (Option<i32>, Option<(i32,
 /// Hook the wander-ghost test once its bytes and its landmarks read as expected; any difference: one warn line, no
 /// hook (NPCs as the game makes them).
 fn install_wander_ghost(base: usize) {
-    let reads = |off: usize, bytes: &[u8]| (0..bytes.len()).all(|i| peek::<u8>(base + off + i) == bytes[i]);
+    let reads = |off: usize, bytes: &[u8]| code_reads(base + off, bytes);
     WANDER_ROW_OK.store(reads(WANDER_LOOK_ROW_OFFSET, &WANDER_LOOK_ROW_PROLOGUE), Ordering::Relaxed);
     WANDER_CALLERS_OK.store(
         reads(WANDER_CTOR_ID_OFFSET, &WANDER_CTOR_ID_PROLOGUE)
@@ -2375,6 +2500,10 @@ static WHISTLE_SAVED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// Write one code byte (VirtualProtect around it).
 fn write_code_byte(addr: usize, value: u8) -> bool {
     use windows::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualProtect};
+    if crate::patch::write_refused(addr, 1).is_some() {
+        return false;
+    }
+    let before = crate::patch::live_code::<1>(addr);
     let mut old = PAGE_PROTECTION_FLAGS(0);
     // SAFETY: `addr` is a landmark-resolved byte in the game's .text; protection is restored after.
     unsafe {
@@ -2385,6 +2514,8 @@ fn write_code_byte(addr: usize, value: u8) -> bool {
         let mut ignored = PAGE_PROTECTION_FLAGS(0);
         let _ = VirtualProtect(addr as *const _, 1, old, &mut ignored);
     }
+    // The toggled byte joins the record of the mod's own writes (once: a toggle back records nothing new).
+    crate::patch::record_write("solo_rules: the talk scripts' client check", crate::patch::WriteKind::Patch, addr, &before, &[value]);
     true
 }
 
@@ -2748,10 +2879,15 @@ fn gate_local_id(regs: *mut Registers, ori: usize) -> usize {
 }
 
 /// This game's own session id (the id the owner map uses), or 0.
+///
+/// Review of spec 07 (PORT item 149): this check runs after `install` hooked the same entry (`gate_local_id`), so in
+/// build 24 it always read our own hook's jump and returned 0 (the claim used the Steam id). It reads the live bytes on
+/// purpose (`patch::live_code`, not the overlay of `code_reads`), so build 24's behaviour is kept: the getter is called
+/// only when our hook is not on it, and never from here through our own hook.
 fn local_session_id(base: usize) -> u64 {
     let getter = base + LOCAL_ID_OFFSET;
     let holder = peek::<usize>(base + LOCAL_ID_HOLDER_OFFSET);
-    if holder < 0x10000 || !code_reads(getter, &LOCAL_ID_PROLOGUE) {
+    if holder < 0x10000 || crate::patch::live_code::<10>(getter) != LOCAL_ID_PROLOGUE {
         return 0;
     }
     let mut out = 0u64;
@@ -2882,8 +3018,8 @@ static DEATH_STAYS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether `len` bytes at `site` read `expected` (a function entry check before calling it).
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 /// For a dead guest in an Ingame session: switch to the stay-in-session reload (see 12). Returns
@@ -2952,8 +3088,9 @@ fn check_death_sites(base: usize) {
     for (i, ret) in DEATH_SITE_RVAS.iter().enumerate() {
         let (entry, prologue) = entries[i];
         let at = base + ret - 5;
-        // SAFETY: reads of the mapped image's .text at a charted call (5 bytes before its return address).
-        let (op, rel) = unsafe { ((at as *const u8).read_volatile(), ((at + 1) as *const i32).read_unaligned()) };
+        // The game's five bytes there, read through every hook and patch this mod placed (spec 07, PORT item 149).
+        let code = crate::patch::code_bytes::<5>(at);
+        let (op, rel) = (code[0], i32::from_le_bytes([code[1], code[2], code[3], code[4]]));
         let call = site_calls_go_home(op, base + ret, rel, base + GO_HOME_OFFSET);
         let entry_ok = entry == DEATH_SITE_FN_RVAS[i] && code_reads(base + entry, prologue);
         let failure = site_check_failure(call, entry_ok);
@@ -2961,10 +3098,8 @@ fn check_death_sites(base: usize) {
         match failure {
             None => log::info!("solo_rules: the death site at {ret:#x} reads as a call of the go-home wrapper inside {entry:#x}"),
             Some("call") => {
-                // SAFETY: as above, the same five bytes.
-                let bytes: Vec<u8> = (0..5).map(|k| unsafe { ((at + k) as *const u8).read_volatile() }).collect();
                 log::warn!(
-                    "solo_rules: the death sites read {bytes:02x?} at {ret:#x}, expected a call of the go-home wrapper — only the own-death signal is used there"
+                    "solo_rules: the death sites read {code:02x?} at {ret:#x}, expected a call of the go-home wrapper — only the own-death signal is used there"
                 );
             }
             Some(_) => log::warn!(
@@ -2993,6 +3128,26 @@ pub(crate) fn last_go_home() -> (&'static str, usize) {
         _ => "none",
     };
     (text, LAST_GO_HOME_RVA.load(Ordering::Relaxed))
+}
+
+/// 2026-12-08 (spec 01): how many go-homes ran (not skipped) this session of the game, and the last one's caller rva.
+pub(crate) fn go_home_runs() -> (u32, usize) {
+    (GO_HOME_RUNS.load(Ordering::Relaxed), LAST_GO_HOME_RVA.load(Ordering::Relaxed))
+}
+
+/// 2026-12-08 (spec 01, the death driver's last step): the go-home wrapper called from here with the death's proxy, through
+/// its hook ([`gate_go_home`]: a dead guest's stay-in-session reload, [`dead_guest_stays`], then the wrapper's own load).
+/// Only with the hook in place (the wrapper's entry was byte-checked at install). Returns whether it was called.
+pub(crate) fn stay_reload_from_here(proxy: usize) -> bool {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    if base == 0 || proxy < 0x10000 || !ARMED.load(Ordering::Relaxed) {
+        return false;
+    }
+    // SAFETY: the hooked entry of the go-home wrapper `(proxy) -> bool`, on the game thread, with the death event's proxy
+    // as the phantom death step passes it (0x1405A93C5).
+    let f: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(base + GO_HOME_OFFSET) };
+    let _ = f(proxy as u64);
+    true
 }
 
 /// Whether a death restart's go-home ran in the current load (respawn_target's "dead" place; cross review).
@@ -3035,6 +3190,7 @@ fn go_home_decide(rva: usize, restart: bool) -> (bool, bool) {
     }
     LAST_GO_HOME.store(if restart { 2 } else { 3 }, Ordering::Relaxed);
     LAST_GO_HOME_RVA.store(rva, Ordering::Relaxed);
+    GO_HOME_RUNS.fetch_add(1, Ordering::Relaxed);
     if restart {
         RESTART_RAN_LOAD.store(crate::world_load::seq().wrapping_add(1), Ordering::Relaxed);
     }
@@ -3335,9 +3491,40 @@ pub(crate) enum Live {
     SmoothEnemy,
     ParryClaimWatch,
     CritEveryEnemy,
+    DeathGateClear,
+    DeathRestartDriver,
+    BossClearJoinable,
+    KickReopen,
+    CopyFlipWatch,
+    RideEndResync,
+    /// Reserved (spec 2026-12-08/03): its research stopped the re-sync (PORT item 145); the switch gates nothing.
+    #[allow(dead_code)]
+    CopyFlipRebuild,
+    HorseCopyVanillaSync,
+    IntroByWalker,
+    IntroFarNone,
+    /// Reserved (spec 2026-12-08/04): no game lookup of the distance test's other entity was proven (PORT item 146);
+    /// the switch gates nothing (its probe line ships).
+    #[allow(dead_code)]
+    BossStartDistance,
+    /// Reserved (spec 2026-12-08/04): research 11 stopped the far fight (PORT item 146); the switch gates nothing.
+    #[allow(dead_code)]
+    FarBossOnGuest,
+    ParryClaims,
+    SpiritStones,
+    SpiritSlots,
+    MelinaSpot,
+    MelinaRearm,
+    RoundtableArrivalWait,
+    GraceBannerNear,
+    BossBannerFar,
+    MirrorCheapReads,
+    CoopWriteSaves,
+    PassTimeMenuOnly,
+    HeldDeathPlace,
 }
 
-const LIVE_NAMES: [(&str, &str); 185] = [
+const LIVE_NAMES: [(&str, &str); 209] = [
     ("near_bits", "each game works out 'near a player' itself in a session (patch 0x140400DC9)"),
     ("host_sync", "a guest skips the host-sync wait for host-synced characters (patch 0x1403F37AD)"),
     ("claim_blocks", "the host claims its owner map's blocks as its own (0x140C96BB0)"),
@@ -3425,7 +3612,7 @@ const LIVE_NAMES: [(&str, &str); 185] = [
     ("npc_steps", "an NPC's quest step (a group turned off, one flag turned on) is shared whole: all or nothing, NPC quests only at the same step on both games, the guest's own world too (flag_sync.rs, docs/NPC-STEPS-AND-HANDINS-PLAN.md)"),
     ("handins_together", "a quest hand-in needs the item on every player at the same NPC step, and takes it from each of them (flag_sync.rs handins, docs/NPC-STEPS-AND-HANDINS-PLAN.md)"),
     ("guest_interactions", "every door, lever, lift and other script the guest works by hand (action button / ObjAct) answers 'my own world' and 'may update this map' on the guest, in every area; boss fog gates stay the host's (solo_feel.rs, docs/TEST-3-FIX-PLAN.md)"),
-    ("grace_list_repair", "a grace that reads lit but is missing from this game's own grace list (lit by the other player first) is lit the game's own way when its check runs, so it can be rested at (solo_rules.rs, docs/TEST-3-FIX-PLAN.md)"),
+    ("grace_list_repair", "a grace that reads lit but is missing from this game's own grace list (lit by the other player first) is lit the game's own way when its check runs, so it can be rested at; starts OFF since build 25: its test reads the database item's +0x10, which is not the list level, so the repair never took (PORT items 130, 155); off: the 'missing' line only, no write (solo_rules.rs, docs/TEST-3-FIX-PLAN.md)"),
     ("guest_boss_fog_first", "a guest may go through a boss fog gate before the host: it gets the prompt and the walk of the owner's fog script 9005800, sets the traversed flag that starts the fight, and the host follows through its own prompt (the host stays the boss's authority; solo_feel.rs, docs/TEST-3-FIX-PLAN.md)"),
     ("guest_world_drawing", "a map script that only shows or hides assets and effects (the white walls that keep a summon in the host's area) answers 'my own world' on the guest, so it draws what the host's game draws, in every area (solo_feel.rs, docs/TEST-3-FIX-PLAN.md)"),
     ("ask_owners_at_join", "a guest whose instant join finds no block-owner table, or blocks with no owner, asks the host for it as it does after a load (solo_rules.rs)"),
@@ -3522,10 +3709,34 @@ const LIVE_NAMES: [(&str, &str); 185] = [
     ("fast_enemy_sync", "this game sends the positions of the enemies it runs every frame instead of every 83 ms, whenever every game in the session says it can take it, paused around loads (enemy_sync.rs)"),
     ("smooth_enemy", "an enemy copy that gets an update every frame is chased with at least two frames as its time base, as the other player is (partner_motion.rs)"),
     ("parry_claim_watch", "log only: every parry claim on both games (sent, received, applied or refused with the reason, the lead, whether the owner's own game also parried it, the parrier's copy around it); without parry_claims, the claim goes as a side-channel word and the owner logs what it would have done (claim_watch.rs)"),
-    ("crit_every_enemy", "crit co-op reaches every enemy: the open field and every dungeon, castle and boss arena set, only during a crit (thrown, a player throwing, or the get-up), never players, phantoms or summons; off: build 23's open-field-only clear (features/crit_coop.rs)"),
+    ("crit_every_enemy", "crit co-op reaches every enemy: the open field and every dungeon, castle and boss arena set, in a session another player's hit lands only during a crit (thrown, or the get-up), at the damage apply's crit gate, never the thrower's own hit, never on players, phantoms or summons, solo stays vanilla; off: build 23's open-field-only clear (features/crit_coop.rs)"),
+    ("death_gate_clear", "a guest's own death after a boss clear it stayed for: the death chain's stop byte (its owner +0xC, set by BlockClear2 on a phantom) is cleared at the death start and set back once that death's go-home ran; off: the byte is left as the game set it, the line still logs it (boss_rules.rs, PORT item 143)"),
+    ("death_restart_driver", "an own death that is not held and whose chain stops (no step 5 s after 4042, no go-home 12 s after the death with the chain's sends quiet, no go-home 8 s after the death step, or a host rest, story move, session end or every partner gone after 4042 + 4.5 s with no step) is finished from where it stopped, once per death: the guest step, the host step, the stay-in-session reload; off: the watchdog only logs (boss_rules.rs, PORT item 143)"),
+    ("boss_clear_joinable", "a boss kill leaves a kept host session open to joiners: the kill's 'close to joiners' gets +0x18 back after it (or is skipped while a player is still arriving, whom it would kick), and every roster add on the host clears a stray +0x18 first; off: build 24's closed-after-a-kill session (boss_clear.rs, session_probe.rs)"),
+    ("kick_reopen", "when the host's game kicks the linked partner from a kept session (a refused rejoin), the host reopens its world by itself once it is alone and quiet (no load, cutscene or warp), the side lobby kept, and tells the guest; the refused guest waits for it; off: build 24's kick and retries (session_probe.rs, features/auto_session.rs)"),
+    ("copy_flip_watch", "log only: a remote player's copy flickering between two places (counted frames, the moving block words and chunk position, its ride link and horse), each ride end of a remote rider, and the partner window line written also when shifts or snaps pile up (partner_motion.rs, horse_watch.rs)"),
+    ("ride_end_resync", "a remote rider still linked to its horse after its ride ended (or flickering while linked) is unlinked through the game's own ride end (horse_watch.rs)"),
+    ("copy_flip_rebuild", "reserved: not built in build 25 (see PORT item 145)"),
+    ("horse_copy_vanilla_sync", "another player's horse copy is chased as in build 23 (no enemy floor) and this game sends its own horse's positions at the game's own rate while fast enemy sync runs (partner_motion.rs, enemy_sync.rs)"),
+    ("intro_by_walker", "a boss intro belongs to whoever walks in: a guest-walker start answers the host's warp test 'another world' (no warp, no pull), the walker guest gets the skip prompt and its skip goes through the host, the host's own prompt is withheld meanwhile; a walker alone in its fight owes the wipe and the host confirms it; off: build 24 (the host controls and skips every intro, a guest-walker start pulls the host in) (boss_intro.rs, boss_rules.rs, solo_rules.rs)"),
+    ("intro_far_none", "a far partner gets no intro: a guest far from the host's start drops its 0x68 (and its own 2002 step does not wait), a host far from a guest walker holds its start until the walker's scene ends, and a guest's walk into a boss whose block the host has not loaded is refused with a message; off: everyone sees every intro (boss_intro.rs, net_trace.rs, solo_feel.rs)"),
+    ("boss_start_distance", "reserved: not built in build 25 (see PORT item 146)"),
+    ("far_boss_on_guest", "reserved: not built in build 25 (see PORT item 146)"),
+    ("parry_claims", "one parry verdict: a partner's parry counts as its own game judged it; the game that runs the enemy leaves that partner's copy-parries to it and applies its claim (the stagger) unless the enemy is dead, thrown, already parried in that window or in a scripted play; off: build 24's copy-parries, claims logged as would apply (parry_sole.rs, claim_watch.rs)"),
+    ("spirit_stones", "the rebirth monuments are told 'not in multiplayer' in a session (talk env 234), and a stone set by a monument's command opens the bell after 1 s near it even without the stateInfo-373 effect, so host and guest can use Spirit Ashes; other talk scripts that ask env 234 are logged and left as they are; off: build 24 (ashes greyed in every session) (features/summons.rs)"),
+    ("spirit_slots", "a guest's own spirits get a spawn slot of their own (the game's answer 255 refused every guest spawn); a partner's spirit create never deletes this game's own spirit, player or another owner's copy (dropped and logged, the owner sends it again once the entry frees); off: build 24's spirit sharing (features/summons.rs, spirit_share.rs)"),
+    ("melina_spot", "a mirrored Melina stands and faces exactly as on the resting player's game: the sender records where its game placed her, the receiver overwrites its own game's pick after it (the block bridge, else the sender as drawn here); off: the game's own placement beside the watching player, as build 24 (melina_mirror.rs)"),
+    ("melina_rearm", "a mirrored Melina's SHOW not created within 2 s tries the next grace talk script with the same key and stays pending, so a heartbeat re-arms it when the watching player walks up; off: one arm try per SHOW, an unarmed SHOW is dropped, as build 24 (melina_mirror.rs)"),
+    ("roundtable_arrival_wait", "a guest's Roundtable arrival is checked every frame for 5 s after a load (the block id updates after the first in-world frame), so the arrival state (104/105/945 on, 11109786 off) is written into its own save on a real arrival; off: one check on the first in-world frame, as build 24 (where it never matched in play) (travel.rs)"),
+    ("grace_banner_near", "a partner near a grace another player discovers (its map block or a neighbouring open-world tile, within 50 m) gets the game's LOST GRACE DISCOVERED banner with its sound and the place name, a far one our text; a grace the partner's touch lit is not sent back as this player's, and the guest's 'added to your own world' stays in the log for it; off: build 24's text rule (game_banner.rs, flag_sync.rs)"),
+    ("boss_banner_far", "a player whose game did not show the felled banner of a boss another player killed gets the game's banner with that player's type once it can see it (no load, cutscene or death screen; up to 60 s); off: no banner for a far player, and never our old text (game_banner.rs)"),
+    ("mirror_cheap_reads", "the world mirror reads the flag manager's groups and per-world tree only inside the flag heap it learns once per load (one OS memory query, a few at most), never one query per read; the host re-reads the asked groups every 5 s (sooner after a load); draw_watch's lines keep their page answers 10 s; the slow-frame line counts OS queries once; its per-world tree walk (no 8192 cap) lets a guest write the host's per-world flags for the first time; off: build 24's per-read OS checks and their hitches, and build 24's tree walk, which wrote nothing (world_mirror.rs)"),
+    ("coop_write_saves", "co-op writes into a guest's own world are saved: the game's save is asked for 2 s after the last one, and pending-home-flags.txt writes again at the next first load the ones a quit or crash lost (not saved, not changed since); off: no save request and no pending file, the first-load check still logs (flag_sync.rs, home_flags)"),
+    ("pass_time_menu_only", "only a guest's grace menu 'pass time' goes to the host (not its event scripts' or loads' time sets), and the host ignores a request within 60 s of its own clock (an echo); off: every guest time set is sent and applied (build 24) (solo_feel.rs)"),
+    ("held_death_place", "this player's held death (or its death in a boss fight) sends its place at once and every second while it lasts, saying dead, with its block and the fight flag, so the other game's wipe test always has a fresh dead place; off: build 24 (a dead player's place only while the other player asks or is dead) (respawn_target.rs)"),
 ];
 
-static LIVE_ON: [AtomicBool; 185] = [
+static LIVE_ON: [AtomicBool; 209] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -3613,7 +3824,7 @@ static LIVE_ON: [AtomicBool; 185] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
-    const { AtomicBool::new(true) },
+    const { AtomicBool::new(false) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -3653,6 +3864,30 @@ static LIVE_ON: [AtomicBool; 185] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -3714,7 +3949,7 @@ static LIVE_ON: [AtomicBool; 185] = [
 ];
 /// The defaults' stamp in the live switch file; bump it whenever a switch's default changes, so every install's file
 /// is rewritten from the new defaults (nobody edits it by hand on a friend's PC).
-const LIVE_FILE_STAMP: &str = "[defaults 2026-12-07v]";
+const LIVE_FILE_STAMP: &str = "[defaults 2026-12-08l]";
 static LIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 /// The co-op modules (travel ... coop_messages) were installed: their per-frame ticks may run. Without it (a config
 /// with `gameplay.solo_rules` off) their image base is 0 and a tick would read `0 + offset` (run 48: the second PC
@@ -4592,10 +4827,170 @@ pub fn live_parry_claim_watch() -> bool {
 
 /// Live switch `crit_every_enemy` (features/crit_coop.rs, owner 2026-12-08: "the other player could hit the enemy/boss
 /// while they are in the riposte or stagger animation"): crit co-op walks every map character set (build 23 walked the
-/// open field only, so dungeons, castles and boss arenas never got it) and clears the crit flag only during a crit.
+/// open field only, so dungeons, castles and boss arenas never got it) and, since build 25 (PORT item 157), opens a
+/// player's hit on an enemy in its crit at the damage apply's crit gate (the flag word stays as the game set it): in a
+/// session only, never the thrower's own hit (review of item 157).
 /// Off: build 23's open-field-only clear, crit or not.
 pub fn live_crit_every_enemy() -> bool {
     live(Live::CritEveryEnemy)
+}
+
+/// Live switch `death_gate_clear` (docs/plans/2026-12-08/01-guest-death-after-a-boss-kill.md decision 1, PORT item 143):
+/// a guest's own death start clears the death chain's stop byte that a boss clear it stayed for left set. Off: build 24
+/// (the byte is left; the line still logs it).
+pub fn live_death_gate_clear() -> bool {
+    live(Live::DeathGateClear)
+}
+
+/// Live switch `death_restart_driver` (same spec, decision 2): an unheld own death whose chain stops is finished from
+/// where it stopped, once per death. Off: build 24 (the watchdog only logs; the chain line still logs).
+pub fn live_death_restart_driver() -> bool {
+    live(Live::DeathRestartDriver)
+}
+
+/// Live switch `boss_clear_joinable` (boss_clear.rs + session_probe.rs, spec 2026-12-08 02, PORT item 144): a boss kill
+/// no longer closes a kept host session to joiners (+0x18 put back after the kill's "close to joiners", or the call
+/// skipped while a player is still arriving), and the roster add clears a stray +0x18 before it reads it. Off: build 24.
+pub fn live_boss_clear_joinable() -> bool {
+    live(Live::BossClearJoinable)
+}
+
+/// Live switch `kick_reopen` (session_probe.rs + features/auto_session.rs, same spec): a kick of the linked partner by
+/// the roster add reopens the host's world by itself once it is alone and quiet; the refused guest waits for the
+/// reopen instead of counting a failed try. Off: build 24's kick and retries.
+pub fn live_kick_reopen() -> bool {
+    live(Live::KickReopen)
+}
+
+/// Live switch `copy_flip_watch` (log only; docs/plans/2026-12-08/03-partners-never-blink-after-a-ride.md, PORT item
+/// 145): the flip watch of every remote player copy (partner_motion.rs), each remote rider's ride end (horse_watch.rs) and
+/// the partner window line also on 5 shifts or 20 snaps. Off: build 24's lines only.
+pub fn live_copy_flip_watch() -> bool {
+    live(Live::CopyFlipWatch)
+}
+
+/// Live switch `ride_end_resync` (same spec, F2): a remote rider still linked to its horse a second after its ride-end
+/// message (or flipping its block words while linked), or a flickering copy still linked to a horse copy that is parked,
+/// is unlinked through the game's own ride end (`0x1404751B0`, as the game's own receive does for a ride end with both
+/// copies active). Off: build 24 (no correction).
+pub fn live_ride_end_resync() -> bool {
+    live(Live::RideEndResync)
+}
+
+/// Live switch `horse_copy_vanilla_sync` (same spec, F4): another player's horse copy gets no enemy floor, and this game
+/// sends its own horse in the fast enemy sync's forced passes at most every 67 ms (the game's own timer). Off: build 24
+/// (horse copies floored, the own horse sent every frame).
+pub fn live_horse_copy_vanilla_sync() -> bool {
+    live(Live::HorseCopyVanillaSync)
+}
+
+/// Live switch `intro_by_walker` (docs/plans/2026-12-08/04-boss-intro-by-the-walker.md, PORT item 146): a boss intro
+/// belongs to its walker (no warp of the host for a guest walker, the walker's skip, the walker's lone wipe). Off: build
+/// 24.
+pub fn live_intro_by_walker() -> bool {
+    live(Live::IntroByWalker)
+}
+
+/// Live switch `intro_far_none` (same spec, decisions 3, 4 and 7's fallback): a far partner gets no intro. Off: everyone
+/// sees every intro.
+pub fn live_intro_far_none() -> bool {
+    live(Live::IntroFarNone)
+}
+
+/// Live switch `parry_claims` (docs/plans/2026-12-08/05-one-parry-verdict.md, PORT item 147; owner: "The guest appeared
+/// to land parries, but they still took the damage from the boss."): one parry verdict with every partner whose game
+/// offers it (parry_sole.rs: the copy-parry suppression and the apply point; claim_watch.rs: the refusals and the
+/// breaker). Off: build 24 (vanilla copy-parries, claim words logged as would apply).
+pub fn live_parry_claims() -> bool {
+    live(Live::ParryClaims)
+}
+
+/// Live switch `spirit_stones` (docs/plans/2026-12-08/06-spirit-ashes-in-co-op.md decisions 1-2, PORT item 148, owner:
+/// "The host and guest was also unable to use spirit summons. It was grayed out."): the rebirth monuments' env 234 reads
+/// "not in multiplayer" in a session, and the stateInfo-373 input is answered for a stone a monument set. Off: build 24.
+pub fn live_spirit_stones() -> bool {
+    live(Live::SpiritStones)
+}
+
+/// Live switch `spirit_slots` (same spec, decisions 3-5 as built): a guest's own spawn slot and creates that never
+/// delete this game's own characters. Off: build 24's spirit sharing.
+pub fn live_spirit_slots() -> bool {
+    live(Live::SpiritSlots)
+}
+
+/// Live switch `melina_spot` (docs/plans/2026-12-08/08-melina-where-she-stands.md, PORT item 150; owner: "The guest saw
+/// and heard melina, but experienced them facing and placed in the wrong direction."): the grace talk character's
+/// placement is a returning hook; the sender records where its game placed her and sends it with its SHOW, the receiver
+/// overwrites its own game's pick after it. Off: the SHOW goes at the sender's 128 with no spot and the receiver keeps
+/// the game's own pick beside the watching player (build 24 in effect: its write before the placement was discarded).
+pub fn live_melina_spot() -> bool {
+    live(Live::MelinaSpot)
+}
+
+/// Live switch `melina_rearm` (same spec, decision 4): a SHOW whose armed script did not create her within 2 s goes
+/// back to pending with that script tried, so the next script with the same key is armed and a heartbeat re-arms it.
+/// Off: one arm try per SHOW (build 24).
+pub fn live_melina_rearm() -> bool {
+    live(Live::MelinaRearm)
+}
+
+/// Live switch `roundtable_arrival_wait` (spec 2026-12-08/08, review fix): the Roundtable arrival check retries for 5 s
+/// after a load; that retry is what first lets plan 2026-12-07c/07 decision 9's arrival writes run in play. Off: build
+/// 24's single check on the first in-world frame.
+pub fn live_roundtable_arrival_wait() -> bool {
+    live(Live::RoundtableArrivalWait)
+}
+
+/// Live switch `grace_banner_near` (docs/plans/2026-12-08/09-the-games-own-banners.md, owner ruling R2): a partner near a
+/// grace another player discovers gets the game's own LOST GRACE DISCOVERED banner (with its sound and the place-name
+/// popup), a far one our text; a grace lit here by the partner's own touch is not sent back as this player's discovery,
+/// and the guest's "Site of grace added to your own world" is logged only for it. Off: build 24's rule (our text when the
+/// flag was off here), the echo and the notice as build 24.
+pub fn live_grace_banner_near() -> bool {
+    live(Live::GraceBannerNear)
+}
+
+/// Live switch `boss_banner_far` (same spec, owner ruling R3): a boss kill another player's game made gets the game's own
+/// felled banner here, with that player's type, when this game did not show its own (the player was away from the
+/// fight). Off: nothing for a far player. Our old boss text is gone either way (R3,
+/// no switch).
+pub fn live_boss_banner_far() -> bool {
+    live(Live::BossBannerFar)
+}
+
+/// Live switch `mirror_cheap_reads` (docs/plans/2026-12-08/10-world-mirror-without-hitches.md, PORT item 152): the world
+/// mirror reads only inside the flag heap it learns once per (mode switches, load), with one OS query (at most
+/// `unseamless_core::world_mirror::HEAP_RANGES_MAX`), its answers keyed without draw_watch's generation; the host
+/// re-reads every 5 s (sooner after a load); draw_watch's lines use the keep path's page answers; net_watch's slow-frame
+/// "ours" counts OS queries once. It also carries the per-world tree fix (cap 131,072, a partial walk never kept as the
+/// whole), so it is the switch for the first live per-world flag writes on a guest. Off: build 24's per-read OS checks
+/// (and their hitches), 0.5 s re-reads, the old line, and build 24's tree walk (cap 8192: no per-world writes).
+pub fn live_mirror_cheap_reads() -> bool {
+    live(Live::MirrorCheapReads)
+}
+
+/// Live switch `coop_write_saves` (flag_sync.rs, docs/plans/2026-12-08/11-co-op-progress-survives-a-quit.md, PORT item
+/// 153): a guest's co-op writes into its own world ask for the game's save 2 s after the last one, and are kept in
+/// `pending-home-flags.txt` until a save is confirmed; the first load of a later run writes again the ones a quit or a
+/// crash lost (not saved, not changed since). Off: build 24 (no save request, no pending file; the first-load check
+/// still logs).
+pub fn live_coop_write_saves() -> bool {
+    live(Live::CoopWriteSaves)
+}
+
+/// Live switch `pass_time_menu_only` (docs/plans/2026-12-08/12-only-the-grace-menu-passes-time.md, PORT item 154): a guest
+/// sends the host only its grace menu's "pass time" (the talk command's request applied by the time controller), never an
+/// event script's or a load's time set, and the host ignores a request within 60 s of its own clock (an echo). Off: every
+/// guest time set is sent and applied (build 24).
+pub fn live_pass_time_menu_only() -> bool {
+    live(Live::PassTimeMenuOnly)
+}
+
+/// Live switch `held_death_place` (docs/plans/2026-12-08/13-the-first-wipe-and-small-fixes.md decision 1, PORT item
+/// 155): this player's held death, or its death in a boss fight, sends its dead place at once and every second while it
+/// lasts (respawn_target). Off: build 24 (only while another player asks or is dead).
+pub fn live_held_death_place() -> bool {
+    live(Live::HeldDeathPlace)
 }
 
 pub(crate) fn live(which: Live) -> bool {
@@ -4619,7 +5014,7 @@ pub(crate) fn live_patch(which: Live, name: &str, landmark: &[pelite::pattern::A
         return;
     }
     // SAFETY: a landmark-checked .text site of `bytes.len()` bytes.
-    match unsafe { crate::patch::apply(site, bytes) } {
+    match unsafe { crate::patch::apply_named(&format!("solo_rules: {name}"), site, bytes) } {
         Ok(orig) => {
             log::info!("patched 'solo_rules: {name}' (live switch {}): {orig:02X?} -> {bytes:02X?}", LIVE_NAMES[which as usize].0);
             if let Ok(mut list) = LIVE_PATCHES.lock() {
@@ -4714,6 +5109,14 @@ pub(crate) fn combat_watch_off_at_start() -> bool {
     std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::CombatWatch as usize].0) == Some(false))
 }
 
+/// Whether the switch file says `parry_claims` is off when the hooks are installed (read once, at install, as
+/// [`combat_watch_off_at_start`]): the parry test and the apply point are then not hooked at all (build 24's code). Any
+/// other answer (no file, older defaults, on) installs both; the switch still gates every suppression and apply.
+pub(crate) fn parry_claims_off_at_start() -> bool {
+    let Some(path) = live_file() else { return false };
+    std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::ParryClaims as usize].0) == Some(false))
+}
+
 /// Whether the switch file says `rejoin_watch` is off when the hooks are installed (read once, at install, as
 /// [`door_watch_off_at_start`]; session_probe installs before the first [`live_poll`], when `LIVE_ON` still holds the
 /// built-in default): the container cleanup and the two establish handlers are then not hooked at all (build 22's code).
@@ -4754,6 +5157,24 @@ pub(crate) fn join_rebuild_off_at_start() -> bool {
 pub(crate) fn boss_start_any_player_off_at_start() -> bool {
     let Some(path) = live_file() else { return false };
     std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::BossStartAnyPlayer as usize].0) == Some(false))
+}
+
+/// Whether the switch file says `intro_by_walker` is off when the hooks are installed (read once, at install, as
+/// [`melina_watch_off_at_start`]; spec 2026-12-08/04 review fix): boss_intro then installs none of its three replacing
+/// hooks and cutscene_watch puts back build 24's log-only hooks (the bank-2002 one gated by `melina_watch` as in build
+/// 24). Any other answer (no file, older defaults, on) installs boss_intro's hooks; the switch still gates their bodies.
+pub(crate) fn intro_by_walker_off_at_start() -> bool {
+    let Some(path) = live_file() else { return false };
+    std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::IntroByWalker as usize].0) == Some(false))
+}
+
+/// Whether the switch file says `pass_time_menu_only` is off when the hooks are installed (read once, at install, as
+/// [`door_watch_off_at_start`]; spec 2026-12-08/12 review fix): the time controller's request (the grace menu's pass
+/// time) is then not hooked at all (build 24's code), and every guest time set is forwarded for the run. Any other
+/// answer (no file, older defaults, on) installs the observe-only request hook; the switch still gates the rule.
+pub(crate) fn pass_time_menu_only_off_at_start() -> bool {
+    let Some(path) = live_file() else { return false };
+    std::fs::read_to_string(path).is_ok_and(|text| live_file_value(&text, LIVE_NAMES[Live::PassTimeMenuOnly as usize].0) == Some(false))
 }
 
 /// Read the switch file (every ~4th tick) and apply changes; writes it when missing.
@@ -4814,7 +5235,7 @@ fn live_poll() {
             for (_, site, on_bytes, off_bytes) in list.iter().filter(|(w, ..)| *w == i) {
                 let bytes = if on { on_bytes } else { off_bytes };
                 // SAFETY: the same resolved .text site, restoring or re-applying its own bytes.
-                if let Err(e) = unsafe { crate::patch::apply(*site as *mut u8, bytes) } {
+                if let Err(e) = unsafe { crate::patch::apply_named(&format!("solo_rules: live switch {name}"), *site as *mut u8, bytes) } {
                     log::warn!("solo_rules: live switch {name}: patch write failed: {e:?}");
                 }
             }
@@ -4973,6 +5394,26 @@ fn reset_busy() -> bool {
     crate::cutscene_watch::scene_busy()
         || crate::join_speed::in_load()
         || crate::join_speed::map_exit_state().is_some_and(|s| s != 0)
+        || own_fight_defers_reset()
+}
+
+/// Spec 2026-12-08/04 decision 11 (`intro_by_walker`): a guest whose own boss fight is on, in a fight it walked into
+/// (the host's notice named it the walker this load; review fix: never a fight the host started), follows the host's
+/// world reset only after that fight ends (kill, wipe, leave); said once per fight.
+fn own_fight_defers_reset() -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let guest = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state == LobbyState::Client).unwrap_or(false);
+    let waits = live(Live::IntroByWalker)
+        && guest
+        && unseamless_core::boss_intro::reset_waits(crate::boss_rules::fight_on(), crate::boss_intro::walked_here());
+    if !waits {
+        SAID.store(false, Ordering::Relaxed);
+        return false;
+    }
+    if !SAID.swap(true, Ordering::Relaxed) {
+        log::info!("solo_rules: world reset deferred (following the host's rest) - this game's own boss fight is on");
+    }
+    true
 }
 
 /// Whether a world reset (or its publish) may run now: the switch `reset_after_cutscene` off, or nothing busy and the
@@ -5297,6 +5738,7 @@ mod live_default_tests {
                 "reentry_reads_arrivals",
                 "reentry_reads_all",
                 "quick_old_map_release",
+                "grace_list_repair",
                 "smooth_partner_more"
             ]
         );
@@ -5879,7 +6321,7 @@ mod live_default_tests {
 
     /// Same spec: `rejoin_retry` sits right after `link_lifecycle`, a behaviour switch that starts on; it ended the
     /// table under the stamp `[defaults 2026-12-07g]` until build 24's switches (158-183) followed it. The table's end
-    /// and the exact stamp are pinned by the newest switch's test, `crit_every_enemy_sits_after_parry_claim_watch`.
+    /// and the exact stamp are pinned by the newest switch's test, `held_death_place_ends_the_table`.
     #[test]
     fn rejoin_retry_sits_after_link_lifecycle() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -5895,7 +6337,7 @@ mod live_default_tests {
 
     /// Spec 2026-12-07c/01: `session_drop_watch` sits right after `rejoin_retry` (158, stamp `[defaults 2026-12-07h]`),
     /// a log-only switch that starts on (named when it ended the table in its own copy; the table's end and the exact
-    /// stamp are pinned by the newest switch's test, `crit_every_enemy_sits_after_parry_claim_watch`).
+    /// stamp are pinned by the newest switch's test, `held_death_place_ends_the_table`).
     #[test]
     fn session_drop_watch_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -5911,7 +6353,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/02-guest-fog-and-boss-intro.md: `intro_keeps_world` and then `guest_fog_follow` sit right
     /// after `session_drop_watch` (159 and 160, stamp `[defaults 2026-12-07i]`), behaviour switches (not "log only")
     /// that start on (named when they ended the table in their own copy; the table's end and the exact stamp are pinned
-    /// by the newest switch's test, `crit_every_enemy_sits_after_parry_claim_watch`).
+    /// by the newest switch's test, `held_death_place_ends_the_table`).
     #[test]
     fn guest_fog_follow_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -5932,7 +6374,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/03-boss-starts-for-either-player.md: `boss_start_any_player` sits right after
     /// `guest_fog_follow` (161, stamp `[defaults 2026-12-07j]`), a behaviour switch that starts on (named when it ended
     /// the table in its own copy; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `crit_every_enemy_sits_after_parry_claim_watch`).
+    /// `held_death_place_ends_the_table`).
     #[test]
     fn boss_start_any_player_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -5950,7 +6392,7 @@ mod live_default_tests {
     /// follow `boss_start_any_player` in that order (162-164, stamp `[defaults 2026-12-07k]`) and start on;
     /// `guest_in_battle` is reserved (R2 named no game setter for the player's battle state; PORT item 129). Named when
     /// it ended the table in its own copy; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `crit_every_enemy_sits_after_parry_claim_watch`.
+    /// `held_death_place_ends_the_table`.
     #[test]
     fn guest_in_battle_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -5974,7 +6416,7 @@ mod live_default_tests {
     /// order (165-168, stamp `[defaults 2026-12-07l]`), each on; `grace_gate_watch` is a probe and `grace_gate_clear`
     /// is reserved (research named no gate, PORT item 130). Named when they ended the table in their own copy; the
     /// table's end and the exact stamp are pinned by the newest switch's test,
-    /// `crit_every_enemy_sits_after_parry_claim_watch`.
+    /// `held_death_place_ends_the_table`.
     #[test]
     fn wipe_and_grace_switches_end_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -6002,7 +6444,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/06-one-reward-popup-at-a-time.md: `award_one_at_a_time` right after `grace_gate_clear`,
     /// reserved (its research stopped the hold: it starts on and gates nothing), then the probe `item_dialog_watch`, on
     /// (169-170, stamp `[defaults 2026-12-07m]`). Named when it ended the table in its own copy; the table's end and
-    /// the exact stamp are pinned by the newest switch's test, `crit_every_enemy_sits_after_parry_claim_watch`.
+    /// the exact stamp are pinned by the newest switch's test, `held_death_place_ends_the_table`.
     #[test]
     fn item_dialog_watch_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -6022,7 +6464,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/07-melina-on-both-screens.md: `melina_mirror` and `roundtable_trip` follow
     /// `item_dialog_watch` (171-172, stamp `[defaults 2026-12-07n]`), two behaviour switches that start on. Named when
     /// it ended the table in its own copy; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `crit_every_enemy_sits_after_parry_claim_watch`.
+    /// `held_death_place_ends_the_table`.
     #[test]
     fn roundtable_trip_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -6044,7 +6486,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/08-world-mirror-npcs.md: `world_mirror` (behaviour) and `presence_diff` (probe) follow
     /// `roundtable_trip` (173-174, stamp `[defaults 2026-12-07o]`), both start on. Named when they ended the table in
     /// their own copy; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `crit_every_enemy_sits_after_parry_claim_watch`.
+    /// `held_death_place_ends_the_table`.
     #[test]
     fn world_mirror_and_presence_diff_end_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -6066,7 +6508,7 @@ mod live_default_tests {
     /// `revive_full` right after it (175-176, stamp `[defaults 2026-12-07p]`), both on; `revive_full` is reserved (its
     /// research stopped the fix, PORT item 134) and gates nothing. Named when it ended the table in its own copy; the
     /// table's end and the exact stamp are pinned by the newest switch's test,
-    /// `crit_every_enemy_sits_after_parry_claim_watch`.
+    /// `held_death_place_ends_the_table`.
     #[test]
     fn revive_full_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -6087,7 +6529,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/10-gold-signs-for-the-guest.md: `guest_npc_signs` sits right after `revive_full` (177,
     /// stamp `[defaults 2026-12-07q]`), a behaviour switch that starts on. Named when it ended the table in its own
     /// copy; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `crit_every_enemy_sits_after_parry_claim_watch`.
+    /// `held_death_place_ends_the_table`.
     #[test]
     fn guest_npc_signs_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -6108,7 +6550,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/11-logs-that-last-and-fewer-hitches.md: `log_budgets` and `os_query_budget` sit right
     /// after `guest_npc_signs` (178-179, stamp `[defaults 2026-12-07r]`), both behaviour switches that start on. Named
     /// when it ended the table in its own copy; the table's end and the exact stamp are pinned by the newest switch's
-    /// test, `crit_every_enemy_sits_after_parry_claim_watch`.
+    /// test, `held_death_place_ends_the_table`.
     #[test]
     fn os_query_budget_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -6127,7 +6569,7 @@ mod live_default_tests {
 
     /// Spec 2026-12-07/01: `combat_watch` sits right after `os_query_budget` (180, stamp `[defaults 2026-12-07s]`), a
     /// probe that starts on; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `crit_every_enemy_sits_after_parry_claim_watch`.
+    /// `held_death_place_ends_the_table`.
     #[test]
     fn combat_watch_sits_after_os_query_budget() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -6151,7 +6593,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-07/03-fast-enemy-sync.md: `fast_enemy_sync` and `smooth_enemy` sit right after `combat_watch`
     /// (181-182, stamp `[defaults 2026-12-07t]`), two behaviour switches that start on (the table's end and the stamp
-    /// are pinned by `crit_every_enemy_sits_after_parry_claim_watch`).
+    /// are pinned by `held_death_place_ends_the_table`).
     #[test]
     fn fast_enemy_sync_and_smooth_enemy_sit_after_combat_watch() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -6189,8 +6631,8 @@ mod live_default_tests {
         assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "parry_claim_watch"), None);
     }
     /// Crit co-op (owner 2026-12-08): `crit_every_enemy` sits right after `parry_claim_watch` (184), a behaviour that
-    /// starts on; the table ends with it under the stamp `[defaults 2026-12-07v]`. The newest switch's test pins the
-    /// table's end and the exact stamp: a later switch moves both pins to its own test.
+    /// starts on (it ended the table under the stamp `[defaults 2026-12-07v]`; 2026-12-08: the pins of the table's end
+    /// and the stamp moved to `held_death_place_ends_the_table`).
     #[test]
     fn crit_every_enemy_sits_after_parry_claim_watch() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -6200,12 +6642,284 @@ mod live_default_tests {
         assert!(LIVE_ON[Live::CritEveryEnemy as usize].load(Ordering::Relaxed));
         assert!(live_crit_every_enemy());
         assert_eq!(Live::CritEveryEnemy as usize, 184);
-        assert_eq!(LIVE_NAMES.len(), 185);
-        assert_eq!(Live::CritEveryEnemy as usize, LIVE_NAMES.len() - 1);
-        assert_eq!(LIVE_FILE_STAMP, "[defaults 2026-12-07v]");
         let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\ncrit_every_enemy = off\n");
         assert_eq!(live_file_value(&file, "crit_every_enemy"), Some(false));
         assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "crit_every_enemy"), None);
+    }
+
+    /// docs/plans/2026-12-08/01 (PORT item 143): `death_gate_clear` (185) and `death_restart_driver` (186) sit right after
+    /// `crit_every_enemy`, both behaviours that start on, added under the stamp `[defaults 2026-12-08a]`. The table's end
+    /// and the exact stamp are pinned by the newest switch's test, `held_death_place_ends_the_table`.
+    #[test]
+    fn death_switches_sit_after_crit_every_enemy() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::DeathGateClear as usize, Live::CritEveryEnemy as usize + 1);
+        assert_eq!(Live::DeathRestartDriver as usize, Live::DeathGateClear as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::DeathGateClear as usize].0, "death_gate_clear");
+        assert_eq!(LIVE_NAMES[Live::DeathRestartDriver as usize].0, "death_restart_driver");
+        assert!(LIVE_NAMES[Live::DeathGateClear as usize].1.contains("PORT item 143"));
+        assert!(LIVE_NAMES[Live::DeathRestartDriver as usize].1.contains("PORT item 143"));
+        assert!(LIVE_ON[Live::DeathGateClear as usize].load(Ordering::Relaxed));
+        assert!(LIVE_ON[Live::DeathRestartDriver as usize].load(Ordering::Relaxed));
+        assert!(live_death_gate_clear());
+        assert!(live_death_restart_driver());
+        assert_eq!(Live::DeathRestartDriver as usize, 186);
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\ndeath_gate_clear = off\ndeath_restart_driver = off\n");
+        assert_eq!(live_file_value(&file, "death_gate_clear"), Some(false));
+        assert_eq!(live_file_value(&file, "death_restart_driver"), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "death_gate_clear"), None);
+    }
+
+    /// A guest always gets back in (spec 2026-12-08 02, PORT item 144): `boss_clear_joinable` (187) sits right after
+    /// `death_restart_driver`, `kick_reopen` (188) right after it; both behaviours start on, added under the stamp
+    /// `[defaults 2026-12-08b]`. The table's end and the exact stamp are pinned by `held_death_place_ends_the_table`.
+    #[test]
+    fn boss_clear_joinable_and_kick_reopen_sit_after_death_restart_driver() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::BossClearJoinable as usize, Live::DeathRestartDriver as usize + 1);
+        assert_eq!(Live::KickReopen as usize, Live::BossClearJoinable as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::BossClearJoinable as usize].0, "boss_clear_joinable");
+        assert_eq!(LIVE_NAMES[Live::KickReopen as usize].0, "kick_reopen");
+        assert!(LIVE_NAMES[Live::BossClearJoinable as usize].1.contains("boss_clear.rs"));
+        assert!(LIVE_NAMES[Live::KickReopen as usize].1.contains("features/auto_session.rs"));
+        assert!(LIVE_ON[Live::BossClearJoinable as usize].load(Ordering::Relaxed));
+        assert!(LIVE_ON[Live::KickReopen as usize].load(Ordering::Relaxed));
+        assert!(live_boss_clear_joinable() && live_kick_reopen());
+        assert_eq!(Live::KickReopen as usize, 188);
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nboss_clear_joinable = off\nkick_reopen = off\n");
+        assert_eq!(live_file_value(&file, "boss_clear_joinable"), Some(false));
+        assert_eq!(live_file_value(&file, "kick_reopen"), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "kick_reopen"), None);
+    }
+
+    /// docs/plans/2026-12-08/03-partners-never-blink-after-a-ride.md: `copy_flip_watch` (189, a probe), `ride_end_resync`
+    /// (190), `copy_flip_rebuild` (191, reserved: its research stopped the re-sync, PORT item 145) and
+    /// `horse_copy_vanilla_sync` (192) sit right after `kick_reopen`, all on, added under the stamp `[defaults 2026-12-08c]`.
+    /// The table's end and the exact stamp are pinned by `held_death_place_ends_the_table`.
+    #[test]
+    fn phasing_switches_sit_after_kick_reopen() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::CopyFlipWatch as usize, Live::KickReopen as usize + 1);
+        assert_eq!(Live::RideEndResync as usize, Live::CopyFlipWatch as usize + 1);
+        assert_eq!(Live::CopyFlipRebuild as usize, Live::RideEndResync as usize + 1);
+        assert_eq!(Live::HorseCopyVanillaSync as usize, Live::CopyFlipRebuild as usize + 1);
+        let names = [
+            (Live::CopyFlipWatch, "copy_flip_watch"),
+            (Live::RideEndResync, "ride_end_resync"),
+            (Live::CopyFlipRebuild, "copy_flip_rebuild"),
+            (Live::HorseCopyVanillaSync, "horse_copy_vanilla_sync"),
+        ];
+        for (which, name) in names {
+            assert_eq!(LIVE_NAMES[which as usize].0, name);
+            assert!(LIVE_ON[which as usize].load(Ordering::Relaxed), "{name} starts on");
+        }
+        assert!(LIVE_NAMES[Live::CopyFlipWatch as usize].1.starts_with("log only"));
+        assert!(LIVE_NAMES[Live::RideEndResync as usize].1.contains("horse_watch.rs"));
+        assert_eq!(LIVE_NAMES[Live::CopyFlipRebuild as usize].1, "reserved: not built in build 25 (see PORT item 145)");
+        assert!(LIVE_NAMES[Live::HorseCopyVanillaSync as usize].1.contains("enemy_sync.rs"));
+        assert!(live_copy_flip_watch() && live_ride_end_resync() && live_horse_copy_vanilla_sync());
+        assert_eq!(Live::HorseCopyVanillaSync as usize, 192);
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nride_end_resync = off\n");
+        assert_eq!(live_file_value(&file, "ride_end_resync"), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "ride_end_resync"), None);
+    }
+
+    /// docs/plans/2026-12-08/04-boss-intro-by-the-walker.md: the four switches (193-196) sit after `horse_copy_vanilla_sync`,
+    /// in order, every one on, added under the stamp `[defaults 2026-12-08d]`; `boss_start_distance` and `far_boss_on_guest`
+    /// are reserved (PORT item 146). The table's end and the stamp are pinned by `held_death_place_ends_the_table`.
+    #[test]
+    fn intro_switches_sit_after_horse_copy_vanilla_sync() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::IntroByWalker as usize, Live::HorseCopyVanillaSync as usize + 1);
+        assert_eq!(Live::IntroFarNone as usize, Live::IntroByWalker as usize + 1);
+        assert_eq!(Live::BossStartDistance as usize, Live::IntroFarNone as usize + 1);
+        assert_eq!(Live::FarBossOnGuest as usize, Live::BossStartDistance as usize + 1);
+        for (which, name) in [
+            (Live::IntroByWalker, "intro_by_walker"),
+            (Live::IntroFarNone, "intro_far_none"),
+            (Live::BossStartDistance, "boss_start_distance"),
+            (Live::FarBossOnGuest, "far_boss_on_guest"),
+        ] {
+            assert_eq!(LIVE_NAMES[which as usize].0, name);
+            assert!(LIVE_ON[which as usize].load(Ordering::Relaxed), "{name}");
+        }
+        assert!(LIVE_NAMES[Live::IntroByWalker as usize].1.contains("boss_intro.rs"));
+        for which in [Live::BossStartDistance, Live::FarBossOnGuest] {
+            assert_eq!(LIVE_NAMES[which as usize].1, "reserved: not built in build 25 (see PORT item 146)");
+        }
+        assert!(live_intro_by_walker() && live_intro_far_none());
+        assert_eq!(Live::FarBossOnGuest as usize, 196);
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nintro_far_none = off\n");
+        assert_eq!(live_file_value(&file, "intro_far_none"), Some(false));
+        assert_eq!(live_file_value(&file, "intro_by_walker"), None);
+    }
+
+    /// One parry verdict (docs/plans/2026-12-08/05-one-parry-verdict.md, PORT item 147): `parry_claims` (197) sits right
+    /// after `far_boss_on_guest`, a behaviour that starts on, added under the stamp `[defaults 2026-12-08e]`. The table's
+    /// end and the exact stamp are pinned by `held_death_place_ends_the_table`. Its install reads only an explicit `off`
+    /// under the current stamp.
+    #[test]
+    fn parry_claims_sits_after_far_boss_on_guest_and_starts_on() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::ParryClaims as usize, Live::FarBossOnGuest as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::ParryClaims as usize].0, "parry_claims");
+        let what = LIVE_NAMES[Live::ParryClaims as usize].1;
+        assert!(what.contains("parry_sole.rs") && what.contains("claim_watch.rs") && what.contains("off: build 24"));
+        assert!(LIVE_ON[Live::ParryClaims as usize].load(Ordering::Relaxed));
+        assert!(live_parry_claims());
+        assert_eq!(Live::ParryClaims as usize, 197);
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nparry_claims = off\n");
+        assert_eq!(live_file_value(&file, "parry_claims"), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "parry_claims"), None);
+    }
+
+    /// docs/plans/2026-12-08/06-spirit-ashes-in-co-op.md: `spirit_stones` (198) and `spirit_slots` (199) sit right after
+    /// `parry_claims`, two behaviours that start on, added under the stamp `[defaults 2026-12-08f]`. The table's end and
+    /// the exact stamp are pinned by `held_death_place_ends_the_table`.
+    #[test]
+    fn spirit_stones_and_spirit_slots_sit_after_parry_claims() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::SpiritStones as usize, Live::ParryClaims as usize + 1);
+        assert_eq!(Live::SpiritSlots as usize, Live::SpiritStones as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::SpiritStones as usize].0, "spirit_stones");
+        assert_eq!(LIVE_NAMES[Live::SpiritSlots as usize].0, "spirit_slots");
+        assert!(LIVE_NAMES[Live::SpiritStones as usize].1.contains("features/summons.rs"));
+        assert!(LIVE_NAMES[Live::SpiritSlots as usize].1.contains("spirit_share.rs"));
+        assert!(LIVE_ON[Live::SpiritStones as usize].load(Ordering::Relaxed));
+        assert!(LIVE_ON[Live::SpiritSlots as usize].load(Ordering::Relaxed));
+        assert!(live_spirit_stones() && live_spirit_slots());
+        assert_eq!(Live::SpiritSlots as usize, 199);
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nspirit_stones = off\nspirit_slots = off\n");
+        assert_eq!(live_file_value(&file, "spirit_stones"), Some(false));
+        assert_eq!(live_file_value(&file, "spirit_slots"), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "spirit_slots"), None);
+    }
+
+    /// Spec 2026-12-08/08: `melina_spot` (200), `melina_rearm` (201) and `roundtable_arrival_wait` (202) sit right after
+    /// `spirit_slots`, behaviours that start on, added under the stamp `[defaults 2026-12-08g]`. The table's end and the
+    /// exact stamp are pinned by `held_death_place_ends_the_table`.
+    #[test]
+    fn melina_spot_and_rearm_sit_after_spirit_slots() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::MelinaSpot as usize, Live::SpiritSlots as usize + 1);
+        assert_eq!(Live::MelinaRearm as usize, Live::MelinaSpot as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::MelinaSpot as usize].0, "melina_spot");
+        assert_eq!(LIVE_NAMES[Live::MelinaRearm as usize].0, "melina_rearm");
+        for which in [Live::MelinaSpot, Live::MelinaRearm] {
+            assert!(LIVE_NAMES[which as usize].1.contains("melina_mirror.rs"));
+            assert!(LIVE_NAMES[which as usize].1.contains("build 24"));
+            assert!(LIVE_ON[which as usize].load(Ordering::Relaxed));
+        }
+        assert!(live_melina_spot() && live_melina_rearm());
+        assert_eq!(Live::RoundtableArrivalWait as usize, Live::MelinaRearm as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::RoundtableArrivalWait as usize].0, "roundtable_arrival_wait");
+        assert!(LIVE_NAMES[Live::RoundtableArrivalWait as usize].1.contains("build 24"));
+        assert!(LIVE_ON[Live::RoundtableArrivalWait as usize].load(Ordering::Relaxed) && live_roundtable_arrival_wait());
+        assert_eq!(Live::RoundtableArrivalWait as usize, 202);
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nmelina_spot = off\nmelina_rearm = off\n");
+        assert_eq!(live_file_value(&file, "melina_spot"), Some(false));
+        assert_eq!(live_file_value(&file, "melina_rearm"), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "melina_spot"), None);
+    }
+
+    /// docs/plans/2026-12-08/09-the-games-own-banners.md: `grace_banner_near` (203) and `boss_banner_far` (204) follow
+    /// `roundtable_arrival_wait`, behaviours that start on, added under the stamp `[defaults 2026-12-08h]`. The table's
+    /// end and the exact stamp are pinned by `held_death_place_ends_the_table`.
+    #[test]
+    fn banner_switches_sit_after_roundtable_arrival_wait() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::GraceBannerNear as usize, Live::RoundtableArrivalWait as usize + 1);
+        assert_eq!(Live::BossBannerFar as usize, Live::GraceBannerNear as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::GraceBannerNear as usize].0, "grace_banner_near");
+        assert_eq!(LIVE_NAMES[Live::BossBannerFar as usize].0, "boss_banner_far");
+        assert!(LIVE_NAMES[Live::GraceBannerNear as usize].1.contains("game_banner.rs"));
+        assert!(LIVE_NAMES[Live::BossBannerFar as usize].1.contains("game_banner.rs"));
+        assert!(LIVE_ON[Live::GraceBannerNear as usize].load(Ordering::Relaxed));
+        assert!(LIVE_ON[Live::BossBannerFar as usize].load(Ordering::Relaxed));
+        assert!(live_grace_banner_near());
+        assert!(live_boss_banner_far());
+        assert_eq!(Live::BossBannerFar as usize, 204);
+        for name in ["grace_banner_near", "boss_banner_far"] {
+            let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n{name} = off\n");
+            assert_eq!(live_file_value(&file, name), Some(false));
+            assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), name), None);
+        }
+    }
+
+    /// Spec 2026-12-08/10: `mirror_cheap_reads` (205) comes right after `boss_banner_far`, a behaviour that starts on,
+    /// added under the stamp `[defaults 2026-12-08i]`. The table's end and the exact stamp are pinned by
+    /// `held_death_place_ends_the_table`.
+    #[test]
+    fn mirror_cheap_reads_sits_after_boss_banner_far() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::MirrorCheapReads as usize, Live::BossBannerFar as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::MirrorCheapReads as usize].0, "mirror_cheap_reads");
+        assert!(LIVE_NAMES[Live::MirrorCheapReads as usize].1.contains("world_mirror.rs"));
+        assert!(LIVE_ON[Live::MirrorCheapReads as usize].load(Ordering::Relaxed));
+        assert!(live_mirror_cheap_reads());
+        assert_eq!(Live::MirrorCheapReads as usize, 205);
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nmirror_cheap_reads = off\n");
+        assert_eq!(live_file_value(&file, "mirror_cheap_reads"), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "mirror_cheap_reads"), None);
+    }
+
+    /// docs/plans/2026-12-08/11 (PORT item 153): `coop_write_saves` (206) sits right after `mirror_cheap_reads`, a
+    /// behaviour that starts on, added under the stamp `[defaults 2026-12-08j]`. The table's end and the exact stamp are
+    /// pinned by `held_death_place_ends_the_table`.
+    #[test]
+    fn coop_write_saves_sits_after_mirror_cheap_reads() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::CoopWriteSaves as usize, Live::MirrorCheapReads as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::CoopWriteSaves as usize].0, "coop_write_saves");
+        assert!(LIVE_NAMES[Live::CoopWriteSaves as usize].1.contains("flag_sync.rs"));
+        assert!(LIVE_ON[Live::CoopWriteSaves as usize].load(Ordering::Relaxed));
+        assert!(live_coop_write_saves());
+        assert_eq!(Live::CoopWriteSaves as usize, 206);
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\ncoop_write_saves = off\n");
+        assert_eq!(live_file_value(&file, "coop_write_saves"), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "coop_write_saves"), None);
+    }
+
+    /// Spec 2026-12-08/12 (PORT item 154): `pass_time_menu_only` (207) sits right after `coop_write_saves`, a behaviour
+    /// that starts on, added under the stamp `[defaults 2026-12-08k]`. The table's end and the exact stamp are pinned by
+    /// `held_death_place_ends_the_table`.
+    #[test]
+    fn pass_time_menu_only_sits_after_coop_write_saves() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::PassTimeMenuOnly as usize, Live::CoopWriteSaves as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::PassTimeMenuOnly as usize].0, "pass_time_menu_only");
+        assert!(LIVE_NAMES[Live::PassTimeMenuOnly as usize].1.contains("solo_feel.rs"));
+        assert!(LIVE_ON[Live::PassTimeMenuOnly as usize].load(Ordering::Relaxed));
+        assert!(live_pass_time_menu_only());
+        assert_eq!(Live::PassTimeMenuOnly as usize, 207);
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\npass_time_menu_only = off\n");
+        assert_eq!(live_file_value(&file, "pass_time_menu_only"), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "pass_time_menu_only"), None);
+    }
+
+    /// docs/plans/2026-12-08/13 (PORT item 155): `held_death_place` (208) sits right after `pass_time_menu_only`, a
+    /// behaviour that starts on; `grace_list_repair` now starts off. This is the newest switch's test: it pins the table's
+    /// end (208, 209 entries) and the exact stamp `[defaults 2026-12-08l]`; a later switch moves both pins to its own test.
+    #[test]
+    fn held_death_place_ends_the_table() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::HeldDeathPlace as usize, Live::PassTimeMenuOnly as usize + 1);
+        assert_eq!(LIVE_NAMES[Live::HeldDeathPlace as usize].0, "held_death_place");
+        assert!(LIVE_NAMES[Live::HeldDeathPlace as usize].1.contains("respawn_target.rs"));
+        assert!(LIVE_ON[Live::HeldDeathPlace as usize].load(Ordering::Relaxed));
+        assert!(live_held_death_place());
+        assert_eq!(Live::HeldDeathPlace as usize, 208);
+        assert_eq!(LIVE_NAMES.len(), 209);
+        assert_eq!(Live::HeldDeathPlace as usize, LIVE_NAMES.len() - 1);
+        assert_eq!(LIVE_FILE_STAMP, "[defaults 2026-12-08l]");
+        // grace_list_repair (87) ships off: its "missing" line stays, no write.
+        assert_eq!(Live::GraceListRepair as usize, 87);
+        assert_eq!(LIVE_NAMES[Live::GraceListRepair as usize].0, "grace_list_repair");
+        assert!(!LIVE_ON[Live::GraceListRepair as usize].load(Ordering::Relaxed));
+        assert!(LIVE_NAMES[Live::GraceListRepair as usize].1.contains("OFF"));
+        let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nheld_death_place = off\n");
+        assert_eq!(live_file_value(&file, "held_death_place"), Some(false));
+        assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "held_death_place"), None);
     }
 
     /// Same spec: the hooks' installs follow the switch file read at install (as `rejoin_watch_off_at_start`): only an
@@ -6363,6 +7077,15 @@ mod grace_readback_tests {
         assert!(repair_item_text(None).ends_with("repair ?"));
     }
 
+    /// docs/plans/2026-12-08/13 decision 2: with the repair off, the "missing" line names whether the grace is in this
+    /// game's list and its bytes (build 24's case: in the list, usable 1, +0x10 0).
+    #[test]
+    fn the_missing_probe_names_the_list_with_the_repair_off() {
+        assert_eq!(repair_probe_text(Some(Some([0, 1, 4]))), "in this game's list: yes, +0x10 0 +0x11 usable 1 +0x12 4");
+        assert_eq!(repair_probe_text(Some(None)), "in this game's list: no");
+        assert!(repair_probe_text(None).starts_with("in this game's list: ?"));
+    }
+
     #[test]
     fn a_repair_is_read_back_once_after_3_s() {
         let t0 = Instant::now();
@@ -6416,6 +7139,37 @@ mod owner_join_tests {
 #[cfg(test)]
 mod script_watch_tests {
     use super::*;
+
+    /// Spec 2026-12-08/14 decision 1: outside a session a world condition writes 2 lines a load per key and 50 a load in
+    /// all; each cap once a load; a new load starts over. In a session every change is written (review: a proof is often
+    /// a key's third or later change of a load).
+    #[test]
+    fn condition_lines_are_capped_per_key_and_outside_a_session() {
+        use unseamless_core::log_budget::Admit;
+        let mut b = ConditionBudget { solo: Default::default(), keys: Default::default() };
+        let k = condition_key("is my world", 90005620, 3, 1, Some(0x0A01_0000));
+        assert_eq!(condition_steps(&mut b, k, false, 1), (Admit::Write, Admit::Write));
+        assert_eq!(condition_steps(&mut b, k, false, 1), (Admit::Write, Admit::Write));
+        assert_eq!(condition_steps(&mut b, k, false, 1), (Admit::Write, Admit::Cap));
+        assert_eq!(condition_steps(&mut b, k, false, 1), (Admit::Write, Admit::Skip));
+        assert_eq!(condition_steps(&mut b, k, false, 2), (Admit::Write, Admit::Write), "a new load");
+        // The review's case (build 24, guest G2, load L16): event 9005800's own-world verdict changed 7 times in one load
+        // while the players walked through its fog; in a session every change is written.
+        let fog = condition_key("is my world (now)", 9005800, 65535, 1, Some(0x0A00_0000));
+        let mut b = ConditionBudget { solo: Default::default(), keys: Default::default() };
+        for change in 1..=7 {
+            assert_eq!(condition_steps(&mut b, fog, true, 16), (Admit::Write, Admit::Write), "change {change} in a session");
+        }
+        let mut b = ConditionBudget { solo: Default::default(), keys: Default::default() };
+        for i in 0..50u16 {
+            let k = condition_key("is my world", 9005822, i, 0, None);
+            assert_eq!(condition_steps(&mut b, k, false, 1), (Admit::Write, Admit::Write));
+        }
+        let k = condition_key("is my world", 9005822, 99, 0, None);
+        assert_eq!(condition_steps(&mut b, k, false, 1), (Admit::Cap, Admit::Skip));
+        assert_eq!(condition_steps(&mut b, k, false, 1), (Admit::Skip, Admit::Skip));
+        assert_eq!(condition_steps(&mut b, k, true, 1), (Admit::Write, Admit::Write), "in a session every line");
+    }
 
     /// The m18 copy of a shared common script (same event, slot and operands, another map block) is its own key; with
     /// no block (the switch off, or no script event) the key is build 19's.

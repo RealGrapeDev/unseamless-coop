@@ -414,3 +414,8 @@ table's end and the stamp are pinned by spec 04's `hook_timing_sits_after_death_
 `boss_clear_switches_sit_after_melina_share_guest_first` mean the renamed test. net_trace `gate_read`: spec 04's hook
 timer is placed right after the original call, before this spec's read book and 0x0e drop. No message kind or id was
 claimed twice (no new kinds in the batch). PORT item 121 has a "Merged" line.
+
+Note (2026-12-08, docs/plans/2026-12-08/01, PORT item 143): keeping a phantom after a boss clear leaves the death
+chain's stop byte set (BlockClear2's phantom branch writes it; in vanilla the trip home's reload rebuilds it), so the
+guest's next death in that load stopped after its 4042 send (build 24, the Scion's forced death). Spec 01 clears the
+byte at a guest's own death start and finishes any stalled death with its driver.

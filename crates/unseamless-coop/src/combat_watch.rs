@@ -33,7 +33,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use eldenring::cs::{CSSessionManager, ChrIns, LobbyState, WorldChrMan};
 use fromsoftware_shared::Subclass;
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::combat::{self, CombatSet, Gaps, HitStack, LineBudget};
 use unseamless_core::motion::EventStep;
 
@@ -98,6 +98,9 @@ const DATA_KIND: usize = 0x34;
 const DATA_PLAYER_FLAGS: usize = 0x115;
 const DATA_TABLE_SELECT: usize = 0x11c;
 const DATA_PARRY: usize = 0x25e;
+/// A parry block's damage struct: kind 0x40 and the two parry bytes 0x01 0x01 (parry_sole's applies write the same).
+const PARRY_KIND: u32 = 0x40;
+const PARRY_BYTES: u16 = 0x0101;
 const WCM_MAIN_PLAYER: usize = 0x1e508;
 const WCM_NET_CHR_SYNC: usize = 0x1e5e0;
 const WCM_LOCAL_SET: usize = 0x10d90;
@@ -169,7 +172,61 @@ const THREAD_NAMES: [&str; 4] = ["hit hook", "gate_read", "send hook", "tick"];
 static THREADS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static THREADS_LOGGED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 static TICK_THREAD: AtomicU32 = AtomicU32::new(0);
-static OFF_TICK: AtomicU32 = AtomicU32::new(0);
+/// Hook calls off the tick thread, per hook (hit, gate_read, send; plan 2026-12-08/05's split of build 24's one count).
+static OFF_TICK: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+
+/// Plan 2026-12-08/05: the parry marks, per enemy (any parrier), for claim_watch's and parry_sole's "already parried":
+/// the hit hook writes one at each parry-block or force-parry slot-7 call (`0x44B565`, `0x44B32A`), parry_sole one for
+/// each of its applies. A ring of (enemy handle, monotonic ms with bit 63 = one of our applies); any thread.
+const MARKS_MAX: usize = 32;
+static MARK_HANDLE: [AtomicU64; MARKS_MAX] = [const { AtomicU64::new(0) }; MARKS_MAX];
+static MARK_AT: [AtomicU64; MARKS_MAX] = [const { AtomicU64::new(0) }; MARKS_MAX];
+static MARK_NEXT: AtomicUsize = AtomicUsize::new(0);
+const MARK_OURS: u64 = 1 << 63;
+
+/// A parry mark on `handle` at `at_mono` (ms); `ours` for one of parry_sole's applies. Any thread, no lock.
+pub(crate) fn note_mark(handle: u64, at_mono: u64, ours: bool) {
+    let i = MARK_NEXT.fetch_add(1, Ordering::Relaxed) % MARKS_MAX;
+    // The time cleared first: a reader never pairs a new handle with an old time.
+    MARK_AT[i].store(0, Ordering::Relaxed);
+    MARK_HANDLE[i].store(handle, Ordering::Relaxed);
+    MARK_AT[i].store((at_mono & !MARK_OURS) | if ours { MARK_OURS } else { 0 }, Ordering::Relaxed);
+}
+
+/// The parry marks kept for `handle`: (monotonic ms, one of our applies).
+pub(crate) fn marks(handle: u64) -> Vec<(u64, bool)> {
+    (0..MARKS_MAX)
+        .filter(|&i| MARK_HANDLE[i].load(Ordering::Relaxed) == handle)
+        .map(|i| MARK_AT[i].load(Ordering::Relaxed))
+        .filter(|&at| at != 0)
+        .map(|at| (at & !MARK_OURS, at & MARK_OURS != 0))
+        .collect()
+}
+
+/// This thread's id (parry_sole's thread lines).
+pub(crate) fn thread_id_now() -> u32 {
+    thread_id()
+}
+
+/// Whether a character is a player class (`Some(true)`), another character (`Some(false)`) or not one (`None`), by its
+/// vtable (parry_sole's hooks; any thread).
+pub(crate) fn is_player_chr(chr: usize) -> Option<bool> {
+    if chr < 0x10000 {
+        return None;
+    }
+    class_of(BASE.load(Ordering::Relaxed), peek::<usize>(chr))
+}
+
+/// This game's main player (0 before install; any thread, reads only).
+pub(crate) fn main_player_now() -> usize {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 { 0 } else { main_player(base) }
+}
+
+/// A character's current animation (id, ms into it) (parry_sole).
+pub(crate) fn anim_now(chr: usize) -> (i32, u32) {
+    if chr < 0x10000 { (-1, 0) } else { anim_of(chr) }
+}
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if !(0x10000..0x7fff_ffff_0000).contains(&addr) {
@@ -180,7 +237,8 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    (0..expected.len()).all(|i| peek::<u8>(site + i) == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 /// This thread's id (the TEB's client id), with no call.
@@ -202,7 +260,7 @@ fn note_thread(place: usize, tid: u32) {
     let _ = THREADS[place].compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
     let tick = TICK_THREAD.load(Ordering::Relaxed);
     if place != THREAD_TICK && tick != 0 && tick != tid {
-        OFF_TICK.fetch_add(1, Ordering::Relaxed);
+        OFF_TICK[place].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -432,6 +490,8 @@ struct Hit {
     kind: u32,
     parry_bytes: u16,
     latch: bool,
+    /// Review of plan 2026-12-08/05: one of parry_sole's own applies (its slot-7 call on this thread).
+    ours: bool,
     /// The hit's own sends ([`combat::HIT_SEND_TYPES`]).
     sends: Vec<u8>,
     /// Any other type sent on this thread from deeper in the stack while the hit was open (not counted as the hit's).
@@ -537,6 +597,10 @@ fn on_hit(regs: *mut Registers, player_fn: bool) {
         .map(|i| peek::<u32>(base + if alt_table { HIT_TABLE_ALT_OFFSET } else { HIT_TABLE_OFFSET } + 4 * i));
     let ret = peek::<usize>(rsp as usize);
     let site = site_of(base, ret);
+    // Plan 2026-12-08/05: a parry mark on the parried enemy, whoever parried.
+    if matches!(site, Some(SITE_PARRY | SITE_FORCE_PARRY)) && victim.present && !victim.main && !victim.player {
+        note_mark(victim.handle, at_ms, false);
+    }
     let latch = matches!(site, Some(SITE_PARRY | SITE_FORCE_PARRY))
         && peek::<u32>(peek::<usize>(peek::<usize>(victim_chr + CHR_MODULES) + MODULE_ACTION_FLAG) + ACTION_FLAG_LATCH) & 0x10 != 0;
     let hit = Hit {
@@ -553,6 +617,7 @@ fn on_hit(regs: *mut Registers, player_fn: bool) {
         kind: peek::<u32>(data + DATA_KIND),
         parry_bytes: peek::<u16>(data + DATA_PARRY),
         latch,
+        ours: crate::parry_sole::applying_on(tid),
         sends: Vec::new(),
         other_sends: Vec::new(),
         entry_rsp: rsp,
@@ -642,6 +707,7 @@ fn messages_budget() -> Option<MutexGuard<'static, LineBudget>> {
 /// From the tick: a change to P3's budget, made now if it is free, else by its next holder (never a blocking lock: the
 /// hooks may hold it on another thread). A reset is never downgraded to a new scope.
 fn messages_change(change: u8) {
+    MESSAGE_SCOPE.fetch_add(1, Ordering::Relaxed);
     let _ = MESSAGES_PENDING.fetch_max(change, Ordering::Relaxed);
     drop(messages_budget());
 }
@@ -649,6 +715,9 @@ fn messages_change(change: u8) {
 /// From net_trace (any thread): one combat message (P3), `head` its first bytes as hex. The budget is held only for its
 /// step; the line is written after it is let go.
 pub(crate) fn message_line(inbound: bool, kind: u8, len: u32, peer: &str, head: impl FnOnce() -> String) {
+    if !other_message_admitted(kind) {
+        return;
+    }
     let (step, cap) = {
         let Some(mut budget) = messages_budget() else { return };
         let step = budget.take(crate::net_watch::mono_ms());
@@ -672,6 +741,42 @@ pub(crate) fn message_line(inbound: bool, kind: u8, len: u32, peer: &str, head: 
             }
         }
         EventStep::Quiet | EventStep::FightCap { .. } => {}
+    }
+}
+
+/// docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md decision 1 (`log_budgets`): the combat messages no proof
+/// reads (0x46, 0x47, 0x57, 0x30: 6.6k of the host's 7.9k build 24 lines) have their own budget, 500 a boss fight and 100
+/// a load outside one, inside P3's; the proof types (the hit records 0x0F / 0x15, 0x1C, the riposte 0x12) keep P3's
+/// budget alone. The scope is P3's (a fight began, a load ended, a reset), numbered by [`MESSAGE_SCOPE`].
+static MESSAGE_SCOPE: AtomicU64 = AtomicU64::new(0);
+static OTHER_MESSAGES: Mutex<Option<unseamless_core::log_budget::Lines>> = Mutex::new(None);
+
+/// Whether the budget of the messages no proof reads starts a new scope besides P3's (pure): a fight ended (its 500 a
+/// fight would otherwise carry into the 100 a load after it, review of spec 2026-12-08/14).
+fn other_scope_ends(was_fight: bool, fight: bool) -> bool {
+    was_fight && !fight
+}
+
+/// Whether a combat message of `kind` may go on to P3's budget (any thread; a busy budget skips the line, never waits).
+fn other_message_admitted(kind: u8) -> bool {
+    if !crate::solo_rules::live_log_budgets() || !unseamless_core::log_budget::combat_other(kind) {
+        return true;
+    }
+    let (max, per) = unseamless_core::log_budget::combat_other_max(FIGHT.load(Ordering::Relaxed));
+    let step = {
+        let Ok(mut g) = OTHER_MESSAGES.try_lock() else { return false };
+        g.get_or_insert_with(Default::default).admit(MESSAGE_SCOPE.load(Ordering::Relaxed), max)
+    };
+    match step {
+        unseamless_core::log_budget::Admit::Write => true,
+        unseamless_core::log_budget::Admit::Cap => {
+            log::info!(
+                "{} (0x46, 0x47, 0x57, 0x30; the hit records, 0x1c and 0x12 go on)",
+                unseamless_core::log_budget::cap_line("combat messages no proof reads", max, per)
+            );
+            false
+        }
+        unseamless_core::log_budget::Admit::Skip => false,
     }
 }
 
@@ -801,6 +906,7 @@ fn hit_text(hit: &Hit) -> String {
     match hit.site {
         Some(SITE_COUNTER) => text.push_str(", parry counter"),
         Some(SITE_NESTED) => text.push_str(", nested"),
+        None if hit.ours => text.push_str(", one parry verdict apply"),
         None => text.push_str(&format!(", from {:#x}", hit.site_rva)),
         _ => {}
     }
@@ -816,6 +922,15 @@ fn hit_text(hit: &Hit) -> String {
 /// Whether a hit came from one of the parry blocks (pure): P1 writes every one of them, before P2's filter.
 fn is_parry(hit: &Hit) -> bool {
     matches!(hit.site, Some(SITE_PARRY | SITE_FORCE_PARRY))
+}
+
+/// Whether a hit goes to claim_watch's overlay learner (pure; plan 2026-12-08/05, R3's fallback): a hit on an enemy by a
+/// character, never one of parry_sole's own applies nor any parry-shaped hit (kind 0x40 with the parry bytes): the
+/// parried stagger that follows it is not a flinch overlay (review: three applies taught the stagger as an overlay and
+/// the breaker then tripped on every later apply).
+fn feeds_overlay_learner(hit: &Hit) -> bool {
+    let parry_shaped = hit.kind == PARRY_KIND && hit.parry_bytes == PARRY_BYTES;
+    hit.victim.present && !hit.victim.main && !hit.victim.player && hit.attacker.present && !hit.ours && !parry_shaped
 }
 
 /// Whether a hit gets a P2 line (pure): a player on either side, or a fight boss or a combat-set enemy.
@@ -920,6 +1035,11 @@ fn frame() {
     if (fight && !st.fight) || (loaded && !st.loaded) {
         st.new_scope();
     }
+    if other_scope_ends(st.fight, fight) {
+        // Review of spec 2026-12-08/14: the budget of the messages no proof reads starts over when a fight ends, so the
+        // field after it gets its own 100 a load (P3's own scope is unchanged).
+        MESSAGE_SCOPE.fetch_add(1, Ordering::Relaxed);
+    }
     st.fight = fight;
     st.loaded = loaded;
     FIGHT.store(fight, Ordering::Relaxed);
@@ -974,14 +1094,19 @@ fn thread_lines(st: &mut State, now: u64) {
         return;
     }
     st.note_at = now;
-    let off = OFF_TICK.swap(0, Ordering::Relaxed);
-    if off != 0 {
-        log::info!("combat_watch: {off} hook calls off the tick thread");
+    let off: [u32; 3] = std::array::from_fn(|i| OFF_TICK[i].swap(0, Ordering::Relaxed));
+    if off.iter().any(|&n| n != 0) {
+        log::info!("combat_watch: hook calls off the tick thread this minute: {}", off_tick_words(off));
     }
     let lost = LOST_HITS.swap(0, Ordering::Relaxed);
     if lost != 0 {
         log::info!("combat_watch: {lost} hits lost (the book busy or full)");
     }
+}
+
+/// The off-tick counts' words (pure): "hit {a}, gate_read {b}, send {c}".
+fn off_tick_words(off: [u32; 3]) -> String {
+    format!("{} {}, {} {}, send {}", "hit", off[THREAD_HIT], THREAD_NAMES[THREAD_READ], off[THREAD_READ], off[THREAD_SEND])
 }
 
 /// The shared-clock time of something at `at_ms` (mono), from the clock read now.
@@ -1044,6 +1169,10 @@ fn report_hit(st: &mut State, hit: &Hit, bosses: &[u64], now: u64, clock: (u64, 
             combat::Victim::Other
         };
         crate::claim_watch::on_hit(hit.at_ms, hit.attacker.handle, victim);
+    }
+    // Plan 2026-12-08/05: a hit on an enemy, for claim_watch's overlay learner (R3's fallback).
+    if feeds_overlay_learner(hit) {
+        crate::claim_watch::on_hit_taken(hit.at_ms, hit.victim.handle);
     }
     let mut watched: Vec<u64> = st.set.active(now).collect();
     watched.extend_from_slice(bosses);
@@ -1252,7 +1381,8 @@ fn hook_one(site: usize, prologue: &[u8], player_fn: bool, what: &str) -> bool {
     // SAFETY: a byte-checked function entry with no relative instruction in the stolen bytes; the callback reads
     // registers and memory and returns (registers untouched).
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            what,
             site,
             move |regs: *mut Registers| {
                 let _ = catch_unwind(AssertUnwindSafe(|| on_hit(regs, player_fn)));
@@ -1316,6 +1446,23 @@ mod tests {
         assert_eq!(class_of(0, B + HIT_PLAYER_INS_VTABLE_OFFSET), None);
     }
 
+    /// Plan 2026-12-08/05: the parry marks keep the newest 32 by enemy, ours told apart; the off-tick count is per hook.
+    #[test]
+    fn parry_marks_are_kept_per_enemy_and_the_off_tick_count_per_hook() {
+        let h = 0xABCD_0000_1234_0001;
+        note_mark(h, 1_000, false);
+        note_mark(h, 1_200, true);
+        let mut m = marks(h);
+        m.sort_unstable();
+        assert_eq!(m, vec![(1_000, false), (1_200, true)]);
+        assert!(marks(h + 1).is_empty());
+        for i in 0..MARKS_MAX as u64 {
+            note_mark(h + 2, 2_000 + i, false);
+        }
+        assert!(marks(h).is_empty(), "the ring holds the newest 32");
+        assert_eq!(off_tick_words([3, 0, 7]), "hit 3, gate_read 0, send 7");
+    }
+
     #[test]
     fn the_parry_sites_are_told_by_the_return_address() {
         assert_eq!(site_of(B, B + 0x44_b565), Some(SITE_PARRY));
@@ -1370,6 +1517,23 @@ mod tests {
         }
         assert!(!is_parry(&Hit { site: Some(SITE_COUNTER), ..Hit::default() }));
         assert!(!is_parry(&Hit { site: None, ..Hit::default() }));
+    }
+
+    /// Review of plan 2026-12-08/05: parry_sole's own apply (slot 7 called from our DLL: no site, kind 0x40, the parry
+    /// bytes) never feeds the overlay learner, by its thread flag or by its shape; an ordinary hit on an enemy does.
+    #[test]
+    fn our_own_apply_is_not_a_hit_for_the_overlay_learner() {
+        let enemy = Side { present: true, handle: 7, cat: 5, runs: Some(true), ..Side::default() };
+        let copy = Side { present: true, handle: 8, player: true, cat: 6, runs: Some(false), ..Side::default() };
+        let own = Side { present: true, main: true, player: true, cat: 1, ..Side::default() };
+        assert!(feeds_overlay_learner(&Hit { victim: enemy, attacker: copy, kind: 0x10, ..Hit::default() }));
+        let apply = Hit { victim: enemy, attacker: copy, site: None, kind: PARRY_KIND, parry_bytes: PARRY_BYTES, ours: true, ..Hit::default() };
+        assert!(!is_parry(&apply) && !feeds_overlay_learner(&apply));
+        assert!(!feeds_overlay_learner(&Hit { ours: false, ..apply.clone() }), "parry-shaped");
+        assert!(!feeds_overlay_learner(&Hit { kind: 0x10, parry_bytes: 0, ..apply.clone() }), "our thread's flag");
+        assert!(hit_text(&apply).contains("one parry verdict apply"));
+        assert!(!feeds_overlay_learner(&Hit { victim: own, attacker: enemy, ..Hit::default() }), "a hit on a player");
+        assert!(!feeds_overlay_learner(&Hit { victim: enemy, attacker: Side::default(), ..Hit::default() }), "no attacker");
     }
 
     /// Review of spec 01: only the hit's own types are its sends; anything else seen while it was open is apart.
@@ -1443,5 +1607,26 @@ mod tests {
     fn the_shared_time_of_a_hit_is_moved_back_by_its_age() {
         assert_eq!(clock_at((1_000_000, true), 5_000, 4_980), 999_980);
         assert_eq!(clock_at((10, true), 5_000, 0), 0);
+    }
+
+    /// Review of spec 2026-12-08/14: after a fight that used 450 of its 500, the field after it gets its own 100 (the
+    /// scope ends with the fight), not a cap line at once.
+    #[test]
+    fn the_field_after_a_fight_gets_its_own_budget() {
+        use unseamless_core::log_budget::{Admit, Lines, combat_other_max};
+        assert!(other_scope_ends(true, false));
+        assert!(!other_scope_ends(false, false) && !other_scope_ends(false, true) && !other_scope_ends(true, true));
+        let mut l = Lines::default();
+        let mut scope = 1;
+        for _ in 0..450 {
+            assert_eq!(l.admit(scope, combat_other_max(true).0), Admit::Write);
+        }
+        if other_scope_ends(true, false) {
+            scope += 1;
+        }
+        for _ in 0..100 {
+            assert_eq!(l.admit(scope, combat_other_max(false).0), Admit::Write, "the field's 100");
+        }
+        assert_eq!(l.admit(scope, combat_other_max(false).0), Admit::Cap);
     }
 }

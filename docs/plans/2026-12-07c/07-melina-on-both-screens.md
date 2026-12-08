@@ -83,6 +83,9 @@ From the judges, kept
 3. Placement: a byte-checked jump-back hook at `0x140E9F740` (single caller) that acts only for our armed controller and
    overwrites [rdx] and [r8] with the two getters called on the sender's character as drawn here (owner decision 1:
    beside the talking player). Sender not drawn -> left at this player, logged.
+   **Corrected 2026-12-08 (plan 2026-12-08/08, PORT item 150):** the placement reads the main player itself and writes
+   both outputs on every path, so this jump-back write had no effect; build 25 makes it a returning hook that copies
+   the resting player's placement result after the game's own.
 4. She is listen-only on the receiver: her lines are never reported; a talk start (env 56) on her instance is refused in
    `solo_rules::log_talk_env`; a talk her own ESD starts is ended and logged. The existing listener plays the sender's
    lines on her.

@@ -193,6 +193,12 @@ fn value_label(v: usize, objects: &[(usize, usize, &str)], module: impl Fn(usize
     }
 }
 
+/// Spec 2026-12-08/14 decision 4: `module+offset` of the module that owns `addr` (one OS question), if any.
+#[allow(dead_code)] // The dx12 harness names no caller.
+pub fn owning_module(addr: usize) -> Option<String> {
+    module_of(addr)
+}
+
 /// `module+offset` of the module that owns `addr`, if any (small values are never asked).
 fn module_of(addr: usize) -> Option<String> {
     if addr < 0x10000 {
@@ -207,6 +213,46 @@ fn module_of(addr: usize) -> Option<String> {
 /// landed ~16s after install; a displacer that re-hooks between ticks still gets detected and warned,
 /// though it keeps winning the slot).
 const REASSERT_PERIOD: Duration = Duration::from_secs(3);
+/// docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md decision 5 (research R2): while a session is on the guard
+/// re-checks every second. The check is one `SetUnhandledExceptionFilter` call on the guard's own thread (no game frame
+/// waits on it: 0 ms a frame), so the shorter interval costs nothing the game sees.
+const REASSERT_PERIOD_SESSION: Duration = Duration::from_secs(1);
+
+/// Whether a session is on (set from the game's frame by the cdylib; the dx12 harness never sets it).
+static IN_SESSION: AtomicBool = AtomicBool::new(false);
+/// Milliseconds since the guard's clock origin when the slot was last found ours (or installed).
+static LAST_INTACT_MS: AtomicU64 = AtomicU64::new(0);
+/// The open displacement episode: when it was first seen and how many re-asserts it took.
+static EPISODE_FIRST_MS: AtomicU64 = AtomicU64::new(0);
+static EPISODE_REASSERTS: AtomicU32 = AtomicU32::new(0);
+static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// The guard's clock in ms (its origin is the first call).
+fn clock_ms() -> u64 {
+    CLOCK.get_or_init(std::time::Instant::now).elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// A session started or ended (decision 5: the guard's interval follows it).
+#[allow(dead_code)] // The dx12 harness includes this file and has no session.
+pub fn note_session(on: bool) {
+    IN_SESSION.store(on, Ordering::Relaxed);
+}
+
+/// The guard's sleep before its next check (pure).
+fn reassert_period(in_session: bool) -> Duration {
+    if in_session { REASSERT_PERIOD_SESSION } else { REASSERT_PERIOD }
+}
+
+/// The displacement line (pure): who took the slot and how long it can have held it (since the last check that found
+/// the slot ours, so at most that long).
+fn displaced_text(who: &str, ms: u64) -> String {
+    format!("crashdump: our crash filter was displaced by {who} for {ms} ms - restored (at most: the last check that found it ours was {ms} ms before)")
+}
+
+/// The end of a displacement episode a displacer kept re-taking (pure): None for a one-check episode.
+fn episode_end_text(reasserts: u32, ms: u64) -> Option<String> {
+    (reasserts > 1).then(|| format!("crashdump: a displacement of our crash filter ended after {reasserts} re-asserts in {ms} ms"))
+}
 
 /// `LAST_DISPLACER` sentinel: no displacement episode is currently being reported. (`0` can't serve as
 /// the sentinel — it means the slot was found cleared to null.)
@@ -229,13 +275,14 @@ pub fn install() {
     }
     // SAFETY: registering a process-global top-level filter; `handler` is a valid `extern "system"` fn.
     unsafe { SetUnhandledExceptionFilter(Some(handler)) };
+    LAST_INTACT_MS.store(clock_ms(), Ordering::Relaxed);
     log::info!("crashdump: unhandled-exception handler installed (logs the faulting module on a hard crash; re-asserted every {}s against displacement)", REASSERT_PERIOD.as_secs());
 
     let guard = std::thread::Builder::new()
         .name("usc-crashdump-guard".into())
         .spawn(|| {
             loop {
-                std::thread::sleep(REASSERT_PERIOD);
+                std::thread::sleep(reassert_period(IN_SESSION.load(Ordering::Relaxed)));
                 reassert_filter();
             }
         });
@@ -277,22 +324,29 @@ fn reassert_filter() {
     // SAFETY: same process-global registration as `install`.
     let prev = unsafe { SetUnhandledExceptionFilter(Some(handler)) };
     let prev_addr = prev.map_or(0usize, |f| f as *const () as usize);
+    let now = clock_ms();
     if prev_addr == handler as *const () as usize {
         // Intact — close any open episode so a fresh displacement warns again.
-        LAST_DISPLACER.store(NO_DISPLACER, Ordering::Relaxed);
+        if LAST_DISPLACER.swap(NO_DISPLACER, Ordering::Relaxed) != NO_DISPLACER {
+            // Spec 2026-12-08/14 decision 5: an episode a displacer kept re-taking says how long it lasted.
+            let first = EPISODE_FIRST_MS.load(Ordering::Relaxed);
+            if let Some(line) = episode_end_text(EPISODE_REASSERTS.swap(0, Ordering::Relaxed), now.saturating_sub(first)) {
+                log::warn!("{line}");
+            }
+        }
+        LAST_INTACT_MS.store(now, Ordering::Relaxed);
         return;
     }
+    let since_intact = now.saturating_sub(LAST_INTACT_MS.load(Ordering::Relaxed));
     if LAST_DISPLACER.swap(prev_addr, Ordering::Relaxed) == prev_addr {
+        EPISODE_REASSERTS.fetch_add(1, Ordering::Relaxed);
         return; // same episode — the displacer re-hooks between ticks; don't spam
     }
-    if prev_addr == 0 {
-        log::warn!("crashdump: unhandled-exception filter had been CLEARED (top-level filter was null) — re-asserted ours");
-    } else {
-        log::warn!(
-            "crashdump: unhandled-exception filter had been DISPLACED by {} — re-asserted ours (a crash while displaced logs nothing here; check WER)",
-            module_at(prev_addr),
-        );
-    }
+    EPISODE_FIRST_MS.store(now.saturating_sub(since_intact), Ordering::Relaxed);
+    EPISODE_REASSERTS.store(1, Ordering::Relaxed);
+    // Spec 2026-12-08/14 decision 5: who displaced it and for how long (at most), then restored.
+    let who = if prev_addr == 0 { "nothing (the slot was cleared to null)".to_string() } else { module_at(prev_addr) };
+    log::warn!("{} (a crash while displaced logs nothing here; check WER)", displaced_text(&who, since_intact));
 }
 
 /// Deliberately crash (null write) if `env_var` is set to `1`, to validate the handler + its log format
@@ -528,6 +582,23 @@ unsafe extern "system" fn handler(info: *const EXCEPTION_POINTERS) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-08/14 decision 5: a second between checks in a session, three outside; the line names who took the
+    /// slot and for how long at most; an episode re-taken more than once says when it ended.
+    #[test]
+    fn a_displacement_is_named_and_timed() {
+        assert_eq!(reassert_period(true), Duration::from_secs(1));
+        assert_eq!(reassert_period(false), Duration::from_secs(3));
+        assert_eq!(
+            displaced_text("crashhandler64.dll+0x1234", 2500),
+            "crashdump: our crash filter was displaced by crashhandler64.dll+0x1234 for 2500 ms - restored (at most: the last check that found it ours was 2500 ms before)"
+        );
+        assert_eq!(episode_end_text(1, 900), None);
+        assert_eq!(
+            episode_end_text(4, 3900).as_deref(),
+            Some("crashdump: a displacement of our crash filter ended after 4 re-asserts in 3900 ms")
+        );
+    }
 
     /// A register reads as an object of ours (with its offset), else as its module, else raw.
     #[test]

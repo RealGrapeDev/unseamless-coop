@@ -26,6 +26,17 @@
 //! Threads: the tick, the progress dispatch and the two inputs run on the game thread; net_trace's send hook and
 //! per-member read may run elsewhere and only push a 0x12's time into a `try_lock`ed list, and only while a claim is open
 //! ([`WATCHING`]). No player-visible message; lines are budgeted per fight / load (4 a second, 300 a scope).
+//!
+//! One parry verdict (docs/plans/2026-12-08/05-one-parry-verdict.md, PORT item 147; live switch `parry_claims`): with a
+//! peer whose hello offers `PARRY_SOLE` (and this game offering it), a claim word is no longer a would. The owner
+//! drops a repeat by (peer, boot, seq), refuses by decision 4 (the state checks, "already parried" by the parry marks
+//! since the record's last rising edge of bit 10 at or before T, "scripted" by the enemy's base-layer play) and queues
+//! the apply for parry_sole's apply point; the answer word carries `applied` or `refused ({why})`. After an apply it
+//! watches the enemy for 10 frames for its parried reaction (a new play) and, during that play, bit 10 and parry marks;
+//! the [`combat::Breaker`] trips on two applies in a row with no reaction or on a mark inside our stagger. Overlays
+//! (R3's fallback) are learned from the record: a play that starts within 80 ms after a hit on that enemy type on each
+//! of its first 3 starts. Without the pair (a build 24 peer, the switch off, the breaker tripped) everything is build
+//! 24's dry run.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
@@ -36,8 +47,8 @@ use std::sync::{Mutex, OnceLock};
 use eldenring::cs::{CSChrActionFlagModule, CSChrDataModule, CSThrowNode, ChrIns, ChrInsModuleContainer, WorldChrMan};
 use fromsoftware_shared::Subclass;
 use unseamless_core::combat::{
-    self, Answer, BossSeen, Carrier, EnemyState, Entry, FastClaim, LineBudget, OwnParries, OwnerLine, Outcome, RecordCounts,
-    RiposteNote, Ring, Victim,
+    self, Answer, BossSeen, Breaker, Carrier, Delays, EnemyState, Entry, FastClaim, LineBudget, OwnParries, OwnerLine, Outcome,
+    Overlays, RecordCounts, Refuse, RiposteNote, Ring, SeenClaims, Victim,
 };
 use unseamless_core::diagnostics::peer_tag;
 use unseamless_core::motion::EventStep;
@@ -64,6 +75,9 @@ const THROW_NODE: usize = 0x10;
 const KIND_THROW: u8 = 0x12;
 /// Inbox and throw list sizes (more are lost and counted).
 const INBOX_MAX: usize = 64;
+/// Review of plan 2026-12-08/05: the overlay learner's hit records never take the inbox's last slots (kept for the
+/// parries, claims and answers); one record per enemy waits at a time (the newest hit).
+const INBOX_HIT_TAKEN_MAX: usize = INBOX_MAX - 16;
 const THROWS_MAX: usize = 16;
 /// Open claims kept at most (each is done within a few seconds).
 const OPEN_MAX: usize = 32;
@@ -74,6 +88,17 @@ const LATE_ANSWER_MS: u64 = 15_000;
 const OWN_STAGGER_NEAR_MS: u64 = 1_000;
 /// Rings kept at most (the record's candidates and enemies that landed a hit lately).
 const RINGS_MAX: usize = 32;
+/// Plan 2026-12-08/05: enemies whose ever-parryable plays are kept, and plays per enemy, at most.
+const PARRYABLE_ENEMIES_MAX: usize = 64;
+const PARRYABLE_PLAYS_MAX: usize = 32;
+/// A stagger play is watched at most this long (ms).
+const STAGGER_WATCH_MS: u64 = 5_000;
+/// A queued apply with no result after this long is answered `not applied in time` (ms).
+const APPLY_RESULT_WAIT_MS: u64 = combat::APPLY_STALE_MS + 1_000;
+/// The claimer counts its own hits until this long after an `applied` answer (ms).
+const OWN_HITS_AFTER_MS: u64 = 1_000;
+/// The carrier delay line's period in fights (ms).
+const DELAYS_EVERY_MS: u64 = 60_000;
 
 /// A 0x12 was sent or read while a claim was open (any thread).
 static THROWS: Mutex<Vec<(bool, u64, u64)>> = Mutex::new(Vec::new());
@@ -101,6 +126,8 @@ pub(crate) struct ParrySeen {
 enum Input {
     Parry(ParrySeen),
     Hit { at_mono: u64, attacker: u64, victim: Victim },
+    /// Plan 2026-12-08/05: a hit on an enemy (the overlay learner).
+    HitTaken { at_mono: u64, handle: u64 },
     Claim { from: u64, claim: FastClaim, at_mono: u64 },
     Answer { from: u64, answer: Answer },
     Riposte { from: u64, note: RiposteNote },
@@ -110,11 +137,35 @@ static INBOX: Mutex<Vec<Input>> = Mutex::new(Vec::new());
 
 fn queue(input: Input) {
     match INBOX.try_lock() {
-        Ok(mut q) if q.len() < INBOX_MAX => q.push(input),
+        Ok(mut q) => {
+            if !admit(&mut q, input) {
+                LOST.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         _ => {
             LOST.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// One input into the inbox (pure): `false` when it is lost. A hit record for the overlay learner replaces the one
+/// already waiting for that enemy and is kept out of the last slots, so hits on many enemies in one frame never push
+/// out a parry, a claim or an answer.
+fn admit(q: &mut Vec<Input>, input: Input) -> bool {
+    if let Input::HitTaken { at_mono, handle } = input {
+        if let Some(Input::HitTaken { at_mono: at, .. }) = q.iter_mut().find(|i| matches!(i, Input::HitTaken { handle: h, .. } if *h == handle)) {
+            *at = (*at).max(at_mono);
+            return true;
+        }
+        if q.len() >= INBOX_HIT_TAKEN_MAX {
+            return false;
+        }
+    }
+    if q.len() >= INBOX_MAX {
+        return false;
+    }
+    q.push(input);
+    true
 }
 
 /// From spec 01's `combat_watch` tick (game thread): every parry its P1 saw. A claim when [`combat::claimable`]; an own
@@ -130,6 +181,14 @@ pub(crate) fn on_parry(p: ParrySeen) {
 pub(crate) fn on_hit(at_mono_ms: u64, attacker: u64, victim: Victim) {
     if crate::solo_rules::live_parry_claim_watch() && WATCHING_RECORD.load(Ordering::Relaxed) {
         queue(Input::Hit { at_mono: at_mono_ms, attacker, victim });
+    }
+}
+
+/// From spec 01's `combat_watch` tick (game thread): a hit on the enemy `handle` (plan 2026-12-08/05's overlay learner).
+pub(crate) fn on_hit_taken(at_mono_ms: u64, handle: u64) {
+    // Only while a pair has one parry verdict (the learner serves its scripted rule and stagger watch alone).
+    if crate::solo_rules::live_parry_claim_watch() && WATCHING_RECORD.load(Ordering::Relaxed) && crate::combat_caps::any_sole() {
+        queue(Input::HitTaken { at_mono: at_mono_ms, handle });
     }
 }
 
@@ -227,6 +286,36 @@ struct Sent {
     /// The riposte: the 0x12 sent (mono, shared), its line written.
     riposte: Option<(u64, u64)>,
     riposte_done: bool,
+    /// Plan 2026-12-08/05: the owner answered `applied` (mono ms of the answer), and the own-hits line was written.
+    applied_at: Option<u64>,
+    hits_done: bool,
+}
+
+/// Plan 2026-12-08/05: a sole claim queued for the apply point (the owner), waiting for its result.
+struct SoleOpen {
+    from: u64,
+    claim: FastClaim,
+    at_mono: u64,
+    queued_mono: u64,
+    queued_frame: u32,
+    lead_ms: Option<i64>,
+}
+
+/// Plan 2026-12-08/05: an apply's enemy watched for its parried reaction and, during it, bit 10 and parry marks.
+struct StaggerWatch {
+    from: u64,
+    claim: FastClaim,
+    arrived_ms: u64,
+    apply_frames: u32,
+    play: (i32, u32),
+    last_into: u32,
+    reaction: i32,
+    applied_mono: u64,
+    frames: u32,
+    /// The reaction's play and when it started (mono ms).
+    stagger: Option<(i32, u64)>,
+    bit10: u32,
+    marks: usize,
 }
 
 /// A claim this game received (the owner).
@@ -258,6 +347,19 @@ struct State {
     next_seq: u32,
     sent: Vec<Sent>,
     got: Vec<Got>,
+    /// Plan 2026-12-08/05: received claims by (peer, boot, seq); overlays; enemy types; ever-parryable plays; the last
+    /// hit on each enemy (shared ms); queued and watched applies; the breaker; the carrier delays; the frame count.
+    seen: SeenClaims,
+    overlays: Overlays,
+    kinds: HashMap<u64, u32>,
+    parryable_plays: HashMap<u64, Vec<i32>>,
+    hit_taken: HashMap<u64, u64>,
+    sole_open: Vec<SoleOpen>,
+    watches: Vec<StaggerWatch>,
+    breaker: Breaker,
+    delays: Delays,
+    delays_at: u64,
+    frame: u32,
 }
 
 impl State {
@@ -277,6 +379,17 @@ impl State {
             next_seq: 1,
             sent: Vec::new(),
             got: Vec::new(),
+            seen: SeenClaims::default(),
+            overlays: Overlays::default(),
+            kinds: HashMap::new(),
+            parryable_plays: HashMap::new(),
+            hit_taken: HashMap::new(),
+            sole_open: Vec::new(),
+            watches: Vec::new(),
+            breaker: Breaker::default(),
+            delays: Delays::default(),
+            delays_at: 0,
+            frame: 0,
         }
     }
 
@@ -297,6 +410,36 @@ impl State {
         self.own_parries.clear();
         self.sent.clear();
         self.got.clear();
+        self.seen.clear();
+        self.forget_enemies();
+        self.sole_open.clear();
+        self.watches.clear();
+    }
+}
+
+impl State {
+    /// Review of plan 2026-12-08/05: the per-enemy maps (types, ever-parryable plays, last hits) start again at each load
+    /// and session end: handles are reused across loads, and the capped maps must take new enemies. The overlays are
+    /// by enemy type and stay.
+    fn forget_enemies(&mut self) {
+        self.kinds.clear();
+        self.parryable_plays.clear();
+        self.hit_taken.clear();
+    }
+}
+
+/// Room for `handle` in a capped per-enemy map (pure): present, or a free slot, or one taken from an enemy that is no
+/// longer a candidate nor in `keep` (review: the maps filled up for good after 64 enemies).
+fn room_for<V>(map: &mut HashMap<u64, V>, max: usize, handle: u64, keep: &[u64]) -> bool {
+    if map.contains_key(&handle) || map.len() < max {
+        return true;
+    }
+    match map.keys().copied().find(|h| !keep.contains(h)) {
+        Some(old) => {
+            map.remove(&old);
+            true
+        }
+        None => false,
     }
 }
 
@@ -359,7 +502,12 @@ pub(crate) fn throw_of(chr: usize) -> u8 {
     u8::try_from(state).unwrap_or(0)
 }
 
-fn hp_of(chr: usize) -> i32 {
+/// The enemy type (ChrIns `character_id`, e.g. 8000 for Torrent): the overlay learner's key.
+fn kind_of(chr: usize) -> u32 {
+    peek::<u32>(chr + std::mem::offset_of!(ChrIns, character_id))
+}
+
+pub(crate) fn hp_of(chr: usize) -> i32 {
     let data = module(chr, std::mem::offset_of!(ChrInsModuleContainer, data));
     if data < 0x10000 {
         return 0;
@@ -393,16 +541,25 @@ fn work() {
         if st.lobby || !st.sent.is_empty() || !st.got.is_empty() {
             st.forget();
         }
+        if !lobby {
+            // Plan 2026-12-08/05: the breaker is per session (parry_sole resets its own flag at the session's end).
+            st.breaker = Breaker::default();
+        }
         st.lobby = lobby;
         WATCHING.store(false, Ordering::Relaxed);
         WATCHING_RECORD.store(false, Ordering::Relaxed);
+        crate::parry_sole::set_fast_poll(false);
         return;
     }
     st.lobby = true;
+    st.frame = st.frame.wrapping_add(1);
     let now = crate::net_watch::mono_ms();
     // The budgets' scopes: a boss fight, else a load (spec 01's rule, the fix batch's spec 11 lesson).
     let fight = fight_bosses().is_some();
     let load = crate::world_load::seq();
+    if load != st.load_seq {
+        st.forget_enemies();
+    }
     if (fight && !st.fight) || load != st.load_seq {
         st.end_scope();
         st.scope_fight = fight;
@@ -441,6 +598,11 @@ fn work() {
                     st.rings.entry(attacker).or_default().hit(at, victim);
                 }
             }
+            Input::HitTaken { at_mono, handle } => {
+                if room_for(&mut st.hit_taken, RINGS_MAX * 2, handle, &st.candidates) {
+                    st.hit_taken.insert(handle, shared_at(at_mono).0);
+                }
+            }
             Input::Claim { from, claim, at_mono } => received(st, from, claim, Carrier::Word, at_mono, None),
             Input::Answer { from, answer } => answered(st, from, answer, now),
             Input::Riposte { from, note } => {
@@ -453,8 +615,20 @@ fn work() {
     for (inbound, peer, at_mono) in throws {
         throw_seen(st, inbound, peer, at_mono);
     }
+    sole_results(st, now);
+    stagger_watch(st, now);
+    // The side-channel driver polls every 8 ms while a sole pair is in a fight or near a candidate enemy.
+    crate::parry_sole::set_fast_poll(crate::combat_caps::any_sole() && (st.fight || !st.candidates.is_empty()));
+    if st.fight && now >= st.delays_at {
+        st.delays_at = now + DELAYS_EVERY_MS;
+        if let Some((min, median, max, n)) = st.delays.take() {
+            log::info!("combat: claim carrier delay this minute (arrival after T): min {min} ms, median {median} ms, max {max} ms ({n} claims)");
+        }
+    }
     timers(st, now);
-    st.sent.retain(|s| !sent_done(s.copy_done, s.answered, s.timed_out, s.riposte_done, now.saturating_sub(s.at_mono)));
+    st.sent.retain(|s| {
+        !(sent_done(s.copy_done, s.answered, s.timed_out, s.riposte_done, now.saturating_sub(s.at_mono)) && (s.applied_at.is_none() || s.hits_done))
+    });
     st.got.retain(|g| !(g.riposte_done || now.saturating_sub(g.at_mono) > combat::RIPOSTE_MS + 2 * combat::RIPOSTE_WAIT_MS));
     WATCHING.store(!st.sent.is_empty() || !st.got.is_empty(), Ordering::Relaxed);
 }
@@ -518,6 +692,26 @@ fn record(st: &mut State, now: u64) {
         let (anim, into_ms) = anim_of(chr);
         let (parryable, latched) = flags_of(chr);
         let entry = Entry { at_ms: at, anim, into_ms, parryable, latched, throw: throw_of(chr) };
+        // Plan 2026-12-08/05: the enemy's type, the overlays (R3's fallback) and the plays ever seen with bit 10.
+        let kind = kind_of(chr);
+        if room_for(&mut st.kinds, RINGS_MAX * 2, handle, &st.candidates) {
+            st.kinds.insert(handle, kind);
+        }
+        let prev = st.rings.get(&handle).and_then(|r| r.newest());
+        if let Some(prev) = prev
+            && (prev.anim != anim || into_ms < prev.into_ms)
+        {
+            // Review: a play a parry mark started (our applies' and vanilla parries' reactions) is never "after a hit".
+            let start = at.saturating_sub(u64::from(into_ms));
+            let marks: Vec<u64> = crate::combat_watch::marks(handle).iter().map(|&(m, _)| shared_at(m).0).collect();
+            let last_hit = st.hit_taken.get(&handle).copied().filter(|_| !combat::parry_near_start(&marks, start));
+            if st.overlays.start(kind, anim, start, last_hit) {
+                log::info!("combat: overlay learned: {kind}, {anim}");
+            }
+        }
+        if parryable && !st.overlays.is_overlay(kind, anim) {
+            note_parryable(&mut st.parryable_plays, handle, anim, &st.candidates);
+        }
         if !st.rings.contains_key(&handle) && st.rings.len() >= RINGS_MAX {
             // A candidate comes before a ring kept only for an enemy's hits (candidates are at most 16 of 32).
             let spare = st.rings.keys().copied().find(|h| !st.candidates.contains(h));
@@ -607,6 +801,17 @@ fn candidates() -> (Vec<u64>, u32) {
     (out, past_cap)
 }
 
+/// Remember a play seen with bit 10 on an enemy (plan 2026-12-08/05's scripted rule), within the caps.
+fn note_parryable(plays: &mut HashMap<u64, Vec<i32>>, handle: u64, anim: i32, keep: &[u64]) {
+    if !room_for(plays, PARRYABLE_ENEMIES_MAX, handle, keep) {
+        return;
+    }
+    let list = plays.entry(handle).or_default();
+    if !list.contains(&anim) && list.len() < PARRYABLE_PLAYS_MAX {
+        list.push(anim);
+    }
+}
+
 /// A parry P1 saw: a claim when this game's main player parried a copy; an own parry of an enemy this game runs.
 fn parried(st: &mut State, p: ParrySeen, fast_peer: Option<u64>, word_peer: Option<u64>) {
     let (t, shared) = shared_at(p.at_mono_ms);
@@ -656,6 +861,8 @@ fn parried(st: &mut State, p: ParrySeen, fast_peer: Option<u64>, word_peer: Opti
         copy_done: false,
         riposte: None,
         riposte_done: false,
+        applied_at: None,
+        hits_done: false,
     });
 }
 
@@ -711,8 +918,32 @@ fn unread_words(session_read: bool, resolved: bool, run_here_read: bool) -> Vec<
     unread
 }
 
-/// A claim this game received: the would (or spec 05's outcome), the line and the answer word.
+/// Whether a claim word from `from` takes plan 2026-12-08/05's path: the pair has `PARRY_SOLE`, the switch is on, the
+/// breaker has not tripped and the apply point is in.
+fn sole_now(from: u64) -> bool {
+    crate::combat_caps::sole_with(from)
+        && crate::solo_rules::live_parry_claims()
+        && !crate::parry_sole::tripped()
+        && crate::parry_sole::apply_hooked()
+}
+
+/// A claim this game received: a repeat dropped; the sole path with a sole peer; else the would (or spec 05's outcome),
+/// the line and the answer word.
 fn received(st: &mut State, from: u64, claim: FastClaim, carrier: Carrier, at_mono: u64, outcome: Option<Outcome>) {
+    let now = crate::net_watch::mono_ms();
+    if !st.seen.first(from, claim.boot, claim.seq, now) {
+        budget_line(&mut st.claims, "claim", st.fight, now, || {
+            format!("combat: claim {} from {} again (the same boot and seq) - ignored", claim.seq, peer_tag(from))
+        });
+        return;
+    }
+    if st.fight {
+        st.delays.add(shared_at(at_mono).0.saturating_sub(claim.at_ms));
+    }
+    if outcome.is_none() && sole_now(from) {
+        sole_received(st, from, claim, at_mono);
+        return;
+    }
     let (state, unread, arrival) = read_state(from, claim.handle);
     let outcome = outcome.unwrap_or_else(|| combat::word_outcome(&state));
     let (arrived, _) = shared_at(at_mono);
@@ -755,6 +986,252 @@ fn received(st: &mut State, from: u64, claim: FastClaim, carrier: Carrier, at_mo
     st.got.push(Got { from, claim, at_mono, stagger_from, note: None, riposte: None, riposte_done: false });
 }
 
+/// Plan 2026-12-08/05: a sole claim word. Decision 4's refusals answer at once; a claim that passes is queued for the
+/// apply point (its answer follows the result, [`sole_results`]).
+fn sole_received(st: &mut State, from: u64, claim: FastClaim, at_mono: u64) {
+    let now = crate::net_watch::mono_ms();
+    let (state, _, arrival) = read_state(from, claim.handle);
+    let (now_shared, _) = crate::net_watch::shared_clock_ms();
+    let ring = st.rings.get(&claim.handle);
+    let edge = ring.and_then(|r| r.parry_window_start(claim.at_ms));
+    let window = combat::window_from(edge, claim.at_ms);
+    let marks: Vec<u64> = crate::combat_watch::marks(claim.handle).iter().map(|&(m, _)| shared_at(m).0).collect();
+    let already = combat::already_parried(&marks, window, now_shared);
+    let kind = st.kinds.get(&claim.handle).copied();
+    let overlays = &st.overlays;
+    let is_overlay = |a: i32| kind.is_some_and(|k| overlays.is_overlay(k, a));
+    let base = ring.and_then(|r| r.newest_play(is_overlay)).or_else(|| arrival.map(|a| a.0).filter(|&a| !is_overlay(a)));
+    let ever = st.parryable_plays.get(&claim.handle);
+    let ever_parryable = |a: i32| ever.is_some_and(|e| e.contains(&a));
+    let cutscene = crate::cutscene_watch::playing();
+    let scripted = combat::scripted(cutscene, base, claim.anim, ever_parryable);
+    let lead_ms = ring.and_then(|r| r.lead(claim.anim, claim.into_ms, claim.at_ms));
+    let base_ever = base.is_some_and(ever_parryable);
+    // Review: the claim's own age (arrival minus T on the shared clock): a word held through a side-channel stall or a
+    // link repair is a plain miss, never a stagger of a later swing.
+    let (arrived, shared) = shared_at(at_mono);
+    let age = arrived.saturating_sub(claim.at_ms);
+    let too_old = combat::claim_too_old(arrived, claim.at_ms, shared);
+    let mut why_words: Option<String> = too_old.then(|| format!("arrived {age} ms after the parry (more than {} ms)", combat::CLAIM_MAX_AGE_MS));
+    let mut check = if too_old { Err(Refuse::ApplyLate) } else { combat::sole_check(&state, already, scripted) };
+    let copy = crate::show_players::copy_views().iter().find(|c| c.steam_id == from).map(|c| peek::<u64>(c.addr + CHR_HANDLE));
+    if check.is_ok() {
+        let pending = crate::parry_sole::Pending {
+            peer: from,
+            boot: claim.boot,
+            seq: claim.seq,
+            enemy: claim.handle,
+            copy: copy.unwrap_or(0),
+            queued_mono: now,
+            window_from_mono: now.saturating_sub(now_shared.saturating_sub(window)),
+        };
+        check = match copy {
+            None | Some(0) => Err(Refuse::ParrierNotHere),
+            Some(_) => crate::parry_sole::queue(pending).map_err(|e| {
+                why_words = Some(e.words().to_string());
+                Refuse::ApplyLate
+            }),
+        };
+    }
+    match check {
+        Ok(()) => {
+            if st.sole_open.len() >= OPEN_MAX {
+                st.sole_open.remove(0);
+            }
+            st.sole_open.push(SoleOpen { from, claim, at_mono, queued_mono: now, queued_frame: st.frame, lead_ms });
+        }
+        Err(why) => {
+            let fight = st.fight;
+            budget_line(&mut st.claims, "claim", fight, now, || match &why_words {
+                Some(words) => format!("combat: claim {} from {} refused ({}): {words}, enemy {:#x}", claim.seq, peer_tag(from), why.words(), claim.handle),
+                None => sole_refused_text(claim.seq, &peer_tag(from), claim.handle, why, base, base_ever, cutscene, window, &marks),
+            });
+            answer(claim, Outcome::Refused(why), lead_ms);
+        }
+    }
+}
+
+/// The owner's line for a sole claim refused at the tick (pure).
+#[allow(clippy::too_many_arguments)]
+fn sole_refused_text(seq: u32, from: &str, handle: u64, why: Refuse, base: Option<i32>, base_ever: bool, cutscene: bool, window: u64, marks: &[u64]) -> String {
+    match why {
+        Refuse::Scripted => format!(
+            "combat: claim {seq} refused scripted: play {} (parryable ever: {}) cutscene {} (from {from}, enemy {handle:#x})",
+            base.map_or_else(|| "unknown".to_string(), |b| b.to_string()),
+            if base_ever { "yes" } else { "no" },
+            if cutscene { "y" } else { "n" }
+        ),
+        Refuse::AlreadyParried => format!(
+            "combat: claim {seq} refused already parried: a parry mark at {} ms, the window from {window} ms (from {from}, enemy {handle:#x})",
+            marks.iter().filter(|&&m| m >= window).min().copied().unwrap_or(0)
+        ),
+        _ => format!("combat: claim {seq} from {from} refused ({}): enemy {handle:#x}", why.words()),
+    }
+}
+
+fn answer(claim: FastClaim, outcome: Outcome, lead_ms: Option<i64>) {
+    let a = Answer { boot: claim.boot, seq: claim.seq, outcome, lead_ms };
+    crate::progress::report(KIND_PARRY_ANSWER, claim.seq, combat::answer_text(&a));
+}
+
+/// Plan 2026-12-08/05: the apply point's results: the answer word, the stagger watch for an apply; a queued claim with no
+/// result in time is answered `not applied in time`.
+fn sole_results(st: &mut State, now: u64) {
+    for (p, done) in crate::parry_sole::take_results() {
+        let Some(i) = st.sole_open.iter().position(|o| o.from == p.peer && o.claim.boot == p.boot && o.claim.seq == p.seq) else {
+            continue;
+        };
+        let o = st.sole_open.remove(i);
+        match done {
+            crate::parry_sole::Done::Applied { at_mono, play, reaction } => {
+                answer(o.claim, Outcome::Applied, o.lead_ms);
+                if st.watches.len() >= OPEN_MAX {
+                    st.watches.remove(0);
+                }
+                st.watches.push(StaggerWatch {
+                    from: o.from,
+                    claim: o.claim,
+                    arrived_ms: shared_at(o.at_mono).0.saturating_sub(o.claim.at_ms),
+                    apply_frames: st.frame.wrapping_sub(o.queued_frame),
+                    play,
+                    last_into: play.1,
+                    reaction,
+                    applied_mono: at_mono,
+                    frames: 0,
+                    stagger: None,
+                    bit10: 0,
+                    marks: 0,
+                });
+                // The riposte lines count the real stagger from the apply.
+                if st.got.len() >= OPEN_MAX {
+                    st.got.remove(0);
+                }
+                st.got.push(Got {
+                    from: o.from,
+                    claim: o.claim,
+                    at_mono: o.at_mono,
+                    stagger_from: Some(shared_at(at_mono).0),
+                    note: None,
+                    riposte: None,
+                    riposte_done: false,
+                });
+            }
+            crate::parry_sole::Done::Refused(why) => {
+                answer(o.claim, Outcome::Refused(why), o.lead_ms);
+                let fight = st.fight;
+                budget_line(&mut st.claims, "claim", fight, now, || {
+                    format!("combat: claim {} from {} refused at the apply point ({}): enemy {:#x}", o.claim.seq, peer_tag(o.from), why.words(), o.claim.handle)
+                });
+            }
+        }
+    }
+    let late: Vec<SoleOpen> = {
+        let (late, open): (Vec<SoleOpen>, Vec<SoleOpen>) =
+            std::mem::take(&mut st.sole_open).into_iter().partition(|o| now.saturating_sub(o.queued_mono) > APPLY_RESULT_WAIT_MS);
+        st.sole_open = open;
+        late
+    };
+    for o in late {
+        answer(o.claim, Outcome::Refused(Refuse::ApplyLate), o.lead_ms);
+        let fight = st.fight;
+        budget_line(&mut st.claims, "claim", fight, now, || {
+            format!("combat: claim {} from {} refused (not applied in time): the apply point did not run", o.claim.seq, peer_tag(o.from))
+        });
+    }
+}
+
+/// Whether the enemy started a new play since the apply (pure): another animation that is not an overlay, or the same
+/// one begun again.
+fn new_play(play: i32, last_into: u32, anim: i32, into: u32, overlay: bool) -> bool {
+    !overlay && (anim != play || into + combat::LEAD_MATCH_MS < last_into)
+}
+
+/// Plan 2026-12-08/05: every frame after an apply, the enemy's parried reaction (a new play within 10 frames) and,
+/// during it, bit 10 and parry marks; the breaker's verdicts.
+fn stagger_watch(st: &mut State, now: u64) {
+    let fight = st.fight;
+    let mut trips = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for w in st.watches.iter_mut() {
+        w.frames = w.frames.saturating_add(1);
+        let chr = crate::horse_watch::chr_by_handle(w.claim.handle);
+        let (anim, into) = chr.map_or((-1, 0), anim_of);
+        let overlay = st.kinds.get(&w.claim.handle).is_some_and(|&k| st.overlays.is_overlay(k, anim));
+        let current = w.stagger;
+        match current {
+            None if chr.is_some() && new_play(w.play.0, w.last_into, anim, into, overlay) => {
+                w.stagger = Some((anim, now));
+                if let Some(t) = st.breaker.applied(true) {
+                    trips.push(t);
+                }
+                lines.push(format!(
+                    "combat: parry claim {} from {} applied: enemy {:#x}, play at apply {} ({} ms in), arrival {} ms after T, apply {} frames after arrival, pending reaction {}, stagger play {anim} after {} ms",
+                    w.claim.seq,
+                    peer_tag(w.from),
+                    w.claim.handle,
+                    w.play.0,
+                    w.play.1,
+                    w.arrived_ms,
+                    w.apply_frames,
+                    w.reaction,
+                    now.saturating_sub(w.applied_mono)
+                ));
+            }
+            None => {
+                if !overlay && anim == w.play.0 {
+                    w.last_into = into;
+                }
+                if w.frames >= combat::STAGGER_FRAMES {
+                    w.stagger = Some((i32::MIN, now));
+                    if let Some(t) = st.breaker.applied(false) {
+                        trips.push(t);
+                    }
+                    lines.push(format!(
+                        "combat: parry claim {} from {} applied: enemy {:#x}, play at apply {} ({} ms in), arrival {} ms after T, apply {} frames after arrival, pending reaction {}, no stagger within {} frames",
+                        w.claim.seq,
+                        peer_tag(w.from),
+                        w.claim.handle,
+                        w.play.0,
+                        w.play.1,
+                        w.arrived_ms,
+                        w.apply_frames,
+                        w.reaction,
+                        combat::STAGGER_FRAMES
+                    ));
+                }
+            }
+            Some((i32::MIN, _)) => {}
+            Some((stagger, since)) => {
+                if anim == stagger && now.saturating_sub(since) < STAGGER_WATCH_MS {
+                    if chr.is_some_and(|c| flags_of(c).0) {
+                        w.bit10 = w.bit10.saturating_add(1);
+                    }
+                    let marks = crate::combat_watch::marks(w.claim.handle).iter().filter(|&&(at, ours)| !ours && at >= since).count();
+                    if marks > w.marks {
+                        w.marks = marks;
+                        if let Some(t) = st.breaker.mark_in_stagger() {
+                            trips.push(t);
+                        }
+                    }
+                    continue;
+                }
+                lines.push(format!(
+                    "combat: parry claim {} stagger play {stagger}: bit-10 frames {}, parry marks {} during it (expect 0)",
+                    w.claim.seq, w.bit10, w.marks
+                ));
+                w.stagger = Some((i32::MIN, now));
+            }
+        }
+    }
+    st.watches.retain(|w| !matches!(w.stagger, Some((i32::MIN, _))));
+    for line in lines {
+        budget_line(&mut st.answers, "answer", fight, now, || line);
+    }
+    for t in trips {
+        crate::parry_sole::trip(t);
+    }
+}
+
 /// The owner's answer to one of this game's claims.
 fn answered(st: &mut State, from: u64, a: Answer, now: u64) {
     let Some(s) = st.sent.iter_mut().find(|s| s.claim.boot == a.boot && s.claim.seq == a.seq && (!s.answered || s.timed_out)) else {
@@ -769,10 +1246,23 @@ fn answered(st: &mut State, from: u64, a: Answer, now: u64) {
         return;
     }
     s.answered = true;
+    if a.outcome == Outcome::Applied {
+        s.applied_at = Some(now);
+    }
+    let after = now.saturating_sub(s.at_mono);
     let lead = a.lead_ms.map_or_else(|| "lead unknown".to_string(), |l| format!("lead {l} ms"));
     budget_line(&mut st.answers, "answer", st.fight, now, || {
-        format!("combat: claim {} - {} says {} ({lead})", a.seq, peer_tag(from), a.outcome.words())
+        format!("combat: claim {} - {} says {} ({lead}) after {after} ms", a.seq, peer_tag(from), a.outcome.words())
     });
+}
+
+/// The claimer's own hits by the enemy between its parry (T) and the stagger's arrival on its copy (the first animation
+/// start on the copy after the answer, else the answer itself), as (own hits, the stagger seen).
+fn own_hits_between(ring: &Ring, t: u64, answer_at: u64) -> (u32, Option<(i32, u64)>) {
+    let stagger = ring.starts(answer_at.saturating_sub(combat::STAGGER_START_MS), answer_at + OWN_HITS_AFTER_MS).into_iter().next();
+    let to = stagger.map_or(answer_at, |s| s.1);
+    let own = ring.hits_since(t).own.saturating_sub(ring.hits_since(to.saturating_add(1)).own);
+    (own, stagger)
 }
 
 /// A 0x12 sent by this game (a riposte after its claim) or read from a peer (after that peer's claim).
@@ -831,6 +1321,26 @@ fn timers(st: &mut State, now: u64) {
                     .join(" "),
             };
             budget_line(&mut st.claims, "claim", fight, now, || format!("combat: claim {} - copy anims around it: {words}", s.claim.seq));
+        }
+        if let Some(applied) = s.applied_at
+            && !s.hits_done
+            && now.saturating_sub(applied) >= OWN_HITS_AFTER_MS
+        {
+            s.hits_done = true;
+            let t = s.claim.at_ms;
+            let answer_at = shared_at(applied).0;
+            let words = match st.rings.get(&s.claim.handle) {
+                None => "unknown (not in the record)".to_string(),
+                Some(ring) => match own_hits_between(ring, t, answer_at) {
+                    (k, Some((anim, at))) => format!("{k} (stagger {anim} seen at T+{} ms)", at.saturating_sub(t)),
+                    (k, None) => format!("{k} (no stagger seen: counted to the answer at T+{} ms)", answer_at.saturating_sub(t)),
+                },
+            };
+            let seq = s.claim.seq;
+            let handle = s.claim.handle;
+            budget_line(&mut st.claims, "claim", fight, now, || {
+                format!("combat: parry claim {seq} own hits by {handle:#x} between the parry and the stagger's arrival = {words}")
+            });
         }
         if !s.answered && now.saturating_sub(s.at_mono) >= combat::ANSWER_WAIT_MS {
             s.answered = true;
@@ -1045,6 +1555,113 @@ mod tests {
             "combat: claim 7 - p2 says would refuse (loading) (lead unknown), late: 5200 ms after the claim (after its no-answer line)"
         );
         assert!(late_answer_text(7, "p2", "would apply", Some(-40), 3_100).contains("(lead -40 ms), late: 3100 ms"));
+    }
+
+    /// Plan 2026-12-08/05: a parried reaction is a new play that is not an overlay, or the same play begun again; the
+    /// claimed swing running on (its time growing) is not one.
+    #[test]
+    fn a_reaction_is_a_new_play_not_an_overlay_or_the_swing_running_on() {
+        assert!(!new_play(3000, 400, 3000, 416, false));
+        assert!(new_play(3000, 400, 20_000, 16, false));
+        assert!(!new_play(3000, 400, 2_009_000, 0, true), "a hit flinch overlay");
+        assert!(new_play(3000, 400, 3000, 16, false), "begun again");
+        assert!(!new_play(3000, 400, 3000, 380, false), "a frame's jitter");
+    }
+
+    /// The claimer's own hits between its parry and the stagger's arrival on its copy (or the answer when none is seen).
+    #[test]
+    fn the_claimers_own_hits_count_until_the_stagger_arrives() {
+        let mut ring = Ring::default();
+        for i in 0..20u64 {
+            let (anim, into) = if i < 12 { (3000, (i * 16) as u32) } else { (20_000, ((i - 12) * 16) as u32) };
+            ring.push(Entry { at_ms: 1_000 + i * 16, anim, into_ms: into, parryable: false, latched: false, throw: 0 });
+        }
+        ring.hit(1_050, Victim::OwnPlayer);
+        ring.hit(1_150, Victim::OwnPlayer);
+        ring.hit(1_250, Victim::OwnPlayer);
+        ring.hit(1_100, Victim::Other);
+        // The stagger (20000) starts at 1_192 on the copy; the answer came at 1_180.
+        assert_eq!(own_hits_between(&ring, 1_040, 1_180), (2, Some((20_000, 1_192))));
+        // No stagger seen: counted to the answer.
+        let mut quiet = Ring::default();
+        quiet.push(Entry { at_ms: 1_000, anim: 3000, into_ms: 0, parryable: false, latched: false, throw: 0 });
+        quiet.hit(1_050, Victim::OwnPlayer);
+        quiet.hit(1_300, Victim::OwnPlayer);
+        assert_eq!(own_hits_between(&quiet, 1_040, 1_200), (1, None));
+    }
+
+    /// Plan 2026-12-08/05's refusal lines name the play, whether it was ever parryable and the cutscene, or the mark.
+    #[test]
+    fn a_sole_refusal_names_its_reason() {
+        assert_eq!(
+            sole_refused_text(4, "p1", 0x30, Refuse::Scripted, Some(20_000), false, false, 900, &[]),
+            "combat: claim 4 refused scripted: play 20000 (parryable ever: no) cutscene n (from p1, enemy 0x30)"
+        );
+        assert!(sole_refused_text(4, "p1", 0x30, Refuse::AlreadyParried, None, false, false, 900, &[800, 950]).contains("a parry mark at 950 ms, the window from 900 ms"));
+        assert_eq!(sole_refused_text(5, "p1", 0x30, Refuse::Dead, None, false, false, 0, &[]), "combat: claim 5 from p1 refused (dead): enemy 0x30");
+        let mut plays = HashMap::new();
+        for a in 0..40 {
+            note_parryable(&mut plays, 1, a, &[]);
+        }
+        note_parryable(&mut plays, 1, 3, &[]);
+        assert_eq!(plays[&1].len(), PARRYABLE_PLAYS_MAX);
+    }
+
+    /// Review of plan 2026-12-08/05: the per-enemy maps keep taking new enemies once full (an enemy no longer a candidate
+    /// gives its slot), never a current candidate's; a load or the session's end empties them.
+    #[test]
+    fn the_per_enemy_maps_take_new_enemies_when_full() {
+        let mut plays = HashMap::new();
+        for h in 0..PARRYABLE_ENEMIES_MAX as u64 {
+            note_parryable(&mut plays, h, 3000, &[]);
+        }
+        assert_eq!(plays.len(), PARRYABLE_ENEMIES_MAX);
+        let keep: Vec<u64> = (0..PARRYABLE_ENEMIES_MAX as u64).collect();
+        note_parryable(&mut plays, 1_000, 3000, &keep);
+        assert!(!plays.contains_key(&1_000), "every slot a current candidate's");
+        note_parryable(&mut plays, 1_000, 3000, &[1_000, 0, 1]);
+        assert!(plays.contains_key(&1_000) && plays.contains_key(&0) && plays.contains_key(&1));
+        assert_eq!(plays.len(), PARRYABLE_ENEMIES_MAX);
+        let mut st = State::new();
+        st.kinds.insert(1, 4100);
+        st.parryable_plays.insert(1, vec![3000]);
+        st.hit_taken.insert(1, 5);
+        st.overlays.start(4100, 9, 0, Some(0));
+        st.forget_enemies();
+        assert!(st.kinds.is_empty() && st.parryable_plays.is_empty() && st.hit_taken.is_empty());
+        st.parryable_plays.insert(2, vec![3000]);
+        st.forget();
+        assert!(st.parryable_plays.is_empty());
+    }
+
+    /// Review of plan 2026-12-08/05: hit records for the overlay learner never fill the inbox's last 16 slots and wait
+    /// one per enemy; a parry still gets in after hits on many enemies in one frame.
+    #[test]
+    fn hits_on_many_enemies_never_push_out_a_parry() {
+        let parry = || {
+            Input::Parry(ParrySeen {
+                at_mono_ms: 1,
+                parrier_main: true,
+                parried_handle: 9,
+                parried_present: true,
+                parried_player: false,
+                parried_runs_here: Some(false),
+                parried_anim: (3000, 100),
+            })
+        };
+        let mut q = Vec::new();
+        for h in 0..200u64 {
+            admit(&mut q, Input::HitTaken { at_mono: h, handle: h });
+        }
+        assert_eq!(q.len(), INBOX_HIT_TAKEN_MAX);
+        assert!(admit(&mut q, Input::HitTaken { at_mono: 500, handle: 3 }), "a waiting enemy's record is renewed");
+        assert!(q.iter().any(|i| matches!(i, Input::HitTaken { at_mono: 500, handle: 3 })));
+        assert_eq!(q.len(), INBOX_HIT_TAKEN_MAX);
+        for _ in 0..INBOX_MAX - INBOX_HIT_TAKEN_MAX {
+            assert!(admit(&mut q, parry()));
+        }
+        assert!(!admit(&mut q, parry()), "the inbox's own cap");
+        assert_eq!(q.len(), INBOX_MAX);
     }
 
     /// The record (the character-set walk and the per-frame reads) runs only in the world, with a peer taking claims, the

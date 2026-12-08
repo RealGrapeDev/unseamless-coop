@@ -15,7 +15,9 @@
 /// the launcher, never as a persistent user environment variable (that would disarm the guard).
 pub const LAUNCH_MARKER: &str = "UNSEAMLESS_LAUNCH";
 
+pub mod banners;
 pub mod boss_clear;
+pub mod boss_intro;
 pub mod boss_start;
 pub mod boss_target;
 pub mod build_check;
@@ -34,17 +36,21 @@ pub mod game_state;
 /// `release` build strips it entirely, since there is no rig in a player's hands.
 #[cfg(debug_assertions)]
 pub mod guide;
+pub mod home_flags;
 pub mod loader;
+pub mod log_budget;
 pub mod melina;
 pub mod melina_mirror;
 pub mod menu;
 pub mod motion;
+pub mod nearby;
 pub mod notifications;
 pub mod npc_look;
 pub mod npc_signs;
 pub mod pad;
 pub mod pad_glyphs;
 pub mod palette;
+pub mod pass_time;
 pub mod peer;
 pub mod protocol;
 pub mod revive;
@@ -53,9 +59,11 @@ pub mod roundtable;
 pub mod saves;
 pub mod scaling;
 pub mod scrub;
+pub mod session_join;
 pub mod session_state;
 pub mod settings;
 pub mod spectate;
+pub mod spirits;
 pub mod stay_connected;
 pub mod transport;
 pub mod util;

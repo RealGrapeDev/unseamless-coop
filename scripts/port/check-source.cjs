@@ -107,7 +107,16 @@ for (const { text } of sources) {
 // ---- vtable slots ------------------------------------------------------------------
 // A hook on a condition's test found through its RTTI vtable: the slot must still hold the hooked function (boss_start
 // checks the same slot at install). docs/plans/2026-12-07c/03-boss-starts-for-either-player.md, PORT item 128.
-const VTABLE_SLOTS = [{ vtable: 'REGION_SIDE_VTABLE_OFFSET', slot: 1, target: 'REGION_SIDE_TEST_OFFSET' }];
+const VTABLE_SLOTS = [
+  { vtable: 'REGION_SIDE_VTABLE_OFFSET', slot: 1, target: 'REGION_SIDE_TEST_OFFSET' },
+  // One parry verdict (docs/plans/2026-12-08/05-one-parry-verdict.md, PORT item 147): the parry test is slot 9 of the
+  // plain, enemy and player damage modules (parry_sole hooks it once); the apply calls the enemy module's slot 7, the
+  // hit function (combat_watch's hook sits on its bytes, so the slot is what parry_sole checks at run time).
+  { vtable: 'CHR_DAMAGE_VTABLE_OFFSET', slot: 9, target: 'SLOT9_OFFSET' },
+  { vtable: 'ENEMY_DAMAGE_VTABLE_OFFSET', slot: 9, target: 'SLOT9_OFFSET' },
+  { vtable: 'PLAYER_DAMAGE_VTABLE_OFFSET', slot: 9, target: 'SLOT9_OFFSET' },
+  { vtable: 'ENEMY_DAMAGE_VTABLE_OFFSET', slot: 7, target: 'APPLY_HIT_FN_OFFSET' },
+];
 out.vtableSlots = [];
 for (const v of VTABLE_SLOTS) {
   const vt = consts.get(v.vtable);
@@ -182,6 +191,12 @@ const ARITY_TARGETS = [
   // 2026-12-07c/07, PORT item 132).
   { hook: 'talk_sync: talk command 129 (dismiss)', file: 'talk_sync.rs', site: 'MELINA_DISMISS_OFFSET' },
   { hook: 'sign_watch: the sign context', file: 'sign_watch.rs', site: 'SIGN_CONTEXT_OFFSET' },
+  // Register arguments only (rcx, rdx, r8): reached through the damage modules' vtables, so no direct caller is expected;
+  // listed so one that ever appears with a stack argument fails here (plan 2026-12-08/05).
+  { hook: 'parry_sole: enemy slot 9 (parry test)', file: 'parry_sole.rs', site: 'SLOT9_OFFSET' },
+  // Register arguments only (rcx, rdx, r8; r9 forwarded inert; spec 2026-12-08/08, PORT item 150): the Melina placement's
+  // returning hook.
+  { hook: 'melina_mirror: grace talk character placement', file: 'melina_mirror.rs', site: 'MELINA_PLACE_OFFSET' },
 ];
 // The store to an outgoing stack slot [rsp+d] (d = 0x20..0x58) that starts at `at`: { slots (a 16-byte store covers
 // two), len }, or null. Encodings: mov r/m,r (88/89), mov r/m,imm (C6/C7 /0), movss/movsd (F3/F2 0F 11), movups/movaps
@@ -292,6 +307,21 @@ const CALL_SITES = [
   // only for it), and the enemy copy's record apply called from its manipulator's update (partner_motion's floor).
   { name: 'SENDER_RETURN_OFFSET', target: 'TIMER_OFFSET', fn: 'SENDER_FN_OFFSET' },
   { name: 'ENEMY_APPLY_RETURN_OFFSET', target: 'ENEMY_APPLY_OFFSET', fn: 'ENEMY_UPDATE_OFFSET' },
+  // docs/plans/2026-12-08/05-one-parry-verdict.md: the ChrNetwork task's every-frame call of the 0x0F receive (the apply
+  // point's hook is at the receive's entry).
+  { name: 'RECEIVE_TASK_RETURN_OFFSET', target: 'RECEIVE_OFFSET', fn: 'RECEIVE_TASK_OFFSET' },
+  // docs/plans/2026-12-08/12-only-the-grace-menu-passes-time.md (PORT item 154): solo_feel tells a guest's time set by
+  // the thunk's call of the set, the thunk's three callers (the time controller's ApplyTime step, the event script's
+  // immediate set, FieldArea's world-ready check), and the talk executor's call of the controller's request (the grace
+  // menu's pass time).
+  { name: 'PASS_TIME_THUNK_RETURN_OFFSET', target: 'SET_TIME_OFFSET', fn: 'PASS_TIME_THUNK_OFFSET' },
+  { name: 'PASS_TIME_APPLY_RETURN_OFFSET', target: 'PASS_TIME_THUNK_OFFSET', fn: 'PASS_TIME_APPLY_STEP_OFFSET' },
+  { name: 'PASS_TIME_SCRIPT_RETURN_OFFSET', target: 'PASS_TIME_THUNK_OFFSET', fn: 'PASS_TIME_SCRIPT_FN_OFFSET' },
+  { name: 'PASS_TIME_READY_RETURN_OFFSET', target: 'PASS_TIME_THUNK_OFFSET', fn: 'PASS_TIME_READY_FN_OFFSET' },
+  { name: 'PASS_TIME_MENU_RETURN_OFFSET', target: 'PASS_TIME_REQUEST_OFFSET', fn: 'PASS_TIME_TALK_FN_OFFSET' },
+  // Review of PORT item 157: crit_coop names a hit's path by the damage apply's return address; the 0x0F receive's call
+  // of the apply is the one network path.
+  { name: 'CRIT_NETWORK_RETURN_OFFSET', target: 'CRIT_APPLY_OFFSET', fn: 'RECEIVE_OFFSET' },
 ];
 out.callSites = [];
 for (const s of CALL_SITES) {
@@ -338,6 +368,46 @@ for (const name of VCALL_SITES) {
   if (slot !== -1) failures.push(`${name}: the call before ${hex(BASE + ret.rva)} covers a relocated address at ${hex(BASE + slot)}`);
 }
 
+// ---- KickMember return sites (docs/plans/2026-12-08/02, PORT item 144) ------------------------------------------
+// session_probe's KickMember probe names the kicking branch by its return address: each must follow the network
+// manager's call of its slot 4 (`call qword [r10+0x20]`, 4 bytes) inside a function.
+const KICK_SITES = [...consts.keys()].filter((n) => n.startsWith('KICK_RETURN_RVAS['));
+if (KICK_SITES.length !== 5) failures.push(`call site KICK_RETURN_RVAS: ${KICK_SITES.length} constants, expected 5`);
+for (const name of KICK_SITES) {
+  const ret = consts.get(name);
+  const at = ret.rva - 4;
+  const isCall = pe.image[at] === 0x41 && pe.image[at + 1] === 0xff && pe.image[at + 2] === 0x52 && pe.image[at + 3] === 0x20;
+  const inside = !!pe.functionAt(at);
+  const slot = relocatedIn([0, 1, 2, 3].map((i) => at + i));
+  const ok = isCall && inside && slot === -1;
+  out.callSites.push(`${name} at ${hex(BASE + ret.rva)}: ${ok ? 'matches' : 'DOES NOT MATCH'} (a virtual call of slot 4)`);
+  if (!isCall) failures.push(`${name}: the bytes before ${hex(BASE + ret.rva)} are not a virtual call of slot 4`);
+  if (!inside) failures.push(`${name}: ${hex(BASE + ret.rva)} is not inside a function`);
+  if (slot !== -1) failures.push(`${name}: the call before ${hex(BASE + ret.rva)} covers a relocated address at ${hex(BASE + slot)}`);
+}
+
+// parry_sole tells the parry block's call of the parry test from the force-parry block's by the return address
+// (docs/plans/2026-12-08/05-one-parry-verdict.md, PORT item 147): each must follow the 3-byte virtual call of slot 9
+// (through the vtable at +0x48), inside the same function as the slot-7 sites, with none of its bytes relocated.
+{
+  const names = [...consts.keys()].filter((n) => n.startsWith('PARRY_TEST_SITE_RVAS['));
+  if (names.length !== 2) failures.push('call site PARRY_TEST_SITE_RVAS: expected 2 constants');
+  const hitFn = consts.get('HIT_SITE_RVAS[0]') && pe.functionAt(consts.get('HIT_SITE_RVAS[0]').rva - 3);
+  for (const name of names) {
+    const ret = consts.get(name);
+    const at = ret.rva - 3;
+    const isCall = pe.image[at] === 0xff && pe.image[at + 1] === 0x50 && pe.image[at + 2] === 0x48;
+    const f = pe.functionAt(at);
+    const inside = !!f && !!hitFn && f.begin === hitFn.begin;
+    const slot = relocatedIn([0, 1, 2].map((i) => at + i));
+    const ok = isCall && inside && slot === -1;
+    out.callSites.push(`${name} at ${hex(BASE + ret.rva)}: ${ok ? 'matches' : 'DOES NOT MATCH'} (a virtual call of slot 9 in the hit test)`);
+    if (!isCall) failures.push(`${name}: the bytes before ${hex(BASE + ret.rva)} are not a virtual call of slot 9`);
+    if (!inside) failures.push(`${name}: ${hex(BASE + ret.rva)} is not inside the hit test (the function of HIT_SITE_RVAS[0])`);
+    if (slot !== -1) failures.push(`${name}: the call before ${hex(BASE + ret.rva)} covers a relocated address at ${hex(BASE + slot)}`);
+  }
+}
+
 // ---- session-request landmarks (docs/plans/2026-12-07c/01, PORT item 126) ------------------------------
 // The standup manager's session-request callback (`manager+0x40`) is called by the request handler and the admit path;
 // the game's P2P dispatcher (register, walk, getter of its global) holds the manager's slot. Each landmark must be in the
@@ -371,6 +441,66 @@ for (const g of SESSION_REQUEST_GUARDS) {
     out.sessionRequest.push(`P2P_DISPATCHER_GET_OFFSET reads ${hex(BASE + target)}: ${ok ? 'the dispatcher global' : 'NOT the dispatcher global'}`);
     if (!ok) failures.push(`session request: the getter at ${hex(BASE + at)} does not read P2P_DISPATCHER_GLOBAL_OFFSET (${hex(BASE + global.rva)})`);
   }
+}
+
+// ---- static reads (docs/plans/2026-12-08/09-the-games-own-banners.md, PORT item 151) ------------------------------
+// game_banner checks three statics before it calls the game's banner request and place-name popup (CSMenuMan, CSFeMan,
+// the param repository) and reads the request slot through CSFeMan. A static is only 'data' to the kind check above, so
+// each must be the one the called code reads: a `mov rcx, [rip+x]` (48 8B 0D) at the charted read site naming it, and a
+// charted E8 call naming its callee. game_banner checks the same bytes at install and turns its calls off otherwise.
+const STATIC_READS = [
+  { read: 'BANNER_FE_MAN_READ_OFFSET', global: 'BANNER_FE_MAN_OFFSET' },
+  { read: 'BANNER_LOOKUP_PARAMS_READ_OFFSET', global: 'BANNER_PARAMS_OFFSET' },
+  { read: 'BANNER_LUA_MENU_MAN_READ_OFFSET', global: 'BANNER_MENU_MAN_OFFSET' },
+  { read: 'BANNER_POPUP_FE_MAN_READ_OFFSET', global: 'BANNER_FE_MAN_OFFSET' },
+  { read: 'BANNER_POPUP_PARAMS_READ_OFFSET', global: 'BANNER_PARAMS_OFFSET' },
+];
+const STATIC_CALLS = [
+  { call: 'BANNER_LOOKUP_CALL_OFFSET', target: 'BANNER_ROW_LOOKUP_OFFSET', inside: 'BANNER_REQUEST_OFFSET' },
+  { call: 'BANNER_POPUP_LOOKUP_CALL_OFFSET', target: 'BANNER_POPUP_LOOKUP_OFFSET', inside: 'BANNER_NAME_POPUP_OFFSET' },
+];
+// Each read site sits in the function the matching call reaches (or the called function itself).
+const STATIC_READ_FN = {
+  BANNER_FE_MAN_READ_OFFSET: 'BANNER_REQUEST_OFFSET',
+  BANNER_LOOKUP_PARAMS_READ_OFFSET: 'BANNER_ROW_LOOKUP_OFFSET',
+  BANNER_POPUP_FE_MAN_READ_OFFSET: 'BANNER_NAME_POPUP_OFFSET',
+  BANNER_POPUP_PARAMS_READ_OFFSET: 'BANNER_POPUP_LOOKUP_OFFSET',
+};
+out.staticReads = [];
+for (const r of STATIC_READS) {
+  const read = consts.get(r.read);
+  const global = consts.get(r.global);
+  if (!read || !global) {
+    failures.push(`static read ${r.read}: missing constant (${r.read} or ${r.global})`);
+    continue;
+  }
+  const at = read.rva;
+  const isLoad = pe.image[at] === 0x48 && pe.image[at + 1] === 0x8b && pe.image[at + 2] === 0x0d;
+  const target = at + 7 + pe.image.readInt32LE(at + 3);
+  const owner = STATIC_READ_FN[r.read] ? consts.get(STATIC_READ_FN[r.read]) : null;
+  const fnAt = pe.functionAt(at);
+  const inside = !!fnAt && (!owner || fnAt.begin === owner.rva);
+  const slot = relocatedIn([0, 1, 2, 3, 4, 5, 6].map((i) => at + i));
+  const ok = isLoad && target === global.rva && inside && slot === -1;
+  out.staticReads.push(`${r.read} at ${hex(BASE + at)} reads ${hex(BASE + target)}: ${ok ? r.global : 'NOT ' + r.global}`);
+  if (!ok) failures.push(`static read ${r.read} at ${hex(BASE + at)} is not a mov rcx of ${r.global} (${hex(BASE + global.rva)}) inside a function`);
+}
+for (const c of STATIC_CALLS) {
+  const call = consts.get(c.call);
+  const target = consts.get(c.target);
+  const fn = consts.get(c.inside);
+  if (!call || !target || !fn) {
+    failures.push(`static call ${c.call}: missing constant`);
+    continue;
+  }
+  const at = call.rva;
+  const isCall = pe.image[at] === 0xe8 && at + 5 + pe.image.readInt32LE(at + 1) === target.rva;
+  const f = pe.functionAt(at);
+  const inside = !!f && f.begin === fn.rva;
+  const slot = relocatedIn([0, 1, 2, 3, 4].map((i) => at + i));
+  const ok = isCall && inside && slot === -1 && pe.isFunctionStart(target.rva);
+  out.staticReads.push(`${c.call} at ${hex(BASE + at)}: ${ok ? 'a call of ' + c.target : 'NOT a call of ' + c.target} inside ${c.inside}`);
+  if (!ok) failures.push(`static call ${c.call} at ${hex(BASE + at)} is not a call of ${c.target} (${hex(BASE + target.rva)}) inside ${c.inside}`);
 }
 
 // ---- retired landmarks (informational, never a failure) ------------------------------

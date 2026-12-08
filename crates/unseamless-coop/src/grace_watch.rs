@@ -57,8 +57,8 @@ const SET_B20: (usize, &[u8]) = (0x1_4067_c070 - 0x1_4000_0000, &[0x44, 0x0F, 0x
 const SET_B24: (usize, &[u8]) = (0x1_4067_c0d0 - 0x1_4000_0000, &[0x44, 0x0F, 0xB6, 0xC1, 0x84, 0xC9]);
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 #[repr(C, align(16))]
@@ -398,7 +398,8 @@ pub fn install(base: usize) {
         // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the
         // callback only reads the id argument (rdx) and logs.
         let hook = unsafe {
-            ilhook::x64::hook_closure_jmp_back(
+            crate::hook::place_jmp_back(
+                "grace_watch: REST_SETTER_OFFSET",
                 setter,
                 |regs: *mut ilhook::x64::Registers| {
                     let _ = std::panic::catch_unwind(|| {
@@ -419,7 +420,8 @@ pub fn install(base: usize) {
         // SAFETY: a byte-checked entry (push/mov/sub only in the stolen bytes); the callback reads the return address
         // and writes GameMan's own home fields before the original reads them.
         let hook = unsafe {
-            ilhook::x64::hook_closure_jmp_back(
+            crate::hook::place_jmp_back(
+                "grace_watch: RETURN_TARGET_OFFSET",
                 target,
                 |regs: *mut ilhook::x64::Registers| {
                     let _ = std::panic::catch_unwind(|| {
@@ -451,7 +453,8 @@ pub fn install(base: usize) {
     // callback records the home slot on the thread that requests the save, before the save is built.
     // One hook per site: solo_feel's save log (read-only) runs from this hook too.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "grace_watch: SAVE_ENTRY_OFFSET",
             site,
             |regs: *mut ilhook::x64::Registers| {
                 record_end_place("saving");

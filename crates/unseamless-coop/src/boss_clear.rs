@@ -18,6 +18,13 @@
 //! - the reward `BlockClear2_1` (`0x140598910`) is not hooked: its first bytes hold a relative call. Its done-mark
 //!   (PartyMemberInfo+0x1A1) is sampled; no reader of it was found, so it is never put back.
 //!
+//! - build 25 (spec 2026-12-08 02, PORT item 144): every kill's `BlockClear2` also reaches, through the Lua thunk
+//!   `0x140594130` and one jump, the session manager's "close to joiners" (`0x140CB16C0`, rcx the manager): it sets the
+//!   manager's +0x18 and asks KickMember for every player entry whose +0xEA ("still arriving") is set. With +0x18 set the
+//!   host's roster add kicks every later joiner, so a kept session stayed closed after a kill (build 24 live: the guest's
+//!   rejoins were refused 159 ms after "joined"). Hooked (`boss_clear_joinable`): on the host of a kept session it is
+//!   skipped while a player is still arriving (whom it would kick), else it runs and +0x18 gets its old value back.
+//!
 //! On every game in a session, a session member's departure event read from the network is answered as nothing
 //! (net_trace's read hook asks [`drop_read`]): a guest on an older build cannot hide itself on the host.
 //!
@@ -40,7 +47,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::boss_clear::{DEPARTURE_IDS, Gate, Handler, Lobby, chain_gate, departure_drop};
 use unseamless_core::diagnostics::peer_tag;
 
@@ -75,6 +82,21 @@ const BOSS_GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
 const BOSS_GAME_DATA_MAN_OFFSET: usize = 0x1_43d6_4fb8 - 0x1_4000_0000;
 /// The return handler's own end step: `and dword [ctx+0x88], ~3`.
 const CONTEXT_FLAGS: usize = 0x88;
+/// The session manager's "close to joiners" (PORT item 144): sets its +0x18 and kicks every arriving player entry.
+const CLOSE_TO_JOINERS_OFFSET: usize = 0x1_40cb_16c0 - 0x1_4000_0000;
+/// push rbp; push rsi; push rdi; sub rsp,30h; mov qword [rsp+20h],-2 (17 bytes, no relative instruction).
+const CLOSE_TO_JOINERS_PROLOGUE: [u8; 17] = [0x40, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
+/// The session manager's "closed to joiners" byte, and its player entries `[+0x78, +0x80)` of 0x100 bytes each (+0xE9 the
+/// entry's own-player mark, +0xEA "still arriving").
+pub(crate) const SM_CLOSED: usize = 0x18;
+const SM_ENTRIES: usize = 0x78;
+const SM_ENTRIES_END: usize = 0x80;
+const ENTRY_SIZE: usize = 0x100;
+const ENTRY_OWN: usize = 0xE9;
+const ENTRY_ARRIVING: usize = 0xEA;
+const ENTRIES_MAX: usize = 8;
+const JOINABLE_LINES_MAX: u32 = 20;
+static JOINABLE_LINES: AtomicU32 = AtomicU32::new(0);
 
 /// The probe's window after a boss defeat, and its windows per session.
 const WATCH_FOR: Duration = Duration::from_secs(30);
@@ -117,6 +139,14 @@ struct Watch {
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 /// When this game last saw a boss defeat (any switch; stay_connected's reason).
 static LAST_BOSS: Mutex<Option<Instant>> = Mutex::new(None);
+/// 2026-12-08 (docs/plans/2026-12-08/01, PORT item 143): the load and time of this guest's last phantom clear skip
+/// (LeaveAction1 / BlockClear2_3 on a session guest), for boss_rules' death chain gate line (P1) and probe P5.
+static PHANTOM_CLEAR: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+/// Probe P5 was written for the load after this phantom clear's load (+ 1; 0 = none).
+static P5_LOAD: AtomicU32 = AtomicU32::new(0);
+/// P2 / P5 lines a session.
+static OWNER_LINES: AtomicU32 = AtomicU32::new(0);
+const OWNER_LINES_MAX: u32 = 20;
 
 fn lobby_state() -> Option<LobbyState> {
     crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state)
@@ -172,6 +202,8 @@ fn gate_return(regs: *mut Registers, ori: usize) -> usize {
             flags.write_volatile(flags.read_volatile() & !3);
         }
         let _ = catch_unwind(|| gate_line("BlockClear2_3", true, caller_rva(ret)));
+        let obj = r.rcx as usize;
+        let _ = catch_unwind(|| phantom_clear(obj, "BlockClear2_3"));
         return 0;
     }
     if would == Gate::Skip {
@@ -208,6 +240,8 @@ fn gate_leave_action(regs: *mut Registers, ori: usize) -> usize {
             };
             gate_line(what, true, caller_rva(ret));
         });
+        let obj = r.rcx as usize;
+        let _ = catch_unwind(|| phantom_clear(obj, "LeaveAction1"));
         return out;
     }
     if would == Gate::Skip {
@@ -225,6 +259,137 @@ fn gate_leave_action(regs: *mut Registers, ori: usize) -> usize {
     call_original(r, ori)
 }
 
+/// A guest's phantom clear skip (2026-12-08, spec 01): its load and time are kept, and probe P2 names the handler's
+/// object (`obj`, its rcx), that object's +0xC and the death object's owner (boss_rules), with whether they are one
+/// object (static: BlockClear2 sets its object's +0xC on a phantom; the death chain stops on its owner's +0xC).
+fn phantom_clear(obj: usize, what: &str) {
+    if let Ok(mut c) = PHANTOM_CLEAR.try_lock() {
+        *c = Some((crate::world_load::seq(), Instant::now()));
+    }
+    if !crate::door_watch::take_line(&OWNER_LINES, OWNER_LINES_MAX, "boss_clear: death owner lines") {
+        return;
+    }
+    let byte = (obj >= 0x10000 && crate::door_watch::readable_always(obj + 0xC, 1)).then(|| field::<u8>(obj, 0xC));
+    let owner = crate::boss_rules::death_owner().map(|(_, o)| o);
+    log::info!(
+        "boss_clear: block-clear object {obj:#x} byte+0xC {} ({what}); death owner {:#x} - same object {}",
+        byte.map_or_else(|| "unreadable".to_string(), |b| b.to_string()),
+        owner.unwrap_or(0),
+        if owner == Some(obj) { "yes" } else { "no" }
+    );
+}
+
+/// When this guest's last phantom clear skip came, if it was in `load` (boss_rules' P1).
+pub(crate) fn phantom_clear_in(load: u32) -> Option<Instant> {
+    PHANTOM_CLEAR.try_lock().ok().and_then(|c| *c).filter(|(l, _)| *l == load).map(|(_, t)| t)
+}
+
+/// Probe P5 (2026-12-08, spec 01): on the first frame of the load after a phantom clear, the death owner's stop byte
+/// (whether a load rebuilds it), once per such load.
+fn after_load_probe() {
+    let load = crate::world_load::seq();
+    let Some((clear_load, _)) = PHANTOM_CLEAR.try_lock().ok().and_then(|c| *c) else { return };
+    if load <= clear_load || P5_LOAD.load(Ordering::Relaxed) == clear_load.wrapping_add(1) || crate::solo_rules::own_hp().is_none() {
+        return;
+    }
+    P5_LOAD.store(clear_load.wrapping_add(1), Ordering::Relaxed);
+    if !crate::door_watch::take_line(&OWNER_LINES, OWNER_LINES_MAX, "boss_clear: death owner lines") {
+        return;
+    }
+    let owner = crate::boss_rules::death_owner();
+    let byte = owner.and_then(|(_, o)| crate::boss_rules::stop_byte(o));
+    log::info!(
+        "boss_clear: after load L{load} the death owner byte reads {} (owner {:#x}; the phantom clear was in L{clear_load})",
+        byte.map_or_else(|| "unreadable".to_string(), |b| b.to_string()),
+        owner.map_or(0, |(_, o)| o)
+    );
+}
+
+/// Whether the mod keeps this game's session as host (the host-alone rule's own test, and the boss chain's switch): the
+/// host lobby, the session armed, `host_keeps_session`, `session_repeat` and `boss_clear_stays` on.
+pub(crate) fn host_session_kept() -> bool {
+    use crate::solo_rules::{Live, live};
+    lobby() == Lobby::Host
+        && crate::stay_connected::armed()
+        && live(Live::HostKeepsSession)
+        && live(Live::SessionRepeat)
+        && crate::solo_rules::live_boss_clear_stays()
+}
+
+/// The session manager's player entries `[(entry, own mark +0xE9, arriving +0xEA)]` (empty when unreadable).
+pub(crate) fn session_entries(sm: usize) -> Vec<(usize, u8, u8)> {
+    let (first, end) = (field::<usize>(sm, SM_ENTRIES), field::<usize>(sm, SM_ENTRIES_END));
+    if first < 0x10000 || end < first || end - first > ENTRY_SIZE * ENTRIES_MAX || !crate::door_watch::readable_always(first, end - first) {
+        return Vec::new();
+    }
+    (first..end).step_by(ENTRY_SIZE).map(|e| (e, field::<u8>(e, ENTRY_OWN), field::<u8>(e, ENTRY_ARRIVING))).collect()
+}
+
+/// The other players' entries still arriving (+0xEA set, not this game's own entry).
+fn arriving(entries: &[(usize, u8, u8)]) -> usize {
+    entries.iter().filter(|(_, own, arriving)| *own == 0 && *arriving != 0).count()
+}
+
+/// The session manager's address (None: no session manager).
+pub(crate) fn session_manager() -> Option<usize> {
+    crate::sdk::with_instance::<CSSessionManager, _>(|s| s as *const CSSessionManager as usize)
+}
+
+/// The session manager's "close to joiners" (every boss kill): on the host of a kept session, skipped while a player is
+/// still arriving, else run and +0x18 put back (`boss_clear_joinable`; off: build 24, it runs whole).
+fn gate_close_to_joiners(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook's saved registers at the function's entry.
+    let r = unsafe { &*regs };
+    let sm = r.rcx as usize;
+    let plan = catch_unwind(|| {
+        if !crate::solo_rules::live_boss_clear_joinable() || session_manager() != Some(sm) || sm < 0x10000 {
+            return None;
+        }
+        let kept = host_session_kept();
+        let entries = session_entries(sm);
+        Some((kept, field::<u8>(sm, SM_CLOSED), arriving(&entries)))
+    })
+    .unwrap_or(None);
+    let Some((kept, before, arriving)) = plan else {
+        return call_original(r, ori);
+    };
+    if unseamless_core::session_join::skip_close(true, kept, arriving) {
+        let _ = catch_unwind(|| {
+            if crate::door_watch::take_line(&JOINABLE_LINES, JOINABLE_LINES_MAX, "boss_clear: joinable lines") {
+                log::info!(
+                    "boss_clear: the kill's close to joiners skipped ({arriving} player(s) still arriving, +0x18 {before}) — the kept session stays open"
+                );
+            }
+        });
+        return 0;
+    }
+    let out = call_original(r, ori);
+    let _ = catch_unwind(|| {
+        let after = field::<u8>(sm, SM_CLOSED);
+        match unseamless_core::session_join::restore_joinable(true, kept, before, after) {
+            Some(v) => {
+                // SAFETY: the live session manager's byte the function just wrote (checked against the SDK's instance),
+                // on the game thread that ran it.
+                unsafe { ((sm + SM_CLOSED) as *mut u8).write_volatile(v) };
+                if crate::door_watch::take_line(&JOINABLE_LINES, JOINABLE_LINES_MAX, "boss_clear: joinable lines") {
+                    log::info!(
+                        "boss_clear: the kill closed this session to joiners (+0x18 {before} -> {after}); opened again for the kept session ({arriving} entries kicked by the game)"
+                    );
+                }
+            }
+            None => {
+                if crate::door_watch::take_line(&JOINABLE_LINES, JOINABLE_LINES_MAX, "boss_clear: joinable lines") {
+                    log::info!(
+                        "boss_clear: the kill's close to joiners ran (+0x18 {before} -> {after}, session kept {}, {arriving} entries kicked by the game)",
+                        yes(kept)
+                    );
+                }
+            }
+        }
+    });
+    out
+}
+
 fn hook(name: &str, site: usize, prologue: &[u8], body: fn(*mut Registers, usize) -> usize) {
     if !crate::door_watch::code_matches(site, prologue) {
         log::warn!("boss_clear: {name} not hooked (the code differs at {site:#x})");
@@ -232,7 +397,7 @@ fn hook(name: &str, site: usize, prologue: &[u8], body: fn(*mut Registers, usize
     }
     // SAFETY: a byte-checked function entry whose 14 stolen bytes hold no relative instruction; the body either calls the
     // original with every register argument or, on a session guest, does the function's own last write and returns.
-    match unsafe { hook_closure_retn(site, body, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn(name, site, body, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!("boss_clear: {name} hooked at {site:#x}");
@@ -256,6 +421,7 @@ pub fn install(base: usize) {
     }
     hook("the return handler (BlockClear2_3)", base + BOSS_RETURN_OFFSET, &BOSS_RETURN_PROLOGUE, gate_return);
     hook("the leave action (BlockClear_LeaveAction1)", base + BOSS_LEAVE_ACTION_OFFSET, &BOSS_LEAVE_ACTION_PROLOGUE, gate_leave_action);
+    hook("the close to joiners (0x140CB16C0)", base + CLOSE_TO_JOINERS_OFFSET, &CLOSE_TO_JOINERS_PROLOGUE, gate_close_to_joiners);
 }
 
 /// A 0x0e message read from `peer` with this family and id: true to answer it as nothing (the read hook's thread; a session
@@ -539,6 +705,7 @@ fn frame() {
 /// Every frame on the game thread: the defeat watch and the probe's samples.
 pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(frame));
+    let _ = catch_unwind(after_load_probe);
 }
 
 #[cfg(test)]
@@ -628,5 +795,15 @@ mod tests {
         assert_eq!((BOSS_SEND_CALL_OFFSET as isize + 5 + rel(&BOSS_SEND_CALL_PROLOGUE)) as usize, 0x59_5510);
         assert_eq!(BOSS_LEAVE_JUMP_OFFSET, BOSS_LEAVE_ACTION_OFFSET + BOSS_LEAVE_ACTION_PROLOGUE.len());
         assert_eq!(BOSS_SEND_NET_FLAG_PROLOGUE[2] as usize, CONTEXT_NET_FLAG);
+        // Spec 2026-12-08 02: the kill's close to joiners.
+        assert_eq!(CLOSE_TO_JOINERS_OFFSET, 0xCB_16C0);
+    }
+
+    /// Only the other players' arriving entries count (this game's own entry never).
+    #[test]
+    fn only_other_arriving_players_count() {
+        assert_eq!(arriving(&[]), 0);
+        assert_eq!(arriving(&[(1, 1, 1), (2, 0, 0)]), 0);
+        assert_eq!(arriving(&[(1, 1, 0), (2, 0, 1), (3, 0, 2)]), 2);
     }
 }

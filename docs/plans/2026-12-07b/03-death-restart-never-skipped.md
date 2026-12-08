@@ -82,6 +82,8 @@ Added by this plan
    was beaten (the boss flag 10010800 on) and with this game's own 10010030 / +0xB60 move set is not held; its death
    restart runs (stay-in-session reload at its new respawn point in the host's world) and it is sent as a guest move
    ("G|"), on which the host shows a message. The Scion's normal scripted loss (boss not beaten) is held as today.
+   2026-12-08 (docs/plans/2026-12-08/01, PORT item 143): it moves on by itself; the death driver moves it if the
+   game's chain stops (build 24's G1: kept in the load after a boss clear, its chain stopped on the stop byte).
 3. **gate_start's own-death line counts events, not calls** (sweep finding 4): one line per death sequence (calls
    within 2 s are one), cap 5 events.
 

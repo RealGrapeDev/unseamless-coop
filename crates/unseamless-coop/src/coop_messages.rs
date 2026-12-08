@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 const QUEUE_OFFSET: usize = 0x1_4076_f640 - 0x1_4000_0000;
 const QUEUE_FIXED_OFFSET: usize = 0x1_4076_f5c0 - 0x1_4000_0000;
@@ -42,8 +42,8 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 /// Whether this game is in any session lobby state (hosting or joined).
@@ -89,7 +89,7 @@ pub fn install(base: usize) {
             continue;
         }
         // SAFETY: a byte-verified function entry; the body forwards to the original unless it drops.
-        match unsafe { hook_closure_retn(site, body, CallbackOption::None, HookFlags::empty()) } {
+        match unsafe { crate::hook::place_retn(name, site, body, CallbackOption::None, HookFlags::empty()) } {
             Ok(h) => {
                 std::mem::forget(h);
                 log::info!("coop_messages: {name} hooked at {site:#x}");

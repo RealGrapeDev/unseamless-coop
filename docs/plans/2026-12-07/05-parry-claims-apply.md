@@ -3,6 +3,10 @@
 Date: 2026-12-07. Game: ELDEN RING 2.7.2.0. All paths are relative to the repo root.
 Nothing in this spec was built or run. Evidence labels as in 01.
 
+**Status (2026-12-08): unstopped by plan `docs/plans/2026-12-08/05-one-parry-verdict.md` (PORT items 141 and 147):
+`parry_claims` built in build 25 as one parry verdict (the owner's copy-parries of a sole partner suppressed, the
+partner's claim words applied at the 0x0F receive's entry by route (ii)), NOT run in game.** Before that:
+
 **Status: STOPPED at its research (2026-12-07; see Implementation Notes, PORT item 141): NOT in build 24, no
 `parry_claims` switch, parries as today, spec 04's claim logging still runs.** As planned before the stop: **built in
 build 24, after the fix batch `docs/plans/2026-12-07c/`** (owner rulings 2-4 in the README), behind

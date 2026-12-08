@@ -24,7 +24,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::combat;
 use unseamless_core::diagnostics::peer_tag;
 
@@ -79,6 +79,18 @@ static SENT_BYTES: AtomicU64 = AtomicU64::new(0);
 static SENT_RECORDS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the timer check is hooked (spec 02's `timer_hook`).
+/// Spec 2026-12-08/03 F4 (`horse_copy_vanilla_sync`, PORT item 145): the 0x04 sender's per-character test (`test r15,
+/// r15; je; test rax, rax; je; test byte [rax], 2; je`: 15 bytes, three short jumps ilhook relocates; no jump of the
+/// image lands inside them). rbp is the character; r15 zero skips it (the first `je`, the pass's own "next character").
+const OWN_HORSE_SKIP_OFFSET: usize = 0x1_404e_2eba - 0x1_4000_0000;
+const OWN_HORSE_SKIP_PROLOGUE: [u8; 15] = [0x4D, 0x85, 0xFF, 0x74, 0x62, 0x48, 0x85, 0xC0, 0x74, 0x5D, 0xF6, 0x00, 0x02, 0x74, 0x58];
+/// The sender's last timer call was answered by us (a forced pass), not by the game.
+static LAST_CALL_FORCED: AtomicBool = AtomicBool::new(false);
+/// When this game's own horse last went out in a 0x04 pass (`net_watch::mono_ms` + 1; 0 = never).
+static OWN_HORSE_SENT_MS: AtomicU64 = AtomicU64::new(0);
+/// This game's own horse left out of forced passes (the 5 s line).
+static OWN_HORSE_SKIPS: AtomicU32 = AtomicU32::new(0);
+
 pub(crate) fn hooked() -> bool {
     HOOKED.load(Ordering::Relaxed)
 }
@@ -93,8 +105,8 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at a charted function entry.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 /// Hook the timer check (boot, with `gameplay.solo_rules`), when `on` (the switch file at start).
@@ -111,13 +123,70 @@ pub(crate) fn install(base: usize, on: bool) {
     }
     // SAFETY: a byte-checked function entry; ilhook relocates the rip-relative compare it moves; the body forwards the
     // entry registers to the original or answers 1 for the 0x04 sender's call.
-    match unsafe { hook_closure_retn(site, on_timer, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("enemy_sync: TIMER_OFFSET", site, on_timer, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             HOOKED.store(true, Ordering::Relaxed);
             log::info!("enemy_sync: the timer check hooked at {site:#x} (enemy positions every frame whenever every game can take them)");
         }
-        Err(e) => log::warn!("enemy_sync: the timer check reads differently at {site:#x} - not hooked (no fast enemy sync): {e:?}"),
+        Err(e) => {
+            log::warn!("enemy_sync: the timer check reads differently at {site:#x} - not hooked (no fast enemy sync): {e:?}");
+            return;
+        }
+    }
+    install_own_horse_skip(base);
+}
+
+/// F4's send side: the sender's per-character test hooked (only with the timer hook: no forced pass, nothing to pace).
+fn install_own_horse_skip(base: usize) {
+    let site = base + OWN_HORSE_SKIP_OFFSET;
+    if !code_reads(site, &OWN_HORSE_SKIP_PROLOGUE) {
+        log::warn!("enemy_sync: the sender's character test reads differently at {site:#x} - own horse not paced (sent every forced pass)");
+        return;
+    }
+    // SAFETY: 15 byte-checked bytes (three tests and their short jumps, relocated by ilhook) that no jump lands inside;
+    // the callback reads rbp's handle and may clear r15, which only makes the game's own first test skip the character.
+    let hook = unsafe {
+        crate::hook::place_jmp_back(
+            "enemy_sync: OWN_HORSE_SKIP_OFFSET",
+            site,
+            |regs: *mut Registers| {
+                let _ = catch_unwind(AssertUnwindSafe(|| on_own_horse(regs)));
+            },
+            CallbackOption::None,
+            HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            log::info!("enemy_sync: the sender's character test hooked at {site:#x} (own horse at the game's own pace in forced passes)");
+        }
+        Err(e) => log::warn!("enemy_sync: the sender's character test hook failed: {e:?} - own horse not paced"),
+    }
+}
+
+/// At the sender's per-character test: in a forced pass, this game's own horse is left out while its last record is
+/// younger than the game's own pace ([`unseamless_core::motion::flip::own_horse_skip`]).
+fn on_own_horse(regs: *mut Registers) {
+    if !LAST_CALL_FORCED.load(Ordering::Relaxed) || !crate::solo_rules::live_horse_copy_vanilla_sync() {
+        return;
+    }
+    let own = crate::horse_watch::own_horse_handle();
+    // SAFETY: ilhook's saved registers of this call: rbp = the pass's character (read), r15 written below.
+    let r = unsafe { &mut *regs };
+    let chr = r.rbp as usize;
+    if own == 0 || own == u64::MAX || r.r15 == 0 || chr < 0x10000 || peek::<u64>(chr + 8) != own {
+        return;
+    }
+    let now = crate::net_watch::mono_ms();
+    let at = OWN_HORSE_SENT_MS.load(Ordering::Relaxed);
+    let since = (at != 0).then(|| std::time::Duration::from_millis(now.saturating_sub(at - 1)));
+    if unseamless_core::motion::flip::own_horse_skip(true, since) {
+        r.r15 = 0;
+        OWN_HORSE_SKIPS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        OWN_HORSE_SENT_MS.store(now + 1, Ordering::Relaxed);
     }
 }
 
@@ -139,6 +208,7 @@ fn on_timer(regs: *mut Registers, ori: usize) -> usize {
     // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part.
     let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::EnemyTimer);
     if from_sender {
+        LAST_CALL_FORCED.store(forced, Ordering::Relaxed);
         let _ = catch_unwind(AssertUnwindSafe(|| note_call(r.rbx as usize, ret & 0xFF != 0, forced)));
     }
     ret
@@ -410,7 +480,14 @@ fn work() {
         refill(st, now);
     }
     st.fight = fight;
-    let (chase, applies) = crate::partner_motion::enemy_chase_text(secs);
+    let (mut chase, applies) = crate::partner_motion::enemy_chase_text(secs);
+    let horse_skips = OWN_HORSE_SKIPS.swap(0, Ordering::Relaxed);
+    if horse_skips > 0 {
+        chase.push_str(&format!("; own horse left out of {horse_skips} forced passes (the game's own pace)"));
+    }
+    if let Some(horses) = crate::partner_motion::remote_horse_floor_text() {
+        chase.push_str(&horses);
+    }
     let (passes, forced, sent, bytes, records) = take_window();
     let on = every && !near;
     if window_due(on, world, sent, applies)

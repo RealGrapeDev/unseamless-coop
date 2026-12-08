@@ -311,9 +311,10 @@ fn far_text(far: Option<(bool, f32)>) -> String {
     }
 }
 
-/// A remote horse that was active and is not any more while its rider's mount is pending (5) or it rides (pure).
-fn went_inactive_again(was_active: bool, active: bool, rider_pending: i32, riding: Option<bool>) -> bool {
-    was_active && !active && (rider_pending == 5 || riding == Some(true))
+/// A remote horse that was active and is not any more while its rider's mount is pending (5) or it rides (pure). With
+/// `unknown_counts` (`copy_flip_watch`, spec 2026-12-08/03) a riding state that could not be read (`?`) counts too.
+fn went_inactive_again(was_active: bool, active: bool, rider_pending: i32, riding: Option<bool>, unknown_counts: bool) -> bool {
+    was_active && !active && (rider_pending == 5 || riding == Some(true) || (unknown_counts && riding.is_none()))
 }
 
 /// This player's state from the door finder's inputs (objact_watch: `[CSMenuMan]+0x1C`, the state word), pure.
@@ -624,7 +625,7 @@ fn watch_horse(state: &mut State, ctx: &Ctx, rider: usize, horse: usize, rider_p
     if was_active && !active && lines_open {
         // The ride node is read only at this (rare) moment.
         let riding = if rider_pending == 5 { None } else { state.riding(rider, ctx.key) };
-        if went_inactive_again(was_active, active, rider_pending, riding) && probe_line() {
+        if went_inactive_again(was_active, active, rider_pending, riding, crate::solo_rules::live_copy_flip_watch()) && probe_line() {
             let at = state.physics_at(horse, ctx.key);
             log::info!(
                 "horse_watch: remote horse {horse:#x} went inactive again while its rider rides (block {block:#x}, at {}, rider pending {rider_pending}, riding {})",
@@ -840,7 +841,7 @@ fn resend_mount(base: usize, main: usize) {
     if rider_node < 0x10000 || peek::<i32>(rider_node + 0x50) != 3 {
         return;
     }
-    let reads = |off: usize, bytes: &[u8]| (0..bytes.len()).all(|i| peek::<u8>(base + off + i) == bytes[i]);
+    let reads = |off: usize, bytes: &[u8]| crate::patch::code_matches(base + off, bytes);
     if !reads(MOUNT_SEND_OFFSET, &MOUNT_SEND_HEAD) || !reads(PARTNER_OFFSET, &PARTNER_HEAD) {
         log::warn!("horse_watch: the mount send does not read as expected; not re-sending");
         return;
@@ -912,11 +913,21 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    (0..expected.len()).all(|i| peek::<u8>(site + i) == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
+    install_ride_msg(base);
+}
+
+/// This game's own horse (its PlayerGameData +0x950 handle) as of the last frame in a session, 0 for none (enemy_sync's
+/// own-horse pacing, spec 2026-12-08/03 F4).
+static OWN_HORSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn own_horse_handle() -> u64 {
+    OWN_HORSE.load(Ordering::Relaxed)
 }
 
 /// The character lookup's entry (with the callee its rel32 names) read as expected, checked once: a mismatch stops
@@ -981,6 +992,11 @@ fn frame() {
     })
     .unwrap_or(false);
     if base == 0 || !in_session || !lookup_ok() {
+        OWN_HORSE.store(0, Ordering::Relaxed);
+        crate::partner_motion::set_remote_horses(&[]);
+        if !in_session {
+            RIDE_LINES.store(0, Ordering::Relaxed);
+        }
         return;
     }
     let Some((wcm, main, others)) = crate::sdk::with_instance::<WorldChrMan, _>(|w| {
@@ -998,6 +1014,15 @@ fn frame() {
         return;
     };
     let own_handle = peek::<u64>(peek::<usize>(main + 0x580) + 0x950);
+    OWN_HORSE.store(own_handle, Ordering::Relaxed);
+    // Spec 2026-12-08/03 F4: the other players' horses (their PlayerGameData +0x950), for partner_motion's enemy floor.
+    let horses: Vec<u64> = others
+        .iter()
+        .map(|r| peek::<usize>(r + 0x580))
+        .filter(|pgd| *pgd >= 0x10000)
+        .map(|pgd| peek::<u64>(pgd + 0x950))
+        .collect();
+    crate::partner_motion::set_remote_horses(&horses);
     let due = RESENDS.lock().map(|mut q| {
         let now = std::time::Instant::now();
         let n = q.len();
@@ -1160,6 +1185,7 @@ fn frame() {
     }
     state.after = keep;
     watch_summoned(state, &others, |handle| lookup(wcm, handle));
+    ride_ends(base, wcm, &others);
 }
 
 /// Each summoned horse still watched: its handshake asked again on a block change and at [`NUDGE_AT`] while it stays
@@ -1248,6 +1274,376 @@ fn summon(base: usize, rider: usize, horse: usize) -> bool {
         pos.0[0], pos.0[1], pos.0[2], pos.0[3], rot.0[0], rot.0[1], rot.0[2], rot.0[3], chr_state(rider), chr_state(horse)
     );
     true
+}
+
+// ---- docs/plans/2026-12-08/03-partners-never-blink-after-a-ride.md (PORT item 145) ----------------------------------
+//
+// Research (static analysis of 2.7.2.0, read-only): the 0x12 receive handler `0x140478580(rider copy, horse copy,
+// message)` acts on the message kind (byte +0x38): 3 starts the mount (both ride nodes to 1 / 2, then 3 / 4), 5 finishes
+// it (the ride module's +0x19E request: a rider node 3 -> 5, in the saddle), 6 starts the dismount (+0x19F: 5 -> 7) and
+// 4 ends the ride (`motion::flip::KIND_*`). Only 4 and 6 open a ride end here. With both
+// copies active a kind 4 sets the rider module's end request (`0x1404751B0`: +0x1A0 = 1) and the ride module's own update
+// (`0x140475CE0`) ends both nodes on its next frame (`0x1404758A0` -> `0x1404771B0`). With the horse copy NOT active (in
+// backread) a kind 4 only clears the pending pair (`0x1403F76A0(.., 0)`): the rider's node is left as it was. A rider node
+// in raw state 5 runs the ride link `0x140479980` every frame, which hands the rider its horse's ground hit through the
+// block-change step `0x1403F67E0` (lead (a), the spec's F2); the sync reader `0x1404DA000` hands it the sample's own. Two
+// writers with different blocks re-base the copy each way every frame.
+
+/// The 0x12 receive handler's entry: mov [rsp+20h],rbx; push rbp/rsi/rdi/r14/r15; lea rbp,[rsp-37h] (17 bytes, no
+/// relative operand; no jump of the image lands inside them). rcx = the rider's copy, rdx = the horse's, r8 = the message.
+const RIDE_MSG_OFFSET: usize = 0x1_4047_8580 - 0x1_4000_0000;
+const RIDE_MSG_PROLOGUE: [u8; 17] = [0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xC9];
+/// The message's kind byte (`motion::flip::KIND_*`).
+const RIDE_MSG_KIND: usize = 0x38;
+/// A rider node's raw state while it dismounts (after kind 6): seen with no end read, it opens a dismount end.
+const NODE_DISMOUNTING: i32 = 7;
+/// A rider node's raw state in the saddle (after kind 5).
+const NODE_SADDLED: i32 = 5;
+/// The ride module's end request (`mov byte [rcx+1A0h],1; ret`), what the game's own receive calls for a ride end with
+/// both copies active; the ride module's update ends both nodes on its next frame.
+const RIDE_END_REQUEST_OFFSET: usize = 0x1_4047_51b0 - 0x1_4000_0000;
+const RIDE_END_REQUEST_PROLOGUE: [u8; 8] = [0xC6, 0x81, 0xA0, 0x01, 0x00, 0x00, 0x01, 0xC3];
+/// The ride module in the module container, its node, the node's state and owner.
+const RIDE_MODULE: usize = 0xe8;
+const NODE_STATE: usize = 0x50;
+const NODE_OWNER: usize = 0x10;
+
+/// One 0x12 message as the hook saw it.
+#[derive(Clone, Copy)]
+struct RideMsg {
+    rider: usize,
+    horse: usize,
+    kind: u8,
+    at: Instant,
+}
+
+/// Messages seen by the hook, taken each frame (at most [`RIDE_MSGS_MAX`] kept between frames).
+static RIDE_MSGS: Mutex<Vec<RideMsg>> = Mutex::new(Vec::new());
+const RIDE_MSGS_MAX: usize = 32;
+static RIDE_MSG_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// A remote rider after a ride-end message: what F2 and the flip lines need of it.
+#[derive(Clone, Copy)]
+struct RideTrack {
+    kind: u8,
+    at: Instant,
+    /// Its ride end and mounts since ([`ride_clock`] times).
+    ends: unseamless_core::motion::flip::RideEnds,
+    /// Frames its current block word has differed from its horse's.
+    disagree: u32,
+    /// When the end request was made, and whether its result was logged.
+    requested: Option<Instant>,
+    checked: bool,
+}
+
+/// The last message per rider copy (game thread only; read by partner_motion's flip lines).
+static RIDES: Mutex<Option<HashMap<usize, RideTrack>>> = Mutex::new(None);
+
+/// A ride-end track is dropped this long after its message.
+const TRACK_FOR: Duration = Duration::from_secs(30);
+/// The ride-end and resync lines a session: their own budget, so ordinary dismounts never use up the flip lines.
+const RIDE_LINES_MAX: u32 = 40;
+static RIDE_LINES: AtomicU32 = AtomicU32::new(0);
+
+fn ride_line() -> bool {
+    take_line(&RIDE_LINES, RIDE_LINES_MAX, "horse_watch: ride end lines")
+}
+
+/// The clock of [`RideTrack::ends`]: time since the hook was installed.
+static RIDE_CLOCK: OnceLock<Instant> = OnceLock::new();
+
+fn ride_clock(at: Instant) -> Duration {
+    at.saturating_duration_since(*RIDE_CLOCK.get_or_init(Instant::now))
+}
+/// The end request's result is logged this long after it.
+const REQUEST_CHECK: Duration = Duration::from_secs(1);
+
+fn install_ride_msg(base: usize) {
+    let _ = ride_clock(Instant::now());
+    let site = base + RIDE_MSG_OFFSET;
+    if !code_reads(site, &RIDE_MSG_PROLOGUE) {
+        log::warn!("horse_watch: the ride message handler reads differently at {site:#x} - not hooked (no ride-end lines or ride-end resync)");
+        return;
+    }
+    // SAFETY: a byte-checked function entry with no relative operand in the 17 moved bytes; the callback reads three
+    // entry registers and one byte of the message, and stores them (try_lock, never blocking the caller).
+    let hook = unsafe {
+        crate::hook::place_jmp_back(
+            "horse_watch: RIDE_MSG_OFFSET",
+            site,
+            |regs: *mut ilhook::x64::Registers| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_ride_msg(regs)));
+            },
+            ilhook::x64::CallbackOption::None,
+            ilhook::x64::HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            RIDE_MSG_HOOKED.store(true, Ordering::Relaxed);
+            log::info!("horse_watch: the ride message handler hooked at {site:#x} (ride ends of remote riders, spec 2026-12-08/03)");
+        }
+        Err(e) => log::warn!("horse_watch: the ride message handler hook failed: {e:?} (no ride-end lines or ride-end resync)"),
+    }
+}
+
+/// On entry to the 0x12 handler: the rider, the horse and the kind are kept for the next frame.
+fn on_ride_msg(regs: *mut ilhook::x64::Registers) {
+    if !crate::solo_rules::live_copy_flip_watch() && !crate::solo_rules::live_ride_end_resync() {
+        return;
+    }
+    // SAFETY: ilhook's saved registers of this call (read only).
+    let r = unsafe { &*regs };
+    let msg = r.r8 as usize;
+    if msg < 0x10000 {
+        return;
+    }
+    let m = RideMsg { rider: r.rcx as usize, horse: r.rdx as usize, kind: peek::<u8>(msg + RIDE_MSG_KIND), at: Instant::now() };
+    if let Ok(mut q) = RIDE_MSGS.try_lock()
+        && q.len() < RIDE_MSGS_MAX
+    {
+        q.push(m);
+    }
+}
+
+/// The ride node of an active character and its raw state (`None`: no node, or not a ride node).
+fn node_of(base: usize, chr: usize) -> Option<(usize, i32)> {
+    if !is_active(chr) {
+        return None;
+    }
+    let module = peek::<usize>(peek::<usize>(chr + MODULES) + RIDE_MODULE);
+    let node = peek::<usize>(module + 0x10);
+    (module >= 0x10000 && node >= 0x10000 && peek::<usize>(node) == base + RIDE_NODE_VTABLE).then(|| (node, peek::<i32>(node + NODE_STATE)))
+}
+
+/// The partner a ride node names, through the game's own lookup (`None`: none, or the lookup does not read as charted).
+fn partner_of(base: usize, node: usize) -> Option<usize> {
+    if node < 0x10000 || !code_reads(base + PARTNER_OFFSET, &PARTNER_HEAD) || ready_world().is_none() {
+        return None;
+    }
+    // SAFETY: the byte-checked partner lookup the game itself uses on a ride node (WorldChrMan is non-null), game thread.
+    let horse = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> usize>(base + PARTNER_OFFSET)(node) };
+    (horse >= 0x10000).then_some(horse)
+}
+
+/// Whether a horse copy is parked: not active, or in backread.
+fn parked(horse: usize) -> bool {
+    !is_active(horse) || peek::<u32>(horse + BACKREAD) & 0xff != 0
+}
+
+/// The game's own ride end for a remote rider copy still linked to its horse (F2): the end request the game's receive
+/// makes for a ride end with both copies active. Only for a rider copy whose node is a ride node in a rider state and
+/// owned by it, with its partner (if any) a ride node owned by that horse. `Err` names why not.
+fn request_ride_end(base: usize, rider: usize) -> Result<i32, &'static str> {
+    if !code_reads(base + RIDE_END_REQUEST_OFFSET, &RIDE_END_REQUEST_PROLOGUE) {
+        return Err("the ride end request does not read as charted");
+    }
+    let Some((node, raw)) = node_of(base, rider) else { return Err("no ride node") };
+    if !unseamless_core::motion::flip::rider_state(raw) {
+        return Err("not linked to a horse");
+    }
+    if peek::<usize>(node + NODE_OWNER) != rider {
+        return Err("the ride node is not the rider's");
+    }
+    if let Some(horse) = partner_of(base, node) {
+        let horse_node = ride_node(horse);
+        if horse_node < 0x10000 || peek::<usize>(horse_node) != base + RIDE_NODE_VTABLE || peek::<usize>(horse_node + NODE_OWNER) != horse {
+            return Err("the horse's ride node does not read as this ride's");
+        }
+    }
+    let module = peek::<usize>(peek::<usize>(rider + MODULES) + RIDE_MODULE);
+    // SAFETY: the byte-checked one-byte setter the game's own 0x12 receive calls on a rider's ride module, game thread.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(base + RIDE_END_REQUEST_OFFSET)(module) };
+    Ok(raw)
+}
+
+/// The four block words of a character.
+fn words_of(chr: usize) -> [u32; 4] {
+    [peek::<u32>(chr + BLOCK_ID), peek::<u32>(chr + BLOCK_ID_OVERRIDE), peek::<u32>(chr + BLOCK_ORIGIN_OVERRIDE), peek::<u32>(chr + BLOCK_ORIGIN)]
+}
+
+/// `words a/b/c/d chunk (x, y, z)` of a character.
+fn words_text(chr: usize) -> String {
+    let w = words_of(chr);
+    let chunk = [peek::<f32>(chr + CHUNK_POSITION), peek::<f32>(chr + CHUNK_POSITION + 4), peek::<f32>(chr + CHUNK_POSITION + 8)];
+    format!("words {:#x}/{:#x}/{:#x}/{:#x} chunk {}", w[0], w[1], w[2], w[3], pos_text(Some(chunk)))
+}
+
+/// One character for the ride lines: words, chunk, active, backread, and the position when active.
+fn ride_chr_text(chr: usize) -> String {
+    if chr < 0x10000 {
+        return "none".to_string();
+    }
+    let at = if is_active(chr) { chr_state(chr) } else { "not active".to_string() };
+    format!("{} +0x20 {:#x} +1C8 {:#x}, {at}", words_text(chr), peek::<u32>(chr + BACKREAD), peek::<u8>(chr + FLAGS_1C8))
+}
+
+/// For partner_motion's flip lines (game thread): a copy's ride node state and the horse it names, or `none`.
+pub(crate) fn ride_link_text(chr: usize) -> String {
+    let base = BASE.load(Ordering::Relaxed);
+    let Some((node, raw)) = node_of(base, chr) else { return "ride node none".to_string() };
+    let horse = partner_of(base, node).unwrap_or(0);
+    let age = crate::partner_motion::horse_apply_age_ms(peek::<u64>(horse + 8)).map_or_else(|| "?".to_string(), |a| format!("{a} ms"));
+    format!("ride node state {raw}, partner horse {} (last 0x04 apply {age} ago)", ride_chr_text(horse))
+}
+
+/// For partner_motion's flip lines: the last 0x12 message of a rider copy (`kind {k} {ms} ms ago`), or `none`.
+pub(crate) fn last_ride_text(chr: usize) -> String {
+    RIDES
+        .try_lock()
+        .ok()
+        .and_then(|r| r.as_ref().and_then(|m| m.get(&chr).map(|t| format!("kind {} {} ms ago", t.kind, t.at.elapsed().as_millis()))))
+        .unwrap_or_else(|| "none".to_string())
+}
+
+/// partner_motion's correction of a flipping copy (F3's first step, game thread): the game's own ride end, when the copy
+/// is still linked to a horse copy that is parked or whose ride ended (a ride-end message within [`TRACK_FOR`] and no
+/// mount since). Returns what was done.
+pub(crate) fn correct_ride_link(chr: usize) -> String {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || !lookup_ok() {
+        return "not done (the lookup is not ready)".to_string();
+    }
+    let Some((node, raw)) = node_of(base, chr) else { return "nothing to correct (no ride node)".to_string() };
+    if !unseamless_core::motion::flip::rider_state(raw) {
+        return format!("nothing to correct (ride node state {raw}: not linked to a horse)");
+    }
+    let horse_parked = partner_of(base, node).is_none_or(parked);
+    let ended = RIDES.try_lock().ok().and_then(|r| r.as_ref().and_then(|m| m.get(&chr).map(|t| t.ends.open().is_some())));
+    if !horse_parked && ended != Some(true) {
+        return format!("not done (ride node state {raw} with its horse active and no ride end read: the owner may still ride)");
+    }
+    match request_ride_end(base, chr) {
+        Ok(raw) => format!("the rider was unlinked from its horse through the game's own ride end (ride node state {raw})"),
+        Err(why) => format!("not done ({why})"),
+    }
+}
+
+/// Each frame (inside [`frame`]): the messages the hook kept, the ride-end lines, and F2 for riders still linked.
+fn ride_ends(base: usize, wcm: usize, others: &[usize]) {
+    let watch = crate::solo_rules::live_copy_flip_watch();
+    let resync = crate::solo_rules::live_ride_end_resync();
+    let msgs: Vec<RideMsg> = RIDE_MSGS.try_lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+    let Ok(mut rides) = RIDES.try_lock() else { return };
+    let rides = rides.get_or_insert_with(HashMap::new);
+    rides.retain(|r, t| others.contains(r) && t.at.elapsed() < TRACK_FOR);
+    if !watch && !resync {
+        rides.clear();
+        return;
+    }
+    let fresh = |kind: u8, at: Instant| RideTrack {
+        kind,
+        at,
+        ends: unseamless_core::motion::flip::RideEnds::default(),
+        disagree: 0,
+        requested: None,
+        checked: false,
+    };
+    // A ride end opened this frame: (rider, kind, the horse in the message or 0 when seen from the node).
+    let mut opened: Vec<(usize, u8, usize)> = Vec::new();
+    for m in msgs {
+        if !others.contains(&m.rider) {
+            continue;
+        }
+        let t = rides.entry(m.rider).or_insert_with(|| fresh(m.kind, m.at));
+        t.kind = m.kind;
+        t.at = m.at;
+        if t.ends.note(m.kind, ride_clock(m.at)) {
+            *t = RideTrack { disagree: 0, requested: None, checked: false, ..*t };
+            opened.push((m.rider, m.kind, m.horse));
+        }
+    }
+    // A rider node seen dismounting (raw 7) with no end open: the dismount's message was not read here (a horse copy
+    // stashed when it came, or none sent); it opens a dismount end as kind 6 would.
+    for &rider in others {
+        if rides.get(&rider).is_some_and(|t| t.ends.open().is_some()) {
+            continue;
+        }
+        if node_of(base, rider).is_some_and(|(_, raw)| raw == NODE_DISMOUNTING) {
+            let now = Instant::now();
+            let t = rides.entry(rider).or_insert_with(|| fresh(unseamless_core::motion::flip::KIND_DISMOUNT, now));
+            if t.ends.note(unseamless_core::motion::flip::KIND_DISMOUNT, ride_clock(now)) {
+                *t = RideTrack { at: now, disagree: 0, requested: None, checked: false, ..*t };
+                opened.push((rider, unseamless_core::motion::flip::KIND_DISMOUNT, 0));
+            }
+        }
+    }
+    for (rider, kind, msg_horse) in opened {
+        if watch && ride_line() {
+            let pgd = peek::<usize>(rider + 0x580);
+            let handle = peek::<u64>(pgd + 0x950);
+            let horse = if pgd >= 0x10000 { lookup_in(base, wcm, handle) } else { 0 };
+            let age = crate::partner_motion::horse_apply_age_ms(handle).map_or_else(|| "?".to_string(), |a| format!("{a} ms"));
+            let rate = crate::partner_motion::horse_apply_rate(handle).map_or_else(|| "?".to_string(), |r| format!("{r:.0}/s"));
+            let from = if msg_horse == 0 {
+                "seen from its ride node in the dismount state, no message read".to_string()
+            } else {
+                format!("message kind {kind}, horse in the message {msg_horse:#x}")
+            };
+            log::info!(
+                "horse_watch: ride end of rider {:#x} ({from}) - rider {}; its horse {:#x} {}; the horse's 0x04 applies {rate}, last {age} ago",
+                peek::<u64>(rider + 8),
+                ride_chr_text(rider),
+                handle,
+                ride_chr_text(horse)
+            );
+        }
+    }
+    for (&rider, t) in rides.iter_mut() {
+        let Some((end_at, dismount)) = t.ends.open() else { continue };
+        let node = node_of(base, rider);
+        let linked = node.is_some_and(|(_, raw)| unseamless_core::motion::flip::rider_state(raw));
+        if let Some(at) = t.requested {
+            if !t.checked && at.elapsed() >= REQUEST_CHECK {
+                t.checked = true;
+                if watch && ride_line() {
+                    log::info!(
+                        "horse_watch: ride end resync of rider {:#x}: ride node state now {}, still linked {linked}, flipping {}",
+                        peek::<u64>(rider + 8),
+                        node.map_or_else(|| "?".to_string(), |(_, raw)| raw.to_string()),
+                        crate::partner_motion::copy_flipping(rider).map_or_else(|| "?".to_string(), |f| f.to_string())
+                    );
+                }
+            }
+            continue;
+        }
+        let pgd = peek::<usize>(rider + 0x580);
+        let horse = if pgd >= 0x10000 { lookup_in(base, wcm, peek::<u64>(pgd + 0x950)) } else { 0 };
+        let horse_block = if horse >= 0x10000 { peek::<u32>(horse + BLOCK_ID) } else { u32::MAX };
+        let words = words_of(rider);
+        t.disagree = if linked && horse_block != u32::MAX && words[0] != u32::MAX && words[0] != horse_block { t.disagree + 1 } else { 0 };
+        // In the saddle of an active horse copy: the owner may still ride (the horse the node names, else its own).
+        let riding = node.is_some_and(|(n, raw)| raw == NODE_SADDLED && partner_of(base, n).or((horse >= 0x10000).then_some(horse)).is_some_and(|h| !parked(h)));
+        let view = unseamless_core::motion::flip::RideEndView {
+            linked,
+            riding,
+            dismount,
+            since_end: ride_clock(Instant::now()).saturating_sub(end_at),
+            mounted_since: t.ends.mounted_since,
+            pending_mount: peek::<i32>(peek::<usize>(rider + 0x18) + 0x84) == 5,
+            disagree: unseamless_core::motion::flip::words_disagree(words, horse_block, t.disagree),
+        };
+        if !resync || !unseamless_core::motion::flip::ride_end_resync_due(&view) {
+            continue;
+        }
+        t.requested = Some(Instant::now());
+        let done = request_ride_end(base, rider);
+        if watch && ride_line() {
+            log::info!(
+                "horse_watch: ride end resync of rider {:#x}: still linked to its horse {} ms after the ride end ({}; words disagree with the horse's block {} frames; horse {}) - {}",
+                peek::<u64>(rider + 8),
+                view.since_end.as_millis(),
+                if dismount { "a dismount start" } else { "an end" },
+                t.disagree,
+                if horse >= 0x10000 && parked(horse) { "parked" } else { "active or none" },
+                match done {
+                    Ok(raw) => format!("unlinked through the game's own ride end (ride node state {raw})"),
+                    Err(why) => format!("not done ({why})"),
+                }
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1446,13 +1842,16 @@ mod tests {
 
     #[test]
     fn a_horse_inactive_again_counts_only_while_its_rider_rides() {
-        assert!(went_inactive_again(true, false, 5, None));
-        assert!(went_inactive_again(true, false, 0, Some(true)));
-        assert!(!went_inactive_again(true, false, 0, Some(false)));
-        assert!(!went_inactive_again(true, false, 0, None));
+        assert!(went_inactive_again(true, false, 5, None, false));
+        assert!(went_inactive_again(true, false, 0, Some(true), false));
+        assert!(!went_inactive_again(true, false, 0, Some(false), false));
+        assert!(!went_inactive_again(true, false, 0, None, false));
+        // Spec 2026-12-08/03 (`copy_flip_watch`): an unreadable riding state counts too; a known "not riding" never.
+        assert!(went_inactive_again(true, false, 0, None, true));
+        assert!(!went_inactive_again(true, false, 0, Some(false), true));
         // Not active before, or still active: nothing.
-        assert!(!went_inactive_again(false, false, 5, Some(true)));
-        assert!(!went_inactive_again(true, true, 5, Some(true)));
+        assert!(!went_inactive_again(false, false, 5, Some(true), true));
+        assert!(!went_inactive_again(true, true, 5, Some(true), true));
     }
 
     #[test]

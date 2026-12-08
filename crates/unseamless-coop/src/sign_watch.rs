@@ -460,26 +460,115 @@ pub fn install(base: usize, on: bool, signs_on: bool) {
         log::info!("sign_watch: not hooked (sign_watch and guest_npc_signs off at start)");
         return;
     }
-    let add_marks: [(&str, usize, &[u8]); 2] = [
-        ("the 2003[25] handler's call of the sign add", SIGN_ADD_CALL_OFFSET, &SIGN_ADD_CALL_PROLOGUE),
-        ("the bank 2003 handler's event register", SIGN_HANDLER_EVENT_OFFSET, &SIGN_HANDLER_EVENT_PROLOGUE),
-    ];
-    install_with_marks("the NPC sign add", base, SIGN_ADD_OFFSET, &SIGN_ADD_PROLOGUE, &add_marks, add_hook);
-    let summon_marks: [(&str, usize, &[u8]); 7] = [
-        ("the summon's null test", SIGN_SUMMON_ENTRY_OFFSET, &SIGN_SUMMON_ENTRY_PROLOGUE),
-        ("the summon's party read", SIGN_PARTY_READ_OFFSET, &SIGN_PARTY_READ_PROLOGUE),
-        ("the summon's tests", SIGN_SUMMON_TESTS_OFFSET, &SIGN_SUMMON_TESTS_PROLOGUE),
-        ("the party getter", SIGN_PMI_GETTER_OFFSET, &SIGN_PMI_GETTER_PROLOGUE),
-        ("the touch's call", SIGN_TOUCH_CALL_OFFSET, &SIGN_TOUCH_CALL_PROLOGUE),
-        ("the add-time call (first)", SIGN_AT_ADD_CALL_A_OFFSET, &SIGN_AT_ADD_CALL_A_PROLOGUE),
-        ("the add-time call (second)", SIGN_AT_ADD_CALL_B_OFFSET, &SIGN_AT_ADD_CALL_B_PROLOGUE),
-    ];
-    install_with_marks("the summon from a sign", base, SIGN_SUMMON_OFFSET, &SIGN_SUMMON_PROLOGUE, &summon_marks, summon_hook);
-    if signs_on {
-        install_signs(base);
-    } else {
+    // Spec 07 decision 1: the game calls are checked before any hook of this module (build 24 checked them after its
+    // own add hook and read that hook's jump as a difference: CALLS_OK stayed off and every guest's touch was "busy").
+    for step in INSTALL_STEPS {
+        match step {
+            Step::CheckCalls if signs_on => CALLS_OK.store(check_calls(base), Ordering::Relaxed),
+            Step::Add => {
+                let add_marks: [(&str, usize, &[u8]); 2] = [
+                    ("the 2003[25] handler's call of the sign add", SIGN_ADD_CALL_OFFSET, &SIGN_ADD_CALL_PROLOGUE),
+                    ("the bank 2003 handler's event register", SIGN_HANDLER_EVENT_OFFSET, &SIGN_HANDLER_EVENT_PROLOGUE),
+                ];
+                install_with_marks(hook_name(step), base, SIGN_ADD_OFFSET, &SIGN_ADD_PROLOGUE, &add_marks, add_hook);
+            }
+            Step::Summon => {
+                let summon_marks: [(&str, usize, &[u8]); 7] = [
+                    ("the summon's null test", SIGN_SUMMON_ENTRY_OFFSET, &SIGN_SUMMON_ENTRY_PROLOGUE),
+                    ("the summon's party read", SIGN_PARTY_READ_OFFSET, &SIGN_PARTY_READ_PROLOGUE),
+                    ("the summon's tests", SIGN_SUMMON_TESTS_OFFSET, &SIGN_SUMMON_TESTS_PROLOGUE),
+                    ("the party getter", SIGN_PMI_GETTER_OFFSET, &SIGN_PMI_GETTER_PROLOGUE),
+                    ("the touch's call", SIGN_TOUCH_CALL_OFFSET, &SIGN_TOUCH_CALL_PROLOGUE),
+                    ("the add-time call (first)", SIGN_AT_ADD_CALL_A_OFFSET, &SIGN_AT_ADD_CALL_A_PROLOGUE),
+                    ("the add-time call (second)", SIGN_AT_ADD_CALL_B_OFFSET, &SIGN_AT_ADD_CALL_B_PROLOGUE),
+                ];
+                install_with_marks(hook_name(step), base, SIGN_SUMMON_OFFSET, &SIGN_SUMMON_PROLOGUE, &summon_marks, summon_hook);
+            }
+            Step::Context if signs_on => {
+                let context_marks: [(&str, usize, &[u8]); 6] = [
+                    ("the update's call", SIGN_UPDATE_CALL_OFFSET, &SIGN_UPDATE_CALL_PROLOGUE),
+                    ("the touch search's call", SIGN_SEARCH_CALL_OFFSET, &SIGN_SEARCH_CALL_PROLOGUE),
+                    ("the debug byte's copy", SIGN_DEBUG_COPY_OFFSET, &SIGN_DEBUG_COPY_PROLOGUE),
+                    ("the rule's +0x69 test", SIGN_FORCE_TEST_OFFSET, &SIGN_FORCE_TEST_PROLOGUE),
+                    ("the touch search's rule thunk", SIGN_RULE_THUNK_OFFSET, &SIGN_RULE_THUNK_PROLOGUE),
+                    ("the rule thunk's stub", SIGN_RULE_STUB_OFFSET, &SIGN_RULE_STUB_PROLOGUE),
+                ];
+                if install_with_marks(hook_name(step), base, SIGN_CONTEXT_OFFSET, &SIGN_CONTEXT_PROLOGUE, &context_marks, context_hook) {
+                    CONTEXT_HOOKED.store(true, Ordering::Relaxed);
+                }
+            }
+            Step::Delete if signs_on => {
+                let delete_marks: [(&str, usize, &[u8]); 2] = [
+                    ("the 2003[82] delete thunk", SIGN_DELETE_THUNK_OFFSET, &SIGN_DELETE_THUNK_PROLOGUE),
+                    ("the 2003[82] handler's call", SIGN_DELETE_CALL_OFFSET, &SIGN_DELETE_CALL_PROLOGUE),
+                ];
+                install_with_marks(hook_name(step), base, SIGN_DELETE_OFFSET, &SIGN_DELETE_PROLOGUE, &delete_marks, delete_hook);
+            }
+            _ => {}
+        }
+    }
+    if !signs_on {
         log::info!("sign_watch: the gold signs for the guest are off (guest_npc_signs off at start)");
     }
+}
+
+/// The install's steps in order (spec 07 decision 1: the call check first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    CheckCalls,
+    Add,
+    Summon,
+    Context,
+    Delete,
+}
+
+const INSTALL_STEPS: [Step; 5] = [Step::CheckCalls, Step::Add, Step::Summon, Step::Context, Step::Delete];
+
+/// This module's hooks: the step that places each, its name, its entry and its checked prologue's length (the bytes a
+/// hook there may take; ilhook writes 14).
+const HOOKS: [(Step, &str, usize, usize); 4] = [
+    (Step::Add, "the NPC sign add", SIGN_ADD_OFFSET, SIGN_ADD_PROLOGUE.len()),
+    (Step::Summon, "the summon from a sign", SIGN_SUMMON_OFFSET, SIGN_SUMMON_PROLOGUE.len()),
+    (Step::Context, "the sign context", SIGN_CONTEXT_OFFSET, SIGN_CONTEXT_PROLOGUE.len()),
+    (Step::Delete, "the sign delete", SIGN_DELETE_OFFSET, SIGN_DELETE_PROLOGUE.len()),
+];
+
+/// The name of the hook a step places (pure).
+fn hook_name(step: Step) -> &'static str {
+    HOOKS.iter().find(|(s, ..)| *s == step).map_or("?", |(_, name, ..)| name)
+}
+
+/// The game functions this module calls (the summon, the add, the delete, the lookup, the rule, the region test, the
+/// busy test, the party getter), with the bytes each must read.
+const CALL_CHECKS: [(&str, usize, &[u8]); 13] = [
+    ("the summon's null test", SIGN_SUMMON_ENTRY_OFFSET, &SIGN_SUMMON_ENTRY_PROLOGUE),
+    ("the sign add", SIGN_ADD_OFFSET, &SIGN_ADD_PROLOGUE),
+    ("the 2003[82] delete thunk", SIGN_DELETE_THUNK_OFFSET, &SIGN_DELETE_THUNK_PROLOGUE),
+    ("the 2003[82] handler's call", SIGN_DELETE_CALL_OFFSET, &SIGN_DELETE_CALL_PROLOGUE),
+    ("the character lookup", SIGN_CHR_LOOKUP_OFFSET, &SIGN_CHR_LOOKUP_PROLOGUE),
+    ("the summon's lookup", SIGN_SUMMON_LOOKUP_OFFSET, &SIGN_SUMMON_LOOKUP_PROLOGUE),
+    ("the summon's WorldChrMan", SIGN_WCM_LOAD_OFFSET, &SIGN_WCM_LOAD_PROLOGUE),
+    ("the summon's CSEventMan", SIGN_EVENT_MAN_LOAD_OFFSET, &SIGN_EVENT_MAN_LOAD_PROLOGUE),
+    ("the rule", SIGN_RULE_OFFSET, &SIGN_RULE_PROLOGUE),
+    ("the rule's body", SIGN_RULE_CORE_OFFSET, &SIGN_RULE_CORE_PROLOGUE),
+    ("the region test", SIGN_REGION_OFFSET, &SIGN_REGION_PROLOGUE),
+    ("the busy test", SIGN_BUSY_OFFSET, &SIGN_BUSY_PROLOGUE),
+    ("the party getter", SIGN_PMI_GETTER_OFFSET, &SIGN_PMI_GETTER_PROLOGUE),
+];
+
+/// Whether every game function this module calls reads as charted: one WARN per differing site, or one INFO line.
+fn check_calls(base: usize) -> bool {
+    let mut ok = true;
+    for (name, at, bytes) in CALL_CHECKS {
+        if !crate::patch::code_matches(base + at, bytes) {
+            ok = false;
+            log::warn!("sign_watch: {name} differs at {:#x}; no game call of the gold signs (summon, add, delete, lookup)", 0x1_4000_0000 + at);
+        }
+    }
+    if ok {
+        log::info!("sign_watch: the gold signs' game calls read as charted ({} sites)", CALL_CHECKS.len());
+    }
+    ok
 }
 
 /// Install one hook when its landmarks read as expected; else one line naming the first site that differs, no hook.
@@ -906,15 +995,19 @@ struct Signs {
     /// the gone line).
     mirror: Mirror,
     mirror_at: Option<Instant>,
-    to_delete: Vec<u32>,
+    /// (entity, the load its copy was added in): deleted once the player is active, and only in that same load (review
+    /// of spec 07).
+    to_delete: Vec<(u32, u32)>,
     watched: Watched,
     /// Guest: the request in flight, the last nonce, the last ask.
     asking: Option<Asking>,
     nonce: u32,
     asked_at: Option<Instant>,
     asked_load: Option<u32>,
-    /// Host: requests to answer (entity, nonce).
-    requests: Vec<(u32, u32)>,
+    /// Host: requests to answer (entity, nonce, the block the guest named; 0: none).
+    requests: Vec<(u32, u32, u32)>,
+    /// Host: its summons for a guest, waiting for the NPC to join (spec 07's follow-up line).
+    joins: Vec<Join>,
     /// Messages for the player (shown by the tick).
     messages: Vec<&'static str>,
 }
@@ -1358,10 +1451,10 @@ pub(crate) fn on_progress(e: &crate::progress::ProgressEvent, lobby: Option<Lobb
             }
         }
         KIND_SIGN_SUMMON if role == ROLE_HOST => {
-            if let Some((_, nonce)) = ns::decode_request(&e.who)
+            if let Some((block, nonce)) = ns::decode_request(&e.who)
                 && s.requests.len() < REQUESTS_MAX
             {
-                s.requests.push((e.id, nonce));
+                s.requests.push((e.id, nonce, block));
             }
         }
         KIND_SIGN_RESULT if role == ROLE_GUEST => {
@@ -1392,10 +1485,13 @@ pub(crate) fn on_progress(e: &crate::progress::ProgressEvent, lobby: Option<Lobb
             if e.who == GONE_SCRIPT {
                 s.watched.script_gone(e.id, now);
             }
-            if s.mirror.gone(e.id) {
+            let added_load = s.mirror.added.get(&e.id).copied();
+            if s.mirror.gone(e.id)
+                && let Some(added_load) = added_load
+            {
                 // Its own deleted line says it; no gone line for a copy this game deletes itself.
                 s.watched.forget(e.id);
-                s.to_delete.push(e.id);
+                s.to_delete.push((e.id, added_load));
             }
         }
         _ => {}
@@ -1437,7 +1533,9 @@ fn frame() {
             // The guest left (review of build 24): its copies of the host's field signs go before anything resets
             // this game's world (the in-place leave waits two frames with no session, then switches the world).
             if s.role == ROLE_GUEST {
-                left = s.mirror.added.keys().copied().collect();
+                left = s.mirror.added.iter().map(|(e, l)| (*e, *l)).collect();
+                // A delete still waiting for an active frame goes with them.
+                left.extend(s.to_delete.iter().copied());
                 left.sort_unstable();
             }
             let nonce = s.nonce;
@@ -1450,7 +1548,7 @@ fn frame() {
         crate::coop_messages::show(m);
     }
     if !left.is_empty() {
-        delete_on_leave(base, &left, active);
+        delete_on_leave(base, &left, active, load);
     }
     match role {
         ROLE_GUEST => guest_frame(base, switch, active, now, load),
@@ -1480,7 +1578,10 @@ fn guest_frame(base: usize, switch: bool, active: bool, now: Instant, load: u32)
         if mirror_due {
             s.mirror_at = Some(now);
         }
-        (ask, overdue, mirror_due, std::mem::take(&mut s.to_delete))
+        // A copy is deleted only while the player is active (review of spec 07: the host's gone can come while this
+        // game is still loading); the list waits for that frame.
+        let deletes = if active { std::mem::take(&mut s.to_delete) } else { Vec::new() };
+        (ask, overdue, mirror_due, deletes)
     })
     .unwrap_or((false, None, false, Vec::new()));
     if ask {
@@ -1491,8 +1592,26 @@ fn guest_frame(base: usize, switch: bool, active: bool, now: Instant, load: u32)
     {
         log::info!("sign_summon: result none after {} ms (NPC {}): the host did not answer", ns::ANSWER_WAIT.as_millis(), a.entity);
     }
-    for entity in deletes {
-        let _ = delete_copy(base, entity, "the host's script deleted its sign");
+    if !deletes.is_empty() {
+        let present = sign_manager(base).and_then(walk_signs);
+        let mut wait = Vec::new();
+        for (entity, added_load) in deletes {
+            let here = present.as_ref().map(|list| list.iter().any(|(e, _, _)| *e == entity));
+            match delete_step(active, added_load, load, here) {
+                DeleteStep::Delete => {
+                    let _ = delete_copy(base, entity, "the host's script deleted its sign");
+                }
+                DeleteStep::Wait => wait.push((entity, added_load)),
+                DeleteStep::Drop(why) => {
+                    if crate::door_watch::take_line(&MIRROR_LOGS, MIRROR_LOG_MAX, "sign_watch: sign_mirror") {
+                        log::info!("sign_mirror: NPC {entity}'s copy not deleted ({why})");
+                    }
+                }
+            }
+        }
+        if !wait.is_empty() {
+            let _ = with_signs(|s| s.to_delete.extend(wait));
+        }
     }
     if mirror_due && CALLS_OK.load(Ordering::Relaxed) {
         mirror_step(base, load, now);
@@ -1520,14 +1639,46 @@ fn delete_copy(base: usize, entity: u32, why: &str) -> bool {
 /// its lobby is not Client, while its world is still the host's (the in-place leave switches it two frames later at
 /// the earliest), so no host sign stays in its own world. A copy not deleted (a load running, the calls not charted)
 /// is named.
-fn delete_on_leave(base: usize, entities: &[u32], active: bool) {
-    for &entity in entities {
-        if active && delete_copy(base, entity, "the session ended") {
-            continue;
-        }
+fn delete_on_leave(base: usize, entities: &[(u32, u32)], active: bool, load: u32) {
+    let present = if active { sign_manager(base).and_then(walk_signs) } else { None };
+    for &(entity, added_load) in entities {
+        let here = present.as_ref().map(|list| list.iter().any(|(e, _, _)| *e == entity));
+        let why = match delete_step(active, added_load, load, here) {
+            DeleteStep::Delete if delete_copy(base, entity, "the session ended") => continue,
+            DeleteStep::Delete => "no sign ctrl or the calls differ",
+            DeleteStep::Wait if active => "this game's sign map could not be read",
+            DeleteStep::Wait => "the player is not active (a load)",
+            DeleteStep::Drop(why) => why,
+        };
         if crate::door_watch::take_line(&MIRROR_LOGS, MIRROR_LOG_MAX, "sign_watch: sign_mirror") {
-            let why = if active { "no sign ctrl or the calls differ" } else { "the player is not active (a load)" };
             log::info!("sign_mirror: NPC {entity}'s copy not deleted at the session's end ({why})");
+        }
+    }
+}
+
+/// What to do with a copy this game added, which the host's gone (or the session's end) says to delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteStep {
+    /// Not now: the player is not active (a load), or this game's sign map could not be read.
+    Wait,
+    Delete,
+    /// Never: the copy is already gone, and the game's delete (the first sign of that NPC) could take another sign.
+    Drop(&'static str),
+}
+
+/// The step for one copy (pure; review of spec 07): only while the player is active, only in the load the copy was
+/// added in (a load since cleared it; a sign of that NPC now in the map is this game's own, which the delete would
+/// take), and only while a sign of that NPC is still in the map.
+fn delete_step(active: bool, added_load: u32, load: u32, present: Option<bool>) -> DeleteStep {
+    if !active {
+        DeleteStep::Wait
+    } else if added_load != load {
+        DeleteStep::Drop("a load since it was added cleared it")
+    } else {
+        match present {
+            Some(true) => DeleteStep::Delete,
+            Some(false) => DeleteStep::Drop("it is no longer in this game's map"),
+            None => DeleteStep::Wait,
         }
     }
 }
@@ -1631,13 +1782,14 @@ fn add_copy(base: usize, entity: u32, p: &SignPlaced) -> bool {
 
 fn host_frame(base: usize, switch: bool, active: bool, now: Instant, load: u32) {
     let requests = with_signs(|s| std::mem::take(&mut s.requests)).unwrap_or_default();
-    for (entity, nonce) in requests {
+    for (entity, nonce, block) in requests {
         if switch {
-            answer_request(base, entity, nonce, active);
+            answer_request(base, entity, nonce, block, active);
         } else if crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
             log::info!("sign_summon: request NPC {entity} from a guest not answered (guest_npc_signs off)");
         }
     }
+    follow_joins(base, now);
     // Only while a build 24 guest asked in the last 75 s (review of build 24: no walk, no line, nothing sent for a
     // session with no such guest).
     let due = switch
@@ -1704,8 +1856,10 @@ fn host_frame(base: usize, switch: bool, active: bool, now: Instant, load: u32) 
 /// tests (party limit, asked list) would. For an NPC sign the summon has no refusal after those two tests (static,
 /// PORT item 135), so the answer is what the call does; the party count is not raised within the call (the live probe
 /// line: "party 2/6 ... party then 2"), so it cannot be read back.
-fn answer_request(base: usize, entity: u32, nonce: u32, active: bool) {
-    let ready = active && crate::solo_rules::player_alive() == Some(true) && !crate::cutscene_watch::scene_busy();
+fn answer_request(base: usize, entity: u32, nonce: u32, block: u32, active: bool) {
+    let alive = crate::solo_rules::player_alive();
+    let scene = crate::cutscene_watch::scene_busy();
+    let ready = active && alive == Some(true) && !scene;
     let man = sign_manager(base);
     // A walk that could not finish is "busy", never "no sign" (review of build 24).
     let walked = man.and_then(walk_signs);
@@ -1722,65 +1876,325 @@ fn answer_request(base: usize, entity: u32, nonce: u32, active: bool) {
         _ => None,
     };
     let answer = ns::host_answer(ready && walked.is_some(), sign.is_some(), shown, npc, party, limit, asked);
+    let mut summoned = false;
     if answer == Summon::Summoned
         && let (Some(m), Some(s)) = (man, sign)
     {
+        // The sign's summon flag, read before the call (the follow-up line waits for it).
+        let flag = get::<u32>(true, s + SIGN_SUMMON_FLAG).unwrap_or(0);
         // SAFETY: the byte-checked summon `0x1406F8DB0(sign manager, sign)` on the game thread with this game's own
         // manager and a sign of its map (the NPC found by the lookup the summon dereferences); its own tests decide.
+        // The SIGNS lock is not held here (host_frame took the requests first); the summon hook leaves a caller that
+        // is not the touch alone before it takes any lock (PORT item 149, research 2).
         unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize)>(base + SIGN_SUMMON_ENTRY_OFFSET)(m, s) };
+        let _ = with_signs(|st| {
+            if st.joins.len() < REQUESTS_MAX {
+                st.joins.push(Join { entity, flag, party, at: Instant::now() });
+            }
+        });
+        summoned = true;
     }
     crate::progress::report(KIND_SIGN_RESULT, entity, ns::encode_result(answer, nonce, party, limit));
     if crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
-        let opt = |v: Option<u32>| v.map_or_else(|| "?".to_string(), |v| v.to_string());
-        log::info!("sign_summon: request NPC {entity} from a guest -> {} (party {}/{})", answer.text(), opt(party), opt(limit));
+        // The block the guest named, else the one the host's own script placed the sign in.
+        let host_block = if block != 0 { Some(block) } else { with_signs(|s| s.placed_here.get(&entity).map(|p| p.block)).flatten() };
+        // Only while ready (review of spec 07): the block list is a game call, never made for a log line during a load.
+        let loaded = host_block.filter(|_| ready).and_then(|b| {
+            crate::instant_join::loaded_blocks_checked(base).then(|| crate::instant_join::loaded_blocks(base).contains(&b))
+        });
+        let facts = RequestFacts {
+            entity,
+            answer: answer.text(),
+            party,
+            limit,
+            alive,
+            active,
+            scene,
+            walked: walked.is_some(),
+            sign: sign.is_some(),
+            shown,
+            npc,
+            calls: CALLS_OK.load(Ordering::Relaxed),
+            block: host_block,
+            loaded,
+        };
+        log::info!("{}", request_line(&facts));
+        if summoned {
+            log::info!("sign_summon: summoned NPC {entity} for a guest (party {}/{})", opt_text(party), opt_text(limit));
+        }
     }
 }
 
-/// Place the build 24 hooks: the sign context (the force) and the sign delete (a field sign's end), and check the
-/// functions this module calls. A differing landmark leaves that hook out with one line.
-fn install_signs(base: usize) {
-    let calls: [(&str, usize, &[u8]); 13] = [
-        ("the summon's null test", SIGN_SUMMON_ENTRY_OFFSET, &SIGN_SUMMON_ENTRY_PROLOGUE),
-        ("the sign add", SIGN_ADD_OFFSET, &SIGN_ADD_PROLOGUE),
-        ("the 2003[82] delete thunk", SIGN_DELETE_THUNK_OFFSET, &SIGN_DELETE_THUNK_PROLOGUE),
-        ("the 2003[82] handler's call", SIGN_DELETE_CALL_OFFSET, &SIGN_DELETE_CALL_PROLOGUE),
-        ("the character lookup", SIGN_CHR_LOOKUP_OFFSET, &SIGN_CHR_LOOKUP_PROLOGUE),
-        ("the summon's lookup", SIGN_SUMMON_LOOKUP_OFFSET, &SIGN_SUMMON_LOOKUP_PROLOGUE),
-        ("the summon's WorldChrMan", SIGN_WCM_LOAD_OFFSET, &SIGN_WCM_LOAD_PROLOGUE),
-        ("the summon's CSEventMan", SIGN_EVENT_MAN_LOAD_OFFSET, &SIGN_EVENT_MAN_LOAD_PROLOGUE),
-        ("the rule", SIGN_RULE_OFFSET, &SIGN_RULE_PROLOGUE),
-        ("the rule's body", SIGN_RULE_CORE_OFFSET, &SIGN_RULE_CORE_PROLOGUE),
-        ("the region test", SIGN_REGION_OFFSET, &SIGN_REGION_PROLOGUE),
-        ("the busy test", SIGN_BUSY_OFFSET, &SIGN_BUSY_PROLOGUE),
-        ("the party getter", SIGN_PMI_GETTER_OFFSET, &SIGN_PMI_GETTER_PROLOGUE),
-    ];
-    match calls.iter().find(|(_, at, bytes)| !crate::door_watch::code_matches(base + at, bytes)) {
-        Some((name, at, _)) => {
-            log::warn!("sign_watch: {name} differs at {:#x}; no game call of the gold signs (summon, add, delete, lookup)", 0x1_4000_0000 + at)
-        }
-        None => CALLS_OK.store(true, Ordering::Relaxed),
-    }
-    let context_marks: [(&str, usize, &[u8]); 6] = [
-        ("the update's call", SIGN_UPDATE_CALL_OFFSET, &SIGN_UPDATE_CALL_PROLOGUE),
-        ("the touch search's call", SIGN_SEARCH_CALL_OFFSET, &SIGN_SEARCH_CALL_PROLOGUE),
-        ("the debug byte's copy", SIGN_DEBUG_COPY_OFFSET, &SIGN_DEBUG_COPY_PROLOGUE),
-        ("the rule's +0x69 test", SIGN_FORCE_TEST_OFFSET, &SIGN_FORCE_TEST_PROLOGUE),
-        ("the touch search's rule thunk", SIGN_RULE_THUNK_OFFSET, &SIGN_RULE_THUNK_PROLOGUE),
-        ("the rule thunk's stub", SIGN_RULE_STUB_OFFSET, &SIGN_RULE_STUB_PROLOGUE),
-    ];
-    if install_with_marks("the sign context", base, SIGN_CONTEXT_OFFSET, &SIGN_CONTEXT_PROLOGUE, &context_marks, context_hook) {
-        CONTEXT_HOOKED.store(true, Ordering::Relaxed);
-    }
-    let delete_marks: [(&str, usize, &[u8]); 2] = [
-        ("the 2003[82] delete thunk", SIGN_DELETE_THUNK_OFFSET, &SIGN_DELETE_THUNK_PROLOGUE),
-        ("the 2003[82] handler's call", SIGN_DELETE_CALL_OFFSET, &SIGN_DELETE_CALL_PROLOGUE),
-    ];
-    install_with_marks("the sign delete", base, SIGN_DELETE_OFFSET, &SIGN_DELETE_PROLOGUE, &delete_marks, delete_hook);
+/// What the host read for a guest's request (for its line).
+struct RequestFacts {
+    entity: u32,
+    answer: &'static str,
+    party: Option<u32>,
+    limit: Option<u32>,
+    alive: Option<bool>,
+    active: bool,
+    scene: bool,
+    walked: bool,
+    sign: bool,
+    shown: bool,
+    npc: bool,
+    calls: bool,
+    block: Option<u32>,
+    loaded: Option<bool>,
 }
+
+/// `y`, `n` or `?` (pure).
+fn yn(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "y",
+        Some(false) => "n",
+        None => "?",
+    }
+}
+
+/// The host's line for a guest's request, naming every input of its answer (pure).
+fn request_line(f: &RequestFacts) -> String {
+    let ready = f.active && f.alive == Some(true) && !f.scene;
+    format!(
+        "sign_summon: request NPC {} from a guest -> {} (party {}/{}; ready {} [alive {}, active {}, scene {}], walked {}, sign {}, shown {}, npc {}, calls {}, host block {} loaded {})",
+        f.entity,
+        f.answer,
+        opt_text(f.party),
+        opt_text(f.limit),
+        yn(Some(ready)),
+        yn(f.alive),
+        yn(Some(f.active)),
+        yn(Some(f.scene)),
+        yn(Some(f.walked)),
+        yn(Some(f.sign)),
+        yn(Some(f.shown)),
+        yn(Some(f.npc)),
+        if f.calls { "on" } else { "off" },
+        f.block.map_or_else(|| "?".to_string(), |b| format!("{b:#x}")),
+        yn(f.loaded),
+    )
+}
+
+/// The host's summon for a guest, until the NPC joins or the wait runs out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Join {
+    entity: u32,
+    /// The sign's summon flag (0: not read).
+    flag: u32,
+    /// The party before the call.
+    party: Option<u32>,
+    at: Instant,
+}
+
+/// How long the host waits for the NPC to join before its "not joined" line.
+const JOIN_WAIT: Duration = Duration::from_secs(20);
+
+/// A waiting summon's state this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum JoinStep {
+    Wait,
+    /// The NPC joined (its summon flag came on, or the party grew) after this many seconds.
+    Joined(f32),
+    NotJoined,
+}
+
+/// The step for one waiting summon (pure): joined once the sign's summon flag is on or the party is larger than before
+/// the call; not joined once `JOIN_WAIT` passed without either.
+fn join_step(j: &Join, now: Instant, party: Option<u32>, flag_on: Option<bool>) -> JoinStep {
+    let grew = matches!((j.party, party), (Some(before), Some(now)) if now > before);
+    let waited = now.saturating_duration_since(j.at);
+    if flag_on == Some(true) || grew {
+        JoinStep::Joined(waited.as_secs_f32())
+    } else if waited >= JOIN_WAIT {
+        JoinStep::NotJoined
+    } else {
+        JoinStep::Wait
+    }
+}
+
+/// Every host frame: the follow-up line of each summon for a guest (capped with the request lines).
+fn follow_joins(base: usize, now: Instant) {
+    let joins = with_signs(|s| s.joins.clone()).unwrap_or_default();
+    if joins.is_empty() {
+        return;
+    }
+    let (party, limit) = (party_count(true), party_limit(true));
+    let mut done: Vec<Join> = Vec::new();
+    for j in &joins {
+        let flag_on = if j.flag == 0 { None } else { crate::flag_sync::read_flag(j.flag) };
+        match join_step(j, now, party, flag_on) {
+            JoinStep::Wait => continue,
+            JoinStep::Joined(secs) => {
+                if crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
+                    log::info!(
+                        "sign_summon: NPC {} joined for a guest after {secs:.1} s (party {}/{}, summon flag {} {})",
+                        j.entity,
+                        opt_text(party),
+                        opt_text(limit),
+                        j.flag,
+                        match flag_on {
+                            Some(true) => "on",
+                            Some(false) => "off",
+                            None => "?",
+                        }
+                    );
+                }
+            }
+            JoinStep::NotJoined => {
+                if crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
+                    let shown = sign_manager(base)
+                        .and_then(walk_signs)
+                        .map(|list| list.iter().any(|(e, shown, _)| *e == j.entity && *shown));
+                    log::info!(
+                        "sign_summon: NPC {} not joined after {} s (party {}, flag {}, sign shown {})",
+                        j.entity,
+                        JOIN_WAIT.as_secs(),
+                        opt_text(party),
+                        match flag_on {
+                            Some(true) => "on",
+                            Some(false) => "off",
+                            None => "?",
+                        },
+                        yn(shown)
+                    );
+                }
+            }
+        }
+        done.push(*j);
+    }
+    let _ = with_signs(|s| remove_done(&mut s.joins, &done));
+}
+
+/// Drop the waits that ended (pure; review of spec 07): each by its own start, so a second summon of the same NPC keeps
+/// waiting for its own line.
+fn remove_done(joins: &mut Vec<Join>, done: &[Join]) {
+    joins.retain(|j| !done.contains(j));
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 07 decision 1: every call check whose bytes a hook of this module may take runs before that hook is placed
+    /// (build 24 checked the sign add after hooking it). The overlay would read through the hook anyway; the order keeps
+    /// the check independent of it.
+    #[test]
+    fn no_call_check_reads_an_entry_this_module_already_hooked() {
+        let at = |step: Step| INSTALL_STEPS.iter().position(|s| *s == step).unwrap();
+        let check = at(Step::CheckCalls);
+        let mut overlaps = 0;
+        for (step, name, offset, len) in HOOKS {
+            let end = offset + len.max(crate::hook::HOOK_JUMP_LEN);
+            for (call, site, bytes) in CALL_CHECKS {
+                if site < end && offset < site + bytes.len() {
+                    overlaps += 1;
+                    assert!(check < at(step), "{call} is checked after {name} is hooked");
+                }
+            }
+        }
+        // The sign add is both a call check and a hook (the build 24 bug); the summon hook starts right after the
+        // summon's null test and does not overlap it.
+        assert_eq!(overlaps, 1);
+        assert_eq!(SIGN_SUMMON_ENTRY_OFFSET + SIGN_SUMMON_ENTRY_PROLOGUE.len(), SIGN_SUMMON_OFFSET);
+        // Every step runs once, the check first; every hook has a step.
+        assert_eq!(INSTALL_STEPS[0], Step::CheckCalls);
+        for (step, name, ..) in HOOKS {
+            assert_eq!(INSTALL_STEPS.iter().filter(|s| **s == step).count(), 1);
+            assert_eq!(hook_name(step), name);
+        }
+        assert_eq!(hook_name(Step::CheckCalls), "?");
+        assert_eq!(CALL_CHECKS.len(), 13);
+    }
+
+    #[test]
+    fn the_request_line_names_every_input() {
+        let mut f = RequestFacts {
+            entity: 10000716,
+            answer: "busy",
+            party: Some(2),
+            limit: Some(6),
+            alive: Some(true),
+            active: true,
+            scene: false,
+            walked: true,
+            sign: true,
+            shown: true,
+            npc: false,
+            calls: false,
+            block: Some(0x1f2a_0000),
+            loaded: Some(true),
+        };
+        assert_eq!(
+            request_line(&f),
+            "sign_summon: request NPC 10000716 from a guest -> busy (party 2/6; ready y [alive y, active y, scene n], walked y, sign y, shown y, npc n, calls off, host block 0x1f2a0000 loaded y)"
+        );
+        f.answer = "summoned";
+        f.npc = true;
+        f.calls = true;
+        f.alive = None;
+        f.party = None;
+        f.block = None;
+        f.loaded = None;
+        assert_eq!(
+            request_line(&f),
+            "sign_summon: request NPC 10000716 from a guest -> summoned (party ?/6; ready n [alive ?, active y, scene n], walked y, sign y, shown y, npc y, calls on, host block ? loaded ?)"
+        );
+    }
+
+    #[test]
+    fn a_summon_for_a_guest_is_followed_until_it_joins_or_twenty_seconds_pass() {
+        let t0 = Instant::now();
+        let j = Join { entity: 10000716, flag: 10002164, party: Some(2), at: t0 };
+        let later = |s: u64| t0 + Duration::from_secs(s);
+        assert_eq!(join_step(&j, t0, Some(2), Some(false)), JoinStep::Wait);
+        assert_eq!(join_step(&j, later(19), Some(2), None), JoinStep::Wait);
+        assert_eq!(join_step(&j, later(10), Some(2), Some(true)), JoinStep::Joined(10.0));
+        assert_eq!(join_step(&j, later(4), Some(3), Some(false)), JoinStep::Joined(4.0));
+        // A party read that failed is no growth.
+        assert_eq!(join_step(&j, later(4), None, Some(false)), JoinStep::Wait);
+        assert_eq!(join_step(&j, later(20), Some(2), Some(false)), JoinStep::NotJoined);
+        assert_eq!(join_step(&j, later(25), Some(1), None), JoinStep::NotJoined);
+        // The flag wins even at the end of the wait.
+        assert_eq!(join_step(&j, later(20), Some(2), Some(true)), JoinStep::Joined(20.0));
+        assert_eq!((yn(Some(true)), yn(Some(false)), yn(None)), ("y", "n", "?"));
+    }
+
+    /// Review of spec 07: a second summon of the same NPC keeps its own wait when the first one ends.
+    #[test]
+    fn a_second_summon_of_the_same_npc_keeps_its_own_wait() {
+        let t0 = Instant::now();
+        let first = Join { entity: 10000716, flag: 10002164, party: Some(2), at: t0 };
+        let second = Join { at: t0 + Duration::from_secs(15), ..first };
+        let other = Join { entity: 10000717, ..first };
+        let mut joins = vec![first, second, other];
+        // At 20 s the first ran out; the second waits for its own 20 s.
+        let at = t0 + Duration::from_secs(20);
+        assert_eq!(join_step(&first, at, Some(2), Some(false)), JoinStep::NotJoined);
+        assert_eq!(join_step(&second, at, Some(2), Some(false)), JoinStep::Wait);
+        remove_done(&mut joins, &[first, other]);
+        assert_eq!(joins, vec![second]);
+        // The second call is the one that works: its own line comes.
+        assert_eq!(join_step(&joins[0], t0 + Duration::from_secs(22), Some(3), Some(true)), JoinStep::Joined(7.0));
+    }
+
+    /// Review of spec 07: a copy is deleted only while the player is active, only in the load it was added in, and only
+    /// while a sign of that NPC is still in the map (the game's delete takes the first sign of that NPC).
+    #[test]
+    fn a_copy_is_deleted_only_while_active_in_its_own_load_and_present() {
+        // The host's gone came while this game loads: it waits.
+        assert_eq!(delete_step(false, 7, 7, Some(true)), DeleteStep::Wait);
+        assert_eq!(delete_step(false, 7, 8, None), DeleteStep::Wait);
+        // Active in the same load with the copy there: deleted.
+        assert_eq!(delete_step(true, 7, 7, Some(true)), DeleteStep::Delete);
+        // A load since the add cleared the copy; a sign of that NPC now is this game's own: never deleted.
+        assert!(matches!(delete_step(true, 7, 8, Some(true)), DeleteStep::Drop(_)));
+        assert!(matches!(delete_step(true, 7, 8, Some(false)), DeleteStep::Drop(_)));
+        // The copy is already gone (a summon took it): nothing to delete.
+        assert!(matches!(delete_step(true, 7, 7, Some(false)), DeleteStep::Drop(_)));
+        // The map could not be read: try again on a later frame.
+        assert_eq!(delete_step(true, 7, 7, None), DeleteStep::Wait);
+    }
 
     #[test]
     fn the_caller_is_named() {

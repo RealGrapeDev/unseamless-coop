@@ -65,7 +65,9 @@ with the game's own award call. The extra line is ours. We show four messages li
 - They arrive quietly with only the game's own popup, as in single player.
 - All four of our item messages are removed. "You already have this item" goes too, because map pickups are no longer
   copied.
-- The other messages stay: "discovered <place>", "defeated a great enemy", "your world caught up".
+- The other messages stay: "discovered <place>", "your world caught up". (Build 25, docs/plans/2026-12-08/09: the boss
+  text "defeated a great enemy" is gone, the game's own felled banner covers it; "discovered <place>" only for a far
+  partner, a near one gets the game's banner.)
 
 ### Notes 2 and 7: death, spectating and the Grafted Scion
 

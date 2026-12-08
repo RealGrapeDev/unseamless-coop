@@ -912,6 +912,26 @@ const LOBBY_KEY_VERSION: &str = "usc_ver";
 /// joiner's join calls `JoinLobby` on the 8-byte join data. The host publishes that id here (hex) on our
 /// password lobby; the joiner reads it to build its join data. See `GAME_LOBBY_TO_PUBLISH`.
 const LOBBY_KEY_GAME: &str = "usc_game";
+/// Spec 2026-12-08 02 (PORT item 144): how many times the host reopened its world for a kicked partner (decimal). A refused
+/// guest waits for it (or a new `usc_game`) before its next try. A build 24 game never reads it.
+const LOBBY_KEY_REOPEN: &str = "usc_reopen";
+/// Host: its reopen count (game thread writes, the co-op driver thread publishes it when changed).
+static REOPENS: AtomicU32 = AtomicU32::new(0);
+/// Host: the count last published and the lobby it went on (a new lobby gets it again).
+static REOPEN_PUBLISHED: AtomicU32 = AtomicU32::new(u32::MAX);
+static REOPEN_LOBBY: AtomicU64 = AtomicU64::new(0);
+/// Joiner: the count last read off our lobby (`u32::MAX`: none read; unset reads as none).
+static REOPEN_FROM_HOST: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Host, game thread: the world is reopened for a kicked partner; returns the new count it publishes.
+pub fn note_reopen() -> u32 {
+    REOPENS.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+/// Joiner: the host's reopen count as last read (`u32::MAX`: none).
+pub fn reopen_from_host() -> u32 {
+    REOPEN_FROM_HOST.load(Ordering::Relaxed)
+}
 
 /// Host: the game's own session lobby id to publish on our lobby (0 = none yet). Written by the
 /// game-thread session probe once the host's game session is up; read by the co-op driver thread.
@@ -1013,7 +1033,7 @@ fn host_exists_verdict(first_seen: Instant, now: Instant, own_lost_recently: boo
 /// to Desktop) otherwise crashed in `steam_api64.dll` during shutdown: a driver thread called into the
 /// already unloaded Steam client. Waits up to 3 s; logs what it did. Install once at boot.
 pub fn install_shutdown_hook() {
-    use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+    use ilhook::x64::{CallbackOption, HookFlags, Registers};
     // SAFETY: the game loaded steam_api64 at start; GetProcAddress on a loaded module.
     let Ok(module) = (unsafe { GetModuleHandleA(s!("steam_api64.dll")) }) else {
         log::warn!("steam: steam_api64.dll not loaded; no shutdown hook");
@@ -1027,7 +1047,8 @@ pub fn install_shutdown_hook() {
     // SAFETY: an exported function's entry in a loaded module; the detour only signals our own threads
     // and waits, then the original runs unchanged.
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "steam: the shutdown hook",
             addr,
             |_regs: *mut Registers| {
                 let _ = std::panic::catch_unwind(|| {
@@ -1074,8 +1095,8 @@ pub static GUEST_RESTS_FROM_GUESTS: AtomicU32 = AtomicU32::new(u32::MAX);
 const MEMBER_KEY_TIME: &str = "usc_time";
 /// Guest: the request to publish (written by the game thread).
 pub static PASS_TIME_TO_PUBLISH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-/// Host: requests read off the guests' member data, not yet applied: (hour, minute, second).
-pub static PASS_TIME_FROM_GUESTS: std::sync::Mutex<Vec<(u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+/// Host: requests read off the guests' member data, not yet applied: (the guest's peer tag, (hour, minute, second)).
+pub static PASS_TIME_FROM_GUESTS: std::sync::Mutex<Vec<(String, unseamless_core::pass_time::Hms)>> = std::sync::Mutex::new(Vec::new());
 /// Host: the last `usc_time` text seen per guest (a changed text is a new request).
 static PASS_TIME_SEEN: std::sync::Mutex<Option<std::collections::HashMap<u64, String>>> = std::sync::Mutex::new(None);
 /// Guest: the last `usc_time` text published.
@@ -1533,6 +1554,16 @@ impl LobbyDiscovery {
                 if resets != self.resets_last && set_lobby_data(&self.mm, lobby, LOBBY_KEY_RESET, &resets.to_string()) {
                     self.resets_last = resets;
                 }
+                let reopens = REOPENS.load(Ordering::Relaxed);
+                if (reopens != REOPEN_PUBLISHED.load(Ordering::Relaxed) || REOPEN_LOBBY.load(Ordering::Relaxed) != lobby)
+                    && set_lobby_data(&self.mm, lobby, LOBBY_KEY_REOPEN, &reopens.to_string())
+                {
+                    REOPEN_PUBLISHED.store(reopens, Ordering::Relaxed);
+                    REOPEN_LOBBY.store(lobby, Ordering::Relaxed);
+                    if reopens != 0 {
+                        log::info!("coop: published the host's world reopen count ({LOBBY_KEY_REOPEN}={reopens})");
+                    }
+                }
                 // Each guest's rest count (member data), summed.
                 if let Ok(key) = CString::new(MEMBER_KEY_REST) {
                     // SAFETY: resolved flat methods on our own lobby; strings copied out at once.
@@ -1589,7 +1620,7 @@ impl LobbyDiscovery {
                             && let Ok(mut q) = PASS_TIME_FROM_GUESTS.lock()
                         {
                             log::info!("coop: a guest asked to pass the time to {:02}:{:02}:{:02} ({MEMBER_KEY_TIME})", t.0, t.1, t.2);
-                            q.push(t);
+                            q.push((peer_tag(user), t));
                         }
                     }
                 }
@@ -1645,6 +1676,7 @@ impl LobbyDiscovery {
                     if p.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().trim().to_string() }
                 };
                 let resets = read(LOBBY_KEY_RESET).parse::<u32>().unwrap_or(u32::MAX);
+                REOPEN_FROM_HOST.store(read(LOBBY_KEY_REOPEN).parse::<u32>().unwrap_or(u32::MAX), Ordering::Relaxed);
                 let dest = Some(read(LOBBY_KEY_DEST)).filter(|t| !t.is_empty());
                 let id = u64::from_str_radix(&read(LOBBY_KEY_GAME), 16).unwrap_or(0);
                 if let Some(text) = &dest

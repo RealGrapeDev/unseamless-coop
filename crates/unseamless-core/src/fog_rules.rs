@@ -105,6 +105,38 @@ pub fn covers_cutscene(ids: &[Ins], labels: &[(usize, u32)], at: usize, test: Wo
     ids.iter().enumerate().skip(at.saturating_add(1)).take_while(|(k, _)| *k <= last).any(|(_, i)| i.0 == 2002)
 }
 
+/// The boss intros a world test may turn into a warp: 2002[11] and 2002[12] (the cutscene with a warp, with and without
+/// its weather and time; docs/plans/2026-12-08/04 decision 4). 2002[3] (no warp) and every other cutscene are not.
+pub const WARP_INTROS: [u32; 2] = [11, 12];
+
+/// Whether the world test at `at` is the one that guards a boss intro's warp (spec 2026-12-08/04 decision 4): a
+/// 1003[12/13/14] whose covered range ([`covers_cutscene`]'s rule) holds a 2002[11] or [12] with no other world test
+/// between it and that intro (Margit 10002860: index 29, not the 2009[8] test at 27). An unreadable argument, a goto
+/// with no label or any other instruction is not one: the warp branch is kept.
+pub fn covers_intro(ids: &[Ins], at: usize, first_arg: Option<u8>) -> bool {
+    let Some(test) = ids.get(at).and_then(|i| world_test(*i, first_arg)) else { return false };
+    let last = match test {
+        WorldTest::Skip(n) => at.saturating_add(n as usize),
+        WorldTest::Goto(l) => match labels(ids).iter().find(|(k, n)| *k > at && *n == l) {
+            Some((k, _)) => *k,
+            None => return false,
+        },
+        WorldTest::End => usize::MAX,
+    };
+    for (k, i) in ids.iter().enumerate().skip(at.saturating_add(1)) {
+        if k > last {
+            return false;
+        }
+        if i.0 == 2002 && WARP_INTROS.contains(&i.1) {
+            return true;
+        }
+        if world_test(*i, Some(1)).is_some() {
+            return false;
+        }
+    }
+    false
+}
+
 /// Whether a world test of a hand-interaction script keeps its true answer on the guest: only a script that plays a
 /// cutscene somewhere (any bank-2002 instruction) is concerned; in one, an unreadable index or test keeps the true
 /// answer, a readable one keeps it when its covered range plays a cutscene. An end test (1003[14]) whose range runs a

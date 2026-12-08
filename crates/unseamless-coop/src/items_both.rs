@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 /// Progress kind: this player picked up a unique map treasure (`id` = its `getItemFlagId`).
 pub const KIND_TREASURE: u8 = 21;
@@ -440,7 +440,7 @@ pub fn install(base: usize) {
         return;
     }
     // SAFETY: a byte-verified entry (mov/push/lea only in the stolen bytes); the body calls the original or returns 0.
-    match unsafe { hook_closure_retn(site, gate_pickup, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("items_both: PICKUP_OFFSET", site, gate_pickup, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             ARMED.store(true, Ordering::Relaxed);

@@ -150,6 +150,17 @@ static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 /// Consumers that need the peer identity to drive the *game's* own transport (the rung-3
 /// transport-standup probe) read it here rather than threading it through.
 static LINKED_PEER: AtomicU64 = AtomicU64::new(0);
+/// Review of plan 2026-12-08/05: when the side channel last received a frame (`net_watch::mono_ms() + 1`; 0 = nothing
+/// since the link started), for parry_sole's suppression (a silent channel cannot carry the claims).
+static HEARD_MONO: AtomicU64 = AtomicU64::new(0);
+
+/// How long ago the side channel last received a frame (ms), or `None` with nothing heard on this link.
+pub(crate) fn heard_ago_ms() -> Option<u64> {
+    match HEARD_MONO.load(Ordering::Relaxed) {
+        0 => None,
+        at => Some(crate::net_watch::mono_ms().saturating_sub(at - 1)),
+    }
+}
 
 /// Has the session that captured `generation` been ended or superseded? The driver checks this each tick.
 fn stale(generation: u64) -> bool {
@@ -1636,6 +1647,9 @@ fn run_session(
     // Spec 2026-12-07b/06: the link's Steam calls, shared by the transport and this loop (one thread).
     let wire = Rc::new(SteamWire { net, status: link_status });
     let mut last_link_log = Instant::now();
+    // Spec 2026-12-08/14 decision 1 (`log_budgets`): the side channel's state line on a state change or every 30 s.
+    let mut link_steady = unseamless_core::log_budget::Steady::default();
+    let link_origin = Instant::now();
     // Rejoin probe (`rejoin_watch`): a new link to this player starts; what Steam holds for it before this link
     // touches it (the new side channel, and the old game link).
     {
@@ -1751,6 +1765,7 @@ fn run_session(
     let mut absent_logged: Option<Absence> = None;
     // When the side channel last received a frame from the partner (the start counts: nothing heard yet).
     let mut heard_at = Instant::now();
+    HEARD_MONO.store(0, Ordering::Relaxed);
     // A forwarding client's sample counts (docs/plans/2026-12-05/05-session-side-fixes.md item 6): lines sent this
     // link, and the queue drops of this process before it.
     let mut forwarded_sent = 0u64;
@@ -1768,6 +1783,8 @@ fn run_session(
     let mut owner_at = Instant::now();
     let mut owner_readings = 0u32;
 
+    // Plan 2026-12-08/05: this thread is the one a parry claim or answer wakes.
+    crate::progress::set_driver(std::thread::current());
     loop {
         // Spec 2026-12-07b/06: both switches are read each pass. A goodbye ends the link (and mutes the transport in
         // the pump that reads it) only once linked, on a guest or a host that keeps its lobby.
@@ -1836,6 +1853,7 @@ fn run_session(
         }
         if session.pump() > 0 {
             heard_at = Instant::now();
+            HEARD_MONO.store(crate::net_watch::mono_ms() + 1, Ordering::Relaxed);
         }
         // Fork: shared progress, side channel -> game thread.
         let mut received = session.peer_mut().take_progress();
@@ -2002,7 +2020,12 @@ fn run_session(
             && crate::solo_rules::live_net_watch()
         {
             last_link_log = Instant::now();
-            log::info!("net: side channel to {} — {}", peer_tag(peer_id), ls.describe(peer_id));
+            let text = ls.describe(peer_id);
+            let key = unseamless_core::log_budget::link_state_key(&text);
+            let at = link_origin.elapsed().as_secs_f64();
+            if !crate::solo_rules::live_log_budgets() || link_steady.due(key, at, unseamless_core::log_budget::STEADY_SECS) {
+                log::info!("net: side channel to {} — {}", peer_tag(peer_id), text);
+            }
         }
         if last_maintain.elapsed() >= MAINTAIN_INTERVAL {
             session.maintain();
@@ -2164,7 +2187,9 @@ fn run_session(
             return SessionEnd::Ended;
         }
 
-        std::thread::sleep(POLL_INTERVAL);
+        // Plan 2026-12-08/05: a park instead of a sleep, so a parry claim or answer reported meanwhile wakes the loop at
+        // once (progress::report unparks it); 8 ms while a sole pair is in a fight or near a candidate enemy.
+        std::thread::park_timeout(crate::parry_sole::poll_interval(POLL_INTERVAL));
     }
 }
 

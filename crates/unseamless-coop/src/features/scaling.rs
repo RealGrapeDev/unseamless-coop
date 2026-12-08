@@ -114,8 +114,7 @@ fn install_reapply_hook() {
         Err(_) => return,
     };
     let site = base + REAPPLY_OFFSET;
-    // SAFETY: reads of the mapped image's .text at a charted function entry.
-    let ok = (0..REAPPLY_PROLOGUE.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == REAPPLY_PROLOGUE[i]);
+    let ok = crate::patch::code_matches(site, &REAPPLY_PROLOGUE);
     if !ok {
         log::warn!("scaling: the regulation apply step at {site:#x} does not read as expected; re-stamps on config changes only");
         return;
@@ -123,7 +122,8 @@ fn install_reapply_hook() {
     // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the
     // callback only sets a flag.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "scaling: REAPPLY_OFFSET",
             site,
             |_regs: *mut ilhook::x64::Registers| PARAMS_REAPPLIED.store(true, std::sync::atomic::Ordering::Relaxed),
             ilhook::x64::CallbackOption::None,

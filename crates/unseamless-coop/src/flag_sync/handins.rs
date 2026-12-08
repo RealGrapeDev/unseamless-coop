@@ -216,15 +216,14 @@ fn gate_count(regs: *mut Registers, ori: usize) -> usize {
 pub(super) fn install(base: usize) {
     let site = base + COUNT_OFFSET;
     let call = base + RET_TALK_COUNT - 5;
-    let talk_calls_it =
-        peek::<u8>(call) == 0xE8 && (base + RET_TALK_COUNT).wrapping_add_signed(peek::<i32>(call + 1) as isize) == site;
+    let talk_calls_it = crate::patch::call_target(call) == Some(site);
     if !code_reads(site, &COUNT_PROLOGUE) || !talk_calls_it {
         log::warn!("flag_sync: the inventory count or its talk call moved; hand-ins stay each player's own");
         return;
     }
     // SAFETY: a byte-verified function entry with no relative instruction in its first 18 bytes; the body forwards to
     // the original and changes only the talk call's answer.
-    match unsafe { hook_closure_retn(site, gate_count, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("handins: COUNT_OFFSET", site, gate_count, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             HOOKED.store(true, Ordering::Relaxed);

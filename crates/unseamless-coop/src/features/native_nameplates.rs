@@ -14,7 +14,7 @@
 //! verifiable solo on the rig with no session.
 
 use eldenring::cs::{
-    CSCamExt, CSCamera, CSTaskGroupIndex, ChrIns, ChrLoadStatus, ChrSet, RendMan, WorldChrMan,
+    CSCamExt, CSCamera, CSTaskGroupIndex, ChrIns, ChrSet, RendMan, WorldChrMan,
 };
 use eldenring::position::{HavokPosition, PositionDelta};
 use fromsoftware_shared::Subclass; // `superclass()` on ChrIns subclasses
@@ -144,7 +144,7 @@ fn gather(wcm: &WorldChrMan) -> Vec<(HavokPosition, [u8; 4])> {
     out
 }
 
-/// Iterate a `ChrSet` yielding only **fully loaded** (`ChrLoadStatus::Active`) characters. The SDK's
+/// Iterate a `ChrSet` yielding only **fully loaded** (live) characters. The SDK's
 /// `ChrSet::characters()` yields a `ChrIns` *regardless* of load status (the AGENTS.md UAF caveat), and
 /// a `player_chr_set` phantom mid-join transits `Initializing`/`NetworkInitializing`/`ReadyForActivation`
 /// with its `modules` pointers not yet wired — so reading `modules.physics.position` off such an entry
@@ -152,6 +152,11 @@ fn gather(wcm: &WorldChrMan) -> Vec<(HavokPosition, [u8; 4])> {
 /// form AGENTS.md prescribes), not the in-`ChrIns` `is_active` flag, because the two aren't guaranteed
 /// to flip in lockstep for a joining network peer (a rig-confirm item). Mirrors the SDK's own entry
 /// walk, reading the status alongside the pointer.
+///
+/// PORT item 157 (2026-12-08): the live status is the raw byte 4 in 2.7.2.0
+/// ([`presence_probe::STATUS_ACTIVE`](crate::features::presence_probe::STATUS_ACTIVE)), not the SDK's
+/// `ChrLoadStatus::Active` (2, an inactive entry there): the build 24 census read this player and a
+/// present partner at 4 every time. The byte is read raw (no reference to the SDK's enum).
 pub(crate) fn active_characters<T>(set: &ChrSet<T>) -> impl Iterator<Item = &mut T> + '_
 where
     T: Subclass<ChrIns> + 'static,
@@ -160,10 +165,17 @@ where
     let end = unsafe { current.add(set.capacity as usize) };
     std::iter::from_fn(move || {
         while current != end {
-            let entry = unsafe { current.as_ref() };
-            let (status, chr_ins) = (entry.chr_load_status, entry.chr_ins);
+            let entry = current.as_ptr();
+            // SAFETY: `current` is in `[entries, entries + capacity)`; the pointer and the status byte are read
+            // raw (as `presence_probe::walk_entries`), never forming the SDK's enum.
+            let (status, chr_ins) = unsafe {
+                (
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status).cast::<u8>()),
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)),
+                )
+            };
             current = unsafe { current.add(1) };
-            if status != ChrLoadStatus::Active {
+            if status != crate::features::presence_probe::STATUS_ACTIVE {
                 continue;
             }
             if let Some(mut chr_ins) = chr_ins {

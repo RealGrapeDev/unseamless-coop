@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::diagnostics::peer_tag;
 use unseamless_core::motion;
 
@@ -116,8 +116,8 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 /// This process's monotonic clock in ms (since its first use).
@@ -326,11 +326,15 @@ struct OursFrame {
     ticks: Duration,
     hooks_ns: u64,
     os_ns: u64,
+    /// Spec 2026-12-08/10 (live switch `mirror_cheap_reads`): the OS queries are counted once. They were asked inside the
+    /// module ticks or the timed hooks, whose times already hold them; build 24 added them a second time.
+    os_once: bool,
 }
 
 impl OursFrame {
     fn total(&self) -> Duration {
-        self.ticks + Duration::from_nanos(self.hooks_ns.saturating_add(self.os_ns))
+        let os = if self.os_once { 0 } else { self.os_ns };
+        self.ticks + Duration::from_nanos(self.hooks_ns.saturating_add(os))
     }
 }
 
@@ -340,7 +344,13 @@ fn ours_note_split(over: u32, in_slow: u32, longest: OursFrame, hooks_timed: boo
     let ms = |ns: u64| ns as f64 / 1_000_000.0;
     let total = longest.total().as_secs_f64() * 1000.0;
     let ticks = longest.ticks.as_secs_f64() * 1000.0;
-    if hooks_timed {
+    if hooks_timed && longest.os_once {
+        format!(
+            "; ours (module ticks and hooks) over 4 ms in {over} frame(s) ({in_slow} of the slow ones), longest {total:.1} ms: module ticks {ticks:.1} ms, hooks {:.1} ms, of which OS queries {:.1} ms",
+            ms(longest.hooks_ns),
+            ms(longest.os_ns)
+        )
+    } else if hooks_timed {
         format!(
             "; ours (module ticks and hooks) over 4 ms in {over} frame(s) ({in_slow} of the slow ones), longest {total:.1} ms: module ticks {ticks:.1} ms, hooks {:.1} ms, OS queries {:.1} ms",
             ms(longest.hooks_ns),
@@ -539,7 +549,8 @@ fn install_net_tick(base: usize) {
     // SAFETY: a byte-checked function entry with no relative instruction in the 15 moved bytes; the callback reads rcx
     // as a number and the clock, and keeps them in this module's own state.
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "net_watch: NET_TICK_ENTRY_OFFSET",
             site,
             |regs: *mut Registers| {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -661,7 +672,8 @@ pub fn install(base: usize) {
     // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the
     // callback only reads two registers and the sender field, and counts.
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "net_watch: RECV_OFFSET",
             site,
             |regs: *mut Registers| {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -726,7 +738,8 @@ fn install_pool_close(base: usize) {
     // SAFETY: byte-checked instructions with no relative operand, none of them a jump target; the callback reads rdi
     // and the fields the deposit itself read, and logs (registers untouched).
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "net_watch: POOL_CLOSE_OFFSET",
             site,
             |regs: *mut Registers| {
                 let _ = catch_unwind(AssertUnwindSafe(|| on_pool_close((*regs).rdi as usize)));
@@ -876,6 +889,59 @@ pub fn log_links_now(why: &str) {
 /// table is busy: `try_lock`, any thread).
 pub(crate) fn last_in_age(peer: u64) -> Option<Duration> {
     PEERS.try_lock().ok()?.as_ref()?.get(&peer)?.inbound.last.map(|t| t.elapsed())
+}
+
+/// The Steam exports [`link_brief`] calls, resolved once a process (0: not yet; steam_api64 not loaded then).
+static P2P_ACCESSOR: AtomicUsize = AtomicUsize::new(0);
+static P2P_GET_STATE: AtomicUsize = AtomicUsize::new(0);
+
+/// Spec 2026-12-08 02 (member-state probes, PORT item 144): the last packet in and out for `peer` and Steam's P2P
+/// active/error flags, in one short text. The two Steam exports are looked up once (no OS call per line); the table is
+/// read with `try_lock` (any thread).
+pub(crate) fn link_brief(peer: u64) -> String {
+    type Accessor = unsafe extern "C" fn() -> *mut std::ffi::c_void;
+    type GetState = unsafe extern "C" fn(*mut std::ffi::c_void, u64, *mut P2PSessionState) -> bool;
+    let ages = PEERS.try_lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&peer).map(|p| (p.inbound.last, p.outbound.last))));
+    let ago = |t: Option<Instant>| t.map_or("never".to_string(), |t| format!("{} ms", t.elapsed().as_millis()));
+    let packets = match ages {
+        Some((i, o)) => format!("last packet in {} out {}", ago(i), ago(o)),
+        None => "last packets unknown".to_string(),
+    };
+    if P2P_GET_STATE.load(Ordering::Relaxed) == 0 {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows::core::s;
+        // SAFETY: plain Win32 lookups in the already-loaded steam_api64.dll (once, until found).
+        unsafe {
+            if let Ok(module) = GetModuleHandleA(s!("steam_api64.dll"))
+                && let (Some(a), Some(g)) =
+                    (GetProcAddress(module, s!("SteamAPI_SteamNetworking_v006")), GetProcAddress(module, s!("SteamAPI_ISteamNetworking_GetP2PSessionState")))
+            {
+                P2P_ACCESSOR.store(a as usize, Ordering::Relaxed);
+                P2P_GET_STATE.store(g as usize, Ordering::Relaxed);
+            }
+        }
+    }
+    let (a, g) = (P2P_ACCESSOR.load(Ordering::Relaxed), P2P_GET_STATE.load(Ordering::Relaxed));
+    if a == 0 || g == 0 {
+        return format!("{packets}, p2p unknown");
+    }
+    // SAFETY: the flat-API exports found above (Steamworks SDK signatures); the state struct is ours.
+    let state = unsafe {
+        let iface = std::mem::transmute::<usize, Accessor>(a)();
+        let mut st = P2PSessionState::default();
+        if iface.is_null() {
+            None
+        } else if std::mem::transmute::<usize, GetState>(g)(iface, peer, &mut st) {
+            Some(Some(st))
+        } else {
+            Some(None)
+        }
+    };
+    match state {
+        None => format!("{packets}, p2p unknown"),
+        Some(None) => format!("{packets}, no P2P session"),
+        Some(Some(st)) => format!("{packets}, p2p active {} error {}", st.active, st.error),
+    }
 }
 
 /// Every frame on the game thread.
@@ -1377,7 +1443,7 @@ fn quick_net_tick() {
         return;
     }
     if NET_TICK_CODE.load(Ordering::Relaxed) == 0 {
-        let ok = (0..NET_SLEEP_BYTES.len()).all(|i| peek::<u8>(base + NET_SLEEP_CODE + i) == NET_SLEEP_BYTES[i]);
+        let ok = crate::patch::code_matches(base + NET_SLEEP_CODE, &NET_SLEEP_BYTES);
         NET_TICK_CODE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
         if !ok {
             log::warn!("net: the network thread's sleep does not read as expected; its period is left alone");
@@ -1595,6 +1661,7 @@ fn frame() {
             ticks: ours,
             hooks_ns: FRAME_HOOKS_NS.load(Ordering::Relaxed),
             os_ns: FRAME_OS_NS.load(Ordering::Relaxed),
+            os_once: crate::solo_rules::live_mirror_cheap_reads(),
         };
         if all.total() > c.all_longest.total() {
             c.all_longest = all;
@@ -2646,10 +2713,30 @@ fn hook_tick() {
     let tails: String = if crate::solo_rules::live_net_watch() { String::new() } else { w.long.drain(..).map(|f| f.tail()).collect() };
     drop(w);
     if let Some(line) = hooks_line(&stats, long_frames, &tails)
+        && hook_steady_due(long_frames, now)
         && hook_take_line(hook_line_cap(long_frames))
     {
         log::info!("{line}");
     }
+}
+
+/// docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md decision 1 (`log_budgets`): a window line with only the
+/// slots' time (989 lines, 465 KB on build 24's host) is written every 30 s; a window with a long frame always.
+static HOOK_STEADY: Mutex<Option<(Instant, unseamless_core::log_budget::Steady)>> = Mutex::new(None);
+
+/// Whether this window's line is due (game thread; a busy lock writes it).
+fn hook_steady_due(long_frames: u32, now: Instant) -> bool {
+    if !crate::solo_rules::live_log_budgets() {
+        return true;
+    }
+    let Ok(mut g) = HOOK_STEADY.try_lock() else { return true };
+    let (origin, steady) = g.get_or_insert_with(|| (now, Default::default()));
+    hook_line_due(long_frames, steady, now.saturating_duration_since(*origin).as_secs_f64())
+}
+
+/// The window line's gate (pure): a long frame always writes; the slots' time alone every 30 s.
+fn hook_line_due(long_frames: u32, steady: &mut unseamless_core::log_budget::Steady, now: f64) -> bool {
+    long_frames > 0 || steady.due(0, now, unseamless_core::log_budget::STEADY_SECS)
 }
 
 /// Which cap a window line counts against.
@@ -2674,6 +2761,17 @@ fn take_long_frames() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-08/14 decision 1: the slot-only hook lines every 30 s; a long frame's line always.
+    #[test]
+    fn slot_only_hook_lines_every_30_s() {
+        let mut s = unseamless_core::log_budget::Steady::default();
+        assert!(hook_line_due(0, &mut s, 0.0));
+        assert!(!hook_line_due(0, &mut s, 2.0));
+        assert!(hook_line_due(1, &mut s, 4.0), "a long frame");
+        assert!(!hook_line_due(0, &mut s, 28.0));
+        assert!(hook_line_due(0, &mut s, 30.0));
+    }
 
     /// Spec 2026-12-07b/04 item 1: each slot sums its calls, time and longest call per window; the frame's time is kept
     /// apart and taken per frame; a taken window starts over.
@@ -3403,13 +3501,20 @@ mod tests {
     /// the longest frame's parts carry their own labels; without hook timing it says the hooks were not timed.
     #[test]
     fn ours_adds_the_hooks_with_their_own_label() {
-        let f = OursFrame { ticks: Duration::from_micros(200), hooks_ns: 1_300_000, os_ns: 32_600_000 };
+        let f = OursFrame { ticks: Duration::from_micros(200), hooks_ns: 1_300_000, os_ns: 32_600_000, os_once: false };
         assert_eq!(f.total(), Duration::from_micros(34_100));
         assert_eq!(
             ours_note_split(1, 1, f, true),
             "; ours (module ticks and hooks) over 4 ms in 1 frame(s) (1 of the slow ones), longest 34.1 ms: module ticks 0.2 ms, hooks 1.3 ms, OS queries 32.6 ms"
         );
         assert!(ours_note_split(0, 0, OursFrame::default(), false).contains("hooks not timed"));
+        // Spec 2026-12-08/10: with `mirror_cheap_reads` the OS queries are counted once (inside the ticks and hooks).
+        let once = OursFrame { ticks: Duration::from_micros(20_200), hooks_ns: 1_300_000, os_ns: 19_600_000, os_once: true };
+        assert_eq!(once.total(), Duration::from_micros(21_500));
+        assert_eq!(
+            ours_note_split(1, 1, once, true),
+            "; ours (module ticks and hooks) over 4 ms in 1 frame(s) (1 of the slow ones), longest 21.5 ms: module ticks 20.2 ms, hooks 1.3 ms, of which OS queries 19.6 ms"
+        );
         // Build 23's note is unchanged for the switch off.
         assert_eq!(
             ours_note(0, 0, Duration::from_micros(700)),

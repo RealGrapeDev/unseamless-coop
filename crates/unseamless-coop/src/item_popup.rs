@@ -386,19 +386,84 @@ pub(crate) fn award_start() -> Option<AwardProbe> {
 }
 
 impl AwardProbe {
-    /// After the award's call: the P1 line, and P2's window starts.
-    pub(crate) fn end(self, lot: u32, r8: u32, r9: u32, caller: usize) {
+    /// After the award's call: the P1 line, and P2's window starts. `ret`: the award call's return address (absolute,
+    /// read at the hook's entry), `rsp` the entry stack pointer (spec 2026-12-08/14 decision 4: [`caller_label`]).
+    pub(crate) fn end(self, lot: u32, r8: u32, r9: u32, ret: usize, rsp: usize) {
         let after = read();
         if let Ok(mut w) = WATCH.try_lock() {
             w.get_or_insert_with(Watch::default).window_from = Some(Instant::now());
         }
         if crate::door_watch::take_line(&AWARD_LINES, AWARD_LINES_MAX, "items: award lines") {
+            let caller = caller_label(ret, rsp);
             log::info!(
-                "items: award lot {lot} mode {r8}/{r9} caller rva {caller:#x} - before: {}; after: {}",
+                "items: award lot {lot} mode {r8}/{r9} caller {caller} - before: {}; after: {}",
                 before_text(self.before.as_ref()),
                 after_text(self.before.as_ref(), after.as_ref())
             );
         }
+    }
+}
+
+/// docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md decision 4: build 24 printed the guest's award caller
+/// as `rva 0x9953a2ab1`, an offset past the exe (the return address lies in no module: a hook's trampoline calls the
+/// award). The caller is now `eldenring+{rva}` inside the exe, `{module}+{offset}` inside another module (one OS
+/// question, only for an address outside the exe; the award lines are capped at [`AWARD_LINES_MAX`]), else the absolute
+/// address with the first exe return address found in the next [`CALLER_SCAN`] stack slots (the code that called the
+/// trampoline). Review: a slot counts only if it points into the exe right after a call instruction
+/// ([`follows_call`]); a data pointer or a spilled argument into the exe's data is passed over, and the line says the
+/// address came from a stack scan.
+fn caller_label(ret: usize, rsp: usize) -> String {
+    let base = BASE.load(Ordering::Relaxed);
+    let size = if base != 0 { crate::net_watch::image_size(base) } else { 0 };
+    // At least 0x1000 into the image (past its headers), so the 7 bytes before it are the image's own.
+    let in_exe = |v: usize| base != 0 && v >= base + 0x1000 && v - base < size;
+    let next = if in_exe(ret) || rsp < 0x10000 {
+        None
+    } else {
+        // The entry stack's slots above the return address (this thread's own stack, read while it runs); the 7 bytes
+        // before a candidate are read only where the OS says they are readable (the exe's image).
+        (1..=CALLER_SCAN).map(|i| field::<usize>(rsp, i * 8)).find(|v| {
+            in_exe(*v) && crate::door_watch::readable(*v - 7, 7) && follows_call(field::<[u8; 7]>(*v - 7, 0))
+        })
+    };
+    caller_text(ret, base, size, next, crate::crashdump::owning_module)
+}
+
+/// Stack slots [`caller_label`] reads for an exe return address past a trampoline.
+const CALLER_SCAN: usize = 16;
+
+/// Whether the 7 bytes before an address end in an x64 call instruction (pure; review of spec 2026-12-08/14): a return
+/// address follows `call rel32` (E8), `call [rip+disp32]` (FF 15), or `call r/m64` (FF /2) through a register, `[reg]`,
+/// `[reg+disp8]` or `[reg+disp32]`, with or without a SIB byte (a REX prefix before FF changes nothing here).
+fn follows_call(b: [u8; 7]) -> bool {
+    // `FF` then a ModRM byte with reg field 2 (call), mod `md` and r/m `rm` (`None`: any r/m).
+    let call = |at: usize, md: u8, rm: Option<u8>| {
+        let m = b[at + 1];
+        b[at] == 0xFF && (m >> 3) & 7 == 2 && m >> 6 == md && rm.is_none_or(|r| m & 7 == r)
+    };
+    let rm_of = |at: usize| b[at + 1] & 7;
+    b[2] == 0xE8
+        || (b[1] == 0xFF && b[2] == 0x15)
+        || call(5, 3, None)
+        || (call(5, 0, None) && !matches!(rm_of(5), 4 | 5))
+        || (call(4, 1, None) && rm_of(4) != 4)
+        || call(3, 1, Some(4))
+        || (call(1, 2, None) && rm_of(1) != 4)
+        || call(0, 2, Some(4))
+}
+
+/// The caller's words (pure; `module` names the module that owns an address, asked only outside the exe).
+fn caller_text(ret: usize, base: usize, size: usize, next_exe: Option<usize>, module: impl Fn(usize) -> Option<String>) -> String {
+    if ret == 0 {
+        return "unknown".to_string();
+    }
+    if base != 0 && ret > base && ret - base < size {
+        return format!("eldenring+{:#x}", ret - base);
+    }
+    let after = next_exe.map_or(String::new(), |v| format!(", called from eldenring+{:#x} (stack scan: the first exe return address)", v - base));
+    match module(ret) {
+        Some(m) => format!("{m}{after}"),
+        None => format!("{ret:#x} (no module){after}"),
     }
 }
 
@@ -703,6 +768,40 @@ pub fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-08/14 decision 4: the award caller is named inside the exe, inside another module, or as an address
+    /// in no module with the exe code that called it.
+    #[test]
+    fn the_award_caller_names_its_module() {
+        let base = 0x7ff6_0000_0000usize;
+        let none = |_: usize| None;
+        assert_eq!(caller_text(base + 0x5698c2, base, 0x500_0000, None, none), "eldenring+0x5698c2");
+        let dll = |_: usize| Some("unseamless_coop.dll+0x1234".to_string());
+        assert_eq!(caller_text(0x7ffa_0000_1234, base, 0x500_0000, None, dll), "unseamless_coop.dll+0x1234");
+        assert_eq!(
+            caller_text(0x1_0000_2ab1, base, 0x500_0000, Some(base + 0xea_afe9), none),
+            "0x100002ab1 (no module), called from eldenring+0xeaafe9 (stack scan: the first exe return address)"
+        );
+        assert_eq!(caller_text(0, base, 0x500_0000, None, none), "unknown");
+    }
+
+    /// Review of spec 2026-12-08/14: the stack scan takes an exe address only right after a call instruction, so a data
+    /// pointer into the exe (an ItemLot or param table) is never printed as the caller.
+    #[test]
+    fn only_an_address_after_a_call_is_a_return_address() {
+        assert!(follows_call([0x90, 0x90, 0xE8, 0x10, 0x20, 0x30, 0x40]), "call rel32");
+        assert!(follows_call([0x90, 0xFF, 0x15, 0x10, 0x20, 0x30, 0x40]), "call [rip+disp32]");
+        assert!(follows_call([0x90, 0x90, 0x90, 0x90, 0x41, 0xFF, 0xD2]), "call r10");
+        assert!(follows_call([0x90, 0x90, 0x90, 0x90, 0x90, 0xFF, 0x10]), "call [rax]");
+        assert!(follows_call([0x90, 0x90, 0x90, 0x90, 0xFF, 0x50, 0x08]), "call [rax+8]");
+        assert!(follows_call([0x90, 0x90, 0x90, 0xFF, 0x54, 0x24, 0x08]), "call [rsp+8]");
+        assert!(follows_call([0x90, 0xFF, 0x90, 0x00, 0x01, 0x00, 0x00]), "call [rax+0x100]");
+        assert!(follows_call([0xFF, 0x94, 0x24, 0x00, 0x01, 0x00, 0x00]), "call [rsp+0x100]");
+        assert!(!follows_call([0; 7]), "zeroed data");
+        assert!(!follows_call([0x48, 0x8B, 0x05, 0x10, 0x20, 0x30, 0x40]), "a mov");
+        assert!(!follows_call([0x90, 0x90, 0x90, 0x90, 0x90, 0xFF, 0xE0]), "jmp rax is not a call");
+        assert!(!follows_call([0x90, 0x90, 0x90, 0x90, 0x90, 0xFF, 0x30]), "push [rax] is not a call");
+    }
 
     fn view(handle: usize, handle_id: u64, top: usize, top_id: u64) -> View {
         View { handle, handle_id, top, top_id, popup: top != 0, ..View::default() }

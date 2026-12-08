@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use eldenring::cs::{EquipParamGoods, SoloParamRepository};
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::notifications::{DEFAULT_TOAST_SECS, Severity};
 
 const HOST_CANDIDATES: [u32; 3] = [8189, 8192, 8860];
@@ -505,7 +505,7 @@ pub fn install(base: usize) {
         let site = base + (va - 0x1_4000_0000);
         // SAFETY: a byte-verified entry (mov/push/sub/mov only in the stolen bytes); the body returns our static
         // string for our ids and calls the original otherwise.
-        match unsafe { hook_closure_retn(site, text_hook(which, name), CallbackOption::None, HookFlags::empty()) } {
+        match unsafe { crate::hook::place_retn(name, site, text_hook(which, name), CallbackOption::None, HookFlags::empty()) } {
             Ok(h) => std::mem::forget(h),
             Err(e) => {
                 log::error!("session_items: hooking the {name} getter failed: {e:?}");
@@ -514,7 +514,7 @@ pub fn install(base: usize) {
         }
     }
     // SAFETY: a byte-verified entry (push/sub/mov only in the stolen bytes); the callback only reads its arguments.
-    match unsafe { hook_closure_jmp_back(use_site, on_use, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_jmp_back("session_items: the goods use", use_site, on_use, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             ARMED.store(true, Ordering::Relaxed);

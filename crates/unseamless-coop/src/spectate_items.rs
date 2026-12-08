@@ -63,7 +63,7 @@ use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::spectate::{ShownSkill, Skill, shown_skill};
 
 /// Progress kind: this player's bottom-left items (four "id count" pairs: right, left, spell, quick item).
@@ -268,8 +268,8 @@ fn decode(text: &str) -> Option<Items> {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reading our own process's code bytes.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 /// Byte checks of the game functions used here, and the formatter's entry hook (done once at install).
@@ -293,7 +293,7 @@ pub fn install(base: usize) {
     let site = base + FORMAT_OFFSET;
     // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the callback reads or
     // changes only the formatter's own arguments, and only inside a HUD step on the same thread.
-    match unsafe { hook_closure_jmp_back(site, on_format, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_jmp_back("spectate_items: FORMAT_OFFSET", site, on_format, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             FORMAT_HOOKED.store(1, Ordering::Relaxed);
@@ -451,7 +451,7 @@ fn install_skill(base: usize) {
     // instructions with no call and no branch into them from anywhere in the image; the callback acts only inside a HUD
     // step on the same thread (thread-local state), reads or changes only the step's own skill pair, and calls only the
     // game's own lookup on it.
-    match unsafe { hook_closure_jmp_back(site, on_skill_site, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_jmp_back("spectate_items: SKILL_SITE_OFFSET", site, on_skill_site, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             SKILL_HOOKED.store(1, Ordering::Relaxed);

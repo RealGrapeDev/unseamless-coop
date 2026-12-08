@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, CSTaskGroupIndex, GameDataMan, LobbyState, ProtocolState};
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::config::{AutoSession, Config};
 use unseamless_core::util::{FrameThrottle, Latch};
 use windows::Win32::System::LibraryLoader::GetModuleHandleA;
@@ -645,6 +645,8 @@ pub fn install_hooks(config: &Config) {
     install_host_accept_trace(config);
     // Read-only stall-B session-machine + P2P-callback observation (B0/B1 of the stall-B aim sheet).
     install_stall_b_trace(config);
+    // Spec 2026-12-08 02: the roster-add pre-step, the KickMember probe and the member-state probes.
+    install_join_guard(config);
     // ★ Type-5 producer: latch the peer member off the endpoint-set writer + resolve the game's send fn.
     install_type5_trace(config);
     // ★ Receive-side type-5 de-risk: read-only validator hook (fires iff a delivered type-5 reaches the pump).
@@ -783,12 +785,9 @@ fn install_initiation_hook(name: &'static str, addr: usize, expect: &'static [u8
     // Anti-drift guard: confirm the charted entry is still what we expect before rewriting live
     // code — after a game update a stale offset would land mid-function and patch garbage. The warn
     // line dumps the observed bytes, so a drift report doubles as the first re-chart datum.
-    // SAFETY: `addr..addr+expect.len()` is the live exe base + a charted `.text` offset — inside the
-    // mapped, readable image (the image is orders of magnitude larger than the offset). Read-only,
-    // byte-at-a-time (no reference formed over memory we don't own).
-    let seen: Vec<u8> =
-        (0..expect.len()).map(|i| unsafe { ((addr + i) as *const u8).read_volatile() }).collect();
-    if seen != expect {
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    if !crate::patch::code_matches(addr, expect) {
+        let seen = crate::patch::code_view(addr, expect.len());
         log::warn!(
             "session-probe: {name} entry at {addr:#x} reads {seen:02x?}, expected {expect:02x?} \
              (offset drifted — game update?); hook not placed. Re-chart per docs/SESSION-RE-FINDINGS.md"
@@ -1564,12 +1563,10 @@ fn install_create_gate_trace(config: &Config) {
 /// anti-drift guard both the fabrication write (leg-B entry) and the mid-function `legb-finalize` hook
 /// gate on — a game update that shifts an offset reads different bytes and withholds the risky action.
 fn prologue_ok(name: &str, addr: usize, expected: &[u8]) -> bool {
-    // SAFETY: `addr` = live exe base + a charted `.text` offset — inside the mapped, readable image
-    // (orders of magnitude larger than the offset). Read-only, no reference over foreign memory.
-    let seen: Vec<u8> = (0..expected.len())
-        .map(|i| unsafe { ((addr + i) as *const u8).read_volatile() })
-        .collect();
-    if seen != expected {
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149); a hook or patch
+    // of ours on the site is refused by `hook::place_*` / `patch_bytes` themselves.
+    if !crate::patch::code_matches(addr, expected) {
+        let seen = crate::patch::code_view(addr, expected.len());
         log::warn!("session-probe: {name} at {addr:#x} reads {seen:02x?}, expected {expected:02x?}");
         return false;
     }
@@ -1599,8 +1596,8 @@ fn place_jmp_back_hook(
     body: fn(&'static str, *mut Registers),
 ) -> Result<(), String> {
     // One hook per entry, and never on top of another hook's jump (see `hook_allowed`).
-    // SAFETY: `addr` is a charted code address inside the mapped image; six bytes are read.
-    let head: [u8; 6] = std::array::from_fn(|i| unsafe { ((addr + i) as *const u8).read_volatile() });
+    // The live bytes, our own hooks included (this check must see a jump already there).
+    let head: [u8; 6] = crate::patch::live_code::<6>(addr);
     let image = (IMAGE.load(Ordering::Relaxed), IMAGE_SIZE.load(Ordering::Relaxed));
     let allowed = hook_allowed(&HOOKED.lock().unwrap_or_else(|e| e.into_inner()), addr, head, image);
     if let Err(why) = allowed {
@@ -1612,7 +1609,8 @@ fn place_jmp_back_hook(
     // and panic-firewalled. Mutating bodies are separately opt-in: leg-B fabrication is prologue-
     // guarded, and peer registration validates the manager/pool layout and runs on its worker thread.
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            name,
             addr,
             move |regs: *mut Registers| body(name, regs),
             CallbackOption::None,
@@ -2449,7 +2447,11 @@ fn install_host_accept_trace(config: &Config) {
         }
         install_offset_hook("host-admit-gate-c", exe_base + HOST_ADMIT_GATEC_OFFSET, log_host_admit_gatec);
         install_offset_hook("host-admit-success", exe_base + HOST_ADMIT_SUCCESS_OFFSET, log_host_admit_success);
-        install_offset_hook("host-roster-add", exe_base + HOST_ROSTER_ADD_OFFSET, log_host_roster_add);
+        // Spec 2026-12-08 02: the one roster-add hook also runs `boss_clear_joinable`'s pre-step.
+        ROSTER_TRACE.store(true, Ordering::Relaxed);
+        if prologue_ok("host-roster-add", exe_base + HOST_ROSTER_ADD_OFFSET, &HOST_ROSTER_ADD_PROLOGUE) {
+            install_offset_hook("host-roster-add", exe_base + HOST_ROSTER_ADD_OFFSET, on_roster_add);
+        }
         install_offset_hook("add-peer", exe_base + ADD_PEER_OFFSET, log_add_peer);
     }
     install_offset_hook("host-worker-drain", exe_base + HOST_WORKER_DRAIN_OFFSET, log_host_worker_drain);
@@ -2726,9 +2728,8 @@ fn log_host_send_phase(_name: &'static str, regs: *mut Registers) {
             String::new()
         };
         log::info!(
-            "session-probe: ★ HOST-SEND-PHASE #{n} — 0x142403290(rcx={:#x}) — the host session's type-6 \
-             init-data send step RAN (it searches the pending-conn queue for the joiner member and \
-             sends); if this fires but no SendP2PPacket follows, the member lookup/endpoint is the gate{extra}",
+            "session-probe: ★ HOST-SEND-PHASE #{n} — 0x142403290(rcx={:#x}) — the host session's kick step \
+             (sends kind 6, the member's leave) RAN: it looks the member up and sends it the leave{extra}",
             r.rcx,
         );
     }));
@@ -2741,6 +2742,14 @@ fn log_game_send(_name: &'static str, regs: *mut Registers) {
     // Fork (2026-12-02): every game packet is counted per player (net_watch).
     // SAFETY: ilhook entry registers (read only): rdx = the destination Steam id, r9d = the length.
     let _ = std::panic::catch_unwind(|| unsafe { crate::net_watch::on_send((*regs).rdx, (*regs).r9 as u32) });
+    // Spec 2026-12-08 02: the newest packets out, for the member close's line.
+    if crate::solo_rules::live_session_drop_watch()
+        && let Ok(mut ring) = OUT_RING.try_lock()
+    {
+        // SAFETY: ilhook entry registers (read only).
+        let (to, len) = unsafe { ((*regs).rdx, (*regs).r9 as u32) };
+        ring_push(&mut ring, (crate::net_watch::mono_ms(), to, len), OUT_KEPT);
+    }
     let n = GAME_SEND_LOGS.fetch_add(1, Ordering::Relaxed);
     if n >= 12 {
         return;
@@ -3054,8 +3063,11 @@ fn log_member_left(_name: &'static str, regs: *mut Registers) {
             format!("lobby={:?} protocol={:?}", st.lobby_state, st.protocol_state)
         })
         .unwrap_or_default();
+        // Spec 2026-12-08 02: on the host, the P2P close callers of the last 2 s and its block.
+        let host = crate::boss_clear::session_manager().is_some_and(|sm| peek::<u32>(sm + 0xc) == 3);
+        let extra = if host && crate::solo_rules::live_session_drop_watch() { member_left_context() } else { String::new() };
         log::info!(
-            "session-probe: ★ MEMBER-LEFT — 0x140cb71e0 told {} left (r8={:#x}) caller rva={caller_rva:#x} | {state}",
+            "session-probe: ★ MEMBER-LEFT — 0x140cb71e0 told {} left (r8={:#x}) caller rva={caller_rva:#x} | {state}{extra}",
             unseamless_core::diagnostics::peer_tag(id),
             r.r8,
         );
@@ -3281,6 +3293,12 @@ static LEAVE_REQUEST_LOGS: AtomicU32 = AtomicU32::new(0);
 fn log_leave_request(name: &'static str, regs: *mut Registers) {
     // Spec 2026-12-07c/01: the ping ring writes around it (next frame), and the guest's drop probe reads the host member.
     PING_EVENTS_PENDING.fetch_or(PENDING_LEAVE, Ordering::Relaxed);
+    // Spec 2026-12-08 02: a joining or joined guest's kick leave (auto_session's refusal wait reads it).
+    // SAFETY: ilhook entry registers (read only): rdx = the code.
+    let code = unsafe { (*regs).rdx };
+    if (code >> 32) as u32 == unseamless_core::session_join::REFUSED_CODE && std::panic::catch_unwind(this_game_joins).unwrap_or(false) {
+        *LAST_REFUSAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
     if crate::solo_rules::live_session_drop_watch() {
         // SAFETY: ilhook entry registers (read only): rcx = the session, rdx = the code.
         let (session, code) = unsafe { ((*regs).rcx as usize, (*regs).rdx) };
@@ -3889,6 +3907,10 @@ fn patch_bytes(addr: usize, bytes: &[u8]) -> Result<(), String> {
     use windows::Win32::System::Memory::{
         PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualProtect,
     };
+    if let Some(why) = crate::patch::write_refused(addr, bytes.len()) {
+        return Err(why);
+    }
+    let before = crate::patch::live_view(addr, bytes.len());
     // SAFETY: `addr` is a charted, resident function entry in our own process image. We flip its page(s) to
     // RWX, overwrite the leading bytes, restore the old protection, and flush the icache — the standard
     // in-process code patch. The caller supplies a self-contained instruction sequence ending in `ret`.
@@ -3905,6 +3927,7 @@ fn patch_bytes(addr: usize, bytes: &[u8]) -> Result<(), String> {
             n,
         );
     }
+    crate::patch::record_write("session_probe: a code patch", crate::patch::WriteKind::Patch, addr, &before, bytes);
     Ok(())
 }
 
@@ -9877,6 +9900,8 @@ fn note_entry(kind: EntryKind, regs: *mut Registers) {
 /// Every frame on the game thread (the session-actions feature, after `world_load::tick`), `rejoin_watch` on: keep `G`
 /// and the last load's time for the veto hook, and finish the container entry notes of earlier frames.
 pub(crate) fn rejoin_tick() {
+    // Spec 2026-12-08 02: the member-state lines and the host's reopen (their own switches).
+    join_guard_tick();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !crate::solo_rules::live_rejoin_watch() {
             return;
@@ -10092,7 +10117,11 @@ pub(crate) fn last_join_end() -> Option<(u32, JoinEnd, Instant)> {
 }
 
 fn set_last_join_end(serial: u32, end: JoinEnd) {
-    *LAST_JOIN_END.lock().unwrap_or_else(|e| e.into_inner()) = Some((serial, end, Instant::now()));
+    let now = Instant::now();
+    if end == JoinEnd::Joined {
+        *LAST_JOINED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
+    *LAST_JOIN_END.lock().unwrap_or_else(|e| e.into_inner()) = Some((serial, end, now));
 }
 
 /// The standup step a [`JoinEnd::NoSocketLayer`] end names in its line (pure): `STANDUP_FAILED_AT`'s step.
@@ -10723,9 +10752,610 @@ fn last_p2p_state_text(peer: u64) -> String {
     }
 }
 
+// ---- A guest always gets back in (docs/plans/2026-12-08/02-rejoin-after-a-boss-kill-and-travel-drops.md, PORT item 144) ----
+//
+// Static analysis of 2.7.2.0 (read-only, in our own words; the pure decisions are `unseamless_core::session_join`):
+// - the host's roster add (`0x140CB5FE0`, rcx the session manager) kicks a new player through the network manager's
+//   KickMember (`0x1423FA3D0`, its slot +0x20: rcx the registry, edx the session id, r8 the Steam id) when the manager's
+//   +0x250 or +0x18 is set, after a failed owner-map add, or after the summon-limit checks; each branch returns to its own
+//   site (`KICK_RETURN_RVAS`), and the boss kill's "close to joiners" has a fifth (its kick-all). The kick sends the
+//   member's leave (message kind 6): the guest's game leaves with 0x81040007;
+// - a session member (`SessionMemberSteam`, vtable `0x1431FFED8`) moves through +0x68 states: its transport's connected
+//   and disconnected callbacks (`0x142404B60`, `0x142404C00`: +0x144 set or cleared; a disconnect in state 2 arms the
+//   lost timer `0x142404570`, whose deadline is now + the session's +0x78 ms, queues state 3 `0x1424056F0` and sets
+//   +0x141); the waiting state `0x142405230` gives up when +0x141 is set, +0x144 is 0, or the time limit at +0x48 passed;
+//   lost (`0x142404EA0`) closes the host's member (`0x1424053E0`: +0x68 = 0 after a disconnect notice);
+// - the game's P2P channel close is called by the socket manager's deferred-close flush (`0x142645100`, its list
+//   +0x1A0..+0x1A8) and its accept/set-up (`0x142643F90`).
+//
+// Hooks (all read-only but the roster add's pre-step): the roster add (`boss_clear_joinable`: a kept host session's
+// stray +0x18 is cleared before the add reads it), KickMember (its branch, the kicked peer and, with `kick_reopen`, the
+// host's reopen for its kicked partner), and the member-state probes (`session_drop_watch`; logged from the frame tick).
+
+/// push-heavy entry: mov rax,rsp; push rbp; push rdi; push r12; push r14; push r15; lea rbp,[rax-2D8h] (18 bytes, no
+/// relative instruction).
+const HOST_ROSTER_ADD_PROLOGUE: [u8; 18] = [0x48, 0x8B, 0xC4, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x28, 0xFD, 0xFF, 0xFF];
+/// The network manager's KickMember.
+const KICK_MEMBER_OFFSET: usize = 0x1_423f_a3d0 - 0x1_4000_0000;
+/// push rdi; push r14; push r15; sub rsp,40h; mov qword [rsp+20h],-2 (19 bytes, no relative instruction).
+const KICK_MEMBER_PROLOGUE: [u8; 19] = [0x40, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
+/// KickMember's charted return sites (the core's `KICK_RETURN_SITES`; checked by scripts/port/check-source.cjs).
+const KICK_RETURN_RVAS: [usize; 5] = [0xcb_616a, 0xcb_62d0, 0xcb_630c, 0xcb_64a9, 0xcb_1739];
+/// The session member's class.
+const MEMBER_VTABLE_OFFSET: usize = 0x1_431f_fed8 - 0x1_4000_0000;
+/// The member's transport callbacks: disconnected and connected (push rdi; sub rsp,40h; mov qword [rsp+20h],-2).
+const MEMBER_DISCONNECTED_OFFSET: usize = 0x1_4240_4c00 - 0x1_4000_0000;
+const MEMBER_DISCONNECTED_PROLOGUE: [u8; 15] = [0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
+const MEMBER_CONNECTED_OFFSET: usize = 0x1_4240_4b60 - 0x1_4000_0000;
+const MEMBER_CONNECTED_PROLOGUE: [u8; 15] = [0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
+/// The lost timer's arming (push rbp; push rsi; push rdi; sub rsp,30h; mov qword [rsp+20h],-2).
+const MEMBER_LOST_TIMER_OFFSET: usize = 0x1_4240_4570 - 0x1_4000_0000;
+const MEMBER_LOST_TIMER_PROLOGUE: [u8; 17] = [0x40, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
+/// State 3 (push rdi; sub rsp,20h; cmp dword [rcx+68h],2; mov rdi,rcx; je +0Ah: the short branch is relocated by the
+/// hook library, its target inside the function).
+const MEMBER_STATE3_OFFSET: usize = 0x1_4240_56f0 - 0x1_4000_0000;
+const MEMBER_STATE3_PROLOGUE: [u8; 15] = [0x40, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x79, 0x68, 0x02, 0x48, 0x8B, 0xF9, 0x74, 0x0A];
+/// Lost (mov [rsp+10h],rbx; push rdi; sub rsp,20h; mov rdi,rcx; sub rcx,-80h).
+const MEMBER_LOST_OFFSET: usize = 0x1_4240_4ea0 - 0x1_4000_0000;
+const MEMBER_LOST_PROLOGUE: [u8; 17] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x48, 0x83, 0xE9, 0x80];
+/// Close (mov rax,rsp; push rdi; sub rsp,200h; mov qword [rsp+28h],-2).
+const MEMBER_CLOSE_OFFSET: usize = 0x1_4240_53e0 - 0x1_4000_0000;
+const MEMBER_CLOSE_PROLOGUE: [u8; 20] = [0x48, 0x8B, 0xC4, 0x57, 0x48, 0x81, 0xEC, 0x00, 0x02, 0x00, 0x00, 0x48, 0xC7, 0x44, 0x24, 0x28, 0xFE, 0xFF, 0xFF, 0xFF];
+/// The waiting state (push rbx; sub rsp,20h; mov eax,[rcx+144h]; mov rbx,rcx).
+const MEMBER_WAITING_OFFSET: usize = 0x1_4240_5230 - 0x1_4000_0000;
+const MEMBER_WAITING_PROLOGUE: [u8; 15] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x81, 0x44, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xD9];
+/// The P2P channel close's two callers: the socket manager's accept/set-up and its deferred-close flush.
+const P2P_CLOSE_SETUP_OFFSET: usize = 0x1_4264_3f90 - 0x1_4000_0000;
+const P2P_CLOSE_SETUP_PROLOGUE: [u8; 19] = [0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x48, 0x8D, 0x6C, 0x24, 0x80, 0x48, 0x81, 0xEC, 0x80, 0x01, 0x00, 0x00];
+const P2P_CLOSE_FLUSH_OFFSET: usize = 0x1_4264_5100 - 0x1_4000_0000;
+const P2P_CLOSE_FLUSH_PROLOGUE: [u8; 17] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x99, 0xA0, 0x01, 0x00, 0x00];
+
+/// The roster add's trace (`[debug.probes] instrument_host_accept`) rides on the one roster-add hook.
+static ROSTER_TRACE: AtomicBool = AtomicBool::new(false);
+/// The roster add's line: its last values (lobby, +0x18, +0x250, entries) and its cap.
+static ROSTER_ADD_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+/// When the roster add's last line was written (mono ms; 0: none yet).
+static ROSTER_ADD_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static ROSTER_ADD_LINES: AtomicU32 = AtomicU32::new(0);
+const ROSTER_ADD_LINES_MAX: u32 = 40;
+/// The same roster add values are written again after this long (every later rejoin gets its line, review of spec 02).
+const ROSTER_ADD_REPEAT_MS: u64 = 5_000;
+static KICK_LINES: AtomicU32 = AtomicU32::new(0);
+const KICK_LINES_MAX: u32 = 40;
+/// The host's kicked partner waiting for its reopen: (peer, when, the host seen alone since).
+static PENDING_KICK: Mutex<Option<(u64, Instant, bool)>> = Mutex::new(None);
+/// The host's last automatic reopen.
+static LAST_REOPEN: Mutex<Option<Instant>> = Mutex::new(None);
+/// The guest's last "joined", and its last 0x81040007 leave while joining or a Client.
+static LAST_JOINED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_REFUSAL: Mutex<Option<Instant>> = Mutex::new(None);
+/// The member-state events waiting for the frame tick, and their lines.
+static MEMBER_EVENTS: Mutex<Vec<MemberEvent>> = Mutex::new(Vec::new());
+const MEMBER_EVENTS_KEPT: usize = 32;
+/// Two caps (review of spec 02): the drop's kinds (disconnected, lost timer, state 3, lost, close: about 5 lines a leave)
+/// have their own, so routine connects and first waiting looks never spend the drop's evidence.
+static MEMBER_EVENT_LINES: AtomicU32 = AtomicU32::new(0);
+const MEMBER_EVENT_LINES_MAX: u32 = 150;
+static MEMBER_ROUTINE_LINES: AtomicU32 = AtomicU32::new(0);
+const MEMBER_ROUTINE_LINES_MAX: u32 = 30;
+/// The waiting state's last fields per member (it runs every frame while waiting: an event only on a change).
+static WAITING_LAST: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+const WAITING_KEPT: usize = 16;
+/// This game's last map exit (the frame tick's edge of the map exit state): its block then and when (mono ms; 0: none).
+static TRIP_ORIGIN: Mutex<Option<(Option<u32>, u64)>> = Mutex::new(None);
+static EXIT_WAS: AtomicBool = AtomicBool::new(false);
+/// The P2P close callers' calls (mono ms, which, caller rva), the last [`CLOSE_CALLS_KEPT`].
+static CLOSE_CALLS: Mutex<Vec<(u64, &'static str, usize)>> = Mutex::new(Vec::new());
+const CLOSE_CALLS_KEPT: usize = 16;
+/// The game's packets out (mono ms, peer, length), the last [`OUT_KEPT`] (`session_drop_watch` on).
+static OUT_RING: Mutex<Vec<(u64, u64, u32)>> = Mutex::new(Vec::new());
+const OUT_KEPT: usize = 8;
+/// When the last load ended (mono ms; 0: none seen) and whether a load runs (the frame tick's edge).
+static LOAD_END_MS: AtomicU64 = AtomicU64::new(0);
+static LOAD_WAS: AtomicBool = AtomicBool::new(false);
+
+/// One member-state hook's call, read at its entry (the frame tick writes it with the rest of its context).
+#[derive(Clone, Debug)]
+struct MemberEvent {
+    at_ms: u64,
+    kind: &'static str,
+    member: usize,
+    /// The member's class is the session member's (else its fields are not read).
+    is_member: bool,
+    peer: u64,
+    host: u8,
+    state: u32,
+    lost: u8,
+    connected: u32,
+    extra: String,
+    caller: usize,
+    stack: Vec<usize>,
+}
+
+/// Whether the waiting state's fields of `member` changed since its last event (pure apart from the table): the table
+/// keeps the last [`WAITING_KEPT`] members.
+fn waiting_changed(table: &mut Vec<(usize, u64)>, member: usize, fields: u64) -> bool {
+    if let Some(slot) = table.iter_mut().find(|(m, _)| *m == member) {
+        return std::mem::replace(&mut slot.1, fields) != fields;
+    }
+    if table.len() >= WAITING_KEPT {
+        table.remove(0);
+    }
+    table.push((member, fields));
+    true
+}
+
+/// Whether a member-state kind is the drop's evidence (pure): its lines have the larger cap; connected and waiting are
+/// routine (every join, every new member object).
+fn drop_kind(kind: &str) -> bool {
+    !matches!(kind, "member-connected" | "member-waiting")
+}
+
+/// A member-state kind's line cap: its counter, its size and its words.
+fn member_cap(kind: &str) -> (&'static AtomicU32, u32, &'static str) {
+    if drop_kind(kind) {
+        (&MEMBER_EVENT_LINES, MEMBER_EVENT_LINES_MAX, "session_probe: member-state lines (drop kinds)")
+    } else {
+        (&MEMBER_ROUTINE_LINES, MEMBER_ROUTINE_LINES_MAX, "session_probe: member-state lines (connected, waiting)")
+    }
+}
+
+/// Whether the roster add writes its line (pure): new values, a cleared +0x18, or the same values again after
+/// [`ROSTER_ADD_REPEAT_MS`] (`since_last_ms` None: no line yet).
+fn roster_line_due(same_key: bool, cleared: bool, since_last_ms: Option<u64>) -> bool {
+    !same_key || cleared || since_last_ms.is_none_or(|ms| ms >= ROSTER_ADD_REPEAT_MS)
+}
+
+/// Push `item` onto a ring that keeps the last `kept` (pure).
+fn ring_push<T>(ring: &mut Vec<T>, item: T, kept: usize) {
+    if ring.len() >= kept {
+        ring.remove(0);
+    }
+    ring.push(item);
+}
+
+/// The roster add's line key (pure): lobby, +0x18, +0x250 and the entry count in one word.
+fn roster_key(lobby: u32, closed: u8, flag_250: u8, entries: usize) -> u64 {
+    (u64::from(lobby) << 24) | (u64::from(closed) << 16) | (u64::from(flag_250) << 8) | (entries.min(0xff) as u64)
+}
+
+/// The roster add (jmp-back, before its body): `boss_clear_joinable`'s pre-step, then the trace when it is on.
+fn on_roster_add(name: &'static str, regs: *mut Registers) {
+    // SAFETY: ilhook entry registers; rcx = the session manager (compared with the SDK's instance before any read).
+    let sm = unsafe { (*regs).rcx as usize };
+    let _ = std::panic::catch_unwind(|| roster_add_guard(sm));
+    if ROSTER_TRACE.load(Ordering::Relaxed) {
+        log_host_roster_add(name, regs);
+    }
+}
+
+fn roster_add_guard(sm: usize) {
+    // The line is written whatever `boss_clear_joinable` says (off: it still names +0x18); only the clear needs it.
+    if crate::boss_clear::session_manager() != Some(sm) {
+        return;
+    }
+    let (lobby, closed, flag_250) = (peek::<u32>(sm + 0xc), peek::<u8>(sm + crate::boss_clear::SM_CLOSED), peek::<u8>(sm + 0x250));
+    let (first, end) = (peek::<usize>(sm + 0x78), peek::<usize>(sm + 0x80));
+    let count = if first >= 0x10000 && end >= first { (end - first) / 0x100 } else { 0 };
+    let clear = closed != 0 && lobby == 3 && crate::solo_rules::live_boss_clear_joinable() && crate::boss_clear::host_session_kept();
+    if clear {
+        // SAFETY: the live session manager (the SDK's instance) on the thread that runs its roster add; the byte only the
+        // boss kill's "close to joiners" sets (PORT item 144), cleared before the add reads it.
+        unsafe { ((sm + crate::boss_clear::SM_CLOSED) as *mut u8).write_volatile(0) };
+    }
+    let key = roster_key(lobby, closed, flag_250, count);
+    let now = crate::net_watch::mono_ms();
+    let last = ROSTER_ADD_LAST_MS.load(Ordering::Relaxed);
+    let same = ROSTER_ADD_LAST.swap(key, Ordering::Relaxed) == key;
+    if !roster_line_due(same, clear, (last != 0).then(|| now.saturating_sub(last)))
+        || !crate::door_watch::take_line(&ROSTER_ADD_LINES, ROSTER_ADD_LINES_MAX, "session_probe: roster add lines")
+    {
+        return;
+    }
+    ROSTER_ADD_LAST_MS.store(now.max(1), Ordering::Relaxed);
+    let entries: String = crate::boss_clear::session_entries(sm).iter().map(|(_, own, arriving)| format!(" {own}/{arriving}")).collect();
+    log::info!(
+        "session_probe: roster add - SM +0x0C {lobby} +0x18 {closed} +0x250 {flag_250}, entry +0xE9 {}{}",
+        if entries.is_empty() { " none".to_string() } else { format!("{entries} (+0xE9/+0xEA per entry)") },
+        if clear { "; +0x18 cleared" } else { "" }
+    );
+}
+
+/// Whether `peer` is this game's side-channel partner (linked, or its link ended within the kick's minute).
+fn is_partner(peer: u64) -> bool {
+    peer != 0
+        && (crate::coop::linked_peer() == Some(peer)
+            || crate::coop::link_ended_ago(peer).is_some_and(|d| d.as_millis() as u64 <= unseamless_core::session_join::KICK_PENDING_MS))
+}
+
+/// KickMember (jmp-back, read-only): the branch by its return site, the peer and the session; a roster-add kick of the
+/// host's partner in a kept session waits for its reopen (`kick_reopen`). Never suppressed.
+fn on_kick_member(_name: &'static str, regs: *mut Registers) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; r8 points at the kicked Steam id for this call, edx is the session id.
+        let r = unsafe { &*regs };
+        let (rva, _) = caller_of(r);
+        // A charted site names its branch; any other caller is a KickPlayer path.
+        let charted = KICK_RETURN_RVAS.contains(&rva);
+        let branch = unseamless_core::session_join::kick_branch(if charted { rva as u32 } else { u32::MAX });
+        let peer = if r.r8 >= 0x10000 { peek::<u64>(r.r8 as usize) } else { 0 };
+        let session = r.rdx as u32;
+        if crate::door_watch::take_line(&KICK_LINES, KICK_LINES_MAX, "session_probe: kick lines") {
+            log::info!(
+                "session_probe: kick of {} by {} (session {session:#x}, caller rva {rva:#x})",
+                unseamless_core::diagnostics::peer_tag(peer),
+                branch.name()
+            );
+        }
+        if branch.roster_add() && crate::solo_rules::live_kick_reopen() && crate::boss_clear::host_session_kept() && is_partner(peer) {
+            *PENDING_KICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((peer, Instant::now(), false));
+        }
+    }));
+}
+
+/// The guest's last refusal: (its last "joined", the 0x81040007 leave after it), both since this process started.
+pub(crate) fn last_refusal() -> Option<(Instant, Instant)> {
+    let joined = (*LAST_JOINED_AT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let refused = (*LAST_REFUSAL.lock().unwrap_or_else(|e| e.into_inner()))?;
+    (refused >= joined).then_some((joined, refused))
+}
+
+/// A member-state hook (jmp-back, read-only; `session_drop_watch`): the member's fields at the entry, queued for the
+/// frame tick. rcx is the member in every one of them (the disconnected thunk swaps its arguments first).
+fn on_member_state(name: &'static str, regs: *mut Registers) {
+    let (cap, max, _) = member_cap(name);
+    if !crate::solo_rules::live_session_drop_watch() || !crate::door_watch::cap_open(cap, max) {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the member the function works on (its class checked before its fields
+        // are read); rsp = the live stack (eight slots above it read).
+        let r = unsafe { &*regs };
+        let base = ADMIT_EXE_BASE.load(Ordering::Relaxed);
+        let member = r.rcx as usize;
+        let is_member = base != 0 && member >= 0x10000 && member.is_multiple_of(8) && peek::<usize>(member) == base + MEMBER_VTABLE_OFFSET;
+        let (state, lost, connected) =
+            if is_member { (peek::<u32>(member + 0x68), peek::<u8>(member + 0x141), peek::<u32>(member + 0x144)) } else { (0, 0, 0) };
+        let extra = match name {
+            "member-waiting" if is_member => {
+                let fields = (u64::from(state) << 40) | (u64::from(lost) << 32) | u64::from(connected);
+                let Ok(mut table) = WAITING_LAST.try_lock() else { return };
+                if !waiting_changed(&mut table, member, fields) {
+                    return;
+                }
+                format!("time limit +0x48 {}", peek::<u64>(member + 0x48))
+            }
+            "member-lost-timer" if is_member => {
+                let owner = peek::<usize>(member + 0x60);
+                format!("deadline in {} ms (session +0x78)", if owner >= 0x10000 { peek::<u32>(owner + 0x78) } else { 0 })
+            }
+            _ => String::new(),
+        };
+        let (caller, _) = caller_of(r);
+        let stack: Vec<usize> = (1..9)
+            .map(|i| peek::<usize>(r.rsp as usize + i * 8))
+            .filter(|v| base != 0 && *v > base + 0x1000 && *v < base + 0x0300_0000)
+            .map(|v| v - base)
+            .collect();
+        let event = MemberEvent {
+            at_ms: crate::net_watch::mono_ms(),
+            kind: name,
+            member,
+            is_member,
+            peer: if is_member { peek::<u64>(member + 0x80) } else { 0 },
+            host: if is_member { peek::<u8>(member + 0x150) } else { 0 },
+            state,
+            lost,
+            connected,
+            extra,
+            caller,
+            stack,
+        };
+        if let Ok(mut events) = MEMBER_EVENTS.try_lock() {
+            ring_push(&mut events, event, MEMBER_EVENTS_KEPT);
+        }
+    }));
+}
+
+/// A P2P channel close caller (jmp-back, read-only; `session_drop_watch`): kept for the host's MEMBER-LEFT line. The
+/// flush counts only with its list not empty (it runs every worker tick); the accept/set-up is named as having run
+/// (only some of its paths close a channel, and the hook sees only its entry).
+fn on_p2p_close_caller(name: &'static str, regs: *mut Registers) {
+    if !crate::solo_rules::live_session_drop_watch() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: ilhook entry registers; rcx = the socket manager (its close list's two ends read).
+        let r = unsafe { &*regs };
+        if name == "p2p-close-flush" && peek::<usize>(r.rcx as usize + 0x1a0) == peek::<usize>(r.rcx as usize + 0x1a8) {
+            return;
+        }
+        let (rva, _) = caller_of(r);
+        let label = if name == "p2p-close-flush" { "deferred-close flush (list not empty)" } else { "accept/set-up ran (it may close nothing)" };
+        if let Ok(mut calls) = CLOSE_CALLS.try_lock() {
+            ring_push(&mut calls, (crate::net_watch::mono_ms(), label, rva), CLOSE_CALLS_KEPT);
+        }
+    }));
+}
+
+/// The host's MEMBER-LEFT part (`session_drop_watch`): the P2P close callers of the last 2 s, this game's block now and
+/// the block its last map exit (the trip) started from.
+fn member_left_context() -> String {
+    let now = crate::net_watch::mono_ms();
+    let calls: String = CLOSE_CALLS
+        .try_lock()
+        .map(|c| {
+            c.iter()
+                .filter(|(at, _, _)| now.saturating_sub(*at) <= 2_000)
+                .map(|(at, name, rva)| format!(" {name} {} ms ago (caller rva {rva:#x})", now.saturating_sub(*at)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let block = |b: Option<u32>| b.map_or("?".to_string(), |b| format!("{b:#x}"));
+    let origin = match TRIP_ORIGIN.try_lock().map(|o| *o) {
+        Ok(Some((b, at))) => format!("{} ({} ms ago)", block(b), now.saturating_sub(at)),
+        Ok(None) => "none seen".to_string(),
+        Err(_) => "busy".to_string(),
+    };
+    format!(
+        " | P2P close callers in the last 2 s:{} | host block now {}, trip origin block {origin}",
+        if calls.is_empty() { " none".to_string() } else { calls },
+        block(crate::boss_rules::own_block())
+    )
+}
+
+/// The last messages in and out for `peer` (the close's line): the newest 8 kinds read from it, and the newest 8
+/// packets out of this game.
+fn messages_text(peer: u64) -> String {
+    let mut reads: Vec<(u8, Duration)> =
+        crate::net_trace::read_notes().into_iter().filter(|((p, _), _)| *p == peer).map(|((_, kind), n)| (kind, n.last.elapsed())).collect();
+    reads.sort_by_key(|(_, age)| *age);
+    let ins: String = reads.iter().take(8).map(|(kind, age)| format!(" {kind:#04x} {} ms", age.as_millis())).collect();
+    let now = crate::net_watch::mono_ms();
+    let outs: String = OUT_RING
+        .try_lock()
+        .map(|o| {
+            o.iter()
+                .rev()
+                .map(|(at, to, len)| format!(" {} {len} B {} ms", unseamless_core::diagnostics::peer_tag(*to), now.saturating_sub(*at)))
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "; last in:{}; last out:{}",
+        if ins.is_empty() { " none".to_string() } else { ins },
+        if outs.is_empty() { " none".to_string() } else { outs }
+    )
+}
+
+/// What followed a lost event of the same member in the same frame's batch (pure): the lost state's next state as the
+/// probes saw it (the close runs inside it for the host's member). The hook reads at the entry only, and the member may
+/// be freed by the tick, so its +0x68 is not read again.
+fn lost_next(events: &[MemberEvent], i: usize) -> String {
+    let e = &events[i];
+    match events[i + 1..].iter().find(|n| n.member == e.member) {
+        Some(n) => format!("next: {} {} ms later", n.kind, n.at_ms.saturating_sub(e.at_ms)),
+        None => "next: no other state of this member by the frame tick".to_string(),
+    }
+}
+
+/// One member-state event's line (the frame tick); `next`: the lost event's next state.
+fn log_member_event(e: &MemberEvent, next: Option<String>) {
+    let (cap, max, what) = member_cap(e.kind);
+    if !crate::door_watch::take_line(cap, max, what) {
+        return;
+    }
+    let sm = crate::boss_clear::session_manager().unwrap_or(0);
+    let now = crate::net_watch::mono_ms();
+    let load_end = LOAD_END_MS.load(Ordering::Relaxed);
+    let stack: String = e.stack.iter().map(|v| format!(" {v:#x}")).collect();
+    let fields = if e.is_member {
+        format!(
+            "member {:#x} {} +0x150 {} +0x68 {} +0x141 {} +0x144 {}",
+            e.member,
+            unseamless_core::diagnostics::peer_tag(e.peer),
+            e.host,
+            e.state,
+            e.lost,
+            e.connected
+        )
+    } else {
+        format!("rcx {:#x} (not a session member)", e.member)
+    };
+    log::info!(
+        "session_probe: member {} {} ms ago - {fields}{}; caller rva {:#x} stack{}; protocol {} load step {} block {} {}; {}; side link {}; SM +0x18 {}{}",
+        e.kind,
+        now.saturating_sub(e.at_ms),
+        match (e.extra.is_empty(), next) {
+            (_, Some(n)) if e.extra.is_empty() => format!(", {n}"),
+            (false, Some(n)) => format!(", {}, {n}", e.extra),
+            (false, None) => format!(", {}", e.extra),
+            _ => String::new(),
+        },
+        e.caller,
+        if stack.is_empty() { " none".to_string() } else { stack },
+        if sm >= 0x10000 { peek::<u32>(sm + 0x10) } else { u32::MAX },
+        crate::join_speed::current_step(),
+        crate::boss_rules::own_block().map_or("?".to_string(), |b| format!("{b:#x}")),
+        if load_end == 0 { "no load ended yet".to_string() } else { format!("{} ms after a load ended", now.saturating_sub(load_end)) },
+        if e.is_member { crate::net_watch::link_brief(e.peer) } else { "no peer".to_string() },
+        crate::coop::status_line(),
+        if sm >= 0x10000 { peek::<u8>(sm + crate::boss_clear::SM_CLOSED) } else { 0 },
+        if e.kind == "member-close" && e.is_member { messages_text(e.peer) } else { String::new() },
+    );
+}
+
+/// Every frame on the game thread (from [`rejoin_tick`], before its own switch): the member-state lines, and the host's
+/// reopen for a kicked partner once it is due.
+fn join_guard_tick() {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let loading = crate::join_speed::loading() || crate::join_speed::in_load();
+        if LOAD_WAS.swap(loading, Ordering::Relaxed) && !loading {
+            LOAD_END_MS.store(crate::net_watch::mono_ms().max(1), Ordering::Relaxed);
+        }
+        let exiting = crate::join_speed::map_exit_state().is_some_and(|s| s != 0);
+        if !EXIT_WAS.swap(exiting, Ordering::Relaxed) && exiting {
+            *TRIP_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some((crate::boss_rules::own_block(), crate::net_watch::mono_ms()));
+        }
+        let events: Vec<MemberEvent> = MEMBER_EVENTS.try_lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
+        for (i, e) in events.iter().enumerate() {
+            log_member_event(e, (e.kind == "member-lost").then(|| lost_next(&events, i)));
+        }
+        reopen_step(loading);
+    }));
+}
+
+/// The host's reopen for its kicked partner (`kick_reopen`): once alone and quiet, the game session ends ("host
+/// alone": the side lobby and link stay) and the create driver makes a new, open one; the guest is told by the new
+/// `usc_reopen` count.
+fn reopen_step(loading: bool) {
+    let pending = *PENDING_KICK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((peer, at, seen_alone)) = pending else { return };
+    let last = (*LAST_REOPEN.lock().unwrap_or_else(|e| e.into_inner())).map(|t| t.elapsed().as_millis() as u64);
+    let sm = crate::boss_clear::session_manager().unwrap_or(0);
+    let host = sm >= 0x10000 && peek::<u32>(sm + 0xc) == 3;
+    if !crate::solo_rules::live_kick_reopen() || !unseamless_core::session_join::kick_still_due(at.elapsed().as_millis() as u64, last) || !host {
+        // Switched off, too old, too soon after the last reopen, or the session is gone (a new one is open anyway).
+        *PENDING_KICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+    let alone = crate::boss_clear::session_entries(sm).len() <= 1;
+    if unseamless_core::session_join::partner_back(seen_alone, alone) {
+        // A player got back in since the kick (a retry after a kick during a load): no reopen of the session they are in.
+        *PENDING_KICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        log::info!(
+            "session_probe: kick of {} {} ms ago - a player is back in the session; no reopen",
+            unseamless_core::diagnostics::peer_tag(peer),
+            at.elapsed().as_millis()
+        );
+        return;
+    }
+    if alone && !seen_alone {
+        *PENDING_KICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((peer, at, true));
+    }
+    let warp = crate::join_speed::map_exit_state().is_some_and(|s| s != 0);
+    if !unseamless_core::session_join::reopen_due(true, alone, loading, crate::cutscene_watch::playing_cached(), warp) {
+        return;
+    }
+    *PENDING_KICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAST_REOPEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    let n = crate::steam::note_reopen();
+    log::info!(
+        "session_probe: kick of {} {} ms ago - reopening the world for {} (usc_reopen {n})",
+        unseamless_core::diagnostics::peer_tag(peer),
+        at.elapsed().as_millis(),
+        unseamless_core::diagnostics::peer_tag(peer)
+    );
+    crate::coop_messages::show("Reopening your world so your partner can rejoin...");
+    host_reopened();
+    crate::features::session_actions::leave_session_now("host alone");
+}
+
+/// One probe hook: its name, its entry's offset, its prologue and its body.
+type ProbeHook = (&'static str, usize, &'static [u8], fn(&'static str, *mut Registers));
+
+/// Install the roster-add pre-step, the KickMember probe and the member-state probes (byte-checked entries; one hook
+/// per entry: an entry another install already hooked keeps that hook).
+fn install_join_guard(config: &Config) {
+    let (do_create, do_join) = rung3_role(config);
+    if !do_create && !do_join {
+        return;
+    }
+    let base = IMAGE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    ADMIT_EXE_BASE.store(base, Ordering::Relaxed);
+    let hooks: [ProbeHook; 11] = [
+        ("host-roster-add", HOST_ROSTER_ADD_OFFSET, &HOST_ROSTER_ADD_PROLOGUE, on_roster_add),
+        ("kick-member", KICK_MEMBER_OFFSET, &KICK_MEMBER_PROLOGUE, on_kick_member),
+        ("member-disconnected", MEMBER_DISCONNECTED_OFFSET, &MEMBER_DISCONNECTED_PROLOGUE, on_member_state),
+        ("member-connected", MEMBER_CONNECTED_OFFSET, &MEMBER_CONNECTED_PROLOGUE, on_member_state),
+        ("member-lost-timer", MEMBER_LOST_TIMER_OFFSET, &MEMBER_LOST_TIMER_PROLOGUE, on_member_state),
+        ("member-state-3", MEMBER_STATE3_OFFSET, &MEMBER_STATE3_PROLOGUE, on_member_state),
+        ("member-lost", MEMBER_LOST_OFFSET, &MEMBER_LOST_PROLOGUE, on_member_state),
+        ("member-close", MEMBER_CLOSE_OFFSET, &MEMBER_CLOSE_PROLOGUE, on_member_state),
+        ("member-waiting", MEMBER_WAITING_OFFSET, &MEMBER_WAITING_PROLOGUE, on_member_state),
+        ("p2p-close-setup", P2P_CLOSE_SETUP_OFFSET, &P2P_CLOSE_SETUP_PROLOGUE, on_p2p_close_caller),
+        ("p2p-close-flush", P2P_CLOSE_FLUSH_OFFSET, &P2P_CLOSE_FLUSH_PROLOGUE, on_p2p_close_caller),
+    ];
+    for (name, offset, prologue, body) in hooks {
+        let addr = base + offset;
+        if HOOKED.lock().unwrap_or_else(|e| e.into_inner()).contains(&addr) {
+            continue;
+        }
+        if prologue_ok(name, addr, prologue) {
+            install_offset_hook(name, addr, body);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-08 02 (PORT item 144): KickMember's return sites are the core's, the waiting state logs only a
+    /// change per member, and the rings keep their newest entries.
+    #[test]
+    fn the_join_guard_sites_and_its_change_tables() {
+        let core: Vec<usize> = unseamless_core::session_join::KICK_RETURN_SITES.iter().map(|s| *s as usize).collect();
+        assert_eq!(KICK_RETURN_RVAS.to_vec(), core);
+        assert_eq!(KICK_MEMBER_OFFSET, 0x23F_A3D0);
+        assert_eq!(HOST_ROSTER_ADD_OFFSET, 0xCB_5FE0);
+        let mut table = Vec::new();
+        assert!(waiting_changed(&mut table, 0x1000, 7), "first look");
+        assert!(!waiting_changed(&mut table, 0x1000, 7), "the same fields");
+        assert!(waiting_changed(&mut table, 0x1000, 8));
+        for m in 0..WAITING_KEPT {
+            waiting_changed(&mut table, 0x2000 + m * 8, 1);
+        }
+        assert_eq!(table.len(), WAITING_KEPT);
+        assert!(waiting_changed(&mut table, 0x1000, 8), "the oldest member was let go");
+        let mut ring = Vec::new();
+        for i in 0..10 {
+            ring_push(&mut ring, i, 8);
+        }
+        assert_eq!(ring, [2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_ne!(roster_key(3, 1, 0, 1), roster_key(3, 0, 0, 1));
+        assert_ne!(roster_key(3, 0, 1, 1), roster_key(3, 0, 0, 1));
+        assert_ne!(roster_key(3, 0, 0, 2), roster_key(3, 0, 0, 1));
+    }
+
+    /// Review of spec 02: every later rejoin gets its roster add line, routine member states never spend the drop's
+    /// cap, and a lost event names what followed it.
+    #[test]
+    fn the_join_guard_lines_stay_for_the_drop() {
+        assert!(roster_line_due(false, false, Some(10)), "new values");
+        assert!(roster_line_due(true, true, Some(10)), "a cleared +0x18");
+        assert!(!roster_line_due(true, false, Some(10)), "the same add twice at once");
+        assert!(roster_line_due(true, false, Some(ROSTER_ADD_REPEAT_MS)), "the next rejoin, the same values");
+        assert!(roster_line_due(true, false, None));
+        for kind in ["member-disconnected", "member-lost-timer", "member-state-3", "member-lost", "member-close"] {
+            assert!(drop_kind(kind), "{kind}");
+            assert!(std::ptr::eq(member_cap(kind).0, &MEMBER_EVENT_LINES));
+        }
+        for kind in ["member-connected", "member-waiting"] {
+            assert!(!drop_kind(kind), "{kind}");
+            assert!(std::ptr::eq(member_cap(kind).0, &MEMBER_ROUTINE_LINES));
+        }
+        let event = |at_ms: u64, kind: &'static str, member: usize| MemberEvent {
+            at_ms,
+            kind,
+            member,
+            is_member: true,
+            peer: 0,
+            host: 1,
+            state: 4,
+            lost: 0,
+            connected: 0,
+            extra: String::new(),
+            caller: 0,
+            stack: Vec::new(),
+        };
+        let batch = [event(100, "member-lost", 0x1000), event(101, "member-close", 0x2000), event(103, "member-close", 0x1000)];
+        assert_eq!(lost_next(&batch, 0), "next: member-close 3 ms later");
+        assert_eq!(lost_next(&batch, 2), "next: no other state of this member by the frame tick");
+    }
 
     /// Spec 2026-12-07c/11 decision 2 (`log_budgets`): a probe ping's own line only for the first ping to a peer or a
     /// changed result; the steady ones are counted.

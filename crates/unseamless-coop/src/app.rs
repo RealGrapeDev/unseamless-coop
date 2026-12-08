@@ -287,8 +287,8 @@ fn build_features(config: &unseamless_core::config::Config) -> Vec<Box<dyn Featu
         Box::new(crate::stamina_watch::StaminaWatch::new()),
         // Clears crit-invuln so co-op partners can damage during crits (PostPhysics). No-op when off.
         Box::new(CritCoop::new()),
-        // Holds the Spirit Ash summon gate open in co-op (reads live config; no-op when off). SCAFFOLD:
-        // the apply is RE-pending — see features::summons. Inert today; ticks only to latch-log intent.
+        // Spirit Ashes in a session (features::summons, PORT item 148): publishes the monuments' state for its hooks
+        // and logs the bell; host-enforced `allow_summons`.
         Box::new(Summons::new()),
         // On local death, aims the game's death camera at a living co-op partner (PostPhysics). Reads
         // live config; no-op when off (default). Camera half only — respawn-suppression is rig-gated.

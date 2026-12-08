@@ -806,7 +806,18 @@ fn watch_frame(state: &mut State, now: Instant) {
             continue;
         }
         let p = probe(*chr);
-        if revive::re_death_seen(&mut w, p.latch, since) && take_probe_line(&mut state.probe_lines_by_player, rec.steam_id) {
+        // docs/plans/2026-12-08/13 decision 5: "died again" only with HP 0 or a death animation.
+        let re_death = revive::re_death_step(&mut w, p.latch, since, p.hp, p.anim);
+        if re_death == revive::ReDeath::LatchOnly && take_probe_line(&mut state.probe_lines_by_player, rec.steam_id) {
+            log::info!(
+                "revive_players: {}'s copy's death-done latch set again {} ms after the revive, but it reads alive (HP {}, anim {}) — not counted as a death",
+                rec.name,
+                since.as_millis(),
+                p.hp,
+                p.anim
+            );
+        }
+        if re_death == revive::ReDeath::Died && take_probe_line(&mut state.probe_lines_by_player, rec.steam_id) {
             log::warn!(
                 "revive_players: {}'s copy died again {} ms after the revive (death-done latch set; anim {} t {:.2} s, HP {}, death flag {}) — no guard in this build (path {PATH_PARTIAL}); the viewer's next load cures it",
                 rec.name,

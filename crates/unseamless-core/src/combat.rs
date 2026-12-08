@@ -385,16 +385,26 @@ pub mod caps {
     pub const CLAIM_LOG: u8 = 4;
     /// Sends fast parry claims and applies the ones it receives (spec 05).
     pub const PARRY_APPLY: u8 = 8;
+    /// One parry verdict (docs/plans/2026-12-08/05-one-parry-verdict.md): this game leaves a partner's parries of the
+    /// enemies it runs to that partner's own game (its copy-parries are suppressed) and applies the partner's claim words
+    /// itself. Build 24's [`ALL`] is 15, so a build 24 game drops this bit from a hello and never offers it.
+    pub const PARRY_SOLE: u8 = 16;
+    /// Runs a boss intro by its walker: takes the intro notice, the skip and phase words, the boss-start list and the
+    /// host-far hold (docs/plans/2026-12-08/04-boss-intro-by-the-walker.md decision 12).
+    pub const INTRO_WALKER: u8 = 32;
     /// Every bit this build knows; a later build's bits are ignored.
-    pub const ALL: u8 = FAST_ENEMY | ENEMY_FLOOR | CLAIM_LOG | PARRY_APPLY;
+    pub const ALL: u8 = FAST_ENEMY | ENEMY_FLOOR | CLAIM_LOG | PARRY_APPLY | PARRY_SOLE | INTRO_WALKER;
 
-    /// The log words of a mask: "fast enemy sync, enemy floor, claim logging, parry claims" or "nothing".
+    /// The log words of a mask: "fast enemy sync, enemy floor, claim logging, parry claims, one parry verdict" or
+    /// "nothing".
     pub fn names(mask: u8) -> String {
         let words: Vec<&str> = [
             (FAST_ENEMY, "fast enemy sync"),
             (ENEMY_FLOOR, "enemy floor"),
             (CLAIM_LOG, "claim logging"),
             (PARRY_APPLY, "parry claims"),
+            (PARRY_SOLE, "one parry verdict"),
+            (INTRO_WALKER, "intro by the walker"),
         ]
         .iter()
         .filter(|(bit, _)| mask & bit != 0)
@@ -455,6 +465,14 @@ pub struct Offers {
     pub apply_point: bool,
     /// A claim was refused `not in the apply task` this session (spec 05): no longer offered.
     pub apply_refused: bool,
+    /// Live switch `intro_by_walker` on and boss_intro's bank-2002 hook installed (spec 2026-12-08/04).
+    pub intro_walker: bool,
+    /// Plan 2026-12-08/05: the enemy slot-9 hook that suppresses a sole partner's copy-parries is installed.
+    pub sole_hook: bool,
+    /// Plan 2026-12-08/05: the apply point (the 0x0F remote-hit receive's entry hook) is installed.
+    pub sole_apply: bool,
+    /// Plan 2026-12-08/05: the automatic breaker tripped this session ([`Breaker`]): no longer offered.
+    pub sole_tripped: bool,
 }
 
 /// This game's own mask (pure): only what its switches and installed hooks allow. `FAST_ENEMY` needs a receiving side
@@ -472,6 +490,15 @@ pub fn own_caps(o: Offers) -> u8 {
     }
     if o.parry_claims && o.hit_hook && o.claim_receiver && o.apply_point && !o.apply_refused {
         mask |= caps::PARRY_APPLY;
+    }
+    if o.intro_walker {
+        mask |= caps::INTRO_WALKER;
+    }
+
+    // Plan 2026-12-08/05: the claim words carry the claims (claim logging's switch and the hit hook), the slot-9 hook
+    // suppresses, the apply point applies; the breaker withdraws it for the session.
+    if o.parry_claims && o.claim_watch && o.hit_hook && o.sole_hook && o.sole_apply && !o.sole_tripped {
+        mask |= caps::PARRY_SOLE;
     }
     mask
 }
@@ -799,11 +826,19 @@ pub enum Refuse {
     ParrierNotHere,
     ParrierCopyNotHostile,
     NoParriedReaction,
+    /// Plan 2026-12-08/05 (appended: build 24 never receives these codes, its peers never offer `PARRY_SOLE`): a parry
+    /// mark on the enemy at or after the start of the parry window the claim names.
+    AlreadyParried,
+    /// Plan 2026-12-08/05: the apply point did not run within [`APPLY_STALE_MS`] of the queue (a load, a stall).
+    ApplyLate,
+    /// Plan 2026-12-08/05: the apply point's own checks failed (the enemy's damage module is not the enemy class whose
+    /// slot 7 is the hit function, or the claimer's copy is not found by its handle).
+    ApplyUnsafe,
 }
 
 impl Refuse {
     /// Every reason, in the table's order (its index is its code in the answer word).
-    pub const ALL: [Refuse; 13] = [
+    pub const ALL: [Refuse; 16] = [
         Refuse::NotInSession,
         Refuse::Unreadable,
         Refuse::NotInApplyTask,
@@ -817,6 +852,9 @@ impl Refuse {
         Refuse::ParrierNotHere,
         Refuse::ParrierCopyNotHostile,
         Refuse::NoParriedReaction,
+        Refuse::AlreadyParried,
+        Refuse::ApplyLate,
+        Refuse::ApplyUnsafe,
     ];
 
     /// The reason's log words.
@@ -835,6 +873,9 @@ impl Refuse {
             Refuse::ParrierNotHere => "parrier not here",
             Refuse::ParrierCopyNotHostile => "parrier copy not hostile",
             Refuse::NoParriedReaction => "no parried reaction",
+            Refuse::AlreadyParried => "already parried",
+            Refuse::ApplyLate => "not applied in time",
+            Refuse::ApplyUnsafe => "apply point check failed",
         }
     }
 
@@ -1498,6 +1539,301 @@ pub fn stagger_lead(copy_age_ms: u64, real_age_ms: u64) -> i64 {
     copy_age_ms as i64 - real_age_ms as i64
 }
 
+// ---- One parry verdict (docs/plans/2026-12-08/05-one-parry-verdict.md, PORT item 147) ----------------------------
+//
+// The parrier's game is the only judge of its player's parries: the enemy's owner suppresses its own copy-parries of a
+// partner that offers `caps::PARRY_SOLE` (its slot-9 hook, [`suppress`]) and applies that partner's claim words itself
+// at its apply point, after the refusals of decision 4 ([`sole_check`]: the state checks, [`already_parried`] by the
+// bit-10 window, [`scripted`] by play). An automatic [`Breaker`] withdraws `PARRY_SOLE` for the session.
+
+/// A received claim's (peer, boot, seq) is remembered this long (ms): a side-channel resend is never applied twice.
+pub const SOLE_SEEN_MS: u64 = 10_000;
+/// Claims remembered at most (older ones go first).
+const SOLE_SEEN_MAX: usize = 256;
+/// The parry window's start when the record holds no rising edge of bit 10 at or before T: T minus this (ms).
+pub const WINDOW_FALLBACK_MS: u64 = 300;
+/// A queued apply the apply point has not run within this long is refused [`Refuse::ApplyLate`] (ms).
+pub const APPLY_STALE_MS: u64 = 500;
+/// After an apply, the enemy has this many frames to start its parried reaction (a new play) before it counts as a
+/// miss for the [`Breaker`].
+pub const STAGGER_FRAMES: u32 = 10;
+/// Misses in a row that trip the [`Breaker`].
+pub const BREAKER_MISSES: u8 = 2;
+/// A play that starts within this long after a hit on that enemy, on each of its first [`OVERLAY_STARTS`] starts, is a
+/// hit-flinch overlay (ms; R3's fallback: the time-act module charts no layer).
+pub const OVERLAY_AFTER_HIT_MS: u64 = 80;
+pub const OVERLAY_STARTS: u8 = 3;
+/// Overlay candidates kept at most (by enemy type and animation).
+const OVERLAY_KEYS_MAX: usize = 512;
+/// The 8 ms combat poll of the side-channel driver while a sole pair is in a fight or near a candidate enemy (ms).
+pub const FAST_POLL_MS: u64 = 8;
+
+/// The received claims by (peer, boot, seq), each kept [`SOLE_SEEN_MS`] (pure).
+#[derive(Debug, Clone, Default)]
+pub struct SeenClaims {
+    seen: VecDeque<((u64, u32, u32), u64)>,
+}
+
+impl SeenClaims {
+    /// Whether this claim is new (and remember it); a repeat within [`SOLE_SEEN_MS`] is `false`.
+    pub fn first(&mut self, peer: u64, boot: u32, seq: u32, now_ms: u64) -> bool {
+        while self.seen.front().is_some_and(|(_, at)| now_ms.saturating_sub(*at) > SOLE_SEEN_MS) {
+            self.seen.pop_front();
+        }
+        let key = (peer, boot, seq);
+        if self.seen.iter().any(|(k, _)| *k == key) {
+            return false;
+        }
+        if self.seen.len() >= SOLE_SEEN_MAX {
+            self.seen.pop_front();
+        }
+        self.seen.push_back((key, now_ms));
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.seen.clear();
+    }
+}
+
+impl Ring {
+    /// The start of the parry window that holds T (pure): the last rising edge of `parryable` (an entry with it set
+    /// after one without it, or the record's first entry with it set) at or before `t_ms`. `None` when the record holds
+    /// none.
+    pub fn parry_window_start(&self, t_ms: u64) -> Option<u64> {
+        let mut prev = false;
+        let mut start = None;
+        for e in self.entries.iter().take_while(|e| e.at_ms <= t_ms) {
+            if e.parryable && !prev {
+                start = Some(e.at_ms);
+            }
+            prev = e.parryable;
+        }
+        start
+    }
+
+    /// The newest entry's play that is not an overlay (pure; R3's base layer): the animation the enemy's body plays.
+    pub fn newest_play(&self, is_overlay: impl Fn(i32) -> bool) -> Option<i32> {
+        self.entries.iter().rev().map(|e| e.anim).find(|&a| !is_overlay(a))
+    }
+}
+
+/// The window start a claim is judged from (pure): the record's last rising edge of bit 10 at or before T, else T minus
+/// [`WINDOW_FALLBACK_MS`].
+pub fn window_from(edge: Option<u64>, t_ms: u64) -> u64 {
+    edge.unwrap_or_else(|| t_ms.saturating_sub(WINDOW_FALLBACK_MS))
+}
+
+/// Decision 4's "already parried" (pure): a parry mark on this enemy (shared ms, any parrier, our applies too) at or
+/// after the window's start and not after now. A mark of the previous swing (before this window rose) does not count.
+pub fn already_parried(marks: &[u64], window_from_ms: u64, now_ms: u64) -> bool {
+    marks.iter().any(|&m| m >= window_from_ms && m <= now_ms)
+}
+
+/// Decision 4's "scripted" (pure): a cutscene on this game, or a current base-layer play that is neither the claimed
+/// play nor one ever seen with bit 10 on this enemy. No time window enters it; an unknown play is not scripted.
+pub fn scripted(cutscene: bool, base_play: Option<i32>, claimed: i32, ever_parryable: impl Fn(i32) -> bool) -> bool {
+    cutscene || base_play.is_some_and(|p| p != claimed && !ever_parryable(p))
+}
+
+/// Decision 4's throw refusal (pure): the throw node's state as thrower or thrown, or either death throw ([`THROW_STATES`]);
+/// never the action-flag bits 2/3 (crit co-op clears bit 3).
+pub fn in_throw(throw_state: u8) -> bool {
+    THROW_STATES.contains(&throw_state)
+}
+
+/// The owner's checks for a sole claim, in decision 4's order (pure): [`state_check`] without its scripted test, then
+/// already parried, then scripted.
+pub fn sole_check(s: &EnemyState, already: bool, scripted_now: bool) -> Result<(), Refuse> {
+    state_check(&EnemyState { scripted: false, ..*s })?;
+    if already {
+        return Err(Refuse::AlreadyParried);
+    }
+    if scripted_now {
+        return Err(Refuse::Scripted);
+    }
+    Ok(())
+}
+
+/// What the slot-9 hook knows about one call (decision 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SoleGate {
+    /// The call returns to the parry block (`[rsp]` = base+0x44B53B), not the force-parry block.
+    pub at_parry_block: bool,
+    /// The parrier (rdx) is a player character that is not this game's main player.
+    pub parrier_copy: bool,
+    /// That copy's peer has a fresh hello offering `PARRY_SOLE` and this game offers it ([`pair`]).
+    pub peer_sole: bool,
+    /// The parried is a non-player character this game runs.
+    pub parried_enemy_here: bool,
+    /// Live switch `parry_claims` on.
+    pub switch_on: bool,
+    /// The breaker tripped this session.
+    pub tripped: bool,
+}
+
+/// Whether the slot-9 hook returns the vanilla "no parry" without calling the game (pure): only for a fresh sole peer's
+/// copy at the parry block, on an enemy this game runs, with the switch on and the breaker not tripped.
+pub fn suppress(g: SoleGate) -> bool {
+    g.at_parry_block && g.parrier_copy && g.peer_sole && g.parried_enemy_here && g.switch_on && !g.tripped
+}
+
+/// Why the breaker tripped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trip {
+    /// [`BREAKER_MISSES`] applies in a row with no new play within [`STAGGER_FRAMES`].
+    NoReaction,
+    /// A parry mark on an enemy still inside a stagger this game applied.
+    MarkInStagger,
+}
+
+impl Trip {
+    pub fn words(self) -> &'static str {
+        match self {
+            Trip::NoReaction => "two applies in a row with no parried reaction within 10 frames",
+            Trip::MarkInStagger => "a parry mark on an enemy inside a stagger this game applied",
+        }
+    }
+}
+
+/// Decision 6's automatic breaker (pure): once tripped, `PARRY_SOLE` leaves the hello for the session. Each method
+/// returns the trip once, on the transition (one warn line).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Breaker {
+    misses: u8,
+    tripped: Option<Trip>,
+}
+
+impl Breaker {
+    /// One apply's verdict: whether the enemy started a new play within [`STAGGER_FRAMES`]. A reaction resets the count.
+    pub fn applied(&mut self, reacted: bool) -> Option<Trip> {
+        if self.tripped.is_some() {
+            return None;
+        }
+        if reacted {
+            self.misses = 0;
+            return None;
+        }
+        self.misses = self.misses.saturating_add(1);
+        (self.misses >= BREAKER_MISSES).then(|| self.trip(Trip::NoReaction)).flatten()
+    }
+
+    /// A parry mark on an enemy inside a stagger this game applied.
+    pub fn mark_in_stagger(&mut self) -> Option<Trip> {
+        self.trip(Trip::MarkInStagger)
+    }
+
+    fn trip(&mut self, why: Trip) -> Option<Trip> {
+        if self.tripped.is_some() {
+            return None;
+        }
+        self.tripped = Some(why);
+        Some(why)
+    }
+
+    pub fn tripped(&self) -> Option<Trip> {
+        self.tripped
+    }
+}
+
+/// R3's fallback (pure): hit-flinch overlays learned from data. A play that starts within [`OVERLAY_AFTER_HIT_MS`] after
+/// a hit on that enemy on each of its first [`OVERLAY_STARTS`] starts is an overlay, by (enemy type, animation); it is
+/// left out of play tracking and of the scripted rule.
+#[derive(Debug, Clone, Default)]
+pub struct Overlays {
+    /// (starts counted, starts after a hit) for keys not yet decided.
+    seen: HashMap<(u32, i32), (u8, u8)>,
+    learned: HashSet<(u32, i32)>,
+}
+
+impl Overlays {
+    /// A start of `anim` on an enemy of type `kind` at `start_ms`, with that enemy's last hit (shared ms). `true` the
+    /// once the pair is learned as an overlay.
+    pub fn start(&mut self, kind: u32, anim: i32, start_ms: u64, last_hit_ms: Option<u64>) -> bool {
+        let key = (kind, anim);
+        if self.learned.contains(&key) {
+            return false;
+        }
+        if !self.seen.contains_key(&key) && self.seen.len() >= OVERLAY_KEYS_MAX {
+            return false;
+        }
+        let after_hit = last_hit_ms.is_some_and(|hit| start_ms.saturating_add(u64::from(LEAD_MATCH_MS)) >= hit && start_ms <= hit + OVERLAY_AFTER_HIT_MS);
+        let counts = self.seen.entry(key).or_insert((0, 0));
+        if counts.0 >= OVERLAY_STARTS {
+            return false;
+        }
+        counts.0 += 1;
+        counts.1 += u8::from(after_hit);
+        if counts.0 == OVERLAY_STARTS && counts.1 == OVERLAY_STARTS {
+            self.seen.remove(&key);
+            self.learned.insert(key);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_overlay(&self, kind: u32, anim: i32) -> bool {
+        self.learned.contains(&(kind, anim))
+    }
+}
+
+/// The claim carrier's delays in one minute of fights (ms): arrival minus T (pure).
+#[derive(Debug, Clone, Default)]
+pub struct Delays {
+    ms: Vec<u64>,
+}
+
+impl Delays {
+    pub fn add(&mut self, ms: u64) {
+        if self.ms.len() < 256 {
+            self.ms.push(ms);
+        }
+    }
+
+    /// (min, median, max, count), or `None` with none; the list starts again.
+    pub fn take(&mut self) -> Option<(u64, u64, u64, usize)> {
+        if self.ms.is_empty() {
+            return None;
+        }
+        let mut v = std::mem::take(&mut self.ms);
+        v.sort_unstable();
+        Some((v[0], v[v.len() / 2], v[v.len() - 1], v.len()))
+    }
+}
+
+/// Review of plan 2026-12-08/05: a sole claim that reaches the owner more than this long after its parry (T, shared
+/// clock) is refused [`Refuse::ApplyLate`] (ms). The carrier measured 180-292 ms on the 100 ms poll (60-110 ms expected
+/// on the 8 ms one) and the shared clock is good to about 50 ms; a word held through a side-channel stall or a link
+/// repair (the reliable carrier queues it) would otherwise stagger a later swing. Well inside [`RING_MS`], so the
+/// claim's parry window is still in the owner's record.
+pub const CLAIM_MAX_AGE_MS: u64 = 1_000;
+const _: () = assert!(CLAIM_MAX_AGE_MS < RING_MS);
+/// Review of plan 2026-12-08/05: the copy-parry suppression needs the side channel heard within this long (ms): about
+/// three of its 1 s heartbeats. A silent channel cannot carry the claims, so the slot-9 hook passes through at once
+/// (the plan's failure path) instead of after the hello's 90 s.
+pub const LINK_FRESH_MS: u64 = 3_000;
+/// Review of plan 2026-12-08/05: a play that starts within this long after a parry mark on that enemy (any parrier, our
+/// applies too) is its parried reaction, never counted as "after a hit" by the overlay learner (ms; 10 frames at 60
+/// fps plus margin).
+pub const PARRY_START_NEAR_MS: u64 = 250;
+
+/// Whether a sole claim arrived too late to apply (pure): more than [`CLAIM_MAX_AGE_MS`] after T. Only with the shared
+/// clock (two own clocks cannot be compared); a claim stamped after its arrival (the clock's error) is not late.
+pub fn claim_too_old(arrival_ms: u64, t_ms: u64, shared_clock: bool) -> bool {
+    shared_clock && arrival_ms.saturating_sub(t_ms) > CLAIM_MAX_AGE_MS
+}
+
+/// Whether the copy-parry suppression may run (pure): the side channel linked and heard within [`LINK_FRESH_MS`].
+pub fn sole_link_live(linked: bool, heard_ago_ms: Option<u64>) -> bool {
+    linked && heard_ago_ms.is_some_and(|ago| ago <= LINK_FRESH_MS)
+}
+
+/// Whether a play starting at `start_ms` is a parried reaction (pure): a parry mark on that enemy at most
+/// [`LEAD_MATCH_MS`] after the start (the two clocks of one frame) and at most [`PARRY_START_NEAR_MS`] before it.
+pub fn parry_near_start(marks: &[u64], start_ms: u64) -> bool {
+    marks.iter().any(|&m| m <= start_ms.saturating_add(u64::from(LEAD_MATCH_MS)) && m.saturating_add(PARRY_START_NEAR_MS) >= start_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1805,7 +2141,8 @@ mod tests {
 
     #[test]
     fn hello_words_round_trip_and_reject_junk() {
-        for mask in 0..=caps::ALL {
+        // Every mask of known bits (spec 2026-12-08/04's INTRO_WALKER 32 leaves 16 unassigned in this copy).
+        for mask in (0..=caps::ALL).filter(|m| m & !caps::ALL == 0) {
             assert_eq!(parse_hello(&hello_text(mask)), Some(mask));
         }
         assert_eq!(parse_hello(" combat1  15 "), Some(15));
@@ -1817,7 +2154,12 @@ mod tests {
         // The words never carry anything but the tag and the number.
         assert_eq!(hello_text(15), "combat1 15");
         assert_eq!(caps::names(0), "nothing");
-        assert_eq!(caps::names(caps::ALL), "fast enemy sync, enemy floor, claim logging, parry claims");
+        assert_eq!(
+            caps::names(caps::ALL),
+            "fast enemy sync, enemy floor, claim logging, parry claims, one parry verdict, intro by the walker"
+        );
+        assert_eq!(caps::names(caps::INTRO_WALKER), "intro by the walker");
+        assert_eq!(caps::names(caps::PARRY_SOLE), "one parry verdict");
         assert_eq!(caps::names(caps::CLAIM_LOG | caps::PARRY_APPLY), "claim logging, parry claims");
     }
 
@@ -2004,8 +2346,13 @@ mod tests {
             claim_receiver: true,
             apply_point: true,
             apply_refused: false,
+            intro_walker: true,
+            sole_hook: true,
+            sole_apply: true,
+            sole_tripped: false,
         };
         assert_eq!(own_caps(all), caps::ALL);
+        assert_eq!(own_caps(Offers { intro_walker: false, ..all }), caps::ALL & !caps::INTRO_WALKER);
         // Fast enemy sync needs a smooth receiving side: the floor or the proven path, never neither.
         assert_eq!(own_caps(Offers { enemy_floor: false, ..all }) & caps::FAST_ENEMY, 0);
         assert_eq!(own_caps(Offers { enemy_floor: false, ..all }) & caps::ENEMY_FLOOR, 0);
@@ -2013,10 +2360,14 @@ mod tests {
         assert_eq!(own_caps(Offers { timer_hook: false, ..all }) & caps::FAST_ENEMY, 0);
         assert_eq!(own_caps(Offers { fast_enemy_sync: false, ..all }), caps::ALL & !caps::FAST_ENEMY);
         // The claims need the hit hook.
-        assert_eq!(own_caps(Offers { hit_hook: false, ..all }), caps::FAST_ENEMY | caps::ENEMY_FLOOR);
-        assert_eq!(own_caps(Offers { claim_watch: false, ..all }), caps::ALL & !caps::CLAIM_LOG);
+        assert_eq!(own_caps(Offers { hit_hook: false, ..all }), caps::FAST_ENEMY | caps::ENEMY_FLOOR | caps::INTRO_WALKER);
+        assert_eq!(own_caps(Offers { claim_watch: false, ..all }), caps::ALL & !caps::CLAIM_LOG & !caps::PARRY_SOLE);
+        assert_eq!(own_caps(Offers { parry_claims: false, ..all }), caps::ALL & !caps::PARRY_APPLY & !caps::PARRY_SOLE);
+        // Plan 2026-12-08/05: one parry verdict needs its two hooks, and the breaker withdraws it.
+        for o in [Offers { sole_hook: false, ..all }, Offers { sole_apply: false, ..all }, Offers { sole_tripped: true, ..all }] {
+            assert_eq!(own_caps(o), caps::ALL & !caps::PARRY_SOLE, "{o:?}");
+        }
         for o in [
-            Offers { parry_claims: false, ..all },
             Offers { claim_receiver: false, ..all },
             Offers { apply_point: false, ..all },
             Offers { apply_refused: true, ..all },
@@ -2396,6 +2747,255 @@ mod tests {
         own.forget(100_000);
         assert_eq!(own.enemies(), 0);
         own.clear();
+    }
+
+    // Plan 2026-12-08/05: one parry verdict.
+
+    fn gate() -> SoleGate {
+        SoleGate { at_parry_block: true, parrier_copy: true, peer_sole: true, parried_enemy_here: true, switch_on: true, tripped: false }
+    }
+
+    /// Decision 1: the slot-9 hook returns "no parry" only at the parry block (never the force-parry block), for a
+    /// partner's copy whose game offers `PARRY_SOLE` in a fresh hello while this game offers it too, on an enemy this game
+    /// runs, with the switch on and the breaker not tripped; anything else calls the game.
+    #[test]
+    fn suppress_only_for_a_fresh_sole_peer_at_the_parry_block() {
+        assert!(suppress(gate()));
+        for g in [
+            SoleGate { at_parry_block: false, ..gate() },
+            SoleGate { parrier_copy: false, ..gate() },
+            SoleGate { peer_sole: false, ..gate() },
+            SoleGate { parried_enemy_here: false, ..gate() },
+            SoleGate { switch_on: false, ..gate() },
+            SoleGate { tripped: true, ..gate() },
+        ] {
+            assert!(!suppress(g), "{g:?}");
+        }
+        // The peer's side comes from its hello: fresh and offering the bit, with this game offering it.
+        let mut h = Hellos::default();
+        h.heard(A, caps::ALL, 0);
+        let peer_sole = |own: u8, now: u64, h: &Hellos| pair(caps::PARRY_SOLE, own, A, h, now);
+        assert!(suppress(SoleGate { peer_sole: peer_sole(caps::ALL, 1_000, &h), ..gate() }));
+        assert!(!suppress(SoleGate { peer_sole: peer_sole(caps::ALL, 1 + HELLO_FRESH_MS, &h), ..gate() }), "stale hello");
+        assert!(!suppress(SoleGate { peer_sole: peer_sole(caps::ALL & !caps::PARRY_SOLE, 1_000, &h), ..gate() }), "own off");
+        assert!(!suppress(SoleGate { peer_sole: peer_sole(caps::ALL, 1_000, &Hellos::default()), ..gate() }), "unheard");
+    }
+
+    /// Mixed builds: a build 24 game's hello never carries 16 (its masks are at most 15), so the pair stays off and the
+    /// copy-parries stay vanilla; and build 24's `caps::ALL` (15) drops 16 from this build's hello.
+    #[test]
+    fn a_build24_hello_keeps_vanilla() {
+        const BUILD24_ALL: u8 = 15;
+        let mut h = Hellos::default();
+        h.heard(A, parse_hello(&hello_text(BUILD24_ALL)).unwrap_or(0), 0);
+        assert_eq!(pair_why(caps::PARRY_SOLE, caps::ALL, A, &h, 1), Pair::PeerLacks);
+        assert!(!suppress(SoleGate { peer_sole: pair(caps::PARRY_SOLE, caps::ALL, A, &h, 1), ..gate() }));
+        // This build's own hello, read by build 24's parse (mask & 15): the bit is gone, every other bit kept.
+        assert_eq!(parse_hello(&hello_text(caps::ALL)), Some(caps::ALL));
+        // Build 25 merge: spec 04's INTRO_WALKER (32) is dropped by build 24's parse too.
+        assert_eq!(caps::ALL & BUILD24_ALL, caps::ALL & !caps::PARRY_SOLE & !caps::INTRO_WALKER);
+        // Build 24's answer codes are never sent to it: the would path keeps the old checks (no new reason).
+        assert!(Refuse::ALL[..13].iter().all(|r| !matches!(r, Refuse::AlreadyParried | Refuse::ApplyLate | Refuse::ApplyUnsafe)));
+        assert_eq!((Refuse::AlreadyParried.code(), Refuse::ApplyLate.code(), Refuse::ApplyUnsafe.code()), (13, 14, 15));
+        let mut s = EnemyState::passing();
+        s.scripted = true;
+        assert_eq!(word_outcome(&s), Outcome::WouldRefuse(Refuse::Scripted));
+    }
+
+    /// Decision 4's "already parried": the window starts at the record's last rising edge of bit 10 at or before T; a
+    /// mark at or after it (by anyone, our applies too) refuses, a mark of the previous swing does not.
+    #[test]
+    fn already_parried_by_the_bit10_window() {
+        let mut ring = Ring::default();
+        // Swing 1 (parryable 300-400 ms in, from 1_000), swing 2 from 2_000.
+        play(&mut ring, 3000, 1_000, 900);
+        play(&mut ring, 3001, 2_000, 900);
+        // T inside swing 2's window (its rise at 2_304: the first 16 ms entry at or after 300 ms in).
+        let t = 2_350;
+        let edge = ring.parry_window_start(t);
+        assert_eq!(edge, Some(2_304));
+        let from = window_from(edge, t);
+        assert!(!already_parried(&[1_310], from, 2_400), "a mark on swing 1");
+        assert!(already_parried(&[1_310, 2_330], from, 2_400), "a mark in this window");
+        assert!(already_parried(&[2_304], from, 2_400), "at the edge");
+        assert!(!already_parried(&[2_500], from, 2_400), "not after now");
+        // T before swing 2's rise: swing 1's window is the one named.
+        assert_eq!(ring.parry_window_start(2_200), Some(1_304));
+        // No edge in the record: T minus the fallback.
+        assert_eq!(Ring::default().parry_window_start(t), None);
+        assert_eq!(window_from(None, t), t - WINDOW_FALLBACK_MS);
+        // The sole check names it after the state checks and before scripted.
+        assert_eq!(sole_check(&EnemyState::passing(), true, true), Err(Refuse::AlreadyParried));
+        assert_eq!(sole_check(&EnemyState { alive: false, ..EnemyState::passing() }, true, true), Err(Refuse::Dead));
+        assert_eq!(sole_check(&EnemyState::passing(), false, false), Ok(()));
+    }
+
+    /// Decision 4's "scripted" is about the play, never a time window: a cutscene, or a current base-layer play that is
+    /// neither the claimed play nor one ever parryable on this enemy; overlays are left out of the base layer.
+    #[test]
+    fn scripted_by_play_not_time() {
+        let ever = |a: i32| [3000, 3001].contains(&a);
+        // The claimed play, however long after T.
+        assert!(!scripted(false, Some(3000), 3000, ever));
+        // A combo's next swing that was parryable before.
+        assert!(!scripted(false, Some(3001), 3000, ever));
+        // A transition never parryable: scripted, at once.
+        assert!(scripted(false, Some(20_000), 3000, ever));
+        // A cutscene: scripted whatever the play.
+        assert!(scripted(true, Some(3000), 3000, ever));
+        // An unknown play: not scripted.
+        assert!(!scripted(false, None, 3000, ever));
+        // The base layer skips a learned overlay: the hit flinch over the claimed attack is not the play.
+        let mut ring = Ring::default();
+        play(&mut ring, 3000, 1_000, 200);
+        ring.push(Entry { at_ms: 1_216, anim: 2_009_000, into_ms: 0, parryable: false, latched: false, throw: 0 });
+        let overlay = |a: i32| a == 2_009_000;
+        assert_eq!(ring.newest_play(overlay), Some(3000));
+        assert_eq!(ring.newest_play(|_| false), Some(2_009_000));
+        assert!(!scripted(false, ring.newest_play(overlay), 3000, ever));
+        assert!(scripted(false, ring.newest_play(|_| false), 3000, ever));
+        // The sole check refuses it last.
+        assert_eq!(sole_check(&EnemyState::passing(), false, true), Err(Refuse::Scripted));
+        assert_eq!(sole_check(&EnemyState { scripted: true, ..EnemyState::passing() }, false, false), Ok(()), "state's own flag is the rule's");
+    }
+
+    /// R3's fallback: a play that starts within 80 ms after a hit on that enemy type, 3 times of 3, is an overlay; one
+    /// start without a hit keeps it a play for good.
+    #[test]
+    fn overlays_are_learned_from_three_starts_after_a_hit() {
+        let mut o = Overlays::default();
+        assert!(!o.start(4100, 2_009_000, 1_040, Some(1_000)));
+        assert!(!o.start(4100, 2_009_000, 2_060, Some(2_000)));
+        assert!(o.start(4100, 2_009_000, 3_010, Some(3_000)), "learned on the third");
+        assert!(o.is_overlay(4100, 2_009_000));
+        assert!(!o.start(4100, 2_009_000, 4_000, Some(4_000)), "said once");
+        assert!(!o.is_overlay(4101, 2_009_000), "by enemy type");
+        // An attack that once started with no hit before it is never an overlay.
+        assert!(!o.start(4100, 3000, 1_000, None));
+        assert!(!o.start(4100, 3000, 2_000, Some(1_990)));
+        assert!(!o.start(4100, 3000, 3_000, Some(2_995)));
+        assert!(!o.start(4100, 3000, 4_000, Some(3_995)));
+        assert!(!o.is_overlay(4100, 3000));
+        // A start 80+ ms after the hit is not "after a hit".
+        let mut o = Overlays::default();
+        for i in 0..3u64 {
+            o.start(7, 9, 1_000 * i + 200, Some(1_000 * i));
+        }
+        assert!(!o.is_overlay(7, 9));
+    }
+
+    /// Decision 4's throw refusal reads the throw node, both roles and both death throws; never a flag bit.
+    #[test]
+    fn throw_refused_by_the_node() {
+        for state in [3u8, 4, 5, 6] {
+            assert!(in_throw(state), "{state}");
+            let s = EnemyState { in_throw: in_throw(state), ..EnemyState::passing() };
+            assert_eq!(sole_check(&s, false, false), Err(Refuse::InThrow));
+        }
+        for state in [0u8, 1, 2, 7, 255] {
+            assert!(!in_throw(state), "{state}");
+        }
+        // A throw comes before the parry window and the play.
+        assert_eq!(sole_check(&EnemyState { in_throw: true, ..EnemyState::passing() }, true, true), Err(Refuse::InThrow));
+    }
+
+    /// Decision 6: two applies in a row with no new play within 10 frames trip the breaker, once; a reaction between
+    /// them resets the count; a parry mark inside a stagger this game applied trips it at once.
+    #[test]
+    fn breaker_after_two_applies_with_no_reaction() {
+        let mut b = Breaker::default();
+        assert_eq!(b.applied(false), None);
+        assert_eq!(b.applied(true), None, "a reaction resets");
+        assert_eq!(b.applied(false), None);
+        assert_eq!(b.tripped(), None);
+        assert_eq!(b.applied(false), Some(Trip::NoReaction));
+        assert_eq!(b.tripped(), Some(Trip::NoReaction));
+        assert_eq!(b.applied(false), None, "the warn line once");
+        assert_eq!(b.mark_in_stagger(), None);
+        let mut b = Breaker::default();
+        assert_eq!(b.mark_in_stagger(), Some(Trip::MarkInStagger));
+        assert_eq!(b.applied(false), None);
+        assert_eq!(b.tripped(), Some(Trip::MarkInStagger));
+        assert!(Trip::NoReaction.words().contains("10 frames"));
+    }
+
+    /// A claim word is applied once per (peer, boot, seq) within 10 s: a side-channel resend, or the same seq from
+    /// another peer or another boot, is told apart.
+    #[test]
+    fn dedup_by_peer_boot_seq() {
+        let mut s = SeenClaims::default();
+        assert!(s.first(A, 9, 1, 0));
+        assert!(!s.first(A, 9, 1, 5_000), "a resend");
+        assert!(s.first(B, 9, 1, 5_000), "another peer");
+        assert!(s.first(A, 10, 1, 5_000), "a restarted game");
+        assert!(s.first(A, 9, 2, 5_000), "the next claim");
+        assert!(s.first(A, 9, 1, 5_001 + SOLE_SEEN_MS), "forgotten after 10 s");
+        s.clear();
+        assert!(s.first(B, 9, 1, 0));
+        // The cap drops the oldest.
+        let mut s = SeenClaims::default();
+        for seq in 0..300u32 {
+            assert!(s.first(A, 1, seq, 1));
+        }
+        assert!(s.first(A, 1, 0, 1), "the oldest went at the cap");
+        assert!(!s.first(A, 1, 299, 1));
+    }
+
+    #[test]
+    fn carrier_delays_are_min_median_and_max() {
+        let mut d = Delays::default();
+        assert_eq!(d.take(), None);
+        for ms in [120, 95, 300, 101] {
+            d.add(ms);
+        }
+        assert_eq!(d.take(), Some((95, 120, 300, 4)));
+        assert_eq!(d.take(), None);
+    }
+
+    /// Review of plan 2026-12-08/05: a claim held through a stall is a plain miss; only the shared clock can tell.
+    #[test]
+    fn a_claim_older_than_a_second_is_late() {
+        assert!(!claim_too_old(10_290, 10_000, true), "the measured carrier");
+        assert!(!claim_too_old(11_000, 10_000, true));
+        assert!(claim_too_old(11_001, 10_000, true));
+        assert!(claim_too_old(14_000, 10_000, true), "a word held through a link repair");
+        assert!(!claim_too_old(14_000, 10_000, false), "two own clocks are not compared");
+        assert!(!claim_too_old(9_950, 10_000, true), "stamped after its arrival: the clock's error");
+    }
+
+    /// Review of plan 2026-12-08/05: a silent side channel ends the suppression within three heartbeats.
+    #[test]
+    fn the_suppression_needs_a_live_side_channel() {
+        assert!(sole_link_live(true, Some(0)));
+        assert!(sole_link_live(true, Some(LINK_FRESH_MS)));
+        assert!(!sole_link_live(true, Some(LINK_FRESH_MS + 1)));
+        assert!(!sole_link_live(true, None), "never heard");
+        assert!(!sole_link_live(false, Some(0)), "lost or ended");
+    }
+
+    /// Review of plan 2026-12-08/05: the parried reaction a mark (our apply's or a vanilla parry's) starts is never a
+    /// start "after a hit", so the learner cannot take a stagger for a flinch overlay.
+    #[test]
+    fn a_play_right_after_a_parry_mark_is_its_reaction() {
+        assert!(parry_near_start(&[1_000], 1_016));
+        assert!(parry_near_start(&[1_000], 1_000 + PARRY_START_NEAR_MS));
+        assert!(!parry_near_start(&[1_000], 1_001 + PARRY_START_NEAR_MS));
+        assert!(parry_near_start(&[1_030], 1_000), "the same frame on two clocks");
+        assert!(!parry_near_start(&[1_100], 1_000), "a later mark");
+        assert!(!parry_near_start(&[], 1_000));
+        // Three sole applies, each staggering 16-33 ms later: learned as an overlay when fed as hits, never when the
+        // marks keep them out (what claim_watch's record passes for such a start).
+        let mut fed = Overlays::default();
+        let mut kept = Overlays::default();
+        let mut learned = false;
+        for (i, apply) in [1_000u64, 5_000, 9_000].into_iter().enumerate() {
+            let start = apply + 16 + 8 * i as u64;
+            learned |= fed.start(4100, 2_020_015, start, Some(apply));
+            let hit = (!parry_near_start(&[apply], start)).then_some(apply);
+            assert!(!kept.start(4100, 2_020_015, start, hit));
+        }
+        assert!(learned && fed.is_overlay(4100, 2_020_015), "the bug the review found");
+        assert!(!kept.is_overlay(4100, 2_020_015));
     }
 
     #[test]

@@ -40,7 +40,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use pelite::pe64::imports::Import;
 use pelite::pe64::{Pe, PeView};
 use windows::Win32::Foundation::HMODULE;
@@ -322,7 +322,7 @@ where
             }
         }
     };
-    let hook = unsafe { hook_closure_retn(addr, guarded, CallbackOption::None, HookFlags::empty()) }
+    let hook = unsafe { crate::hook::place_retn(what, addr, guarded, CallbackOption::None, HookFlags::empty()) }
         .map_err(|e| HookError::Install { what: what.to_string(), detail: format!("{e:?}") })?;
     std::mem::forget(hook);
     Ok(())
@@ -513,7 +513,7 @@ unsafe fn install_xinput() -> Result<(), HookError> {
 
 /// Record the slot's current value as [`REAL_XINPUT_GET_STATE`], then swap the slot to `new`:
 /// `VirtualProtect(RW)` → store → restore. The slot is loader data (never executed), so no
-/// instruction-cache flush — this is deliberately not [`crate::patch::apply`], whose
+/// instruction-cache flush — this is deliberately not [`crate::patch::apply_named`], whose
 /// `copy_nonoverlapping` write has no atomicity guarantee against a concurrently-polling game
 /// thread.
 ///

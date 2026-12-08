@@ -52,6 +52,8 @@ impl SessionActionsTick {
         timed("rebuild_players", crate::rebuild_players::tick);
         // Cutscene logs and the black-screen rescue.
         timed("cutscene_watch", crate::cutscene_watch::tick);
+        // A boss intro by its walker: the host's hold and skip, the guest's phases (docs/plans/2026-12-08/04).
+        timed("boss_intro", crate::boss_intro::tick);
         // Packets per player, Steam's link state, frame stalls (log only).
         timed("net_watch", crate::net_watch::tick);
         // Every session message by type (summary; each one while a load is near).
@@ -122,6 +124,12 @@ impl SessionActionsTick {
         // Parry claim logging: every claim sent, received, answered, and the owner's record for the lead (log only;
         // docs/plans/2026-12-07/04-parry-claims-dry-run.md).
         timed("claim_watch", crate::claim_watch::tick);
+        // One parry verdict: the copy snapshot the slot-9 hook reads, the copy-parry lines, the session's breaker reset
+        // (docs/plans/2026-12-08/05-one-parry-verdict.md).
+        timed("parry_sole", crate::parry_sole::tick);
+        // The game's own banners for the other players: a partner's grace near here, a boss another player killed
+        // (docs/plans/2026-12-08/09-the-games-own-banners.md).
+        timed("game_banner", crate::game_banner::tick);
     }
 }
 

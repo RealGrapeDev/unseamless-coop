@@ -484,9 +484,14 @@ fn note(event: usize, lines: bool, keep: bool) {
     let Some((id, slot)) = crate::door_watch::event_of(event) else { return };
     // This probe's own lines stay under `os_check_budget`: a refused check skips the call (no key is kept), and the
     // next call of the instruction tries again. With the lines closed (presence_diff's keep alone), the keep path's
-    // page answers ([`keep_readable`]).
-    let readable: fn(usize, usize) -> bool =
-        if lines { |addr, len| crate::door_watch::readable(addr, len) } else { |addr, len| keep_readable(addr, len) == Some(true) };
+    // page answers ([`keep_readable`]). Spec 2026-12-08/10 (live switch `mirror_cheap_reads`; build 24's guest: 1428
+    // checks from here): the lines use the keep path's page answers too (a page checked once is not asked again for
+    // 10 s in its load and generation; the events' scripts are not the flag heap, PORT item 152).
+    let readable: fn(usize, usize) -> bool = if lines && !crate::solo_rules::live_mirror_cheap_reads() {
+        |addr, len| crate::door_watch::readable(addr, len)
+    } else {
+        |addr, len| keep_readable(addr, len) == Some(true)
+    };
     let Some((ins, bank, index)) = current_instruction(event, readable) else { return };
     if !watched(bank, index) {
         return;

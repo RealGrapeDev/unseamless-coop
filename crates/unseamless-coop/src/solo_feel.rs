@@ -10,7 +10,9 @@
 //!   pseudo world" (B29 = 0, B59 = 1) skips the restore and the full refill both, so the live state is kept;
 //! - personal flag groups (400/700/710/720: NPC gifts, key items, event items) re-pointed to the guest's own save
 //!   after each flag world mode switch, with the game's own call (`0x1405FADF0(flagman, group, own index)`);
-//! - a guest's pass-time request (`0x140644750`, dropped on a guest) sent to the host through the lobby data;
+//! - a guest's pass-time request (`0x140644750`, dropped on a guest) sent to the host through the lobby data: only its
+//!   grace menu's (spec 2026-12-08/12, PORT item 154: the caller told by return addresses, `unseamless_core::pass_time`),
+//!   and the host ignores an echo of its own clock;
 //! - a save right after each pickup (`0x14067B720(0)`: the request without the 60 s limit).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,10 +21,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState, WorldAreaTime};
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 use crate::solo_rules::{Live, live, live_patch};
 use unseamless_core::fog_rules;
+use unseamless_core::pass_time::{self, Caller};
 
 const GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
 const PGD_HOLDER_OFFSET: usize = 0x1_43d6_4fb8 - 0x1_4000_0000;
@@ -30,6 +33,42 @@ const DRAW_PLAN_OFFSET: usize = 0x1_40af_d940 - 0x1_4000_0000;
 const DRAW_PLAN_PROLOGUE: [u8; 16] = [0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D];
 const SET_TIME_OFFSET: usize = 0x1_4064_4750 - 0x1_4000_0000;
 const SET_TIME_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57];
+/// Spec 2026-12-08/12 (PORT item 154, static, read-only): who called the time set. Its callers go through the thunk
+/// `0x1406443A0` (it refuses while `WorldAreaTime+0x114` is set; `sub rsp, 0x28`), so at the set's entry `[rsp]` is the
+/// thunk's return address and the thunk's own return address is at `rsp + 0x30`.
+#[cfg(test)]
+const PASS_TIME_THUNK_OFFSET: usize = 0x1_4064_43a0 - 0x1_4000_0000;
+const PASS_TIME_THUNK_RETURN_OFFSET: usize = 0x1_4064_43b2 - 0x1_4000_0000;
+const PASS_TIME_THUNK_CALLER_SLOT: usize = 0x30;
+/// `CSEventWorldAreaTimeCtrl`'s ApplyTime step (runs the grace's pass time and the event script's faded set alike) and
+/// its call of the thunk.
+#[cfg(test)]
+const PASS_TIME_APPLY_STEP_OFFSET: usize = 0x1_4060_f970 - 0x1_4000_0000;
+const PASS_TIME_APPLY_RETURN_OFFSET: usize = 0x1_4060_f9cc - 0x1_4000_0000;
+/// The event script's time-set instruction (its immediate arm) and its call of the thunk.
+#[cfg(test)]
+const PASS_TIME_SCRIPT_FN_OFFSET: usize = 0x1_4057_6ac0 - 0x1_4000_0000;
+const PASS_TIME_SCRIPT_RETURN_OFFSET: usize = 0x1_4057_6ba8 - 0x1_4000_0000;
+/// FieldArea's world-ready check (after a load or a cutscene it applies the area's own time) and its call of the thunk.
+#[cfg(test)]
+const PASS_TIME_READY_FN_OFFSET: usize = 0x1_4062_2a10 - 0x1_4000_0000;
+const PASS_TIME_READY_RETURN_OFFSET: usize = 0x1_4062_2c22 - 0x1_4000_0000;
+/// The time controller's request with the rest flags (`0x1406103F0(ctrl, h, m, s, ...)`: fade, ApplyTime, the world
+/// reset), hooked at its entry to observe only (16 moved bytes, no relative instruction). Its one direct caller is the
+/// talk executor's command c1_135, the grace menu's "pass time"; the event script's faded set uses another request.
+const PASS_TIME_REQUEST_OFFSET: usize = 0x1_4061_03f0 - 0x1_4000_0000;
+const PASS_TIME_REQUEST_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57];
+/// The talk executor (`0x140EA87F0`) and the return address of its call of the request.
+#[cfg(test)]
+const PASS_TIME_TALK_FN_OFFSET: usize = 0x1_40ea_87f0 - 0x1_4000_0000;
+const PASS_TIME_MENU_RETURN_OFFSET: usize = 0x1_40ea_b806 - 0x1_4000_0000;
+/// The charted return addresses, for `unseamless_core::pass_time::caller_of`.
+const PASS_TIME_SITES: pass_time::Sites = pass_time::Sites {
+    thunk_return: PASS_TIME_THUNK_RETURN_OFFSET,
+    apply_return: PASS_TIME_APPLY_RETURN_OFFSET,
+    script_return: PASS_TIME_SCRIPT_RETURN_OFFSET,
+    ready_return: PASS_TIME_READY_RETURN_OFFSET,
+};
 /// The padding between the two area getters: the file holds the address 0x14009BC97 here.
 const AREA_GETTER_PAD_OFFSET: usize = 0x1_406f_38a8 - 0x1_4000_0000;
 const AREA_GETTER_PAD_TARGET: usize = 0x1_4009_bc97 - 0x1_4000_0000;
@@ -89,6 +128,11 @@ static OWN_INDEX: Mutex<[Option<u32>; 4]> = Mutex::new([None; 4]);
 static FORCED_EVENTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static PASS_TIME_SEQ: AtomicU32 = AtomicU32::new(0);
 static PASS_TIME_LAST: Mutex<Option<(Instant, u32, u32)>> = Mutex::new(None);
+/// The grace menu's last request (when, the time asked), until the time controller applies it.
+/// Whether the time controller's request (the grace menu's pass time) was hooked at install: without it no menu evidence
+/// comes and `pass_time_menu_only` stays out of effect for the run (`pass_time::menu_only_in_effect`).
+static PASS_TIME_REQUEST_HOOKED: AtomicBool = AtomicBool::new(false);
+static PASS_TIME_MENU_ASKED: Mutex<Option<(Instant, pass_time::Hms)>> = Mutex::new(None);
 /// The two Lua calls of a closed room / bad link (resolved site, original 5 bytes), and whether they are quiet now.
 static QUIET_SITES: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
 static QUIET_NOW: AtomicBool = AtomicBool::new(false);
@@ -259,16 +303,18 @@ fn install_spirit_sharing() {
     live_patch(Live::SpiritSharing, "spirit sharing: dismissed when its owner dies", pelite::pattern!("AC EB FF FF E8 57 E1 FF FF 84 C0 74 1B 48"), 4, 0xE8, YES);
 }
 
-fn hook_entry(name: &str, offset: usize, prologue: &[u8], body: fn(&Registers)) {
+/// Hook a byte-checked function entry; whether it was hooked.
+fn hook_entry(name: &str, offset: usize, prologue: &[u8], body: fn(&Registers)) -> bool {
     let site = BASE.load(Ordering::Relaxed) + offset;
     if !crate::patch::code_matches(site, prologue) {
         log::warn!("solo_feel: {name} at {site:#x} does not read as expected; not hooked");
-        return;
+        return false;
     }
     // SAFETY: a byte-checked function entry with no relative instruction in the stolen bytes; the callback runs
     // before the original with its registers.
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            name,
             site,
             move |regs: *mut Registers| {
                 // ilhook's entry registers (the closure runs inside the hook, in the unsafe block above).
@@ -283,8 +329,12 @@ fn hook_entry(name: &str, offset: usize, prologue: &[u8], body: fn(&Registers)) 
         Ok(h) => {
             std::mem::forget(h);
             log::info!("solo_feel: {name} hooked at {site:#x}");
+            true
         }
-        Err(e) => log::warn!("solo_feel: hooking {name} failed: {e:?}"),
+        Err(e) => {
+            log::warn!("solo_feel: hooking {name} failed: {e:?}");
+            false
+        }
     }
 }
 
@@ -292,6 +342,15 @@ fn install_hooks() {
     let base = BASE.load(Ordering::Relaxed);
     hook_entry("the load's draw plan (home restore)", DRAW_PLAN_OFFSET, &DRAW_PLAN_PROLOGUE, home_restore);
     hook_entry("the set-time request", SET_TIME_OFFSET, &SET_TIME_PROLOGUE, pass_time_request);
+    if crate::solo_rules::pass_time_menu_only_off_at_start() {
+        log::info!("solo_feel: pass_time_menu_only is off at start: the time controller's request is not hooked; every guest time set is forwarded this run (build 24)");
+    } else {
+        let hooked = hook_entry("the time controller's request (grace pass time)", PASS_TIME_REQUEST_OFFSET, &PASS_TIME_REQUEST_PROLOGUE, time_request);
+        PASS_TIME_REQUEST_HOOKED.store(hooked, Ordering::Relaxed);
+        if !hooked {
+            log::warn!("solo_feel: pass time: no grace menu evidence this run; every guest time set is forwarded (build 24)");
+        }
+    }
     // (The save entry 0x14067CC40 is hooked once, by grace_watch; its hook calls `save_entry` below.)
     hook_entry("the spirit delete read", SPIRIT_DELETE_OFFSET, &SPIRIT_DELETE_PROLOGUE, |r| spirit_log("delete read", r));
     install_menu_slot_log(base);
@@ -327,8 +386,25 @@ fn home_restore(_r: &Registers) {
     note(|| format!("home: kept as it left (HP {hp}, FP {fp}); the home record (HP {rec_hp}, FP {rec_fp}) not restored"));
 }
 
+/// The time controller's request with the rest flags (`0x1406103F0`, observe only): called from the talk executor's
+/// command c1_135 it is a grace menu's "pass time"; the time is remembered until the controller applies it.
+fn time_request(r: &Registers) {
+    let base = BASE.load(Ordering::Relaxed);
+    let ret = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(base) } else { 0 };
+    let t = (r.rdx as u32, r.r8 as u32, r.r9 as u32);
+    if ret != PASS_TIME_MENU_RETURN_OFFSET {
+        note(|| format!("pass time: the time controller's request {:02}:{:02}:{:02} from caller rva {ret:#x} (not the talk command)", t.0, t.1, t.2));
+        return;
+    }
+    if let Ok(mut asked) = PASS_TIME_MENU_ASKED.lock() {
+        *asked = Some((Instant::now(), t));
+    }
+    note(|| format!("pass time: the grace menu asked for {:02}:{:02}:{:02} ({})", t.0, t.1, t.2, if is_guest() { "guest" } else { "not a guest" }));
+}
+
 /// `0x140644750(WorldAreaTime, hour, minute, second)`: a guest's request is dropped by the game (only the host owns
-/// the clock); it goes to the host instead (steam.rs lobby data), and the host's game passes the time for both.
+/// the clock); it goes to the host instead (steam.rs lobby data), and the host's game passes the time for both. Only
+/// the grace menu's pass time goes (live switch `pass_time_menu_only`): an event script's or a load's set stays local.
 fn pass_time_request(r: &Registers) {
     let this = r.rcx as usize;
     let (h, m, s) = (r.rdx as u32, r.r8 as u32, r.r9 as u32);
@@ -337,6 +413,34 @@ fn pass_time_request(r: &Registers) {
     }
     if !live(Live::GuestPassTime) {
         note(|| format!("pass time: the guest asked for {h:02}:{m:02}:{s:02}; switch off"));
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    let ret = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(base) } else { 0 };
+    let thunk_caller = if r.rsp != 0 && ret == PASS_TIME_THUNK_RETURN_OFFSET {
+        peek::<usize>(r.rsp as usize + PASS_TIME_THUNK_CALLER_SLOT).wrapping_sub(base)
+    } else {
+        0
+    };
+    let asked = PASS_TIME_MENU_ASKED.lock().ok().and_then(|a| *a);
+    let asked = asked.map(|(at, t)| (u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX), t));
+    let caller = pass_time::caller_of(&PASS_TIME_SITES, ret, thunk_caller, pass_time::menu_request_matches(asked, (h, m, s)));
+    if caller == Caller::Menu
+        && let Ok(mut a) = PASS_TIME_MENU_ASKED.lock()
+    {
+        *a = None;
+    }
+    let rva = if ret == PASS_TIME_THUNK_RETURN_OFFSET { thunk_caller } else { ret };
+    let menu_only = pass_time::menu_only_in_effect(crate::solo_rules::live_pass_time_menu_only(), PASS_TIME_REQUEST_HOOKED.load(Ordering::Relaxed));
+    let send = pass_time::forward(true, caller, menu_only);
+    note(|| {
+        format!(
+            "pass time: the guest's {} set {h:02}:{m:02}:{s:02} (caller rva {rva:#x}) - {}",
+            caller.word(),
+            if send { "forwarded" } else { "left to the game" }
+        )
+    });
+    if !send {
         return;
     }
     {
@@ -388,6 +492,9 @@ pub(crate) fn save_entry(regs: *mut Registers) {
     }
     // SAFETY: ilhook's entry registers of the hooked call, read only.
     let r = unsafe { &*regs };
+    // docs/plans/2026-12-08/11 (live switch `coop_write_saves`): the co-op writes made before this entry are in the slot
+    // it writes; flag_sync confirms them once the write ends.
+    let _ = catch_unwind(crate::flag_sync::save_started);
     let _ = catch_unwind(AssertUnwindSafe(|| save_written(r)));
 }
 
@@ -676,6 +783,11 @@ pub fn boss_fog_own_world(id: u32, event: usize, immediate: bool) -> bool {
         return false;
     }
     if immediate && !crate::door_watch::current_index(event).is_some_and(|i| BOSS_FOG_OWN_GOTOS.contains(&i)) {
+        return false;
+    }
+    // Spec 2026-12-08/04 decision 7's last resort (`intro_far_none`; the far fight is reserved): a boss whose block the
+    // host has not loaded is not walked into first: the vanilla phantom fog and a message.
+    if crate::boss_intro::refuse_fog(event) {
         return false;
     }
     let follow = live(Live::GuestFogFollow);
@@ -1024,7 +1136,7 @@ fn install_menu_slot_log(base: usize) {
         return;
     }
     // SAFETY: a byte-checked function entry; the body calls the original with its one register argument.
-    match unsafe { ilhook::x64::hook_closure_retn(site, menu_slot_check, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("solo_feel: MENU_SLOT_OFFSET", site, menu_slot_check, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!("solo_feel: menu slot check hooked at {site:#x} (log only)");
@@ -1116,26 +1228,66 @@ fn pending_save() {
         note(|| format!("pickup {id}: no save (in another's world; its own save keeps its own pickups)"));
         return;
     }
+    let Some((ret, before, after)) = request_save() else { return };
+    note(|| format!("pickup {id}: save requested (answer {}, request byte {before} -> {after})", ret as u8));
+}
+
+/// The game's save request without its 60 s limit (`0x14067B720(0)`): `(answer, request byte before, after)`, or `None`
+/// when the request was not found at install or GameMan is not there. Static (2.7.2.0, PORT item 153 research 1): the
+/// request reads no world type; it only sets `GameMan+0xB72`, which the game's own in-game step turns into the save entry
+/// `0x14067CC40`, in another's world too (live: 10 game saves logged in world 1 on guests, and the flags a guest wrote
+/// into its own world before one of them were in the save it loaded next). Pickups keep their own "not in another's
+/// world" rule (`pending_save`); co-op writes into the own world ask from there too (flag_sync, docs/plans/2026-12-08/11).
+pub(crate) fn request_save() -> Option<(u64, u8, u8)> {
     let gm = game_man();
+    if !SAVE_REQUEST_OK.load(Ordering::Relaxed) || gm < 0x10000 {
+        return None;
+    }
     let before = peek::<u8>(gm + 0xb72);
     // SAFETY: the game's save request `bool(u8 respect_interval)`, byte-checked at install; 0 skips the 60 s check.
     let request: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(BASE.load(Ordering::Relaxed) + SAVE_REQUEST_OFFSET) };
     let ret = request(0);
     let after = peek::<u8>(gm + 0xb72);
-    note(|| format!("pickup {id}: save requested (answer {}, request byte {before} -> {after})", ret as u8));
+    Some((ret, before, after))
 }
 
+/// The game's save state word `GameMan+0xB80` (static, 2.7.2.0, PORT item 153 research 2): the save entry sets it to 1
+/// when it queued the slot's write (and clears the request byte); the in-game step polls the write job and puts it back
+/// to 0 when the job ended (other values while it finishes). 0 = no save in flight.
+/// `None` when GameMan is not there.
+pub(crate) fn save_state() -> Option<u32> {
+    let gm = game_man();
+    (BASE.load(Ordering::Relaxed) != 0 && gm >= 0x10000).then(|| peek::<u32>(gm + 0xb80))
+}
+
+/// Host: a guest's pass-time requests. With `pass_time_menu_only` a request within 60 s of this game's own clock is an
+/// echo (a build 24 guest's load or script set, or a late copy) and is ignored; the last other request is applied.
 fn host_pass_time() {
     if !matches!(lobby(), Some(LobbyState::Host)) || !live(Live::GuestPassTime) {
         return;
     }
-    let wanted: Vec<(u32, u32, u32)> = match crate::steam::PASS_TIME_FROM_GUESTS.lock() {
+    let wanted: Vec<(String, (u32, u32, u32))> = match crate::steam::PASS_TIME_FROM_GUESTS.lock() {
         Ok(mut q) if !q.is_empty() => q.drain(..).collect(),
         _ => return,
     };
-    if let Some(&(h, m, s)) = wanted.last() {
+    let echo_test = crate::solo_rules::live_pass_time_menu_only();
+    let now = crate::sdk::with_instance::<WorldAreaTime, _>(|t| (u32::from(t.clock.hours()), u32::from(t.clock.minutes()), u32::from(t.clock.seconds())));
+    let mut apply: Option<(String, (u32, u32, u32))> = None;
+    for (peer, (h, m, s)) in wanted {
+        if echo_test
+            && let Some(n) = now
+            && pass_time::is_echo((h, m, s), n)
+        {
+            note(|| format!("pass time: request {h:02}:{m:02}:{s:02} from {peer} - ignored (echo of {:02}:{:02}:{:02})", n.0, n.1, n.2));
+            continue;
+        }
+        if let Some((old_peer, (oh, om, os))) = apply.replace((peer, (h, m, s))) {
+            note(|| format!("pass time: request {oh:02}:{om:02}:{os:02} from {old_peer} - ignored (a later request replaced it)"));
+        }
+    }
+    if let Some((peer, (h, m, s))) = apply {
         let done = crate::sdk::with_instance_mut::<WorldAreaTime, _>(|t| t.request_time(h % 24, m % 60, s % 60)).is_some();
-        note(|| format!("pass time: a guest asked for {h:02}:{m:02}:{s:02}; {}", if done { "passed on this game" } else { "no clock yet" }));
+        note(|| format!("pass time: request {h:02}:{m:02}:{s:02} from {peer} - {}", if done { "applied" } else { "not applied (no clock yet)" }));
     }
 }
 
@@ -1150,7 +1302,7 @@ fn quiet_session_messages() {
     for (site, orig) in list.iter() {
         let bytes: &[u8] = if want { &[0x31, 0xC0, 0x0F, 0x1F, 0x00] } else { orig };
         // SAFETY: a landmark-checked 5-byte call in .text, written on the game thread that runs it.
-        if let Err(e) = unsafe { crate::patch::apply(*site as *mut u8, bytes) } {
+        if let Err(e) = unsafe { crate::patch::apply_named("solo_feel: a session message call", *site as *mut u8, bytes) } {
             log::warn!("solo_feel: session message call at {site:#x}: {e:?}");
         }
     }
@@ -1161,6 +1313,30 @@ fn quiet_session_messages() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-08/12 (PORT item 154): each charted return address lies inside its function, the thunk's caller slot
+    /// is its return address above its 0x28-byte frame, and the sites handed to the pure decision are these.
+    #[test]
+    fn pass_time_sites_follow_their_functions() {
+        assert_eq!(PASS_TIME_THUNK_CALLER_SLOT, 8 + 0x28);
+        for (func, ret) in [
+            (PASS_TIME_THUNK_OFFSET, PASS_TIME_THUNK_RETURN_OFFSET),
+            (PASS_TIME_APPLY_STEP_OFFSET, PASS_TIME_APPLY_RETURN_OFFSET),
+            (PASS_TIME_SCRIPT_FN_OFFSET, PASS_TIME_SCRIPT_RETURN_OFFSET),
+            (PASS_TIME_READY_FN_OFFSET, PASS_TIME_READY_RETURN_OFFSET),
+            (PASS_TIME_TALK_FN_OFFSET, PASS_TIME_MENU_RETURN_OFFSET),
+        ] {
+            assert!(func < ret && ret - func < 0x4000, "{ret:#x} after {func:#x}");
+        }
+        assert_eq!(PASS_TIME_SITES.thunk_return, PASS_TIME_THUNK_RETURN_OFFSET);
+        assert_eq!(PASS_TIME_SITES.apply_return, PASS_TIME_APPLY_RETURN_OFFSET);
+        assert_eq!(PASS_TIME_SITES.script_return, PASS_TIME_SCRIPT_RETURN_OFFSET);
+        assert_eq!(PASS_TIME_SITES.ready_return, PASS_TIME_READY_RETURN_OFFSET);
+        assert_eq!(pass_time::caller_of(&PASS_TIME_SITES, PASS_TIME_THUNK_RETURN_OFFSET, PASS_TIME_APPLY_RETURN_OFFSET, true), Caller::Menu);
+        assert_eq!(pass_time::caller_of(&PASS_TIME_SITES, PASS_TIME_THUNK_RETURN_OFFSET, PASS_TIME_READY_RETURN_OFFSET, true), Caller::Load);
+        assert_eq!(PASS_TIME_REQUEST_PROLOGUE.len(), 16);
+        assert_ne!(PASS_TIME_REQUEST_OFFSET, SET_TIME_OFFSET);
+    }
 
     /// Cross review of build 24: the fog lines have a budget per load (a new load writes again) under a session cap,
     /// both with one cap line (`take_load_line` / `take_line`), not a silent stop at 400 a session.

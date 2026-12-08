@@ -28,8 +28,8 @@
 //! counts the jumps.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use eldenring::cs::{ChrIns, WorldChrMan};
 use fromsoftware_shared::Subclass;
@@ -246,8 +246,8 @@ fn counted(owner: usize, first: usize) -> bool {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 fn in_session() -> bool {
@@ -279,7 +279,8 @@ pub fn install(base: usize) {
         // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the
         // callback writes only the game's own per-character fields named above, on the game's thread.
         let hook = unsafe {
-            ilhook::x64::hook_closure_jmp_back(
+            crate::hook::place_jmp_back(
+                name,
                 site,
                 move |_regs: *mut ilhook::x64::Registers| {
                     let _ = std::panic::catch_unwind(body);
@@ -310,7 +311,8 @@ fn install_chase(base: usize) {
     // entry registers and the return address, and writes only the game's own time field of a remote player's
     // manipulator, before the function reads it.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "partner_motion: CHASE_OFFSET",
             site,
             |regs: *mut ilhook::x64::Registers| {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_chase(regs)));
@@ -337,7 +339,8 @@ fn install_chase(base: usize) {
     }
     // SAFETY: two byte-checked rip-free movs that no jump lands inside; the callback only reads rdi's fields and counts.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "partner_motion: CHASE_DONE_OFFSET",
             done,
             |regs: *mut ilhook::x64::Registers| {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_chase_done(regs)));
@@ -367,7 +370,8 @@ fn install_enemy_chase(base: usize) {
     // entry registers and the return address, and writes only the game's own time field of an enemy copy's manipulator,
     // before the function reads it.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "partner_motion: ENEMY_APPLY_OFFSET",
             site,
             |regs: *mut ilhook::x64::Registers| {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_enemy_apply(regs)));
@@ -396,7 +400,8 @@ fn install_enemy_chase(base: usize) {
     // SAFETY: a byte-checked compare, short jump and lea that no jump lands inside (ilhook re-encodes the jump); the
     // callback only reads rdi's fields and counts.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "partner_motion: ENEMY_SNAP_OFFSET",
             snap,
             |regs: *mut ilhook::x64::Registers| {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_enemy_snap(regs)));
@@ -437,6 +442,21 @@ fn on_enemy_apply(regs: *mut ilhook::x64::Registers) {
     let t = peek::<f32>(field);
     let ewma = f32::from_bits(DT_EWMA.load(Ordering::Relaxed));
     ENEMY_APPLIES.fetch_add(1, Ordering::Relaxed);
+    // Spec 2026-12-08/03 F4: another player's horse (its FieldInsHandle at +8) follows the game's own chase rule when its
+    // records come at the game's own pace; one sent every frame (a build 24 peer's fast sync) keeps the floor.
+    if let Some(slot) = remote_horse_slot(peek::<u64>(owner + 8)) {
+        let now = crate::net_watch::mono_ms();
+        let prev = HORSE_APPLY_MS[slot].swap(now + 1, Ordering::Relaxed);
+        note_horse_apply(slot, now);
+        let since = (prev != 0).then(|| Duration::from_millis(now.saturating_sub(prev - 1)));
+        if crate::solo_rules::live_horse_copy_vanilla_sync() {
+            if flip::remote_horse_floor_off(since) {
+                HORSE_FLOOR_OFF.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            HORSE_FLOOR_KEPT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let bucket = motion::frames_bucket(t, ewma) - 1;
     if !enemy_floored_at(peek::<i32>(owner + CHR_OMISSION)) {
         ENEMY_SLOW_AT_FRAMES[bucket].fetch_add(1, Ordering::Relaxed);
@@ -514,6 +534,12 @@ fn on_chase(regs: *mut ilhook::x64::Registers) {
     let t = peek::<f32>(field);
     let ewma = f32::from_bits(DT_EWMA.load(Ordering::Relaxed));
     let count = counted(owner, REMOTES[0].load(Ordering::Relaxed));
+    if crate::solo_rules::live_copy_flip_watch()
+        && let Some(i) = REMOTES.iter().position(|r| r.load(Ordering::Relaxed) == owner)
+    {
+        CHASE_AT_MS[i].store(crate::net_watch::mono_ms() + 1, Ordering::Relaxed);
+        CHASE_T[i].store(t.to_bits(), Ordering::Relaxed);
+    }
     if count {
         APPLIES.fetch_add(1, Ordering::Relaxed);
         AT_FRAMES[motion::frames_bucket(t, ewma) - 1].fetch_add(1, Ordering::Relaxed);
@@ -535,11 +561,21 @@ fn on_chase(regs: *mut ilhook::x64::Registers) {
 /// At the apply's return site (`net_watch`): the apply chose to jump to the target (flag +0x120) for the other player the
 /// window line follows.
 fn on_chase_done(regs: *mut ilhook::x64::Registers) {
-    if !crate::solo_rules::live_net_watch() || !SESSION_OK.load(Ordering::Relaxed) {
+    let flips = crate::solo_rules::live_copy_flip_watch();
+    if !(crate::solo_rules::live_net_watch() || flips) || !SESSION_OK.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: ilhook's saved registers of this call (read only): rdi = the manipulator (callee-saved in 0x1403D6940).
     let manip = unsafe { (*regs).rdi } as usize;
+    if flips && peek::<u8>(manip + MANIP_SNAP) != 0 {
+        let owner = peek::<usize>(manip + MANIP_OWNER);
+        if let Some(i) = REMOTES.iter().position(|r| owner >= 0x10000 && r.load(Ordering::Relaxed) == owner) {
+            CHASE_SNAPS[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if !crate::solo_rules::live_net_watch() {
+        return;
+    }
     if counted(peek::<usize>(manip + MANIP_OWNER), REMOTES[0].load(Ordering::Relaxed)) && peek::<u8>(manip + MANIP_SNAP) != 0 {
         SNAPS.fetch_add(1, Ordering::Relaxed);
     }
@@ -939,10 +975,337 @@ fn before_sync_send() {
     });
 }
 
+// ---- Spec 2026-12-08/03 (partners never blink after a ride; PORT item 145) ----
+//
+// A remote copy whose block words are re-based one way by its sample and the other way by its ride link (a ride end that
+// left the rider linked to a horse copy in another block) jumps by a whole block offset every frame. `copy_flip_watch`
+// (log only) notices that from the copy's own steps ([`flip::flip_frame`]: the copy jumps, this game's player does
+// not), logs the episode with two frames of snapshots, and, with `ride_end_resync` on, asks `horse_watch` for the
+// game's own ride end once (F3's first step). The re-sync after a failed correction (`copy_flip_rebuild`) is reserved:
+// the decision is logged only. `horse_copy_vanilla_sync` (F4): the other players' horses follow the game's own enemy
+// chase (no floor), and this game's own horse goes out at the game's own pace (`enemy_sync`).
+
+use unseamless_core::motion::flip::{self, FlipAction, FlipNote, FlipWatch};
+
+/// Flip lines a session (start, progress, correction, decision, end, the ride-end lines of `horse_watch`).
+const FLIP_LINES_MAX: u32 = 60;
+static FLIP_LINES: AtomicU32 = AtomicU32::new(0);
+/// The other players' horses (their PlayerGameData +0x950 handles, 0 = none), from `horse_watch` each frame.
+static REMOTE_HORSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// When each of [`REMOTE_HORSES`] last had a 0x04 record applied (`net_watch::mono_ms` + 1; 0 = none since it was set).
+static HORSE_APPLY_MS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Per [`REMOTES`] slot: the last chase apply (`mono_ms` + 1), its time base (f32 bits, before the floor) and the
+/// apply's snaps, for the flip lines.
+static CHASE_AT_MS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static CHASE_T: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static CHASE_SNAPS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+/// A ChrIns's block words (+0x30 current, +0x34 previous, +0x38 current origin, +0x3C previous origin) and its chunk
+/// position (+0x80); the same fields `horse_watch` charts and pins.
+const CHR_WORDS: usize = 0x30;
+const CHR_CHUNK: usize = 0x80;
+
+/// One flip line from the session's budget.
+pub(crate) fn flip_line() -> bool {
+    crate::door_watch::take_line(&FLIP_LINES, FLIP_LINES_MAX, "partner_motion: copy flip lines")
+}
+
+/// The other players' horse handles (game thread, each frame of `horse_watch`); a changed slot forgets its apply time.
+pub(crate) fn set_remote_horses(handles: &[u64]) {
+    for (i, slot) in REMOTE_HORSES.iter().enumerate() {
+        let h = handles.get(i).copied().unwrap_or(0);
+        if slot.swap(h, Ordering::Relaxed) != h {
+            HORSE_APPLY_MS[i].store(0, Ordering::Relaxed);
+            HORSE_COUNT_FROM_MS[i].store(0, Ordering::Relaxed);
+            HORSE_COUNT[i].store(0, Ordering::Relaxed);
+            HORSE_RATE[i].store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Per [`REMOTE_HORSES`] slot: 0x04 applies counted in the current window and when it began (`mono_ms` + 1), and the
+/// last whole window's rate (f32 bits; 0 = none yet), for the ride-end line.
+static HORSE_COUNT: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static HORSE_COUNT_FROM_MS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static HORSE_RATE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+const HORSE_RATE_WINDOW_MS: u64 = 2000;
+/// The other players' horse applies left off the floor (paced) and kept on it (sent every frame), for the 5 s line.
+static HORSE_FLOOR_OFF: AtomicU32 = AtomicU32::new(0);
+static HORSE_FLOOR_KEPT: AtomicU32 = AtomicU32::new(0);
+
+/// One 0x04 apply of another player's horse (hook; atomics only).
+fn note_horse_apply(slot: usize, now: u64) {
+    let from = HORSE_COUNT_FROM_MS[slot].load(Ordering::Relaxed);
+    if from == 0 {
+        HORSE_COUNT_FROM_MS[slot].store(now + 1, Ordering::Relaxed);
+        HORSE_COUNT[slot].store(1, Ordering::Relaxed);
+        return;
+    }
+    let span = now.saturating_sub(from - 1);
+    if span >= HORSE_RATE_WINDOW_MS {
+        let n = HORSE_COUNT[slot].swap(1, Ordering::Relaxed);
+        HORSE_RATE[slot].store((n as f32 * 1000.0 / span as f32).to_bits(), Ordering::Relaxed);
+        HORSE_COUNT_FROM_MS[slot].store(now + 1, Ordering::Relaxed);
+    } else {
+        HORSE_COUNT[slot].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Another player's horse (by handle): its 0x04 applies a second over the last whole 2 s window (or the current one).
+pub(crate) fn horse_apply_rate(handle: u64) -> Option<f32> {
+    let slot = remote_horse_slot(handle)?;
+    let rate = HORSE_RATE[slot].load(Ordering::Relaxed);
+    if rate != 0 {
+        return Some(f32::from_bits(rate));
+    }
+    let from = HORSE_COUNT_FROM_MS[slot].load(Ordering::Relaxed);
+    let span = crate::net_watch::mono_ms().saturating_sub(from.checked_sub(1)?);
+    (span > 0).then(|| HORSE_COUNT[slot].load(Ordering::Relaxed) as f32 * 1000.0 / span as f32)
+}
+
+/// enemy_sync's 5 s line, F4's receive part: the other players' horse applies left off the floor and kept on it.
+pub(crate) fn remote_horse_floor_text() -> Option<String> {
+    let off = HORSE_FLOOR_OFF.swap(0, Ordering::Relaxed);
+    let kept = HORSE_FLOOR_KEPT.swap(0, Ordering::Relaxed);
+    (off + kept > 0).then(|| format!("; other players' horses: {off} applies at the game's own pace (no floor), {kept} sent every frame (floored)"))
+}
+
+/// The slot of another player's horse, by its FieldInsHandle.
+fn remote_horse_slot(handle: u64) -> Option<usize> {
+    if handle == 0 || handle == u64::MAX {
+        return None;
+    }
+    REMOTE_HORSES.iter().position(|h| h.load(Ordering::Relaxed) == handle)
+}
+
+/// How long ago another player's horse (by handle) last had a 0x04 record applied here, in ms.
+pub(crate) fn horse_apply_age_ms(handle: u64) -> Option<u64> {
+    let at = HORSE_APPLY_MS[remote_horse_slot(handle)?].load(Ordering::Relaxed);
+    (at != 0).then(|| crate::net_watch::mono_ms().saturating_sub(at - 1))
+}
+
+/// One frame's view of a copy, kept for the next frame's lines.
+#[derive(Clone, Copy, Default)]
+struct Snap {
+    pos: [f32; 3],
+    chunk: [f32; 3],
+    words: [u32; 4],
+}
+
+impl Snap {
+    fn of(chr: usize, pos: [f32; 3]) -> Self {
+        let w = |i: usize| peek::<u32>(chr + CHR_WORDS + 4 * i);
+        let c = |i: usize| peek::<f32>(chr + CHR_CHUNK + 4 * i);
+        Self { pos, chunk: [c(0), c(1), c(2)], words: [w(0), w(1), w(2), w(3)] }
+    }
+
+    fn text(&self) -> String {
+        format!(
+            "at ({:.1}, {:.1}, {:.1}) chunk ({:.1}, {:.1}, {:.1}) words {:#x}/{:#x}/{:#x}/{:#x}",
+            self.pos[0], self.pos[1], self.pos[2], self.chunk[0], self.chunk[1], self.chunk[2], self.words[0], self.words[1],
+            self.words[2], self.words[3]
+        )
+    }
+}
+
+struct CopyFlip {
+    watch: FlipWatch,
+    last: Snap,
+    progress_at: Duration,
+    /// The correction's one-second look: (when it was asked, looked yet).
+    checked: bool,
+}
+
+struct Flips {
+    started: Instant,
+    own_last: Option<[f32; 3]>,
+    copies: std::collections::HashMap<usize, CopyFlip>,
+    /// Re-syncs decided this session (reserved: logged only).
+    session_used: u32,
+}
+
+static FLIPS: Mutex<Option<Flips>> = Mutex::new(None);
+
+/// Whether a copy is in a flip episode now (for `horse_watch`'s ride-end lines); `None` when not watched.
+pub(crate) fn copy_flipping(chr: usize) -> Option<bool> {
+    let g = FLIPS.try_lock().ok()?;
+    let f = g.as_ref()?;
+    let c = f.copies.get(&chr)?;
+    Some(c.watch.flipping(f.started.elapsed()))
+}
+
+fn chr_position(chr: usize) -> Option<[f32; 3]> {
+    if chr < 0x10000 {
+        return None;
+    }
+    // SAFETY: one of this frame's other players (active, at load status 4: its modules are wired), or the main player.
+    let c = unsafe { (chr as *const ChrIns).as_ref() }?;
+    let p = c.modules.physics.position;
+    Some([p.0, p.1, p.2])
+}
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// The chase part of a flip line for a copy in [`REMOTES`] slot `i`.
+fn chase_info(i: usize) -> String {
+    let at = CHASE_AT_MS[i].load(Ordering::Relaxed);
+    let age = if at == 0 { "none".to_string() } else { format!("{} ms ago", crate::net_watch::mono_ms().saturating_sub(at - 1)) };
+    format!(
+        "last chase apply {age} (time base {:.3} s), chase snaps {}",
+        f32::from_bits(CHASE_T[i].load(Ordering::Relaxed)),
+        CHASE_SNAPS[i].load(Ordering::Relaxed)
+    )
+}
+
+/// Each frame (game thread): the other players' copies watched for flips (`copy_flip_watch`).
+fn flip_tick() {
+    let Ok(mut g) = FLIPS.try_lock() else { return };
+    if !IN_LOBBY.load(Ordering::Relaxed) {
+        if g.is_some() {
+            *g = None;
+            FLIP_LINES.store(0, Ordering::Relaxed);
+        }
+        return;
+    }
+    let f = g.get_or_insert_with(|| Flips {
+        started: Instant::now(),
+        own_last: None,
+        copies: std::collections::HashMap::new(),
+        session_used: 0,
+    });
+    let watch = crate::solo_rules::live_copy_flip_watch();
+    let loading = crate::join_speed::loading() || crate::join_speed::in_load();
+    if !watch || loading || !SESSION_OK.load(Ordering::Relaxed) {
+        // A load (or the watch off): every episode is over and the steps start again after it.
+        for (chr, c) in f.copies.iter_mut() {
+            if c.watch.episode_from.is_some() && watch && flip_line() {
+                log::info!("partner_motion: copy flip of {chr:#x} - watch ended by a load ({} flip frames)", c.watch.frames);
+            }
+        }
+        f.copies.clear();
+        f.own_last = None;
+        return;
+    }
+    let now = f.started.elapsed();
+    let main = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| wcm.main_player.as_ref().map(|p| p.as_ptr() as usize)).flatten();
+    let Some(own) = main.and_then(chr_position) else { return };
+    let own_step = f.own_last.map_or(0.0, |l| dist(own, l));
+    f.own_last = Some(own);
+    let remotes: Vec<usize> = REMOTES.iter().map(|r| r.load(Ordering::Relaxed)).collect();
+    f.copies.retain(|chr, _| remotes.contains(chr));
+    for (i, &chr) in remotes.iter().enumerate() {
+        let Some(pos) = chr_position(chr) else { continue };
+        let snap = Snap::of(chr, pos);
+        let Some(c) = f.copies.get_mut(&chr) else {
+            f.copies.insert(chr, CopyFlip { watch: FlipWatch::default(), last: snap, progress_at: now, checked: true });
+            continue;
+        };
+        let counted = flip::flip_frame(dist(pos, c.last.pos), own_step);
+        let before = c.last;
+        c.last = snap;
+        match c.watch.note(counted, now) {
+            FlipNote::Started => {
+                c.progress_at = now;
+                if flip_line() {
+                    log::info!(
+                        "partner_motion: copy flip of {chr:#x} started ({} jumps over {} m in {} ms with this player still): frame before {}; this frame {}; {}; last 0x12 {}; {}",
+                        c.watch.frames,
+                        flip::STEP_M,
+                        flip::WINDOW.as_millis(),
+                        before.text(),
+                        snap.text(),
+                        crate::horse_watch::ride_link_text(chr),
+                        crate::horse_watch::last_ride_text(chr),
+                        chase_info(i)
+                    );
+                }
+            }
+            FlipNote::Counted if c.watch.episode_from.is_some() && now.saturating_sub(c.progress_at) >= flip::RECHECK => {
+                c.progress_at = now;
+                if flip_line() {
+                    log::info!(
+                        "partner_motion: copy flip of {chr:#x} goes on ({} flip frames in {} ms): {}; {}; {}",
+                        c.watch.frames,
+                        c.watch.episode_from.map_or(0, |s| now.saturating_sub(s).as_millis()),
+                        snap.text(),
+                        crate::horse_watch::ride_link_text(chr),
+                        chase_info(i)
+                    );
+                }
+            }
+            FlipNote::Ended { lasted, corrected } => {
+                // The correction's 1 s look falls on this frame when the correction worked (the episode ends a quiet
+                // second after its last flip frame, the correction's own): it is part of the end line.
+                let look = if c.checked { "" } else { "; 1 s after the correction: stopped" };
+                c.checked = true;
+                if flip_line() {
+                    log::info!(
+                        "partner_motion: copy flip of {chr:#x} ended after {} ms, {}{look}: {}; {}",
+                        lasted.as_millis(),
+                        if corrected { "by the correction (no flip frame after it)" } else { "by itself" },
+                        snap.text(),
+                        crate::horse_watch::ride_link_text(chr)
+                    );
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let action = flip::flip_action(&c.watch, now, f.session_used);
+        match action {
+            FlipAction::None => {}
+            FlipAction::Correct => {
+                let done = if crate::solo_rules::live_ride_end_resync() {
+                    crate::horse_watch::correct_ride_link(chr)
+                } else {
+                    "not done (ride_end_resync is off)".to_string()
+                };
+                c.checked = false;
+                if flip_line() {
+                    log::info!("partner_motion: copy flip of {chr:#x} correction: {done}");
+                }
+            }
+            FlipAction::Rebuild => {
+                f.session_used += 1;
+                if flip_line() {
+                    log::info!(
+                        "partner_motion: copy flip of {chr:#x} still flipping {} s after its correction - a re-sync would be next ({} this session); copy_flip_rebuild is reserved: not built in build 25 (see PORT item 145)",
+                        flip::RECHECK.as_secs(),
+                        f.session_used
+                    );
+                }
+            }
+            FlipAction::GiveUp => {
+                if flip_line() {
+                    log::info!(
+                        "partner_motion: copy flip of {chr:#x} still flipping; no re-sync (this copy's in the last {} s or {} this session used)",
+                        flip::COPY_EVERY.as_secs(),
+                        flip::SESSION_MAX
+                    );
+                }
+            }
+        }
+        c.watch.mark(action, now);
+        if !c.checked && c.watch.corrected_at.is_some_and(|t| now.saturating_sub(t) >= Duration::from_secs(1)) {
+            c.checked = true;
+            let still = c.watch.flipping(now);
+            if flip_line() {
+                log::info!(
+                    "partner_motion: copy flip of {chr:#x} 1 s after the correction: {}; {}",
+                    if still { "still flipping" } else { "stopped" },
+                    crate::horse_watch::ride_link_text(chr)
+                );
+            }
+        }
+    }
+}
+
 /// Call every frame on the game thread.
 pub fn tick() {
     let _ = std::panic::catch_unwind(refresh_chase_inputs);
     let _ = std::panic::catch_unwind(events_tick);
+    let _ = std::panic::catch_unwind(flip_tick);
     let _ = std::panic::catch_unwind(|| {
         let Ok(mut guard) = METER.try_lock() else { return };
         let Some((pos, omission)) = partner_position() else {
@@ -975,7 +1338,9 @@ pub fn tick() {
         if secs < WINDOW {
             return;
         }
-        if m.moved > 1.0 {
+        // Spec 2026-12-08/03: with copy_flip_watch, a window of origin shifts or snaps is logged even with no movement.
+        let flipped = crate::solo_rules::live_copy_flip_watch() && (m.shifts >= 5 || SNAPS.load(Ordering::Relaxed) >= 20);
+        if m.moved > 1.0 || flipped {
             let n = m.steps.len().max(1) as f32;
             let mean = m.steps.iter().sum::<f32>() / n;
             let spread = (m.steps.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n).sqrt();

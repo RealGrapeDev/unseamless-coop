@@ -79,6 +79,39 @@ pub fn arrived(block: Option<u32>, world_type: u8) -> bool {
     world_type != 0 && block == Some(ROUNDTABLE_BLOCK)
 }
 
+/// The arrival check retries this long after the first in-world frame of a load (spec 2026-12-08/08: build 24 checked
+/// once, on that first frame, probably before the block id updated, and never logged an arrival in three).
+pub const ARRIVAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The arrival check of one frame (pure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrivalCheck {
+    /// In the Roundtable: write the arrival state, done for this load.
+    Arrived,
+    /// Not (yet): check again next frame.
+    Wait,
+    /// Not within [`ARRIVAL_WINDOW`]: log the block seen, done for this load.
+    NotHere,
+}
+
+/// `wait`: live switch `roundtable_arrival_wait` (review fix: the retry is what first runs the arrival writes in play;
+/// off: build 24's single check on the first in-world frame).
+pub fn arrival_check(arrived: bool, since_first_frame: std::time::Duration, wait: bool) -> ArrivalCheck {
+    if arrived {
+        ArrivalCheck::Arrived
+    } else if !wait || since_first_frame >= ARRIVAL_WINDOW {
+        ArrivalCheck::NotHere
+    } else {
+        ArrivalCheck::Wait
+    }
+}
+
+/// Whether a load that did not reach the Roundtable is logged (pure; review fix: only a load that was meant to reach it,
+/// this guest's own trip or a follow of a trip there, so ordinary loads never use up the line's cap).
+pub fn no_arrival_logged(world_type: u8, own_trip: bool, followed_there: bool) -> bool {
+    world_type != 0 && (own_trip || followed_there)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +171,29 @@ mod tests {
         assert_eq!(ARRIVAL_WRITES.iter().find(|(id, _)| *id == 11_109_786), Some(&(11_109_786, false)));
         assert!(ARRIVAL_WRITES.iter().filter(|(id, _)| *id != 11_109_786).all(|(_, on)| *on));
         assert_eq!(ROUNDTABLE_BLOCK, u32::from_be_bytes(TRIP_MAP));
+    }
+
+    /// Spec 2026-12-08/08: the arrival is checked every frame for up to five seconds after a load, then the block seen
+    /// is logged.
+    #[test]
+    fn the_arrival_is_checked_for_five_seconds() {
+        use std::time::Duration;
+        assert_eq!(arrival_check(false, Duration::ZERO, true), ArrivalCheck::Wait);
+        assert_eq!(arrival_check(false, Duration::from_millis(4_999), true), ArrivalCheck::Wait);
+        assert_eq!(arrival_check(true, Duration::from_millis(4_999), true), ArrivalCheck::Arrived);
+        assert_eq!(arrival_check(false, ARRIVAL_WINDOW, true), ArrivalCheck::NotHere);
+        assert_eq!(arrival_check(true, ARRIVAL_WINDOW, true), ArrivalCheck::Arrived);
+        // The switch off: build 24's one check on the first frame.
+        assert_eq!(arrival_check(false, Duration::ZERO, false), ArrivalCheck::NotHere);
+        assert_eq!(arrival_check(true, Duration::ZERO, false), ArrivalCheck::Arrived);
+    }
+
+    /// Review fix: "no arrival" is logged only for a guest's load meant to reach the Roundtable.
+    #[test]
+    fn no_arrival_is_logged_only_for_a_trip_there() {
+        assert!(no_arrival_logged(1, true, false));
+        assert!(no_arrival_logged(1, false, true));
+        assert!(!no_arrival_logged(1, false, false));
+        assert!(!no_arrival_logged(0, true, true));
     }
 }

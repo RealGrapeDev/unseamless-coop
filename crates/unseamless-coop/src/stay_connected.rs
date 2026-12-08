@@ -48,7 +48,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_to_ret, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::stay_connected::SuppressAnnouncer;
 use unseamless_core::util::Latch;
 use windows::Win32::System::LibraryLoader::GetModuleHandleA;
@@ -188,7 +188,7 @@ pub fn install(config: &unseamless_core::config::Config) {
     let site_a = exe_base + LEAVE_SESSION_OFFSET;
     if charted_bytes_ok("leave_session (site A)", site_a, &LEAVE_SESSION_PROLOGUE) {
         let hook = unsafe {
-            hook_closure_retn(site_a, gate_leave_session, CallbackOption::None, HookFlags::empty())
+            crate::hook::place_retn("stay_connected: LEAVE_SESSION_OFFSET", site_a, gate_leave_session, CallbackOption::None, HookFlags::empty())
         };
         finish_install("leave_session (site A)", SITE_PRIMITIVE, site_a, hook.map(|h| Box::new(h) as _));
     }
@@ -196,7 +196,7 @@ pub fn install(config: &unseamless_core::config::Config) {
     let site_b = exe_base + LEAVE_INLINE_ENTRY_OFFSET;
     if charted_bytes_ok("update-task inline twin (site B)", site_b, &LEAVE_INLINE_PROLOGUE) {
         let hook = unsafe {
-            hook_closure_jmp_to_ret(site_b, gate_leave_inline, CallbackOption::None, HookFlags::empty())
+            crate::hook::place_jmp("stay_connected: LEAVE_INLINE_ENTRY_OFFSET", site_b, gate_leave_inline, CallbackOption::None, HookFlags::empty())
         };
         finish_install("update-task inline twin (site B)", SITE_INLINE, site_b, hook.map(|h| Box::new(h) as _));
     }
@@ -226,11 +226,10 @@ fn finish_install(
 /// True iff the charted bytes are present at `addr` — the anti-drift/anti-double-hook guard (same
 /// role as `session_probe`'s prologue checks). Refusal is loud and names both likely causes.
 fn charted_bytes_ok(name: &str, addr: usize, expected: &[u8]) -> bool {
-    // SAFETY: `addr..addr+expected.len()` = live exe base + a charted `.text` offset — inside the
-    // mapped, readable image. Read-only, byte-at-a-time.
-    let seen: Vec<u8> =
-        (0..expected.len()).map(|i| unsafe { ((addr + i) as *const u8).read_volatile() }).collect();
-    if seen != expected {
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149); a second hook of
+    // ours on the site is refused by `hook::place_*` itself.
+    if !crate::patch::code_matches(addr, expected) {
+        let seen = crate::patch::code_view(addr, expected.len());
         log::warn!(
             "stay-connected: {name} at {addr:#x} reads {seen:02x?}, expected {expected:02x?} — \
              either the offset drifted (game update? re-chart per docs/SESSION-LIFECYCLE-FINDINGS.md) \

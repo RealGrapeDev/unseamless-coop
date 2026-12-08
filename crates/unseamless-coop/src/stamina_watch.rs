@@ -203,12 +203,109 @@ fn effect_load(counts: &mut EffectCounts, now: f64) {
     if !crate::solo_rules::live_log_budgets() {
         return;
     }
+    // Review of spec 2026-12-08/14: the pending lines belong to the load that ended, so they are admitted against it
+    // (the caps' scope is still that load here: every admit runs after this, under the same lock).
+    let ended = u64::from(counts.load);
     let Some(pending) = counts.start_load(crate::world_load::seq(), now) else { return };
     for s in pending {
+        if !effect_pending_line(ended, s.id, s.entity) {
+            continue;
+        }
         if !effect_take_line() {
             break;
         }
         log::info!("{}", pending_text(&s));
+    }
+}
+
+/// docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md decision 1 (`log_budgets`): one (SpEffect, entity) pair
+/// writes [`EFFECT_PAIR_LINES`](unseamless_core::log_budget::EFFECT_PAIR_LINES) lines a load (its first line and one
+/// count line), and one SpEffect's first lines go to [`EFFECT_ENTITIES`](unseamless_core::log_budget::EFFECT_ENTITIES)
+/// entities a load (build 24: 9645 and 9629 on every entity of a group, about 2,400 lines). The pairs keep being counted.
+#[derive(Default)]
+pub(crate) struct EffectCaps {
+    pairs: unseamless_core::log_budget::PerKey<(i32, u32)>,
+    entities: unseamless_core::log_budget::PerKey<i32>,
+}
+
+/// Which cap a pair's line met (pure, [`EffectCaps::admit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EffectCap {
+    Write,
+    /// The first entity over one effect's entities: that cap's line.
+    EntityCap,
+    /// The first pair over its lines: that cap's line.
+    PairCap,
+    Skip,
+}
+
+impl EffectCaps {
+    /// One line of the pair (`first`: its first line this load) in load `load` (pure). A count line of a pair whose
+    /// first line was not written is not written either.
+    pub(crate) fn admit(&mut self, load: u64, id: i32, entity: u32, first: bool) -> EffectCap {
+        use unseamless_core::log_budget::{Admit, EFFECT_ENTITIES, EFFECT_PAIR_LINES};
+        if first {
+            match self.entities.admit(load, id, EFFECT_ENTITIES) {
+                Admit::Write => {}
+                Admit::Cap => return EffectCap::EntityCap,
+                Admit::Skip => return EffectCap::Skip,
+            }
+        } else if !self.pairs.known(load, &(id, entity)) {
+            return EffectCap::Skip;
+        }
+        match self.pairs.admit(load, (id, entity), EFFECT_PAIR_LINES) {
+            Admit::Write => EffectCap::Write,
+            Admit::Cap => EffectCap::PairCap,
+            Admit::Skip => EffectCap::Skip,
+        }
+    }
+}
+
+impl EffectCaps {
+    /// Whether a pair's count line at the end of load `ended` is written (pure; review of spec 2026-12-08/14): once per
+    /// pair whose first line was written in that load, past its 2 lines too, since that line carries the applies the
+    /// pair's cap line said were counted. A pair whose first line was cut gets none.
+    pub(crate) fn admit_pending(&self, ended: u64, id: i32, entity: u32) -> bool {
+        self.pairs.known(ended, &(id, entity))
+    }
+}
+
+static EFFECT_CAPS: Mutex<Option<EffectCaps>> = Mutex::new(None);
+
+/// Whether a pair's load-end count line is written ([`EffectCaps::admit_pending`]; a busy lock skips the line).
+fn effect_pending_line(ended: u64, id: i32, entity: u32) -> bool {
+    if !crate::solo_rules::live_log_budgets() {
+        return true;
+    }
+    let Ok(g) = EFFECT_CAPS.try_lock() else { return false };
+    g.as_ref().is_some_and(|c| c.admit_pending(ended, id, entity))
+}
+
+/// Whether a pair's line is written under decision 1's caps (the cap lines written here; a busy lock skips the line).
+fn effect_pair_line(id: i32, entity: u32, first: bool) -> bool {
+    use unseamless_core::log_budget::{EFFECT_ENTITIES, EFFECT_PAIR_LINES, Per, cap_line};
+    if !crate::solo_rules::live_log_budgets() {
+        return true;
+    }
+    let load = u64::from(crate::world_load::seq());
+    let step = {
+        let Ok(mut g) = EFFECT_CAPS.try_lock() else { return false };
+        g.get_or_insert_with(Default::default).admit(load, id, entity, first)
+    };
+    match step {
+        EffectCap::Write => true,
+        EffectCap::EntityCap => {
+            log::info!("{} (first: SpEffect {id}; its other entities are counted)", cap_line("entities of one SpEffect", EFFECT_ENTITIES, Per::Load));
+            false
+        }
+        EffectCap::PairCap => {
+            log::info!(
+                "{} (first: SpEffect {id} on entity {entity}; its applies are counted)",
+                cap_line("lines of one SpEffect on one entity", EFFECT_PAIR_LINES, Per::Load)
+            );
+            false
+        }
+        EffectCap::Skip => false,
     }
 }
 
@@ -229,7 +326,7 @@ pub(crate) fn log_effect_apply(id: i32, entity: u32, source: &str, caller: usize
     effect_load(counts, now);
     match counts.step(id, entity, now) {
         EffectStep::First => {
-            if effect_take_line() {
+            if effect_pair_line(id, entity, true) && effect_take_line() {
                 log::info!(
                     "solo_rules: SpEffect {id} applied to entity {entity} by {source} (caller rva {caller:#x}) (row stamina: {})",
                     row_text(row_stamina(id))
@@ -237,7 +334,7 @@ pub(crate) fn log_effect_apply(id: i32, entity: u32, source: &str, caller: usize
             }
         }
         EffectStep::Count { applies, secs } => {
-            if effect_take_line() {
+            if effect_pair_line(id, entity, false) && effect_take_line() {
                 log::info!("solo_rules: SpEffect {id} on entity {entity}: {applies} more applies in {secs:.0} s");
             }
         }
@@ -256,6 +353,9 @@ fn flush_effect_log() {
     let now = start.elapsed().as_secs_f64();
     effect_load(counts, now);
     for s in counts.stopped(now) {
+        if !effect_pair_line(s.id, s.entity, false) {
+            continue;
+        }
         if !effect_take_line() {
             break;
         }
@@ -550,6 +650,54 @@ impl Feature for StaminaWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-08/14 decision 1: a pair writes 2 lines a load; an effect's first lines go to 4 entities a load;
+    /// a count line of a pair whose first line was cut is cut; each cap says so once a load.
+    #[test]
+    fn effect_lines_are_capped_per_pair_and_per_effect() {
+        let mut c = EffectCaps::default();
+        assert_eq!(c.admit(1, 9645, 1, true), EffectCap::Write);
+        assert_eq!(c.admit(1, 9645, 1, false), EffectCap::Write);
+        assert_eq!(c.admit(1, 9645, 1, false), EffectCap::PairCap);
+        assert_eq!(c.admit(1, 9645, 1, false), EffectCap::Skip);
+        for e in 2..=4 {
+            assert_eq!(c.admit(1, 9645, e, true), EffectCap::Write);
+        }
+        assert_eq!(c.admit(1, 9645, 5, true), EffectCap::EntityCap);
+        assert_eq!(c.admit(1, 9645, 6, true), EffectCap::Skip);
+        assert_eq!(c.admit(1, 9645, 5, false), EffectCap::Skip, "its first line was cut");
+        assert_eq!(c.admit(1, 9629, 5, true), EffectCap::Write, "another effect");
+        assert_eq!(c.admit(2, 9645, 5, true), EffectCap::Write, "a new load");
+    }
+
+    /// Review of spec 2026-12-08/14: a pair still applying when a new load comes gets its count line, admitted against the
+    /// load that ended (build 24 wrote it; the first fix admitted it against the new load and dropped every one).
+    #[test]
+    fn a_pairs_count_line_at_a_load_end_is_written() {
+        let mut counts = EffectCounts::default();
+        let mut caps = EffectCaps::default();
+        assert_eq!(counts.start_load(7, 0.0), Some(Vec::new()));
+        assert_eq!(counts.step(9645, 1, 0.0), EffectStep::First);
+        assert_eq!(caps.admit(7, 9645, 1, true), EffectCap::Write);
+        for e in 2..=5 {
+            counts.step(9645, e, 0.0);
+            caps.admit(7, 9645, e, true);
+        }
+        for t in 1..40 {
+            counts.step(9645, 1, f64::from(t));
+        }
+        // Its count line at 60 s was not due yet; the respawn load comes.
+        let ended = u64::from(counts.load);
+        let pending = counts.start_load(8, 41.0).expect("a new load");
+        let one = pending.iter().find(|s| s.entity == 1).expect("pair 9645 on entity 1 is pending");
+        assert!(caps.admit_pending(ended, one.id, one.entity), "written against the load that ended");
+        assert!(!caps.admit_pending(8, one.id, one.entity), "the new load does not know it (the first fix's bug)");
+        assert!(!caps.admit_pending(ended, 9645, 5), "its first line was cut by the entity cap: no count line");
+        // Past its 2 lines the load-end line still goes (it carries the counted applies).
+        assert_eq!(caps.admit(7, 9645, 1, false), EffectCap::Write);
+        assert_eq!(caps.admit(7, 9645, 1, false), EffectCap::PairCap);
+        assert!(caps.admit_pending(7, 9645, 1));
+    }
 
     /// Spec 05: the first apply of a pair writes a line; repeats within 60 s are counted; the first repeat after 60 s
     /// writes one count line (the apply included) and starts the next minute; another entity or effect is its own pair.

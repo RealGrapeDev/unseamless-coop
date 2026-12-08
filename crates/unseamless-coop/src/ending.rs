@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, GameDataMan, LobbyState};
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 /// Progress kind: the host's game set an ending / next-journey request (`id` = the flag).
 pub const KIND_ENDING: u8 = 20;
@@ -243,14 +243,13 @@ fn guest_follow() {
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     let site = base + CHECK_OFFSET;
-    // SAFETY: a read of the mapped image's .text at a charted function entry.
-    let seen: Vec<u8> = (0..CHECK_PROLOGUE.len()).map(|i| unsafe { ((site + i) as *const u8).read_volatile() }).collect();
-    if seen != CHECK_PROLOGUE {
+    if !crate::patch::code_matches(site, &CHECK_PROLOGUE) {
+        let seen = crate::patch::code_view(site, CHECK_PROLOGUE.len());
         log::warn!("ending: the ending check at {site:#x} reads {seen:02x?}, expected {CHECK_PROLOGUE:02x?}; not hooked");
         return;
     }
     // SAFETY: a byte-verified entry (push/mov only in the stolen bytes); the body calls the original or returns.
-    match unsafe { hook_closure_retn(site, gate_check, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("ending: CHECK_OFFSET", site, gate_check, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             ARMED.store(true, Ordering::Relaxed);

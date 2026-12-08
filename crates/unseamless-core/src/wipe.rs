@@ -105,6 +105,82 @@ pub fn other_alive(copy_alive: bool, switch: bool, place: Option<(bool, Duration
     copy_alive || (switch && place.is_some_and(|(alive, age, here)| alive && age <= PLACE_FRESH && here))
 }
 
+/// Another player's fresh place message as a held death reads it (docs/plans/2026-12-08/04 decision 9): alive, fresh
+/// (within [`PLACE_FRESH`]), its fight bit, and whether its place is in this fight's area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceView {
+    pub alive: bool,
+    pub fresh: bool,
+    pub fight: bool,
+    pub this_area: bool,
+}
+
+/// Whether another player counts as alive for a held death (spec 2026-12-08/04 decision 9; `rule` is the live switch
+/// `intro_by_walker`): alive AND in this fight. A fresh place message decides when there is one (alive, the fight bit, in
+/// this fight's area); with none, this game's living copy standing in the fight's chunk (`copy_in_chunk`, the nearby
+/// rule's chunk test, no distance: an arena is larger than 50 m). An unreadable copy chunk with no place keeps build
+/// 24's answer (counts), so a lost message never ends a live partner's fight. Rule off: build 24's
+/// [`other_alive`] with `hold_by_place` on.
+pub fn counts_for_hold(rule: bool, copy_alive: bool, copy_in_chunk: Option<bool>, place: Option<PlaceView>) -> bool {
+    let fresh = place.filter(|p| p.fresh);
+    if !rule {
+        return copy_alive || fresh.is_some_and(|p| p.alive && p.this_area);
+    }
+    match fresh {
+        Some(p) => p.alive && p.fight && p.this_area,
+        None => copy_alive && copy_in_chunk != Some(false),
+    }
+}
+
+/// `wipe_here`'s `down_seen` (spec 2026-12-08/04 decision 9): the other players seen down, or (rule on) alive but out of
+/// this fight ("seen out"), so a walker alone in its fight owes the wipe. Rule off: build 24 (seen down only).
+pub fn down_or_out(rule: bool, seen_down: bool, others_out: bool) -> bool {
+    seen_down || (rule && others_out)
+}
+
+/// Whether the host confirms a guest's wipe in a fight the host is not in (spec 2026-12-08/04 decision 9): the session's
+/// host, the host not in that fight, the guest's fresh place says dead in a fight. The host then sends the kind 51
+/// notice for that guest.
+pub fn host_confirms_absent_fight(host: bool, in_session: bool, host_in_that_fight: bool, guest_dead_in_fight: bool) -> bool {
+    host && in_session && !host_in_that_fight && guest_dead_in_fight
+}
+
+/// Cross review of build 25: the host sends no absent-fight notice this long after a boss defeat it saw. A guest dead
+/// after (or held through) a kill still says "dead, fight" for its own fight's tail (15 s after its own bar went off,
+/// which follows the host's by the network's lag) plus a place's freshness ([`PLACE_FRESH`]); that is a kill, not a wipe.
+pub const ABSENT_AFTER_DEFEAT: Duration = Duration::from_secs(30);
+
+/// Cross review of build 25 (pure): whether a boss defeat this host saw `since_defeat` ago holds back the absent-fight
+/// notice ([`ABSENT_AFTER_DEFEAT`]); none seen this session: no.
+pub fn defeat_holds_notice(since_defeat: Option<Duration>) -> bool {
+    since_defeat.is_some_and(|d| d <= ABSENT_AFTER_DEFEAT)
+}
+
+/// Cross review of build 25 (pure): spec 04 decision 9's rule ("alive AND in this fight", `rule` = the live switch
+/// `intro_by_walker`) applies only to a death in a boss fight (`fight_recent`: this player's boss bar within the fight's
+/// recency). Any other death keeps build 24's answer (another player alive by its copy or its place), so an open-world
+/// death next to a living partner is held as before.
+pub fn walker_rule_applies(rule: bool, fight_recent: bool) -> bool {
+    rule && fight_recent
+}
+
+/// Review of the build 25 merge (3+ players, pure): the place view a held death reads, folded over every sender's newest
+/// place (one view per sender). A sender that counts (fresh, alive, in a fight, in this area) wins; else a fresh living
+/// one (alive but out of this fight); else a fresh one (dead); else any (stale). So a held third player's dead place
+/// every second never hides a living fighter's, as `respawn_target::fresh_place_alive` since spec 13's review.
+pub fn fold_places(each: impl IntoIterator<Item = PlaceView>) -> Option<PlaceView> {
+    let rank = |p: &PlaceView| match (p.fresh, p.alive, p.fight && p.this_area) {
+        (true, true, true) => 3,
+        (true, true, false) => 2,
+        (true, false, _) => 1,
+        (false, ..) => 0,
+    };
+    each.into_iter().fold(None, |best: Option<PlaceView>, p| match best {
+        Some(b) if rank(&b) >= rank(&p) => Some(b),
+        _ => Some(p),
+    })
+}
+
 /// The held death's missing time (decision 7): `None` while another player counts alive ([`other_alive`]), else since
 /// the first frame it did not.
 pub fn missing_since<T: Copy>(prev: Option<T>, other_alive: bool, now: T) -> Option<T> {
@@ -409,5 +485,105 @@ mod tests {
         assert_eq!(parse_blocks(&text), Some(vec![0x0A00_0000, 0x3C2A_2400]));
         assert_eq!(parse_blocks(""), Some(Vec::new()));
         assert_eq!(parse_blocks("zz"), None);
+    }
+
+    const IN_FIGHT: PlaceView = PlaceView { alive: true, fresh: true, fight: true, this_area: true };
+
+    #[test]
+    fn a_far_alive_partner_does_not_hold_the_walker() {
+        // Alive, fresh, no fight: out.
+        let out = PlaceView { fight: false, ..IN_FIGHT };
+        assert!(!counts_for_hold(true, true, Some(true), Some(out)));
+        // Alive in a fight of another area: out.
+        assert!(!counts_for_hold(true, true, None, Some(PlaceView { this_area: false, ..IN_FIGHT })));
+        // No place, the copy in another chunk: out.
+        assert!(!counts_for_hold(true, true, Some(false), None));
+    }
+
+    #[test]
+    fn a_partner_in_the_fight_still_holds() {
+        assert!(counts_for_hold(true, true, Some(true), Some(IN_FIGHT)));
+        // The copy unread or dead-looking but its fresh place in this fight: counts.
+        assert!(counts_for_hold(true, false, None, Some(IN_FIGHT)));
+        assert!(counts_for_hold(true, true, Some(true), None));
+        // A fresh place saying dead: not alive.
+        assert!(!counts_for_hold(true, true, Some(true), Some(PlaceView { alive: false, ..IN_FIGHT })));
+    }
+
+    #[test]
+    fn no_place_and_an_unreadable_copy_keeps_build_24() {
+        assert!(counts_for_hold(true, true, None, None));
+        assert!(!counts_for_hold(true, false, None, None));
+        // A stale place is no place.
+        let stale = PlaceView { fresh: false, fight: false, ..IN_FIGHT };
+        assert!(counts_for_hold(true, true, None, Some(stale)));
+    }
+
+    #[test]
+    fn out_of_the_fight_counts_as_seen_for_the_wipe() {
+        assert!(down_or_out(true, false, true));
+        assert!(down_or_out(true, true, false));
+        assert!(!down_or_out(true, false, false));
+        assert!(wipe_here(true, true, true, false, down_or_out(true, false, true)));
+    }
+
+    #[test]
+    fn the_host_confirms_only_a_fight_it_is_not_in() {
+        assert!(host_confirms_absent_fight(true, true, false, true));
+        assert!(!host_confirms_absent_fight(true, true, true, true));
+        assert!(!host_confirms_absent_fight(false, true, false, true));
+        assert!(!host_confirms_absent_fight(true, false, false, true));
+        assert!(!host_confirms_absent_fight(true, true, false, false));
+    }
+
+    #[test]
+    fn a_kill_holds_the_absent_fight_notice_back() {
+        assert!(defeat_holds_notice(Some(Duration::ZERO)));
+        assert!(defeat_holds_notice(Some(ABSENT_AFTER_DEFEAT)));
+        assert!(!defeat_holds_notice(Some(ABSENT_AFTER_DEFEAT + Duration::from_millis(1))));
+        assert!(!defeat_holds_notice(None));
+        // The case of the review: the guest's tail (15 s) plus freshness still fits inside the quiet time.
+        assert!(ABSENT_AFTER_DEFEAT >= Duration::from_secs(15) + PLACE_FRESH);
+    }
+
+    #[test]
+    fn the_walker_rule_applies_only_in_a_fight() {
+        assert!(walker_rule_applies(true, true));
+        assert!(!walker_rule_applies(true, false));
+        assert!(!walker_rule_applies(false, true));
+        // An open-world death next to a living partner whose place says no fight: build 24 (held).
+        let no_fight = PlaceView { fight: false, ..IN_FIGHT };
+        assert!(counts_for_hold(walker_rule_applies(true, false), true, Some(true), Some(no_fight)));
+        assert!(!counts_for_hold(walker_rule_applies(true, true), true, Some(true), Some(no_fight)));
+    }
+
+    #[test]
+    fn a_living_fighters_place_outweighs_a_held_ones_dead_place() {
+        let dead = PlaceView { alive: false, ..IN_FIGHT };
+        let out = PlaceView { fight: false, ..IN_FIGHT };
+        let stale = PlaceView { fresh: false, ..IN_FIGHT };
+        // Either order: the living fighter counts.
+        assert_eq!(fold_places([dead, IN_FIGHT]), Some(IN_FIGHT));
+        assert_eq!(fold_places([IN_FIGHT, dead]), Some(IN_FIGHT));
+        assert!(counts_for_hold(true, true, Some(true), fold_places([dead, IN_FIGHT])));
+        // Alive but out beats dead (seen out); dead beats stale; nothing: none.
+        assert_eq!(fold_places([dead, out]), Some(out));
+        assert_eq!(fold_places([stale, dead]), Some(dead));
+        assert_eq!(fold_places([stale]), Some(stale));
+        assert_eq!(fold_places([]), None);
+        // One sender: as the newest place before (two players unchanged).
+        for p in [dead, out, stale, IN_FIGHT] {
+            assert_eq!(fold_places([p]), Some(p));
+        }
+    }
+
+    #[test]
+    fn rule_off_gives_build_24() {
+        let out = PlaceView { fight: false, ..IN_FIGHT };
+        for (copy, chunk, place) in [(true, Some(false), Some(out)), (false, None, Some(out)), (false, None, None), (true, None, None)] {
+            assert_eq!(counts_for_hold(false, copy, chunk, place), other_alive(copy, true, place.map(|p| (p.alive, Duration::ZERO, p.this_area))));
+        }
+        assert!(!down_or_out(false, false, true));
+        assert!(down_or_out(false, true, true));
     }
 }

@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSFade, CSSessionManager, LobbyState, WorldChrMan};
 use fromsoftware_shared::Subclass;
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::cutscene::{Chain, EndWait, HoldClass, Role, Rule, Session};
 
 use crate::door_watch::{Known, take_line};
@@ -65,21 +65,18 @@ const BLACK_LIMIT: Duration = Duration::from_secs(10);
 const RESCUE_EVERY: Duration = Duration::from_secs(30);
 const LOG_MAX: u32 = 300;
 
-const REMO_OFFSET: usize = 0x1_43d7_5ae8 - 0x1_4000_0000;
+pub(crate) const REMO_OFFSET: usize = 0x1_43d7_5ae8 - 0x1_4000_0000;
 const PLAY_OFFSET: usize = 0x1_405f_4cd0 - 0x1_4000_0000;
 const PLAY_PROLOGUE: [u8; 11] = [0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0xC0, 0x04, 0x00, 0x00];
-const CUTSCENE_SEND_OFFSET: usize = 0x1_40ca_39a0 - 0x1_4000_0000;
+pub(crate) const CUTSCENE_SEND_OFFSET: usize = 0x1_40ca_39a0 - 0x1_4000_0000;
 const CUTSCENE_SEND_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30];
-const SKIP_OFFSET: usize = 0x1_40a9_e5d0 - 0x1_4000_0000;
-const SKIP_PROLOGUE: [u8; 13] = [0x48, 0x83, 0xEC, 0x38, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
-/// The EMEVD bank-2002 (cutscene) instruction handler (melina_watch's log-only hook; see the module notes). The check
-/// covers every byte the hook moves (ilhook moves whole instructions up to 14 bytes or more: here the first 20, the
-/// last one a rip-relative load of the session manager, which ilhook relocates).
-const CUTSCENE_EVENT_OFFSET: usize = 0x1_4057_3960 - 0x1_4000_0000;
-const CUTSCENE_EVENT_PROLOGUE: [u8; 20] =
-    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xEC, 0xDB, 0x80, 0x03];
+// Build 25 (docs/plans/2026-12-08/04, one hook per site): the skip request `0x140A9E5D0` and the EMEVD bank-2002
+// handler `0x140573960` are hooked by boss_intro.rs (`Retn` hooks), which runs this module's lines ([`log_skip`],
+// [`log_event_instruction`]) from them. A site boss_intro did not take (`intro_by_walker` off in the switch file at
+// start, or its hook failed) gets build 24's log-only hook here, with boss_intro's byte guards (the skip's covers the
+// whole moved run, 18 bytes; build 24 checked 13).
 /// The event system singleton's slot (`[0x143D6EC60]`): its +0xE0..+0x100 hold the guest's one stored cutscene wait.
-const CUTSCENE_WAIT_SYSTEM_OFFSET: usize = 0x1_43d6_ec60 - 0x1_4000_0000;
+pub(crate) const CUTSCENE_WAIT_SYSTEM_OFFSET: usize = 0x1_43d6_ec60 - 0x1_4000_0000;
 /// Melina's first meeting (common event 950).
 const MELINA_EVENT: u32 = 950;
 /// Event 950's cutscenes: 6042000N, one per grace (build 20's dump: 2002[3] 60420000 + the grace's group).
@@ -136,8 +133,8 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 fn lobby() -> Option<LobbyState> {
@@ -229,7 +226,7 @@ fn args_in_file(offset: u64, len: usize, section: u64) -> bool {
 /// script path: the handler itself reads `[event+0xC8]+8` and that data's `+0x78` on every path (static reading of
 /// `0x140573960` and `0x140CE3A30`), and the bytes are read only inside the file's argument data. A substituted copy at
 /// `[event+0xD8]` is read when the last second's memory answers hold it, else after at most one question.
-fn instruction_args(event: usize, ins: usize) -> Option<Vec<u8>> {
+pub(crate) fn instruction_args(event: usize, ins: usize) -> Option<Vec<u8>> {
     let len = (peek::<u64>(ins + 8) as usize).min(EVENT_ARGS_SHOWN);
     if len == 0 {
         return None;
@@ -262,7 +259,7 @@ fn instruction_args(event: usize, ins: usize) -> Option<Vec<u8>> {
 /// The bank-2002 handler's entry (melina_watch, log only; registers untouched). The event (r8) and its instruction
 /// (`[event+0xD0]`) are read by the handler itself right after this hook (`[r8+0xD8]`, `[r8+0xD0]`, the instruction's
 /// +4 and +0x10, the event's +0x30 and +0x38), so they are read here without an OS memory question.
-fn log_event_instruction(regs: *mut Registers) {
+pub(crate) fn log_event_instruction(regs: *mut Registers) {
     if !crate::solo_rules::live_melina_watch() || !crate::door_watch::cap_open(&EVENT_INS_LOGS, EVENT_INS_LOG_MAX) {
         return;
     }
@@ -405,12 +402,23 @@ fn wait_reads_frame() {
 /// requested" lines each came right after "map exit state 7 ... (now 8)").
 const MAP_EXIT_SKIP_RETURN: usize = 0x1_40af_ce38 - 0x1_4000_0000;
 
-fn log_skip(regs: *mut Registers) {
+pub(crate) fn log_skip(regs: *mut Registers) {
     // SAFETY: ilhook's saved registers of this call (read only); rsp is the entry's, so [rsp] is the return address.
     let rsp = unsafe { (*regs).rsp } as usize;
     let base = BASE.load(Ordering::Relaxed);
     let caller = if rsp != 0 && base != 0 { peek::<usize>(rsp).wrapping_sub(base) } else { 0 };
     log_limited(format_args!("{}", skip_text(caller, lobby())));
+}
+
+/// Whether a skip call (its entry `rsp`) comes from the game's map exit, not a player (boss_intro's walker press).
+pub(crate) fn skip_is_map_exit(rsp: usize) -> bool {
+    let base = BASE.load(Ordering::Relaxed);
+    rsp != 0 && base != 0 && peek::<usize>(rsp).wrapping_sub(base) == MAP_EXIT_SKIP_RETURN
+}
+
+/// Whether the 0x68 send's entry reads as expected (boss_intro's own send; read before this module's log hook on it).
+pub(crate) fn send_reads_as_expected(base: usize) -> bool {
+    code_reads(base + CUTSCENE_SEND_OFFSET, &CUTSCENE_SEND_PROLOGUE)
 }
 
 /// The skip line (pure; spec 2026-12-05b/06 item 7): its caller, and whether that is the game's map exit.
@@ -428,17 +436,24 @@ type LogHook = (&'static str, usize, &'static [u8], fn(*mut Registers));
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     install_end_wait(base);
+    // The skip request and the bank-2002 handler: boss_intro.rs's hooks (build 25), which call this module's lines; a
+    // site it did not take gets build 24's log-only hook (spec 2026-12-08/04 review fix: switch off = build 24's path).
     // melina_watch off in the switch file at start: the event instruction hook is not installed (build 20's code path).
     let event_hook = !crate::solo_rules::melina_watch_off_at_start();
+    let skip_site = base + crate::boss_intro::SKIP_PRESS_OFFSET;
+    let event_site = base + crate::boss_intro::CUTSCENE_EVENT_OFFSET;
     let hooks: [LogHook; 4] = [
         ("cutscene play", base + PLAY_OFFSET, &PLAY_PROLOGUE, log_play),
         ("cutscene send (0x68)", base + CUTSCENE_SEND_OFFSET, &CUTSCENE_SEND_PROLOGUE, log_send),
-        ("cutscene skip request", base + SKIP_OFFSET, &SKIP_PROLOGUE, log_skip),
+        ("cutscene skip request", skip_site, &crate::boss_intro::SKIP_PRESS_PROLOGUE, log_skip),
         // Build 21 (live switch `melina_watch`): each cutscene instruction's arguments (log only).
-        ("cutscene event instruction (bank 2002)", base + CUTSCENE_EVENT_OFFSET, &CUTSCENE_EVENT_PROLOGUE, log_event_instruction),
+        ("cutscene event instruction (bank 2002)", event_site, &crate::boss_intro::CUTSCENE_EVENT_PROLOGUE, log_event_instruction),
     ];
     for (name, site, bytes, body) in hooks {
-        if site == base + CUTSCENE_EVENT_OFFSET && !event_hook {
+        if (site == skip_site && crate::boss_intro::skip_taken()) || (site == event_site && crate::boss_intro::handler_taken()) {
+            continue;
+        }
+        if site == event_site && !event_hook {
             log::info!("cutscene_watch: {name} not hooked (live switch melina_watch is off in the switch file at start)");
             continue;
         }
@@ -449,7 +464,8 @@ pub fn install(base: usize) {
         // SAFETY: a byte-checked function entry (ilhook relocates a rip-relative load among the moved bytes: the
         // event instruction hook's); the callback only reads registers and logs.
         let hook = unsafe {
-            hook_closure_jmp_back(
+            crate::hook::place_jmp_back(
+                name,
                 site,
                 move |regs: *mut Registers| {
                     let _ = catch_unwind(AssertUnwindSafe(|| body(regs)));
@@ -1081,7 +1097,7 @@ fn install_end_wait(base: usize) {
     } else {
         // SAFETY: a byte-checked function entry; the moved instructions are the checked ones (the stack probe call is
         // relocated by the hook library); the body calls the original first, with its own arguments, every time.
-        match unsafe { hook_closure_retn(chain, area_chain_hook, CallbackOption::None, HookFlags::empty()) } {
+        match unsafe { crate::hook::place_retn("cutscene_watch: the end wait's area chain", chain, area_chain_hook, CallbackOption::None, HookFlags::empty()) } {
             Ok(h) => {
                 std::mem::forget(h);
                 CHAIN_HOOKED.store(true, Ordering::Relaxed);
@@ -1094,7 +1110,7 @@ fn install_end_wait(base: usize) {
     }
     // SAFETY: a byte-checked function entry with no relative operand in the moved bytes; the body calls the original
     // first, with its own argument, every time.
-    match unsafe { hook_closure_retn(ready, epilog_ready_hook, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("cutscene_watch: the cutscene end wait (world ready)", ready, epilog_ready_hook, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!("cutscene_watch: the cutscene end wait (world ready) hooked at {ready:#x}");

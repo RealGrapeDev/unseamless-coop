@@ -200,6 +200,9 @@ pub struct Watch {
     pub last_anim: Option<i32>,
     /// Animation lines written for this revive.
     pub anim_lines: u32,
+    /// docs/plans/2026-12-08/13 decision 5: the latch read set again with the copy alive (HP above 0, no death
+    /// animation) was noted once.
+    pub latch_only_noted: bool,
 }
 
 impl Watch {
@@ -231,6 +234,48 @@ pub fn re_death_seen(w: &mut Watch, latch: Option<bool>, since: Duration) -> boo
             true
         }
         _ => false,
+    }
+}
+
+/// docs/plans/2026-12-08/13 decision 5: what one frame's latch read means for the re-death warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReDeath {
+    /// Nothing to write.
+    Nothing,
+    /// The copy died again: the latch set again with HP 0 or a death animation (the warning, once per revive).
+    Died,
+    /// The latch set again, but the copy reads alive (HP above 0, no death animation): one info line, no warning
+    /// (build 24's false "died again" at HP 522: the copy then moved 45 m, fully visible).
+    LatchOnly,
+}
+
+/// Whether a player animation id is a death animation (pure): the 18000-18999 group (the clips the dead copies froze at
+/// in the logs, 18002 and 18032), with any prefix above a million (`a000_018002` and the like).
+pub fn is_death_anim(anim: i32) -> bool {
+    anim >= 0 && (anim % 1_000_000) / 1_000 == 18
+}
+
+/// [`re_death_seen`] that counts a death only with HP 0 (or below) or a death animation (pure, decision 5). A latch set
+/// again on a living copy is [`ReDeath::LatchOnly`] once per revive and keeps the watch open, so a real death later in
+/// the window still warns.
+pub fn re_death_step(w: &mut Watch, latch: Option<bool>, since: Duration, hp: i32, anim: i32) -> ReDeath {
+    if w.warned || since > RE_DEATH_WINDOW {
+        return ReDeath::Nothing;
+    }
+    match latch {
+        Some(false) => {
+            w.latch_clear_seen = true;
+            ReDeath::Nothing
+        }
+        Some(true) if w.latch_clear_seen && (hp <= 0 || is_death_anim(anim)) => {
+            w.warned = true;
+            ReDeath::Died
+        }
+        Some(true) if w.latch_clear_seen && !w.latch_only_noted => {
+            w.latch_only_noted = true;
+            ReDeath::LatchOnly
+        }
+        _ => ReDeath::Nothing,
     }
 }
 
@@ -503,6 +548,36 @@ mod tests {
         let mut w = Watch::new(true);
         assert!(!re_death_seen(&mut w, Some(true), ms(3001)));
         assert!(re_death_seen(&mut w, Some(true), ms(3000)), "3 s itself is inside");
+    }
+
+    /// docs/plans/2026-12-08/13 decision 5: "died again" only with HP 0 or a death animation.
+    #[test]
+    fn died_again_needs_hp_0_or_a_death_animation() {
+        let ms = Duration::from_millis;
+        // Build 24's case: latch set again 85 ms after the revive, anim 13020120, HP 522: no warning, one note.
+        let mut w = Watch::new(true);
+        assert_eq!(re_death_step(&mut w, Some(true), ms(85), 522, 13_020_120), ReDeath::LatchOnly);
+        assert_eq!(re_death_step(&mut w, Some(true), ms(100), 522, 13_020_120), ReDeath::Nothing, "noted once");
+        // A real death later in the window still warns, once.
+        assert_eq!(re_death_step(&mut w, Some(true), ms(900), 0, 18_002), ReDeath::Died);
+        assert_eq!(re_death_step(&mut w, Some(true), ms(950), 0, 18_002), ReDeath::Nothing);
+        // A death animation at HP above 0 (the HP not synced yet) counts.
+        let mut w = Watch::new(true);
+        assert_eq!(re_death_step(&mut w, Some(true), ms(200), 300, 18_032), ReDeath::Died);
+        // HP 0 counts with any animation.
+        let mut w = Watch::new(true);
+        assert_eq!(re_death_step(&mut w, Some(true), ms(200), 0, 63_000), ReDeath::Died);
+        // The latch must read clear first, and the window holds.
+        let mut w = Watch::new(false);
+        assert_eq!(re_death_step(&mut w, Some(true), ms(16), 0, 18_002), ReDeath::Nothing);
+        assert_eq!(re_death_step(&mut w, Some(false), ms(32), 0, 18_002), ReDeath::Nothing);
+        assert_eq!(re_death_step(&mut w, Some(true), ms(48), 0, 18_002), ReDeath::Died);
+        let mut w = Watch::new(true);
+        assert_eq!(re_death_step(&mut w, Some(true), ms(3_001), 0, 18_002), ReDeath::Nothing);
+        assert_eq!(re_death_step(&mut w, None, ms(10), 0, 18_002), ReDeath::Nothing);
+        // The death group.
+        assert!(is_death_anim(18_000) && is_death_anim(18_999) && is_death_anim(1_018_002));
+        assert!(!is_death_anim(17_999) && !is_death_anim(19_000) && !is_death_anim(13_020_120) && !is_death_anim(-1));
     }
 
     /// Spec 09: the revived window logs the first animation and every change for 10 s, at most 40 per revive.

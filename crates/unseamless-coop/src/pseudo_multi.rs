@@ -15,7 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use eldenring::cs::CSSessionManager;
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 const GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
 const CEREMONY_START_OFFSET: usize = 0x1_409f_c780 - 0x1_4000_0000;
@@ -201,15 +201,14 @@ fn log_cleanup(regs: *mut Registers, ori: usize) -> usize {
 }
 
 fn install_retn(name: &str, site: usize, prologue: &[u8], body: fn(*mut Registers, usize) -> usize) {
-    // SAFETY: a read of the mapped image's .text at a charted function entry.
-    let seen: Vec<u8> = (0..prologue.len()).map(|i| unsafe { ((site + i) as *const u8).read_volatile() }).collect();
-    if seen != prologue {
+    if !crate::patch::code_matches(site, prologue) {
+        let seen = crate::patch::code_view(site, prologue.len());
         log::warn!("pseudo_multi: {name} at {site:#x} reads {seen:02x?}, expected {prologue:02x?}; not hooked");
         return;
     }
     // SAFETY: a byte-verified function entry (no relative instruction in the stolen bytes); the body forwards to the
     // original with the same registers.
-    match unsafe { hook_closure_retn(site, body, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn(name, site, body, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!("pseudo_multi: {name} hooked at {site:#x}");

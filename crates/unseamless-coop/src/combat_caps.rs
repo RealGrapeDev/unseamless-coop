@@ -47,6 +47,10 @@ static FAST_OK: AtomicBool = AtomicBool::new(false);
 /// The Steam id of the peer that takes claim logging words / parry claims (0 = none).
 static CLAIM_LOG_PEER: AtomicU64 = AtomicU64::new(0);
 static PARRY_APPLY_PEER: AtomicU64 = AtomicU64::new(0);
+/// Plan 2026-12-08/05: every roster member the `PARRY_SOLE` pair holds with (0 = empty), and this game's own offer of it.
+const SOLE_MAX: usize = 8;
+static SOLE_PEERS: [AtomicU64; SOLE_MAX] = [const { AtomicU64::new(0) }; SOLE_MAX];
+static OWN_SOLE: AtomicBool = AtomicBool::new(false);
 /// Spec 03 review: the first roster member whose game is not in the world here ([`in_world`]; 0 = none), and the roster
 /// itself, as of the last roster read (spec 03's load pause reads them every frame).
 static NOT_HERE: AtomicU64 = AtomicU64::new(0);
@@ -70,6 +74,21 @@ pub(crate) fn roster_now() -> Option<Vec<u64>> {
     ROSTER_NOW.try_lock().ok().map(|r| r.clone())
 }
 
+/// The mask of `id`'s fresh hello (0 when unheard, stale or the state busy; spec 2026-12-08/04 decision 12).
+pub(crate) fn peer_caps(id: u64) -> u8 {
+    let now = crate::net_watch::mono_ms();
+    STATE.try_lock().ok().and_then(|g| g.as_ref().and_then(|st| st.hellos.fresh(id, now))).unwrap_or(0)
+}
+
+/// Whether every other player of the roster has a fresh hello offering `bit` (a broadcast word only those games read;
+/// false with nobody else, an unheard member or the state busy).
+pub(crate) fn every_peer_offers(bit: u8) -> bool {
+    let now = crate::net_watch::mono_ms();
+    STATE.try_lock().ok().is_some_and(|g| {
+        g.as_ref().is_some_and(|st| !st.roster.is_empty() && st.roster.iter().all(|id| st.hellos.fresh(*id, now).is_some_and(|m| m & bit != 0)))
+    })
+}
+
 /// The peer whose fresh hello offers claim logging, while this game offers it too.
 pub(crate) fn claim_log_peer() -> Option<u64> {
     Some(CLAIM_LOG_PEER.load(Ordering::Relaxed)).filter(|&id| id != 0)
@@ -78,6 +97,28 @@ pub(crate) fn claim_log_peer() -> Option<u64> {
 /// The peer whose fresh hello offers parry claims, while this game offers them too.
 pub(crate) fn parry_apply_peer() -> Option<u64> {
     Some(PARRY_APPLY_PEER.load(Ordering::Relaxed)).filter(|&id| id != 0)
+}
+
+/// Plan 2026-12-08/05: whether one parry verdict holds with `peer` (its fresh hello offers `PARRY_SOLE` and so does this
+/// game), as of the last work (every 250 ms; any thread).
+pub(crate) fn sole_with(peer: u64) -> bool {
+    peer != 0 && SOLE_PEERS.iter().any(|p| p.load(Ordering::Relaxed) == peer)
+}
+
+/// Whether one parry verdict holds with any peer.
+pub(crate) fn any_sole() -> bool {
+    SOLE_PEERS.iter().any(|p| p.load(Ordering::Relaxed) != 0)
+}
+
+/// Whether this game's own mask offers `PARRY_SOLE` (as of the last work).
+pub(crate) fn own_offers_sole() -> bool {
+    OWN_SOLE.load(Ordering::Relaxed)
+}
+
+fn store_sole(peers: &[u64]) {
+    for (i, slot) in SOLE_PEERS.iter().enumerate() {
+        slot.store(peers.get(i).copied().unwrap_or(0), Ordering::Relaxed);
+    }
 }
 
 /// What this game can offer now, from its own switches and installed hooks. Each later spec of the combat batch fills
@@ -94,6 +135,13 @@ fn offers() -> Offers {
         // `combat_watch` on, as its tick hands the parries and hits on).
         claim_watch: crate::solo_rules::live_parry_claim_watch(),
         hit_hook: crate::combat_watch::hooked() && crate::solo_rules::live_combat_watch(),
+        // Spec 2026-12-08/04 decision 12: the intro by its walker needs the bank-2002 hook.
+        intro_walker: crate::solo_rules::live_intro_by_walker() && crate::boss_intro::hooked(),
+        // Plan 2026-12-08/05: one parry verdict (the switch, parry_sole's two hooks, the breaker).
+        parry_claims: crate::solo_rules::live_parry_claims(),
+        sole_hook: crate::parry_sole::hooked(),
+        sole_apply: crate::parry_sole::apply_hooked(),
+        sole_tripped: crate::parry_sole::tripped(),
         ..Offers::default()
     }
 }
@@ -201,8 +249,14 @@ fn pair_text(why: Pair, tag: &str) -> String {
     }
 }
 
-/// The two per-pair capabilities with their log names.
-const PAIRS: [(u8, &str); 2] = [(caps::PARRY_APPLY, "parry claims"), (caps::CLAIM_LOG, "claim logging")];
+/// The per-pair capabilities with their log names.
+const PAIRS: [(u8, &str); 3] =
+    [(caps::PARRY_APPLY, "parry claims"), (caps::CLAIM_LOG, "claim logging"), (caps::PARRY_SOLE, "one parry verdict")];
+
+/// Every roster member a capability holds with (pure), at most [`SOLE_MAX`]: one parry verdict is per copy, not one peer.
+fn pair_peers(cap: u8, own: u8, roster: &[u64], hellos: &Hellos, now_ms: u64) -> Vec<u64> {
+    roster.iter().copied().filter(|&m| combat::pair(cap, own, m, hellos, now_ms)).take(SOLE_MAX).collect()
+}
 
 
 struct State {
@@ -308,6 +362,8 @@ fn all_off() {
     }
     CLAIM_LOG_PEER.store(0, Ordering::Relaxed);
     PARRY_APPLY_PEER.store(0, Ordering::Relaxed);
+    store_sole(&[]);
+    OWN_SOLE.store(false, Ordering::Relaxed);
 }
 
 fn work() {
@@ -350,6 +406,8 @@ fn work() {
                 if !same_roster(&roster, &st.roster) {
                     // A roster change: every count from 0, and a hello at once; a member that left is forgotten.
                     st.clock.restart();
+                    // Review of spec 2026-12-08/14: the per-key log budgets start over on a join or a leave too.
+                    crate::world_load::roster_changed();
                     for m in left_roster(&st.roster, &roster) {
                         st.hellos.forget(m);
                     }
@@ -370,6 +428,7 @@ fn work() {
         st.own = own;
         st.answer_now = true;
     }
+    OWN_SOLE.store(own & caps::PARRY_SOLE != 0, Ordering::Relaxed);
     send(st, now);
     for m in st.clock.newly_quiet(&st.roster, &st.hellos, now) {
         line(|| {
@@ -429,8 +488,11 @@ fn decide(st: &mut State, now: u64) {
     }
     for (cap, name) in PAIRS {
         let peer = pair_peer(cap, st.own, &st.roster, &st.hellos, now);
-        let slot = if cap == caps::PARRY_APPLY { &PARRY_APPLY_PEER } else { &CLAIM_LOG_PEER };
-        slot.store(peer.unwrap_or(0), Ordering::Relaxed);
+        match cap {
+            caps::PARRY_APPLY => PARRY_APPLY_PEER.store(peer.unwrap_or(0), Ordering::Relaxed),
+            caps::CLAIM_LOG => CLAIM_LOG_PEER.store(peer.unwrap_or(0), Ordering::Relaxed),
+            _ => store_sole(&pair_peers(cap, st.own, &st.roster, &st.hellos, now)),
+        }
         for &m in &st.roster {
             let tag = peer_tag(m);
             let text = pair_text(combat::pair_why(cap, st.own, m, &st.hellos, now), &tag);
@@ -533,6 +595,23 @@ mod tests {
         assert_eq!(pair_peer(caps::PARRY_APPLY, own, &[A], &h, 1), None);
         // Stale: nobody.
         assert_eq!(pair_peer(caps::CLAIM_LOG, own, &[A, B], &h, 1 + combat::HELLO_FRESH_MS), None);
+    }
+
+    /// Plan 2026-12-08/05: one parry verdict holds per copy, with every roster member whose fresh hello offers it.
+    #[test]
+    fn one_parry_verdict_holds_with_every_member_that_offers_it() {
+        let mut h = Hellos::default();
+        h.heard(A, caps::ALL, 0);
+        h.heard(B, caps::ALL & !caps::PARRY_SOLE, 0);
+        assert_eq!(pair_peers(caps::PARRY_SOLE, caps::ALL, &[A, B], &h, 1), [A]);
+        h.heard(B, caps::ALL, 0);
+        assert_eq!(pair_peers(caps::PARRY_SOLE, caps::ALL, &[A, B], &h, 1), [A, B]);
+        assert!(pair_peers(caps::PARRY_SOLE, caps::ALL & !caps::PARRY_SOLE, &[A, B], &h, 1).is_empty());
+        assert!(pair_peers(caps::PARRY_SOLE, caps::ALL, &[A, B], &h, 1 + combat::HELLO_FRESH_MS).is_empty());
+        store_sole(&[A]);
+        assert!(sole_with(A) && !sole_with(B) && !sole_with(0) && any_sole());
+        store_sole(&[]);
+        assert!(!sole_with(A) && !any_sole());
     }
 
     #[test]

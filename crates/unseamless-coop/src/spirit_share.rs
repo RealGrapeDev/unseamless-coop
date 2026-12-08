@@ -14,6 +14,17 @@
 //! - a create refused because the owner was not loaded yet (a member mid-load) is never sent again: each create
 //!   record (0x48 bytes) is kept, and 3 s after another member says it finished a load (show_players' notice) the
 //!   live spirits' creates are sent again.
+//!
+//! Build 25 (docs/plans/2026-12-08/06-spirit-ashes-in-co-op.md, PORT item 148, live switch `spirit_slots`): a create
+//! never removes this game's own characters. Whatever sits at its handle is deleted first only when it is a copy of the
+//! same owner's spirit (a ghost or a re-send); this game's own spirit, its main player, another owner's copy or anything
+//! that is not a spirit copy keeps its entry and the create is dropped (logged). When such an entry frees, this game
+//! sends `KIND_SPIRIT_ROOM` with that handle folded into its id, and only the owner of that create sends it again.
+//! Each own spirit removal (the delete send) is logged with its caller and whether a member joined or left in the last
+//! 2 s. Review of build 25: a copy whose owner's character was seen here and then stays gone (a guest that left: its
+//! game sends no delete once the lobby is gone) is deleted here, after 5 s when a member left, else after 30 s; the
+//! waiting list and the copies are forgotten at a load and at the session's end; the build 25 lines have their own
+//! budget, so build 24's lines keep theirs.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -21,7 +32,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back, hook_closure_retn};
+use eldenring::cs::{CSChrPhysicsModule, ChrIns, ChrInsModuleContainer};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
+
+use unseamless_core::spirits::{self, EntryKind};
 
 use crate::solo_rules::{Live, live};
 
@@ -30,9 +44,10 @@ const SHARE_SM_OFFSET: usize = 0x1_43d8_1560 - 0x1_4000_0000;
 /// Create 0x4E sent: `(unused, &record)`.
 const SHARE_CREATE_SEND_OFFSET: usize = 0x1_40ca_1030 - 0x1_4000_0000;
 const SHARE_CREATE_SEND_PROLOGUE: [u8; 15] = [0x40, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
-/// Delete 0x4F sent: `(unused, &handle)`.
+/// Delete 0x4F sent: `(unused, &handle)`. Build 25 hooks it (log only): ilhook moves its first 14 bytes (the stack
+/// reserve, a rip-relative load ilhook relocates, and a load through `rdx`), all checked.
 const SHARE_DELETE_SEND_OFFSET: usize = 0x1_40ca_1110 - 0x1_4000_0000;
-const SHARE_DELETE_SEND_PROLOGUE: [u8; 11] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x0D, 0x45, 0x04, 0x0E, 0x03];
+const SHARE_DELETE_SEND_PROLOGUE: [u8; 14] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x0D, 0x45, 0x04, 0x0E, 0x03, 0x48, 0x8B, 0x02];
 /// Create read: `(BuddyMan, packet)`; the packet's handle at +8, its owner at +0x10.
 const SHARE_CREATE_READ_OFFSET: usize = 0x1_404b_7d80 - 0x1_4000_0000;
 const SHARE_CREATE_READ_PROLOGUE: [u8; 20] =
@@ -60,6 +75,45 @@ static OWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static RECORDS: Mutex<Option<HashMap<u64, [u8; RECORD_LEN]>>> = Mutex::new(None);
 static RESEND_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Progress kind 67 (build 25): "an entry your spirit's create needed is free here now: send your creates again". A
+/// build 24 game logs it as an unknown kind and ignores it.
+pub(crate) const KIND_SPIRIT_ROOM: u8 = 67;
+/// Handles of dropped creates that wait for their entry to free here (at most [`WAITING_MAX`]).
+static WAITING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+const WAITING_MAX: usize = 32;
+/// Copies created here, checked once 1 s later (handle, owner handle, when).
+static CREATED: Mutex<Vec<(u64, u64, Instant)>> = Mutex::new(Vec::new());
+const CREATED_CHECK: Duration = Duration::from_secs(1);
+/// The member count of the last frame and when it last changed (the delete send's "a member joined or left" words).
+static LAST_MEMBERS: AtomicUsize = AtomicUsize::new(0);
+static MEMBERS_CHANGED: Mutex<Option<Instant>> = Mutex::new(None);
+const MEMBER_CHANGE_WINDOW: Duration = Duration::from_secs(2);
+/// When the member count last went down (a member left).
+static MEMBER_LEFT: Mutex<Option<Instant>> = Mutex::new(None);
+/// The build 25 lines' own budget (review of build 25: build 24's 400 lines stay for its own questions).
+static LOGS25: AtomicU32 = AtomicU32::new(0);
+const LOG25_MAX: u32 = 400;
+/// Room words received: the folded handles whose create this game sends again.
+static ROOM_ASKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Spirit copies created here, watched for an owner that is gone (at most [`COPIES_MAX`]).
+static COPIES: Mutex<Vec<Watched>> = Mutex::new(Vec::new());
+const COPIES_MAX: usize = 32;
+static GHOST_CHECKED: Mutex<Option<Instant>> = Mutex::new(None);
+const GHOST_EVERY: Duration = Duration::from_millis(250);
+const MODULES: usize = std::mem::offset_of!(ChrIns, modules);
+const PHYSICS_MODULE: usize = std::mem::offset_of!(ChrInsModuleContainer, physics);
+const PHYSICS_POSITION: usize = std::mem::offset_of!(CSChrPhysicsModule, position);
+
+/// A spirit copy here and its owner's character (handle as filed in the copy).
+#[derive(Clone, Copy)]
+struct Watched {
+    handle: u64,
+    owner: u64,
+    owner_seen: bool,
+    last_seen: Instant,
+    missing_since: Option<Instant>,
+}
+
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if addr < 0x10000 {
         return T::default();
@@ -70,6 +124,12 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 
 fn note(text: impl FnOnce() -> String) {
     if LOGS.fetch_add(1, Ordering::Relaxed) < LOG_MAX {
+        log::info!("spirit_share: {}", text());
+    }
+}
+
+fn note25(text: impl FnOnce() -> String) {
+    if LOGS25.fetch_add(1, Ordering::Relaxed) < LOG25_MAX {
         log::info!("spirit_share: {}", text());
     }
 }
@@ -124,7 +184,8 @@ pub fn install(base: usize) {
     // SAFETY (all three): byte-checked entries whose stolen bytes hold no relative instruction (the delete send is
     // only called, never hooked); bodies run before the original on the game thread.
     unsafe {
-        let a = hook_closure_jmp_back(
+        let a = crate::hook::place_jmp_back(
+            "spirit_share: create send",
             base + SHARE_CREATE_SEND_OFFSET,
             |regs: *mut Registers| {
                 let r = &*regs;
@@ -133,8 +194,9 @@ pub fn install(base: usize) {
             CallbackOption::None,
             HookFlags::empty(),
         );
-        let b = hook_closure_retn(base + SHARE_CREATE_READ_OFFSET, create_read, CallbackOption::None, HookFlags::empty());
-        let c = hook_closure_jmp_back(
+        let b = crate::hook::place_retn("spirit_share: the spirit share create read", base + SHARE_CREATE_READ_OFFSET, create_read, CallbackOption::None, HookFlags::empty());
+        let c = crate::hook::place_jmp_back(
+            "spirit_share: teardown",
             base + SHARE_TEARDOWN_OFFSET,
             |_regs: *mut Registers| {
                 let _ = catch_unwind(teardown);
@@ -149,6 +211,24 @@ pub fn install(base: usize) {
                 std::mem::forget(c);
                 OK.store(1, Ordering::Relaxed);
                 log::info!("spirit_share: create send, create read and the load teardown hooked");
+                // Build 25 (log only): each own spirit removal's delete send, with its caller.
+                let d = crate::hook::place_jmp_back(
+                    "spirit_share: SHARE_DELETE_SEND_OFFSET",
+                    base + SHARE_DELETE_SEND_OFFSET,
+                    |regs: *mut Registers| {
+                        let r = &*regs;
+                        let _ = catch_unwind(AssertUnwindSafe(|| delete_sent(r)));
+                    },
+                    CallbackOption::None,
+                    HookFlags::empty(),
+                );
+                match d {
+                    Ok(d) => {
+                        std::mem::forget(d);
+                        log::info!("spirit_share: the delete send hooked (each own spirit removal is logged)");
+                    }
+                    Err(e) => log::warn!("spirit_share: hooking the delete send failed: {e:?}"),
+                }
             }
             (a, b, c) => log::warn!(
                 "spirit_share: hooking failed (create send {:?}, create read {:?}, teardown {:?})",
@@ -197,8 +277,42 @@ fn guard_create(bm: usize, pkt: usize) -> bool {
         return false;
     }
     let handle = peek::<u64>(pkt + 8);
-    if find(&handle) == 0 {
+    let chr = find(&handle);
+    if chr == 0 {
+        note_created(handle, peek::<u64>(pkt + 0x10));
         return false;
+    }
+    // Build 25 (live switch `spirit_slots`): only a copy of the same owner's spirit is deleted first.
+    if live(Live::SpiritSlots) {
+        let entry = entry_at(chr, handle, peek::<u64>(pkt + 0x10));
+        if spirits::drop_create(entry) {
+            let what = match entry {
+                EntryKind::OwnSpirit => "this game's own spirit",
+                EntryKind::MainPlayer => "this game's main player",
+                EntryKind::OtherOwnerCopy => "another player's spirit copy",
+                _ => "a character that is not a spirit copy",
+            };
+            let waits = spirits::waits_for_room(entry);
+            if waits && let Ok(mut w) = WAITING.lock()
+                && !w.contains(&handle)
+                && w.len() < WAITING_MAX
+            {
+                w.push(handle);
+            }
+            let owner = peek::<u64>(pkt + 0x10);
+            note25(|| {
+                format!(
+                    "create for handle {handle:#x} (owner {owner:#x}) dropped: the entry holds {what}{}",
+                    if waits {
+                        " (no room here: that spirit fights unseen here, on its owner's game; research 8 not done: whether \
+                         its hits land on this game's enemies is unknown; room is asked for once the entry frees)"
+                    } else {
+                        ""
+                    }
+                )
+            });
+            return true;
+        }
     }
     // SAFETY: the byte-checked delete read with the BuddyMan the create was given and a pointer to the handle.
     let delete: extern "win64" fn(usize, *const u64) = unsafe { std::mem::transmute(at(SHARE_DELETE_READ_OFFSET)) };
@@ -208,7 +322,229 @@ fn guard_create(bm: usize, pkt: usize) -> bool {
         return true;
     }
     note(|| format!("create for handle {handle:#x}: the copy already here was replaced (a ghost or a re-send)"));
+    note_created(handle, peek::<u64>(pkt + 0x10));
     false
+}
+
+/// What sits at a create's handle on this game (`chr` found there; `owner` = the packet's owner handle).
+fn entry_at(chr: usize, handle: u64, owner: u64) -> EntryKind {
+    let player = crate::patch::field::<usize>(wcm(), 0x1e508);
+    let own = own_handles().contains(&handle);
+    // ChrIns+0x1C9 bit 2 marks a spirit; +0x218 is its owner's handle.
+    let spirit = peek::<u8>(chr + 0x1c9) & 4 != 0;
+    let same_owner = owner != 0 && peek::<u64>(chr + 0x218) == owner;
+    spirits::entry_kind(true, chr == player, own, spirit, same_owner)
+}
+
+fn note_created(handle: u64, owner: u64) {
+    if !live(Live::SpiritSlots) {
+        return;
+    }
+    if let Ok(mut c) = CREATED.lock()
+        && c.len() < 16
+    {
+        c.push((handle, owner, Instant::now()));
+    }
+    if let Ok(mut c) = COPIES.lock() {
+        c.retain(|w| w.handle != handle);
+        if c.len() < COPIES_MAX {
+            c.push(Watched { handle, owner, owner_seen: false, last_seen: Instant::now(), missing_since: None });
+        }
+    }
+}
+
+/// A character's physics position (each pointer checked: called once per copy, 1 s after its create).
+fn chr_pos(chr: usize) -> Option<[f32; 3]> {
+    if chr < 0x10000 || !crate::door_watch::readable_always(chr + MODULES, 8) {
+        return None;
+    }
+    let slot = peek::<usize>(chr + MODULES) + PHYSICS_MODULE;
+    if slot < 0x10000 || !crate::door_watch::readable_always(slot, 8) {
+        return None;
+    }
+    let at = peek::<usize>(slot) + PHYSICS_POSITION;
+    if at < 0x10000 + PHYSICS_POSITION || !crate::door_watch::readable_always(at, 12) {
+        return None;
+    }
+    Some([peek::<f32>(at), peek::<f32>(at + 4), peek::<f32>(at + 8)])
+}
+
+/// A delete 0x4F leaves this game (an own spirit removed, or this module's teardown sends): its caller and whether a
+/// member joined or left in the last 2 s (a "multiplayer dismisses spirits" gate would show here).
+fn delete_sent(r: &Registers) {
+    let ret = if r.rsp >= 0x10000 { peek::<usize>(r.rsp as usize) } else { 0 };
+    let base = BASE.load(Ordering::Relaxed);
+    // This module's own teardown send logs its own summary line (review of build 25: the shared budget).
+    if !(ret > base && ret - base < 0x1000_0000) || !live(Live::SpiritSlots) {
+        return;
+    }
+    let caller = format!("rva {:#x}", ret - base);
+    let handle = peek::<u64>(r.rdx as usize);
+    let recent = MEMBERS_CHANGED.lock().ok().and_then(|m| *m).is_some_and(|t| t.elapsed() <= MEMBER_CHANGE_WINDOW);
+    note25(|| {
+        format!(
+            "own spirit {handle:#x} removed: delete sent from {caller}{}",
+            if recent { " - a member joined or left in the last 2 s" } else { "" }
+        )
+    });
+}
+
+/// From flag_sync's receiver: another game says the entry one of our creates needed is free there now (`id` = that
+/// create's handle folded). Only the game that sent that create sends it again, and only that one.
+pub(crate) fn on_room(id: u32) {
+    if id == 0 || !live(Live::SpiritSlots) {
+        return;
+    }
+    if let Ok(mut r) = ROOM_ASKED.lock()
+        && !r.contains(&id)
+        && r.len() < WAITING_MAX
+    {
+        r.push(id);
+    }
+}
+
+/// Dropped creates whose entry freed: one room word per handle.
+fn room_check() {
+    let freed: Vec<u64> = match WAITING.lock() {
+        Ok(mut w) if !w.is_empty() => {
+            let (gone, keep): (Vec<u64>, Vec<u64>) = w.iter().partition(|h| find(h) == 0);
+            *w = keep;
+            gone
+        }
+        _ => Vec::new(),
+    };
+    if freed.is_empty() || members() == 0 {
+        return;
+    }
+    for h in &freed {
+        crate::progress::report(KIND_SPIRIT_ROOM, spirits::fold(*h), crate::flag_sync::own_name());
+    }
+    note25(|| format!("spirit room sent for {} dropped create(s) {freed:#x?}: their entries are free here now", freed.len()));
+}
+
+/// The creates room words asked for: sent again when this game sent them and the spirit still lives.
+fn room_resend() {
+    let asked = ROOM_ASKED.lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default();
+    if asked.is_empty() || members() == 0 {
+        return;
+    }
+    let records: Vec<(u64, [u8; RECORD_LEN])> = match RECORDS.lock() {
+        Ok(m) => m
+            .as_ref()
+            .map(|m| m.iter().filter(|(h, _)| asked.contains(&spirits::fold(**h)) && find(h) != 0).map(|(h, b)| (*h, *b)).collect())
+            .unwrap_or_default(),
+        Err(_) => return,
+    };
+    if records.is_empty() {
+        return;
+    }
+    // SAFETY: the byte-checked create send `(unused, &record)` with a record this game itself sent before.
+    let send: extern "win64" fn(*const u64, *const u8) = unsafe { std::mem::transmute(at(SHARE_CREATE_SEND_OFFSET)) };
+    let scratch = 0u64;
+    for (_, rec) in &records {
+        send(&scratch, rec.as_ptr());
+    }
+    let hs: Vec<u64> = records.iter().map(|(h, _)| *h).collect();
+    note25(|| format!("spirit room: create re-sent for {hs:#x?} (a member has room for it now)"));
+}
+
+/// Copies whose owner's character was seen here and then stays gone: deleted (a guest that left sends no delete).
+fn ghost_check(bm: usize) {
+    if crate::join_speed::in_load() || bm < 0x10000 {
+        return;
+    }
+    let due = GHOST_CHECKED.lock().is_ok_and(|mut g| {
+        let due = g.is_none_or(|t| t.elapsed() >= GHOST_EVERY);
+        if due {
+            *g = Some(Instant::now());
+        }
+        due
+    });
+    if !due {
+        return;
+    }
+    let left = MEMBER_LEFT.lock().ok().and_then(|m| *m);
+    let mut ghosts = Vec::new();
+    if let Ok(mut c) = COPIES.lock() {
+        c.retain_mut(|w| {
+            let chr = find(&w.handle);
+            if chr == 0 {
+                return false;
+            }
+            // The owner as filed in the copy (the packet's when unset).
+            let filed = peek::<u64>(chr + 0x218);
+            if filed != 0 {
+                w.owner = filed;
+            }
+            if find(&w.owner) != 0 {
+                w.owner_seen = true;
+                w.last_seen = Instant::now();
+                w.missing_since = None;
+                return true;
+            }
+            let since = *w.missing_since.get_or_insert_with(Instant::now);
+            let member_left = left.is_some_and(|l| l >= w.last_seen);
+            if spirits::ghost_due(w.owner_seen, Some(since.elapsed()), member_left) {
+                ghosts.push((w.handle, w.owner, since.elapsed(), member_left));
+                return false;
+            }
+            true
+        });
+    }
+    for (handle, owner, gone_for, member_left) in ghosts {
+        // SAFETY: the byte-checked delete read with this game's BuddyMan and a pointer to the handle (the receive path
+        // of a delete; it deletes only a spirit filed in BuddyMan+0x78).
+        let delete: extern "win64" fn(usize, *const u64) = unsafe { std::mem::transmute(at(SHARE_DELETE_READ_OFFSET)) };
+        delete(bm, &handle);
+        let still = find(&handle) != 0;
+        note25(|| {
+            format!(
+                "copy {handle:#x}: its owner {owner:#x} gone here for {:.1} s{} - {}",
+                gone_for.as_secs_f32(),
+                if member_left { " (a member left)" } else { "" },
+                if still { "the delete left it here" } else { "deleted (no delete came from its owner)" }
+            )
+        });
+    }
+}
+
+/// Copies created here, 1 s later: still there, their team and owner.
+fn created_check() {
+    let due: Vec<(u64, u64)> = match CREATED.lock() {
+        Ok(mut c) => {
+            let (due, keep): (Vec<_>, Vec<_>) = c.drain(..).partition(|(_, _, at)| at.elapsed() >= CREATED_CHECK);
+            *c = keep;
+            due.into_iter().map(|(h, o, _)| (h, o)).collect()
+        }
+        Err(_) => return,
+    };
+    for (handle, owner) in due {
+        let chr = find(&handle);
+        if chr == 0 {
+            note25(|| format!("copy {handle:#x} (owner {owner:#x}) 1 s after its create: not here"));
+            continue;
+        }
+        let (team, filed_owner) = (peek::<u8>(chr + 0x6c), peek::<u64>(chr + 0x218));
+        // NpcParam at ChrIns+0x60 (solo_rules' look line reads it the same way).
+        let npc = peek::<i32>(chr + 0x60);
+        let owner_chr = find(&if filed_owner != 0 { filed_owner } else { owner });
+        let apart = match (chr_pos(chr), chr_pos(owner_chr)) {
+            (Some(a), Some(b)) => {
+                let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                format!("{d:.1} m from its owner")
+            }
+            _ if owner_chr == 0 => "its owner does not resolve here".to_string(),
+            _ => "distance unread".to_string(),
+        };
+        note25(|| {
+            format!("copy {handle:#x} 1 s after its create: here, NpcParam {npc}, team {team}, owner {filed_owner:#x} (packet {owner:#x}), {apart}")
+        });
+    }
+}
+
+/// This game's own spirits now (empty out of a session or during a load).
+pub(crate) fn own_now() -> Vec<u64> {
+    if OK.load(Ordering::Relaxed) == 0 { Vec::new() } else { own_handles() }
 }
 
 /// This game's own spirits' handles: BuddyMan+0x78 is a map from owner key to a list of the owner's spirits.
@@ -260,6 +596,7 @@ fn teardown() {
     if let Ok(mut m) = RECORDS.lock() {
         *m = None;
     }
+    forget_waits(true);
     if handles.is_empty() || !on() || members() == 0 {
         return;
     }
@@ -270,6 +607,20 @@ fn teardown() {
         send(&scratch, h);
     }
     note(|| format!("this game's load: delete sent for its {} spirit(s) {handles:#x?}", handles.len()));
+}
+
+/// The session's end: nothing waits for room any more. A load also frees every copy here (`copies` true); at the
+/// session's end the copies stay watched, so a leaver's are deleted by [`ghost_check`].
+fn forget_waits(copies: bool) {
+    if let Ok(mut w) = WAITING.lock() {
+        w.clear();
+    }
+    if let Ok(mut r) = ROOM_ASKED.lock() {
+        r.clear();
+    }
+    if copies && let Ok(mut c) = COPIES.lock() {
+        c.clear();
+    }
 }
 
 /// From flag_sync's receiver: another member finished a load (show_players' notice).
@@ -287,6 +638,33 @@ pub fn tick() {
 fn frame() {
     if !on() {
         return;
+    }
+    let now_members = members();
+    let before_members = LAST_MEMBERS.swap(now_members, Ordering::Relaxed);
+    if before_members != now_members
+        && let Ok(mut m) = MEMBERS_CHANGED.lock()
+    {
+        *m = Some(Instant::now());
+    }
+    if now_members < before_members
+        && let Ok(mut m) = MEMBER_LEFT.lock()
+    {
+        *m = Some(Instant::now());
+    }
+    if live(Live::SpiritSlots) {
+        if now_members == 0 && before_members > 0 {
+            // The session ended: no delete can be sent any more; the partners' build 25 games delete our copies when
+            // our character stays gone there (ghost_check).
+            let out = OWN.lock().map(|o| o.len()).unwrap_or(0);
+            if out > 0 {
+                note25(|| format!("the session ended with {out} own spirit(s) out: no delete sent (the others clean up their copies)"));
+            }
+            forget_waits(false);
+        }
+        room_check();
+        room_resend();
+        created_check();
+        ghost_check(crate::patch::field::<usize>(wcm(), 0x1e538));
     }
     let handles = if members() > 0 { own_handles() } else { Vec::new() };
     if let Ok(mut o) = OWN.lock() {

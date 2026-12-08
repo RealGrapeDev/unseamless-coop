@@ -32,11 +32,19 @@
 //! the first step's calls for the guest's death can leave on the host in the Scion's normal loss, sends alive as build
 //! 22, so the host's cutscene move still releases the held guest);
 //! a guest's own story move after a Scion win reloads at its own new respawn point, not at the host (`death_move_follows`).
+//!
+//! 2026-12-08 (docs/plans/2026-12-08/13-the-first-wipe-and-small-fixes.md decision 1, live switch `held_death_place`,
+//! PORT item 155): this player's own held death, or its death in a boss fight, is a reason to send too: at once, then
+//! every [`SEND_EVERY`] while it lasts, saying dead (alive false) with this player's block and the fight flag, so the
+//! other game's wipe test has a fresh "dead" place (build 24's Margit fight 1: the guest's held death sent nothing, the
+//! host's own death then found "copy stale, place message none" and no wipe was noted). Research 1: no receiver's
+//! respawn choice uses a dead place except the everyone-down grace fallback ([`choose`]); a dead place only replaces
+//! that player's older living place, so a respawn never goes next to a dead player.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// Progress kind: this player's place (`who` = block, position, rotation, last grace, alive).
@@ -74,6 +82,11 @@ static SEEN_LOGS: AtomicU32 = AtomicU32::new(0);
 /// The last sent place's (block, fight), for the sent line (2026-12-05b; written whatever the switches say).
 static SENT_KEY: Mutex<Option<(u32, bool)>> = Mutex::new(None);
 static SENT_LOGS: AtomicU32 = AtomicU32::new(0);
+/// docs/plans/2026-12-08/13: the last tick's death stage ([`held_stage`]: 0 none, 1 dead in a boss fight, 2 held); each
+/// rise sends at once and writes the "(dead in a boss fight)" / "(held)" line, and that line's budget. Review: stepped
+/// every tick, so it falls back to 0 when the death ends and the next death of the session rises again.
+static HELD_STAGE: AtomicU8 = AtomicU8::new(0);
+static HELD_LOGS: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn encode(s: &Spot) -> String {
     format!(
@@ -115,12 +128,19 @@ fn last_grace() -> u32 {
 pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !crate::solo_rules::live_reload_at_host() || !crate::boss_rules::in_session_now() {
+            HELD_STAGE.store(0, Ordering::Relaxed);
             return;
         }
-        if !crate::spectate_hud::asked_recently() && !crate::boss_rules::other_player_dead() {
+        // docs/plans/2026-12-08/13 decision 1: this player's held death (or its death in a boss fight) sends too.
+        let fight = crate::boss_rules::fight_on() || crate::boss_rules::fight_recent();
+        let held = crate::boss_rules::held();
+        let held_death = held_death_sends(crate::solo_rules::live_held_death_place(), held, crate::solo_rules::player_alive(), fight);
+        let stage = held_stage(held_death, held);
+        let first_held = stage_rises(HELD_STAGE.swap(stage, Ordering::Relaxed), stage);
+        if !held_death && !crate::spectate_hud::asked_recently() && !crate::boss_rules::other_player_dead() {
             return;
         }
-        let due = LAST_SENT.lock().ok().is_some_and(|t| t.is_none_or(|t| t.elapsed() >= SEND_EVERY));
+        let due = first_held || LAST_SENT.lock().ok().is_some_and(|t| t.is_none_or(|t| t.elapsed() >= SEND_EVERY));
         if !due {
             return;
         }
@@ -137,6 +157,16 @@ pub fn tick() {
             crate::solo_rules::death_restart_ran_this_load(),
         );
         let spot = match place {
+            // Decision 1: a held or fight death says dead with this player's own block (build 24 sent block 0 and only
+            // when asked, so the host's wipe test, which needs the fight's area, could not use it).
+            _ if held_death => Spot {
+                block: crate::boss_rules::own_block().unwrap_or(0),
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+                grace: last_grace(),
+                alive: false,
+                fight,
+            },
             Some((block, pos, rot)) => Spot { block, pos, rot, grace: last_grace(), alive, fight: crate::boss_rules::fight_on() },
             None if crate::solo_rules::player_alive() == Some(false) => {
                 Spot { block: 0, pos: [0.0; 3], rot: [0.0; 3], grace: last_grace(), alive: false, fight: false }
@@ -148,7 +178,16 @@ pub fn tick() {
         }
         let key = (spot.block, spot.fight);
         let changed = SENT_KEY.lock().ok().is_some_and(|mut k| sent_line_due(k.replace(key), key));
-        if changed && crate::door_watch::take_line(&SENT_LOGS, 50, "respawn_target: sent places") {
+        if first_held {
+            if crate::door_watch::take_line(&HELD_LOGS, 50, "respawn_target: held places") {
+                log::info!(
+                    "respawn_target: sent this player's place: block {:#x} fight {} alive false ({})",
+                    spot.block,
+                    spot.fight,
+                    if held { "held" } else { "dead in a boss fight" }
+                );
+            }
+        } else if changed && crate::door_watch::take_line(&SENT_LOGS, 50, "respawn_target: sent places") {
             log::info!(
                 "respawn_target: sent this player's place: block {:#x} pos ({:.1}, {:.1}, {:.1}) fight {}",
                 spot.block, spot.pos[0], spot.pos[1], spot.pos[2], spot.fight
@@ -156,6 +195,29 @@ pub fn tick() {
         }
         crate::progress::report(KIND_SPOT, SEQ.fetch_add(1, Ordering::Relaxed), encode(&spot));
     }));
+}
+
+/// docs/plans/2026-12-08/13 decision 1 (pure): this player's death is a reason to send its place (switch
+/// `held_death_place` on): held by boss_rules, or dead (HP 0) while its boss fight is on or recent; never while it reads
+/// alive. Off: build 24 (only while another player asks or is dead).
+fn held_death_sends(switch: bool, held: bool, alive: Option<bool>, fight: bool) -> bool {
+    switch && alive != Some(true) && (held || (alive == Some(false) && fight))
+}
+
+/// docs/plans/2026-12-08/13 decision 1 (pure): the death stage this tick: 0 no held or fight death, 1 dead in a boss
+/// fight (HP 0 comes 2.7-6 s before boss_rules holds the death, build 24), 2 held.
+fn held_stage(held_death: bool, held: bool) -> u8 {
+    match (held_death, held) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    }
+}
+
+/// Review of spec 13 (pure): a stage above the last tick's sends at once and writes its line (0 -> 1 "dead in a boss
+/// fight", 1 -> 2 or 0 -> 2 "held"), so every death of a session is seen, and a held one says "(held)" too.
+fn stage_rises(prev: u8, now: u8) -> bool {
+    now > prev
 }
 
 /// The sent line is written when the place's (block, fight) differs from the last one sent.
@@ -213,11 +275,35 @@ pub(crate) fn newest_place() -> Option<(Spot, Duration)> {
     r.as_ref()?.values().max_by_key(|(_, t)| *t).map(|(s, t)| (*s, t.elapsed()))
 }
 
-/// Same spec: the newest place message, if younger than `max_age` and in `map`'s area (areas compared by `block >> 24`,
-/// as boss_rules' bars: an arena's tiles and blocks are one area): its alive bit. `None`: no such message. The sender
-/// is unchanged.
+/// Review of the build 25 merge (3+ players): every sender's newest place message with its age (boss_rules' place view
+/// folds them per sender); `None` when the table could not be read.
+pub(crate) fn places_now() -> Option<Vec<(Spot, Duration)>> {
+    let r = RECEIVED.lock().ok()?;
+    Some(r.as_ref().map(|r| r.values().map(|(s, t)| (*s, t.elapsed())).collect()).unwrap_or_default())
+}
+
+/// Same spec: every sender's newest place message younger than `max_age` and in `map`'s area (areas compared by
+/// `block >> 24`, as boss_rules' bars: an arena's tiles and blocks are one area), folded by [`places_alive`]: `Some(true)`
+/// when any says alive, `Some(false)` when some say dead and none alive, `None`: no such message.
+///
+/// Review of spec 13 (3+ players): build 24 took the newest message of any sender. A held player now sends a dead place
+/// in the fight's area every second, so with a third player alive the answer flipped with whichever arrived last and a
+/// death could read as a wipe. With two players (one sender) the answer is the same as before.
 pub(crate) fn fresh_place_alive(max_age: Duration, map: u32) -> Option<bool> {
-    newest_place().and_then(|(s, age)| place_alive_in(s.block, s.alive, age, max_age, map))
+    let r = RECEIVED.lock().ok()?;
+    places_alive(r.as_ref()?.values().map(|(s, t)| place_alive_in(s.block, s.alive, t.elapsed(), max_age, map)))
+}
+
+/// Review of spec 13 (3+ players): whether any sender's newest place, with its age, passes `f` (not only the newest of
+/// all senders, which a held player's dead place every second can hide).
+pub(crate) fn any_place(f: impl Fn(&Spot, Duration) -> bool) -> bool {
+    let Ok(r) = RECEIVED.lock() else { return false };
+    r.as_ref().is_some_and(|r| r.values().any(|(s, t)| f(s, t.elapsed())))
+}
+
+/// [`fresh_place_alive`]'s fold (pure): one answer per sender; any alive wins, else any dead, else none.
+fn places_alive(each: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    each.into_iter().flatten().reduce(|a, b| a || b)
 }
 
 /// [`fresh_place_alive`]'s test (pure).
@@ -414,6 +500,66 @@ mod tests {
         assert!(sent_line_due(Some((0x1200_0000, true)), (0x1200_0000, false)));
         // The host's block changes in its fight.
         assert!(sent_line_due(Some((0x0A01_0000, true)), (0x1200_0000, true)));
+    }
+
+    /// docs/plans/2026-12-08/13 decision 1: a held death (or a death in a boss fight) sends its place, saying dead, with
+    /// its block (the host's wipe test needs the fight's area); the switch off is build 24.
+    #[test]
+    fn a_held_death_sends_its_place() {
+        // Held: sends, with the alive read dead or unknown (a frame where the main player is not active).
+        assert!(held_death_sends(true, true, Some(false), false));
+        assert!(held_death_sends(true, true, None, true));
+        // Dead in a fight, not held (the hold skipped it): sends too.
+        assert!(held_death_sends(true, false, Some(false), true));
+        // Dead outside a fight and not held: build 24's rule only (asked or the other dead).
+        assert!(!held_death_sends(true, false, Some(false), false));
+        // Alive: never (a release pending reads alive again).
+        assert!(!held_death_sends(true, true, Some(true), true));
+        assert!(!held_death_sends(true, false, Some(true), true));
+        // Switch off: build 24.
+        assert!(!held_death_sends(false, true, Some(false), true));
+        // What it sends is a dead place in the fight's area: the host's wipe test reads it as dead (build 24's block 0
+        // read as no place at all).
+        let s = Spot { block: 0x0A00_0000, pos: [0.0; 3], rot: [0.0; 3], grace: 10_001_952, alive: false, fight: true };
+        let back = decode(&encode(&s)).unwrap_or(Spot { alive: true, ..s });
+        assert!(!back.alive);
+        let two = Duration::from_secs(2);
+        assert_eq!(place_alive_in(back.block, back.alive, Duration::from_millis(300), two, 0x0A00_0000), Some(false));
+        assert_eq!(place_alive_in(0, false, Duration::from_millis(300), two, 0x0A00_0000), None);
+    }
+
+    /// Review of spec 13: the held-death edge is stepped every tick, so a second death in the same session sends at once
+    /// and writes its line again; a fight death that is then held writes "(held)" too.
+    #[test]
+    fn every_held_death_of_a_session_rises() {
+        let mut prev = 0;
+        let mut rises = Vec::new();
+        // Fight 1: dead at HP 0 (2.8 s before the hold), held, revived; fight 2: the same again; then a held death
+        // that is held from its first tick.
+        for (held_death, held) in
+            [(false, false), (true, false), (true, false), (true, true), (true, true), (false, false), (true, false), (true, true), (false, false), (true, true)]
+        {
+            let now = held_stage(held_death, held);
+            rises.push(stage_rises(prev, now));
+            prev = now;
+        }
+        assert_eq!(rises, [false, true, false, true, false, false, true, true, false, true]);
+        // A hold let go while still dead in the fight (stage 2 -> 1) is not a new death.
+        assert!(!stage_rises(held_stage(true, true), held_stage(true, false)));
+    }
+
+    /// Review of spec 13 (3+ players): one living sender in the fight's area outweighs a held one's dead place, whichever
+    /// arrived last; only dead places say dead; none say nothing.
+    #[test]
+    fn a_living_sender_outweighs_a_held_ones_dead_place() {
+        assert_eq!(places_alive([Some(false), Some(true)]), Some(true));
+        assert_eq!(places_alive([Some(true), Some(false)]), Some(true));
+        assert_eq!(places_alive([Some(false), None, Some(false)]), Some(false));
+        assert_eq!(places_alive([None, None]), None);
+        assert_eq!(places_alive(std::iter::empty()), None);
+        // Two players: the one sender's answer, as build 24.
+        assert_eq!(places_alive([Some(false)]), Some(false));
+        assert_eq!(places_alive([Some(true)]), Some(true));
     }
 
     #[test]

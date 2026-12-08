@@ -41,6 +41,124 @@ pub enum HookError {
     Win32(#[from] windows::core::Error),
 }
 
+// ---- every hook goes through one place (docs/plans/2026-12-08/07-guest-sign-summons-work.md, PORT item 149) -------
+//
+// `place_retn`, `place_jmp_back` and `place_jmp` are ilhook's `hook_closure_retn`, `hook_closure_jmp_back` and
+// `hook_closure_jmp_to_ret` (same closure, options and result) that snapshot the entry's bytes before and after the
+// hook and record exactly the bytes that changed, with the game's originals, in `patch::OURS` (so the stolen length
+// needs no decoder). Every byte check reads through that record (`patch::code_matches`), so no module's check can read
+// a hook of ours as "the game's code differs" (build 24's sign add). A hook on an entry where one of our own hooks
+// already sits is refused (one line): ilhook 2.3.0's second trampoline of one entry jumps to itself; the byte checks
+// that used to refuse it by reading the first hook's jump now read through it.
+
+/// The bytes snapshot around a hook (ilhook writes a 14-byte jump).
+pub(crate) const SNAPSHOT_LEN: usize = 32;
+/// The bytes ilhook overwrites at the hooked address.
+pub(crate) const HOOK_JUMP_LEN: usize = 14;
+
+/// Our own hook already on the bytes a new hook at `site` would overwrite (pure over the record).
+pub(crate) fn hook_in_the_way(ours: &[crate::patch::OurWrite], site: usize) -> Option<String> {
+    ours.iter()
+        .find(|w| w.kind == crate::patch::WriteKind::Hook && w.site < site + HOOK_JUMP_LEN && site < w.site + w.original.len())
+        .map(|w| w.name.clone())
+}
+
+/// Before placing a hook: refused (one line) when our own hook sits there.
+fn may_hook(name: &str, site: usize) -> bool {
+    let other = hook_in_the_way(&crate::patch::OURS.lock().unwrap_or_else(std::sync::PoisonError::into_inner), site);
+    match other {
+        Some(other) => {
+            log::warn!("hook: {name} at {site:#x} not placed: our own hook of {other} already sits there");
+            false
+        }
+        None => true,
+    }
+}
+
+/// After a hook was placed: record what it changed.
+fn record(name: &str, site: usize, before: &[u8; SNAPSHOT_LEN]) {
+    let after = crate::patch::live_code::<SNAPSHOT_LEN>(site);
+    crate::patch::record_write(name, crate::patch::WriteKind::Hook, site, before, &after);
+}
+
+/// ilhook's `hook_closure_retn`, recorded (see the section note). `name` names the hook in the lines.
+///
+/// # Safety
+/// As `ilhook::x64::hook_closure_retn`.
+pub(crate) unsafe fn place_retn<'a, T>(
+    name: &str,
+    site: usize,
+    callback: T,
+    option: ilhook::x64::CallbackOption,
+    flags: ilhook::x64::HookFlags,
+) -> Result<ilhook::x64::ClosureHookPoint<'a>, ilhook::HookError>
+where
+    T: (Fn(*mut ilhook::x64::Registers, usize) -> usize) + Send + Sync + 'a,
+{
+    if !may_hook(name, site) {
+        return Err(ilhook::HookError::InvalidParameter);
+    }
+    let before = crate::patch::live_code::<SNAPSHOT_LEN>(site);
+    // SAFETY: the caller's contract, unchanged.
+    let placed = unsafe { ilhook::x64::hook_closure_retn(site, callback, option, flags) };
+    if placed.is_ok() {
+        record(name, site, &before);
+    }
+    placed
+}
+
+/// ilhook's `hook_closure_jmp_back`, recorded (see the section note).
+///
+/// # Safety
+/// As `ilhook::x64::hook_closure_jmp_back`.
+pub(crate) unsafe fn place_jmp_back<'a, T>(
+    name: &str,
+    site: usize,
+    callback: T,
+    option: ilhook::x64::CallbackOption,
+    flags: ilhook::x64::HookFlags,
+) -> Result<ilhook::x64::ClosureHookPoint<'a>, ilhook::HookError>
+where
+    T: Fn(*mut ilhook::x64::Registers) + Send + Sync + 'a,
+{
+    if !may_hook(name, site) {
+        return Err(ilhook::HookError::InvalidParameter);
+    }
+    let before = crate::patch::live_code::<SNAPSHOT_LEN>(site);
+    // SAFETY: the caller's contract, unchanged.
+    let placed = unsafe { ilhook::x64::hook_closure_jmp_back(site, callback, option, flags) };
+    if placed.is_ok() {
+        record(name, site, &before);
+    }
+    placed
+}
+
+/// ilhook's `hook_closure_jmp_to_ret`, recorded (see the section note).
+///
+/// # Safety
+/// As `ilhook::x64::hook_closure_jmp_to_ret`.
+pub(crate) unsafe fn place_jmp<'a, T>(
+    name: &str,
+    site: usize,
+    callback: T,
+    option: ilhook::x64::CallbackOption,
+    flags: ilhook::x64::HookFlags,
+) -> Result<ilhook::x64::ClosureHookPoint<'a>, ilhook::HookError>
+where
+    T: (Fn(*mut ilhook::x64::Registers, usize) -> usize) + Send + Sync + 'a,
+{
+    if !may_hook(name, site) {
+        return Err(ilhook::HookError::InvalidParameter);
+    }
+    let before = crate::patch::live_code::<SNAPSHOT_LEN>(site);
+    // SAFETY: the caller's contract, unchanged.
+    let placed = unsafe { ilhook::x64::hook_closure_jmp_to_ret(site, callback, option, flags) };
+    if placed.is_ok() {
+        record(name, site, &before);
+    }
+    placed
+}
+
 // ---- forwarding `Retn` hooks (docs/plans/2026-12-06/01-boss-fog-prompts.md, PORT item 107) ----------------------
 //
 // A `Retn` hook replaces the game function's call: whatever it does, it must call the trampoline with every argument
@@ -160,6 +278,11 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("boss_rules: rune add", 4, 3),
     // The condition-group caller passes three (the condition, a scratch pointer, the asking event).
     ("boss_start: the region test", 4, 3),
+    // Spec 2026-12-08/04: the dispatcher passes rcx, xmm1 (forwarded as an f32 in the second position) and r8; the
+    // prompt check and the skip take rcx and rdx.
+    ("boss_intro: the bank-2002 handler", 4, 3),
+    ("boss_intro: the skip prompt check", 4, 2),
+    ("boss_intro: the skip request", 4, 2),
     ("cutscene_watch: the end wait's area chain", 2, 2),
     ("cutscene_watch: the cutscene end wait (world ready)", 1, 1),
     ("draw_watch: the bank 2004 handler", 4, 3),
@@ -169,6 +292,8 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("ending: the ending check", 4, 1),
     // The session manager's 67 ms timer check (a leaf reading rcx only; docs/plans/2026-12-07/03-fast-enemy-sync.md).
     ("enemy_sync: the enemy sync timer check", 4, 1),
+    // The damage modules' parry test (rcx, rdx, r8; a bool in al; docs/plans/2026-12-08/05-one-parry-verdict.md).
+    ("parry_sole: enemy slot 9 (parry test)", 3, 3),
     ("boot volume: the settings copy", 4, 2),
     ("grace_map: the map pin open test", 1, 1),
     ("instant_leave: OnLeave_Limit", 4, 3),
@@ -224,6 +349,10 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("travel: the follow dialog's text lookup", 2, 2),
     // The float argument travels in xmm2 (forwarded as an f32 in the third position); the game passes rcx, edx, xmm2.
     ("talk_sync: talk command 129 (dismiss)", 4, 3),
+    // The grace talk character's placement `(controller, &position, &orientation)`: three registers, no stack or float
+    // argument; its single caller (Create) ignores al (spec 2026-12-08/08 research R-b, PORT item 150). The body forwards
+    // the four registers (r9 inert).
+    ("melina_mirror: grace talk character placement", 4, 3),
 ];
 
 /// The arguments one row of [`RETN_ARITY`] forwards, by hook name.
@@ -285,6 +414,8 @@ mod tests {
             ("sign_watch: the NPC sign add", 4 + crate::sign_watch::ADD_STACK_SLOTS),
             ("talk_sync: talk command 129 (dismiss)", crate::talk_sync::DISMISS_FORWARDS),
             ("sign_watch: the sign context", 4 + crate::sign_watch::CONTEXT_STACK_SLOTS),
+            ("parry_sole: enemy slot 9 (parry test)", <crate::parry_sole::Slot9Fn as Arity>::ARGS),
+            ("melina_mirror: grace talk character placement", crate::melina_mirror::PLACE_FORWARDS),
         ];
         for (name, body) in tied {
             assert_eq!(retn_forwards(name), Some(body), "{name}: the row says one count, the body forwards {body}");
@@ -310,7 +441,11 @@ mod tests {
         !line.starts_with("//")
             && !line.contains("fn install_retn")
             && !line.contains("fn install_probe_retn")
-            && (line.contains("hook_closure_retn(") || line.contains("install_retn(") || line.contains("install_probe_retn("))
+            && !line.contains("fn place_retn")
+            && (line.contains("hook_closure_retn(")
+                || line.contains("place_retn(")
+                || line.contains("install_retn(")
+                || line.contains("install_probe_retn("))
     }
 
     /// Every source file that installs a `Retn` hook on a game function has rows in [`RETN_ARITY`] (by its file name or its
@@ -353,6 +488,37 @@ mod tests {
         assert!(installs_retn("    install_retn(\"x\", site, &P, body);"));
         assert!(!installs_retn("// hook_closure_retn(site, body)"));
         assert!(!installs_retn("fn install_retn(name: &str, site: usize) {"));
+        assert!(installs_retn("    match unsafe { crate::hook::place_retn(\"x\", site, body, o, f) } {"));
+    }
+
+    /// A hook's record holds exactly the bytes ilhook's jump changed (a jump byte equal to the game's is not one of
+    /// them), each with the game's own byte; the bytes after the jump are not recorded.
+    #[test]
+    fn only_the_changed_bytes_are_recorded() {
+        let site = 0x1_4060_ba50;
+        let before: [u8; SNAPSHOT_LEN] = std::array::from_fn(|i| 0x40 + i as u8);
+        let mut after = before;
+        after[..HOOK_JUMP_LEN].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0, 0]);
+        // The jump's byte 6 happens to equal the game's byte there.
+        after[6] = before[6];
+        let ranges = crate::patch::new_ranges(&[], site, &before, &after);
+        assert_eq!(ranges, vec![(site, before[..6].to_vec()), (site + 7, before[7..HOOK_JUMP_LEN].to_vec())]);
+        assert_eq!(ranges.iter().map(|(_, b)| b.len()).sum::<usize>(), HOOK_JUMP_LEN - 1);
+        // Nothing changed: nothing recorded.
+        assert!(crate::patch::new_ranges(&[], site, &before, &before).is_empty());
+        // A second hook on the same entry (or one whose jump would reach into it) is in the way; one past it is not.
+        let ours: Vec<crate::patch::OurWrite> = ranges
+            .into_iter()
+            .map(|(at, original)| crate::patch::OurWrite { name: "first".into(), kind: crate::patch::WriteKind::Hook, site: at, original })
+            .collect();
+        assert_eq!(hook_in_the_way(&ours, site).as_deref(), Some("first"));
+        assert_eq!(hook_in_the_way(&ours, site - 13).as_deref(), Some("first"));
+        assert_eq!(hook_in_the_way(&ours, site + 13).as_deref(), Some("first"));
+        assert_eq!(hook_in_the_way(&ours, site + 14), None);
+        assert_eq!(hook_in_the_way(&ours, site - 14), None);
+        // A patch is never "in the way" of a hook.
+        let patch = [crate::patch::OurWrite { name: "p".into(), kind: crate::patch::WriteKind::Patch, site, original: vec![0x74] }];
+        assert_eq!(hook_in_the_way(&patch, site), None);
     }
 
     /// forward_with_stack calls the trampoline with the four registers and the slots after them, unchanged (a local

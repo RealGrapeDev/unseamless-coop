@@ -113,7 +113,8 @@ use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState, WorldChrMan, WorldChrManDbg};
 use fromsoftware_shared::Subclass;
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
+use unseamless_core::death_restart::{DriveWhy, GateClear, OwnDeathTrace, Step as DStep};
 use unseamless_core::wipe::{self, Cam, WipeWhy};
 
 const FIGHT_RECENT: Duration = Duration::from_secs(15);
@@ -377,8 +378,8 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 fn lobby() -> Option<LobbyState> {
@@ -681,6 +682,9 @@ fn boss_bar_here(playing: bool) -> BarsHere {
             (true, true, None) => Lookup::Missing,
         };
         let state = bar_state(handle, lookup, own);
+        // Spec 2026-12-08/04 decision 8: the bar of a fight this player was judged far from (the host after its hold) and
+        // has not entered by its own fog is elsewhere: never this player's fight, place bit, held death or wipe.
+        let state = if state == Bar::Counts && crate::boss_intro::bar_elsewhere((handle >> 32) as u32, chr) { Bar::Elsewhere } else { state };
         if state == Bar::Counts {
             out.counts = true;
             out.counting[slot] = handle;
@@ -768,7 +772,7 @@ pub(crate) fn fight_boss_handles() -> Option<[u64; 3]> {
     FIGHT_BOSSES.try_lock().ok().map(|b| *b)
 }
 
-fn fight_recent() -> bool {
+pub(crate) fn fight_recent() -> bool {
     LAST_FIGHT.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed() <= FIGHT_RECENT)
 }
 
@@ -1026,6 +1030,8 @@ struct StartNote {
     other_line: bool,
     /// This guest's own story move: not held.
     guest_story: bool,
+    /// 2026-12-08 (spec 01): this call began a new sequence of this player's own death.
+    new_own: bool,
 }
 
 /// The first step's note, before every early return (so signal (b) and the watchdog work with the hold off).
@@ -1044,6 +1050,11 @@ fn note_death_start() -> StartNote {
     if own {
         let new = d.own_call(load, now);
         drop(d);
+        // 2026-12-08 (spec 01): the driver's trace of this death starts with its sequence.
+        note.new_own = new;
+        if new {
+            drive_begin(load, now);
+        }
         if new && hp.is_some_and(|h| h > 0) && crate::door_watch::take_line(&OWN_LINES, OWN_LINES_MAX, "boss_rules: own death lines") {
             log::info!(
                 "boss_rules: this player's own death at an HP floor (HP {}, map {:#x}, death mark {}, anim {}) — left to the game; {}",
@@ -1129,6 +1140,573 @@ fn death_watchdog() {
     );
 }
 
+// ---- 2026-12-08 (docs/plans/2026-12-08/01-guest-death-after-a-boss-kill.md, PORT item 143) ------------------------
+//
+// The guest death chain's stop byte (decision 1, `death_gate_clear`) and the respawn driver (decision 2,
+// `death_restart_driver`). Static analysis of 2.7.2.0 (read-only, research 1): the first step `0x14059FB20` keeps its rcx
+// (the death object) and hands it unchanged to each next step through the step functor (`0x140597250` stores it, the
+// invoke `0x1405A4140` passes it back as rcx), along both guest chains (`0x1405A76E0` -> `0x1405A7A70` -> `0x1405A7800`
+// -> `0x1405A7950` -> `0x1405A7A50` -> `0x1405A9330`; `0x1405A3C90` -> `0x1405A4020` -> `0x1405A3D90` -> `0x1405A3EE0`
+// -> `0x1405A3FE0` -> `0x1405A9330`). The three reads of the first chain are landmarks ([`STOP_READ_A_OFFSET`] ..).
+// Research 2 found no other reader in the Lua-event region and none reached through the death object, but the owner's
+// class could not be named statically, so the clear is research 2's fallback: the death window only (cleared at the
+// death start, set back to 1 once that death's go-home ran or this player is up again, in the same load, never by the
+// driver's step).
+
+/// The guest chain's stop-byte reads (`mov rax,[reg]; cmp byte [rax+0xC],0`): after the 4042 send (`0x1405A7800`), the
+/// next step (`0x1405A7950`) and the jump to the guest step (`0x1405A7A50`). Landmarks: the byte means what decision 1
+/// says only while they read so.
+const STOP_READ_A_OFFSET: usize = 0x1_405a_7852 - 0x1_4000_0000;
+const STOP_READ_A_PROLOGUE: [u8; 7] = [0x48, 0x8B, 0x07, 0x80, 0x78, 0x0C, 0x00];
+const STOP_READ_B_OFFSET: usize = 0x1_405a_7982 - 0x1_4000_0000;
+const STOP_READ_B_PROLOGUE: [u8; 7] = [0x48, 0x8B, 0x01, 0x80, 0x78, 0x0C, 0x00];
+const STOP_READ_C_OFFSET: usize = 0x1_405a_7a50 - 0x1_4000_0000;
+const STOP_READ_C_PROLOGUE: [u8; 7] = [0x48, 0x8B, 0x01, 0x80, 0x78, 0x0C, 0x00];
+/// The stop byte: the death object's owner (`[rcx]`) +0xC.
+const STOP_BYTE: usize = 0xC;
+/// The three reads matched at install.
+static STOP_READS_OK: AtomicBool = AtomicBool::new(false);
+/// P1 / P3 / P4 / P6 lines a session (each family its own cap).
+static GATE_LINES: AtomicU32 = AtomicU32::new(0);
+static CHAIN_LINES: AtomicU32 = AtomicU32::new(0);
+static DRIVER_LINES: AtomicU32 = AtomicU32::new(0);
+static HOLD_CHECK_LINES: AtomicU32 = AtomicU32::new(0);
+const SPEC01_LINES_MAX: u32 = 40;
+/// The host's "H|" story moves seen (follow_host's `on_moved`), for the driver's trigger.
+static HOST_MOVES: AtomicU32 = AtomicU32::new(0);
+/// Our own step calls are on (the driver's, or release_early's quiet path: gate_step lets them through).
+static DRIVER_CALLING: AtomicBool = AtomicBool::new(false);
+/// One of our step calls reached the game's step (gate_step forwarded it) for this player's own death: a later game step
+/// for that death is refused. Review of spec 01: kept per death (cleared at each own death's start and end), set only
+/// when the step really ran.
+static OUR_STEP_RAN: AtomicBool = AtomicBool::new(false);
+
+/// The stop byte as this death's start found it.
+struct StopGate {
+    load: u32,
+    began: Option<Instant>,
+    obj: usize,
+    owner: usize,
+    cleared: bool,
+    restored: bool,
+}
+
+static STOP_GATE: Mutex<Option<StopGate>> = Mutex::new(None);
+
+/// This player's own death as the driver follows it.
+struct DriveState {
+    load: u32,
+    /// The clock of [`OwnDeathTrace`]: the death's start, moved on while the death is held (a held death's chain only
+    /// starts at its release).
+    began: Instant,
+    trace: OwnDeathTrace,
+    /// The counters when the death began: go-homes run, the partner's rests, the host's moves.
+    go_home_base: u32,
+    rests: (u32, u32),
+    host_moves: u32,
+    in_session: bool,
+    /// Since when no other player reads alive (by copy or place), in a session.
+    gone_since: Option<Instant>,
+    chain_logged: bool,
+    wait_logged: bool,
+    exhausted: bool,
+}
+
+static DRIVE: Mutex<Option<DriveState>> = Mutex::new(None);
+
+/// A read of `T` at `addr` only when the address is readable (an OS question when the region is not cached: once per
+/// death or boss clear).
+fn read_checked<T: Copy + Default>(addr: usize) -> Option<T> {
+    crate::door_watch::readable_always(addr, std::mem::size_of::<T>()).then(|| peek::<T>(addr))
+}
+
+/// The death event's object and its owner, every link checked (`[[0x143D6EED8]+0x18]+0x58`, then `[that]`).
+pub(crate) fn death_owner() -> Option<(usize, usize)> {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    let ev = read_checked::<usize>(base + DEATH_EVENT_OFFSET).filter(|e| *e >= 0x10000)?;
+    let inner = read_checked::<usize>(ev + 0x18).filter(|e| *e >= 0x10000)?;
+    let obj = inner + 0x58;
+    let owner = read_checked::<usize>(obj).filter(|o| *o >= 0x10000)?;
+    Some((obj, owner))
+}
+
+/// The stop byte of `owner`, checked.
+pub(crate) fn stop_byte(owner: usize) -> Option<u8> {
+    read_checked::<u8>(owner + STOP_BYTE)
+}
+
+/// Install: the three stop-byte reads.
+fn check_stop_reads(base: usize) {
+    let ok = [
+        (STOP_READ_A_OFFSET, &STOP_READ_A_PROLOGUE),
+        (STOP_READ_B_OFFSET, &STOP_READ_B_PROLOGUE),
+        (STOP_READ_C_OFFSET, &STOP_READ_C_PROLOGUE),
+    ]
+    .iter()
+    .all(|(o, b)| crate::door_watch::code_matches(base + o, *b));
+    STOP_READS_OK.store(ok, Ordering::Relaxed);
+    if ok {
+        log::info!("boss_rules: the guest death chain's three stop-byte reads are where charted (death_gate_clear may act)");
+    } else {
+        log::warn!("boss_rules: the guest death chain's stop-byte reads differ; the stop byte is only logged (the driver still runs)");
+    }
+}
+
+/// The host's "H|" story move arrived (follow_host).
+pub(crate) fn note_host_moved() {
+    HOST_MOVES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Decision 1, at the first call of this player's own death sequence that runs the game's chain (`obj`: the first
+/// step's rcx): the stop byte is read through the chain's own object, cleared on a Client with `boss_clear_stays` on, and
+/// P1 is written. Inside the game's event poll: `try_lock` only.
+fn stop_gate(obj: usize) {
+    let load = crate::world_load::seq();
+    // A busy lock or no sequence in this load: not decided on this call (the next call of the sequence decides).
+    let Some(began) = OWN_DEATH.try_lock().ok().and_then(|d| d.began_in(load)) else { return };
+    let began = Some(began);
+    let Ok(mut g) = STOP_GATE.try_lock() else { return };
+    if g.as_ref().is_some_and(|s| s.load == load && s.began == began) {
+        return;
+    }
+    let owner = read_checked::<usize>(obj).filter(|o| *o >= 0x10000);
+    let byte = owner.and_then(stop_byte);
+    let client = lobby() == Some(LobbyState::Client);
+    let decision = if !crate::solo_rules::live_death_gate_clear() {
+        GateClear::Leave("death_gate_clear off")
+    } else if !STOP_READS_OK.load(Ordering::Relaxed) {
+        GateClear::Leave("the chain's stop-byte reads differ")
+    } else {
+        unseamless_core::death_restart::gate_clear(client, crate::solo_rules::live_boss_clear_stays(), byte)
+    };
+    let mut cleared = false;
+    if let (GateClear::Clear, Some(o)) = (decision, owner) {
+        // SAFETY: the byte at the death object's owner +0xC, read just above through checked reads (live: the chain is
+        // about to read it on this thread); the value the vanilla reload would have rebuilt.
+        unsafe { ((o + STOP_BYTE) as *mut u8).write_volatile(0) };
+        cleared = true;
+    }
+    *g = Some(StopGate { load, began, obj, owner: owner.unwrap_or(0), cleared, restored: false });
+    drop(g);
+    if crate::door_watch::take_line(&GATE_LINES, SPEC01_LINES_MAX, "boss_rules: death chain gate lines") {
+        let (clear, ago) = match crate::boss_clear::phantom_clear_in(load) {
+            Some(t) => ("yes", format!("{:.1}", t.elapsed().as_secs_f32())),
+            None => ("no", "-".to_string()),
+        };
+        let what = match decision {
+            GateClear::Clear if cleared => "cleared".to_string(),
+            GateClear::Clear => "left (no owner)".to_string(),
+            GateClear::Leave(why) => format!("left ({why})"),
+        };
+        log::info!(
+            "boss_rules: death chain gate - object {obj:#x} owner {:#x} byte {} (lobby {:?}, phantom clear this load {clear}, {ago} s after it) - {what}",
+            owner.unwrap_or(0),
+            byte.map_or_else(|| "unreadable".to_string(), |b| b.to_string()),
+            lobby()
+        );
+    }
+}
+
+/// Research 2's fallback: the byte this death cleared is set back to 1 once its window is over (`why`), in its load.
+fn stop_gate_restore(why: &str) {
+    let Ok(mut g) = STOP_GATE.try_lock() else { return };
+    let Some(s) = g.as_mut() else { return };
+    if !s.cleared || s.restored {
+        return;
+    }
+    s.restored = true;
+    let same_load = s.load == crate::world_load::seq();
+    // Review of spec 01: not while loading (the load sequence moves only at the load's end; the owner may be in its
+    // teardown): then the byte is left 0, as the reload rebuilds it.
+    let active = crate::solo_rules::own_hp().is_some();
+    let byte = if same_load && active && read_checked::<usize>(s.obj) == Some(s.owner) { stop_byte(s.owner) } else { None };
+    let restore = unseamless_core::death_restart::restore_due(true, same_load, active, true, byte);
+    if restore {
+        // SAFETY: the same owner's byte this death cleared, re-read just above (same load, same owner, still 0).
+        unsafe { ((s.owner + STOP_BYTE) as *mut u8).write_volatile(1) };
+    }
+    if crate::door_watch::take_line(&DRIVER_LINES, SPEC01_LINES_MAX, "boss_rules: death driver lines") {
+        if restore {
+            log::info!("boss_rules: stop byte set to 1 ({why}: the death window is over; research 2's fallback)");
+        } else {
+            log::info!(
+                "boss_rules: stop byte left ({why}; load same {}, player there {}, byte {})",
+                if same_load { "yes" } else { "no" },
+                if active { "yes" } else { "no" },
+                byte.map_or_else(|| "unreadable".to_string(), |b| b.to_string())
+            );
+        }
+    }
+}
+
+/// The chain's sends (net_trace's 0x0e out, family 0x36; one call per member): kept for this player's own death.
+pub(crate) fn note_chain_send(family: u32, id: u32) {
+    if family != 0x36 || !unseamless_core::death_restart::CHAIN_IDS.contains(&id) {
+        return;
+    }
+    let Ok(mut g) = DRIVE.try_lock() else { return };
+    if let Some(d) = g.as_mut().filter(|d| d.load == crate::world_load::seq()) {
+        let at = d.began.elapsed();
+        d.trace.note_send(id, at);
+    }
+}
+
+/// A new own death sequence (the first step's note): the driver's trace starts.
+fn drive_begin(load: u32, now: Instant) {
+    OUR_STEP_RAN.store(false, Ordering::Relaxed);
+    let Ok(mut g) = DRIVE.try_lock() else { return };
+    *g = Some(DriveState {
+        load,
+        began: now,
+        trace: OwnDeathTrace::default(),
+        go_home_base: crate::solo_rules::go_home_runs().0,
+        rests: partner_rests(),
+        host_moves: HOST_MOVES.load(Ordering::Relaxed),
+        in_session: in_session(),
+        gone_since: None,
+        chain_logged: false,
+        wait_logged: false,
+        exhausted: false,
+    });
+}
+
+/// The death step's entry for this player's own death: its time (the "0x1B" step), and whether this call is refused (a
+/// late game step after ours for the same death, decision 2). Review of spec 01: only while this player's own death is
+/// on (HP at the floor or below), so a step for another player's death is neither timed nor refused.
+fn note_step_and_refuse(step: Step) -> bool {
+    let own = crate::solo_rules::own_hp().is_some_and(|h| h <= unseamless_core::death_restart::HP_FLOOR);
+    if !own {
+        return false;
+    }
+    let load = crate::world_load::seq();
+    if let Ok(mut g) = DRIVE.try_lock()
+        && let Some(d) = g.as_mut().filter(|d| d.load == load)
+    {
+        let at = d.began.elapsed();
+        d.trace.step.get_or_insert(at);
+    }
+    let refuse = crate::solo_rules::live_death_restart_driver()
+        && unseamless_core::death_restart::refuse_step(
+            OUR_STEP_RAN.load(Ordering::Relaxed),
+            DRIVER_CALLING.load(Ordering::Relaxed),
+            own,
+        );
+    if refuse && crate::door_watch::take_line(&DRIVER_LINES, SPEC01_LINES_MAX, "boss_rules: death driver lines") {
+        log::info!("boss_rules: a late {step:?} death step after ours - refused (one step per death)");
+    }
+    refuse
+}
+
+/// P3: once per own death, at its go-home, load or driver.
+fn chain_line(d: &mut DriveState) {
+    if d.chain_logged {
+        return;
+    }
+    d.chain_logged = true;
+    if crate::door_watch::take_line(&CHAIN_LINES, SPEC01_LINES_MAX, "boss_rules: own death chain lines") {
+        log::info!("boss_rules: own death chain - {}", d.trace.line());
+    }
+}
+
+/// The step's line word.
+fn step_word(step: DStep) -> &'static str {
+    match step {
+        DStep::GuestStep => "guest",
+        DStep::HostStep => "host",
+        DStep::StayReload => "stay-in-session reload",
+    }
+}
+
+/// Per frame: the watchdog's line (build 23) and, with `death_restart_driver` on, the driver (decision 2).
+fn death_driver() {
+    death_watchdog();
+    let now = Instant::now();
+    let load = crate::world_load::seq();
+    // Review of spec 01: a busy lock is unknown, not held: that frame is skipped with the trace kept (only a known hold
+    // restarts the clock).
+    let held = held_known();
+    let hp = crate::solo_rules::own_hp();
+    let Ok(mut g) = DRIVE.lock() else { return };
+    let Some(d) = g.as_mut() else { return };
+    // A load ends the death (P3); the stop byte is not written in another load.
+    if d.load != load {
+        d.trace.loaded = true;
+        chain_line(d);
+        if d.trace.driven.is_some() && crate::door_watch::take_line(&DRIVER_LINES, SPEC01_LINES_MAX, "boss_rules: death driver lines") {
+            log::info!("boss_rules: death restart driven - a load came {:.1} s after the death began", d.began.elapsed().as_secs_f32());
+        }
+        *g = None;
+        OUR_STEP_RAN.store(false, Ordering::Relaxed);
+        drop(g);
+        stop_gate_restore("a load came");
+        return;
+    }
+    let Some(held) = held else { return };
+    // A held death's chain only starts at its release: the clock, the sends and the (c) triggers' bases start again
+    // there (review of spec 01: the rest or move that released it is not a trigger for the chain it starts).
+    if held && d.trace.driven.is_none() {
+        d.began = now;
+        d.trace = OwnDeathTrace::default();
+        d.gone_since = None;
+        d.rests = partner_rests();
+        d.host_moves = HOST_MOVES.load(Ordering::Relaxed);
+        d.in_session = in_session();
+        return;
+    }
+    if held {
+        return;
+    }
+    let at = now.saturating_duration_since(d.began);
+    let (runs, rva) = crate::solo_rules::go_home_runs();
+    let mut window_over = None;
+    if runs != d.go_home_base && d.trace.go_home.is_none() {
+        d.trace.go_home = Some((at, rva));
+        chain_line(d);
+        if let Some((_, t)) = d.trace.driven
+            && crate::door_watch::take_line(&DRIVER_LINES, SPEC01_LINES_MAX, "boss_rules: death driver lines")
+        {
+            log::info!("boss_rules: death restart driven - go-home came in {:.1} s", at.saturating_sub(t).as_secs_f32());
+        }
+        window_over = Some("its go-home ran");
+    }
+    // Alive again above the floor: over.
+    if hp.is_some_and(|h| h > unseamless_core::death_restart::HP_FLOOR) {
+        chain_line(d);
+        *g = None;
+        OUR_STEP_RAN.store(false, Ordering::Relaxed);
+        drop(g);
+        stop_gate_restore("this player is alive again");
+        return;
+    }
+    // The event triggers (c).
+    let session = in_session();
+    // Cross review of build 25: the walker rule only for a death in a boss fight ([`rule_here`]).
+    let others_alive = counts_for_hold_here(rule_here(), partner_alive().is_some(), place_says_alive());
+    d.gone_since = if session && !others_alive { Some(d.gone_since.unwrap_or(now)) } else { None };
+    let trigger = if partner_rests() != d.rests {
+        Some(DriveWhy::HostRested)
+    } else if HOST_MOVES.load(Ordering::Relaxed) != d.host_moves {
+        Some(DriveWhy::HostStoryMove)
+    } else if d.in_session && !session {
+        Some(DriveWhy::SessionEnded)
+    // Spec 04 decision 9: an alive partner out of this fight already reads gone through `counts_for_hold_here` above
+    // (its `gone_since` runs), so no separate "out" input here.
+    } else if down_or_out_here(rule_here(), d.gone_since.is_some_and(|t| t.elapsed() >= partner_gone_after()), false) {
+        Some(DriveWhy::PartnerGone)
+    } else {
+        None
+    };
+    let noted = unseamless_core::death_restart::note_trigger(d.trace.noted, trigger, at);
+    if noted != d.trace.noted && d.trace.driven.is_none() && !d.trace.finished() {
+        d.trace.noted = noted;
+        let sent = d.trace.sent_4042();
+        let waits = sent.is_none_or(|t| at < t + unseamless_core::death_restart::TRIGGER_AFTER_4042);
+        if waits
+            && !d.wait_logged
+            && let Some((why, t)) = noted
+            && crate::door_watch::take_line(&DRIVER_LINES, SPEC01_LINES_MAX, "boss_rules: death driver lines")
+        {
+            d.wait_logged = true;
+            log::info!(
+                "boss_rules: driver trigger {} noted at +{:.1} s - waits for the chain (4042 {})",
+                why.text(),
+                t.as_secs_f32(),
+                sent.map_or_else(|| "not yet".to_string(), |s| format!("sent +{:.1}", s.as_secs_f32()))
+            );
+        }
+    }
+    if !crate::solo_rules::live_death_restart_driver() || d.exhausted {
+        drop(g);
+        if let Some(why) = window_over {
+            stop_gate_restore(why);
+        }
+        return;
+    }
+    let playing = crate::cutscene_watch::playing();
+    let quiet = !playing && NO_CUTSCENE_SINCE.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed() >= RELEASE_QUIET);
+    let loading = hp.is_none();
+    let client = lobby() == Some(LobbyState::Client);
+    let mut next = None;
+    if let Some(why) = unseamless_core::death_restart::driver_due(&d.trace, at, held, quiet, loading, None)
+        // At the HP floor (a world owner held at 1 HP) only a chain seen stalling after 4042 is driven.
+        .filter(|w| hp.is_some_and(|h| h <= 0) || *w == DriveWhy::StalledAfter4042)
+    {
+        let step = unseamless_core::death_restart::first_step(client);
+        d.trace.driven = Some((why, at));
+        next = Some((step, Some(why)));
+    } else if unseamless_core::death_restart::fallback_due(&d.trace, at) && !loading {
+        match unseamless_core::death_restart::next_fallback(client, &d.trace.tried) {
+            Some(step) => next = Some((step, None)),
+            None => {
+                d.exhausted = true;
+                log::error!(
+                    "boss_rules: death restart driven - every step tried ({}), no go-home and no load; this player stays dead (the host's rest or a restart ends it)",
+                    d.trace.tried.iter().map(|s| s.text()).collect::<Vec<_>>().join(", ")
+                );
+                return;
+            }
+        }
+    }
+    let Some((step, first)) = next else {
+        drop(g);
+        if let Some(why) = window_over {
+            stop_gate_restore(why);
+        }
+        return;
+    };
+    d.trace.tried.push(step);
+    d.trace.last_try = Some(at);
+    if first.is_some() {
+        chain_line(d);
+    }
+    drop(g);
+    let byte = death_owner().and_then(|(_, o)| stop_byte(o));
+    let byte_text = byte.map_or_else(|| "unreadable".to_string(), |b| b.to_string());
+    if let Some(why) = first {
+        crate::coop_messages::show("Finishing your respawn...");
+        log::info!("boss_rules: death restart driven ({}), stop byte {byte_text}, {} step from here", why.text(), step_word(step));
+    } else {
+        log::info!("boss_rules: death restart driven - none after 5 s - trying {} (stop byte {byte_text})", step.text());
+    }
+    // Review of spec 01: the stop byte is not written here (decision 6's "otherwise"); it is set back only once this
+    // death's go-home ran, this player is up again or a load came.
+    if !run_step_from_here(step) {
+        log::warn!("boss_rules: death restart driven - the {} could not be called (the death event or the go-home hook is not there)", step.text());
+    }
+}
+
+/// Decision 7 (spec 04 decision 9): the `intro_by_walker` rule (switch 193) as spec 01 reads it.
+fn walker_rule() -> bool {
+    crate::solo_rules::live_intro_by_walker()
+}
+
+/// Cross review of build 25: the walker rule as a held death applies it, only to a death in a boss fight (core
+/// `wipe::walker_rule_applies`: this player's fight recent). Any other death keeps build 24's answer (another player alive
+/// by its copy or place holds), so an open-world death next to a living partner is held and spectates as before.
+fn rule_here() -> bool {
+    wipe::walker_rule_applies(walker_rule(), fight_recent())
+}
+
+/// Decision 7 / spec 04 decision 9 (wired at the build 25 merge): whether another player counts as alive for this
+/// player's held death. Rule on: core `wipe::counts_for_hold` (alive AND in this fight: the fresh place message's fight
+/// bit and area, else the living copy in the fight's chunk). Rule off: build 24's answer (copy or place).
+fn counts_for_hold_here(rule: bool, by_copy: bool, by_place: bool) -> bool {
+    if !rule {
+        return by_copy || by_place;
+    }
+    hold_counts(rule, by_copy, by_place, copy_in_fight_chunk(), place_view())
+}
+
+/// [`counts_for_hold_here`]'s rule (pure): rule off keeps build 24's `by_copy || by_place` (`hold_by_place` and the
+/// fight's recency already in `by_place`); rule on asks core `wipe::counts_for_hold`.
+fn hold_counts(rule: bool, by_copy: bool, by_place: bool, chunk: Option<bool>, place: Option<wipe::PlaceView>) -> bool {
+    if !rule {
+        return by_copy || by_place;
+    }
+    wipe::counts_for_hold(true, by_copy, chunk, place)
+}
+
+/// Decision 7 / spec 04 decision 9: whether the others are seen down or (rule on) alive but out of this fight, so a
+/// walker alone in its fight owes the wipe. Rule off: build 24's answer (seen down only).
+fn down_or_out_here(rule: bool, seen_down: bool, others_out: bool) -> bool {
+    wipe::down_or_out(rule, seen_down, others_out)
+}
+
+/// Spec 04 decision 9: another player reads alive (its copy, or a fresh place message saying alive) while it does not
+/// count for the hold: alive but out of this fight. Rule off: never.
+fn others_out_here(rule: bool, by_copy: bool, counts: bool) -> bool {
+    rule && !counts && (by_copy || place_view().is_some_and(|p| p.fresh && p.alive))
+}
+
+/// Spec 04 decision 9's view of the place messages: alive, fresh (within `wipe::PLACE_FRESH`), its fight bit, and
+/// whether its block is in this fight's area (areas compared by `block >> 24`, as `respawn_target::fresh_place_alive`).
+/// Review of the build 25 merge (3+ players): one view per sender, folded by core `wipe::fold_places` (a sender that
+/// counts wins, then a living one out of the fight), not the newest message of any sender: a held third player's dead
+/// place every second no longer hides a living fighter's. With two players (one sender) the answer is unchanged.
+fn place_view() -> Option<wipe::PlaceView> {
+    let map = this_fight_map();
+    let views = crate::respawn_target::places_now()?;
+    wipe::fold_places(views.into_iter().map(|(s, age)| wipe::PlaceView {
+        alive: s.alive,
+        fresh: age <= wipe::PLACE_FRESH,
+        fight: s.fight,
+        this_area: s.block != 0 && map.is_some_and(|m| s.block >> 24 == m >> 24),
+    }))
+}
+
+/// Spec 04 decision 9: whether the first living other player's copy stands in this fight's chunk (core
+/// `nearby::same_chunk`, no distance). `None`: no living copy, its block unreadable, or no fight block.
+fn copy_in_fight_chunk() -> Option<bool> {
+    let fight = this_fight_map()?;
+    let block = partner_copy_block()?;
+    Some(unseamless_core::nearby::same_chunk(block, fight))
+}
+
+/// The map block of the first other player's living copy at the normal active status (as [`partner_alive`]).
+fn partner_copy_block() -> Option<u32> {
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize);
+        let set = &wcm.player_chr_set;
+        (0..set.capacity as usize).find_map(|i| {
+            // SAFETY: an index inside the set's entry array.
+            let entry = unsafe { set.entries.as_ptr().add(i) };
+            // SAFETY: plain reads of the entry's pointer and status (raw byte).
+            let (chr, status) = unsafe {
+                (
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)),
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status).cast::<u8>()),
+                )
+            };
+            let chr = chr?;
+            if Some(chr.as_ptr() as usize) == main || status != 4 {
+                return None;
+            }
+            // SAFETY: a remote player at the normal active status.
+            let chr = unsafe { chr.as_ref() };
+            remote_alive(chr).then(|| i32::from(chr.current_block_id) as u32)
+        })
+    })
+    .flatten()
+    .filter(|b| *b != 0 && *b != u32::MAX)
+}
+
+/// Spec 04's hold-check line, written here (decision 7), once per own death sequence, in spec 04's format:
+/// `hold check - partner alive {y|n}, in this fight {y|n} (place {fight|no fight|none} {age} ms, copy chunk
+/// {same|other|?}) - {counts|out}`, plus the walker rule.
+fn hold_check_line(by_copy: bool, by_place: bool, counts: bool) {
+    if crate::door_watch::take_line(&HOLD_CHECK_LINES, SPEC01_LINES_MAX, "boss_rules: hold check lines") {
+        let place = place_view();
+        let chunk = copy_in_fight_chunk();
+        let in_fight = place.filter(|p| p.fresh).map_or(chunk == Some(true), |p| p.fight && p.this_area);
+        log::info!(
+            "boss_rules: hold check - partner alive {}, in this fight {} (place {} {} ms, copy chunk {}) - {} (copy {}, walker rule {})",
+            if by_copy || by_place { "y" } else { "n" },
+            if in_fight { "y" } else { "n" },
+            match place {
+                Some(p) if p.fight => "fight",
+                Some(_) => "no fight",
+                None => "none",
+            },
+            place_age_ms(),
+            match chunk {
+                Some(true) => "same",
+                Some(false) => "other",
+                None => "?",
+            },
+            if counts { "counts" } else { "out" },
+            if by_copy { "alive" } else { "not alive" },
+            match (walker_rule(), fight_recent()) {
+                (true, true) => "on",
+                (true, false) => "on, no fight: build 24",
+                (false, _) => "off",
+            }
+        );
+    }
+}
+
 /// The partner's rest counters (host: the guests' rests; guest: the host's world resets).
 fn partner_rests() -> (u32, u32) {
     (
@@ -1139,6 +1717,8 @@ fn partner_rests() -> (u32, u32) {
 
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
+    // 2026-12-08 (spec 01): the guest death chain's stop-byte reads (landmarks, no hook).
+    check_stop_reads(base);
     // Spec 2026-12-07c/05: the game's bar-off (called by the load-end guard only; never hooked).
     let bar_off_ok = code_reads(base + BAR_OFF_OFFSET, &BAR_OFF_PROLOGUE);
     BAR_OFF_OK.store(bar_off_ok, Ordering::Relaxed);
@@ -1160,7 +1740,7 @@ pub fn install(base: usize) {
             continue;
         }
         // SAFETY: a byte-checked function entry; the body forwards to the original (or holds it).
-        match unsafe { hook_closure_retn(site, body, CallbackOption::None, HookFlags::empty()) } {
+        match unsafe { crate::hook::place_retn(name, site, body, CallbackOption::None, HookFlags::empty()) } {
             Ok(h) => {
                 std::mem::forget(h);
                 if site == base + DEATH_START_OFFSET {
@@ -1193,6 +1773,10 @@ fn gate_guest_step(regs: *mut Registers, ori: usize) -> usize {
 fn gate_step(regs: *mut Registers, ori: usize, step: Step) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    // 2026-12-08 (spec 01): the step's time for the driver, and a late game step after the driver's is refused.
+    if catch_unwind(|| note_step_and_refuse(step)).unwrap_or(false) {
+        return 0;
+    }
     let hold = catch_unwind(AssertUnwindSafe(|| {
         if death_hold_on()
             || !crate::solo_rules::live_boss_rules()
@@ -1225,6 +1809,10 @@ fn gate_step(regs: *mut Registers, ori: usize, step: Step) -> usize {
     .unwrap_or(false);
     if hold {
         return 0;
+    }
+    // 2026-12-08 (spec 01 review): our own step reached the game's step: a later game step for this death is refused.
+    if DRIVER_CALLING.load(Ordering::Relaxed) {
+        OUR_STEP_RAN.store(true, Ordering::Relaxed);
     }
     call_step(ori, r.rcx, r.rdx, r.r8) as usize
 }
@@ -1295,7 +1883,8 @@ fn frame() {
     }
     early_frame();
     camera_guard();
-    death_watchdog();
+    death_driver();
+    absent_fight_notice();
     let Ok(mut guard) = HELD.lock() else { return };
     let Some(held) = guard.as_mut() else { return };
     let partner = partner_alive();
@@ -1555,8 +2144,12 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
         // reason, one per sequence; the release path and an existing hold are not skips).
         let own_dead = note.own && crate::solo_rules::player_alive() == Some(false);
         if !death_hold_on() {
+            let why = if crate::solo_rules::live_death_hold() { Skip::NotArmed } else { Skip::SwitchOff };
             if own_dead {
-                skip_line(if crate::solo_rules::live_death_hold() { Skip::NotArmed } else { Skip::SwitchOff });
+                skip_line(why);
+            }
+            if note.own {
+                not_held_line(why.text());
             }
             return false;
         }
@@ -1568,6 +2161,10 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
                 // host the call for a guest's death marked it, start_once was skipped, and the host stayed at 0 HP).
                 if crate::solo_rules::player_alive() == Some(false) {
                     *after = After::Normal { load, since, ran: true };
+                }
+                drop(after);
+                if note.own {
+                    not_held_line("the last hold's release still runs (until this player is alive again or a load)");
                 }
                 return false;
             }
@@ -1583,11 +2180,15 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
             if own_dead {
                 skip_line(Skip::GuestStory);
             }
+            not_held_line(Skip::GuestStory.text());
             return false;
         }
         if !in_session() {
             if own_dead {
                 skip_line(Skip::NotInSession);
+            }
+            if note.own {
+                not_held_line(Skip::NotInSession.text());
             }
             return false;
         }
@@ -1595,14 +2196,21 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
         // its fresh place message in this fight (sweep F6: a copy rebuilt by the host's own load read not alive).
         let by_copy = partner_alive().is_some();
         let by_place = !by_copy && place_says_alive();
-        if !by_copy && !by_place {
+        // 2026-12-08 (spec 01 decision 7, spec 04 decision 9): asked through the step 0 rules' call sites.
+        // Cross review of build 25: only a death in a boss fight takes the walker rule ([`rule_here`]).
+        let counts = counts_for_hold_here(rule_here(), by_copy, by_place);
+        if own_dead && note.new_own {
+            hold_check_line(by_copy, by_place, counts);
+        }
+        if !counts {
             if own_dead {
                 skip_line(Skip::NoOtherAlive);
                 // Decision 1 / 9: no one else alive while this player's fight was on: a wipe. Review (findings 9, 11):
                 // only when the others are SEEN down (every other copy at status 4 reads dead, or a fresh place says
                 // dead); a missing or rebuilding copy with no fresh place is unknown, not a wipe.
                 if crate::solo_rules::live_wipe_reset_first() && fight_recent() {
-                    let down_seen = others_seen_down() || place_says_dead();
+                    let out = others_out_here(rule_here(), by_copy, counts);
+                    let down_seen = down_or_out_here(rule_here(), others_seen_down() || place_says_dead(), out);
                     if wipe::wipe_here(true, true, true, false, down_seen) {
                         drop(early);
                         note_wipe(WipeWhy::AllDownHere, &[], None);
@@ -1610,6 +2218,9 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
                         no_wipe_line();
                     }
                 }
+            }
+            if note.own {
+                not_held_line(Skip::NoOtherAlive.text());
             }
             return false;
         }
@@ -1624,16 +2235,25 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
                     own_death_mark_text()
                 );
             }
+            if note.own {
+                not_held_line("this player is not at 0 HP (an HP floor: left to the game)");
+            }
             return false;
         }
         // The world owner's death in a scripted loss plays the story on (review 2026-12-03, test 2's log: the Grafted
-        // Scion's loss cutscene came only after the hold let go): never held.
+        // Scion's loss cutscene came only after the hold let go): never held. docs/plans/2026-12-08/13 decision 5: its
+        // line once per death (build 24 wrote it on 8 frames in a row), with the reason line's budget.
         if lobby() != Some(LobbyState::Client) && scripted_loss_here() {
-            skip_line(Skip::ScriptedLoss);
-            log::info!("boss_rules: died in a scripted loss (map {:#x}) — the game's own story runs, not held", own_block().unwrap_or(0));
+            if skip_line(Skip::ScriptedLoss) {
+                log::info!("boss_rules: died in a scripted loss (map {:#x}) — the game's own story runs, not held", own_block().unwrap_or(0));
+            }
+            not_held_line(Skip::ScriptedLoss.text());
             return false;
         }
         crate::follow_host::trip_done();
+        // Review of spec 13: this sequence was held, so its later first-step calls after a normal release write no
+        // "own death not held" line.
+        not_held_mark();
         // 2026-12-05b: this runs inside the game's event poll; a busy lock reads as "unknown", never waits.
         let dead_at = DEAD_AT.try_lock().ok().and_then(|t| *t);
         *early = Some(Early {
@@ -1668,6 +2288,11 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
     .unwrap_or(false);
     if skip {
         return 0;
+    }
+    // 2026-12-08 (spec 01 decision 1): this player's own death runs the game's chain now: its stop byte first.
+    if note.own {
+        let obj = r.rcx as usize;
+        let _ = catch_unwind(|| stop_gate(obj));
     }
     call_start(ori, r.rcx, r.rdx, r.r8);
     0
@@ -1993,26 +2618,45 @@ fn release_early(early: Early, why: &str, quiet: bool, moved: Option<(u32, u32)>
         log::info!("boss_rules: {why} — the death sequence runs (YOU DIED, the usual respawn; held {held_for:.0} s)");
         return;
     }
-    if let Ok(mut after) = AFTER.lock() {
-        *after = After::Quiet { load };
-    }
     let (from, to) = moved.unwrap_or_default();
-    let Some((this, proxy)) = death_event() else {
+    if death_event().is_none() {
         log::warn!("boss_rules: {why}, but the death event is not readable — the normal death runs instead");
         if let Ok(mut after) = AFTER.lock() {
             *after = After::Normal { load, since: Instant::now(), ran: false };
         }
         return;
-    };
-    let base = BASE.load(Ordering::Relaxed);
-    let guest = lobby() == Some(LobbyState::Client);
-    let (step, name) = if guest { (GUEST_STEP_OFFSET, "guest") } else { (HOST_STEP_OFFSET, "host") };
+    }
+    let step = unseamless_core::death_restart::first_step(lobby() == Some(LobbyState::Client));
     log::info!(
-        "boss_rules: {why} (block {from:#x} -> {to:#x}) — quiet respawn, no YOU DIED ({name} step from here; held {held_for:.0} s)"
+        "boss_rules: {why} (block {from:#x} -> {to:#x}) — quiet respawn, no YOU DIED ({} step from here; held {held_for:.0} s)",
+        step_word(step)
     );
+    let _ = run_step_from_here(step);
+}
+
+/// The death's next step called from here (release_early's quiet path, factored out for the death driver; 2026-12-08
+/// spec 01): the first step stays skipped until this player is alive or a load ran (`After::Quiet`), then the guest step
+/// (r8 = 0), the host step, or solo_rules' stay-in-session reload. Returns whether it was called (the death event
+/// readable).
+fn run_step_from_here(step: DStep) -> bool {
+    let Some((this, proxy)) = death_event() else { return false };
+    let load = crate::world_load::seq();
+    if let Ok(mut after) = AFTER.lock() {
+        *after = After::Quiet { load };
+    }
+    let base = BASE.load(Ordering::Relaxed);
     // The hooked step's own entry: our hook (death_hold on) forwards it to the original. A guest's step takes r8b = 0
     // from its thunk (0x1405A7A59); the host's step does not read r8.
-    let _ = call_step(base + step, this as u64, proxy as u64, 0);
+    // Our own call: gate_step lets it through (and marks that ours ran for this death).
+    let offset = match step {
+        DStep::GuestStep => GUEST_STEP_OFFSET,
+        DStep::HostStep => HOST_STEP_OFFSET,
+        DStep::StayReload => return crate::solo_rules::stay_reload_from_here(proxy),
+    };
+    DRIVER_CALLING.store(true, Ordering::Relaxed);
+    let _ = call_step(base + offset, this as u64, proxy as u64, 0);
+    DRIVER_CALLING.store(false, Ordering::Relaxed);
+    true
 }
 
 /// The rune add: logged with its cause (while held, the runes are credited as usual; see the module notes).
@@ -2074,6 +2718,78 @@ fn rune_log_step(amount: i32, logged: u32) -> (bool, u32) {
 /// no name). Sent from solo_rules' go-home only after a wipe the host saw (decision 9); a living guest ignores it. A
 /// build 23 peer logs it as an unknown kind and ignores it.
 pub(crate) const KIND_DEATH_RESET: u8 = 51;
+
+/// The guests whose absent-fight wipe this host confirmed (cleared once their place says alive again).
+static ABSENT_SENT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Cross review of build 25: the boss defeat count [`absent_fight_notice`] last saw and when it changed (`None`: the count
+/// was 0 when first seen, no defeat yet).
+static ABSENT_DEFEAT: Mutex<Option<(u32, Option<Instant>)>> = Mutex::new(None);
+/// Cross review of build 25: the "not confirmed, a kill" line was written for the latest defeat (one line per defeat,
+/// within the notice lines' budget).
+static ABSENT_KILL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Spec 2026-12-08/04 decision 9 (`intro_by_walker`, with `wipe_reset_first`): on the host, a guest whose fresh place says
+/// dead in a fight this host is not in (its fight off, or another area's), with nobody else's fresh place alive in that
+/// fight, owes that fight's wipe: the host sends the kind 51 notice (that fight's block) once per guest death, so the
+/// guest's `guest_acts` gate opens.
+fn absent_fight_notice() {
+    // Cross review of build 25: a guest dead after (or held through) a boss kill still says "dead, fight" for its fight's
+    // tail; the host's own fight mark can end first. No notice within `wipe::ABSENT_AFTER_DEFEAT` of a defeat seen here
+    // (tracked every frame, before the rule's checks; the count first seen is the baseline, not a defeat).
+    let defeats = BOSS_DEFEATS.load(Ordering::Relaxed);
+    let since_defeat = ABSENT_DEFEAT.try_lock().ok().and_then(|mut d| {
+        match *d {
+            None => *d = Some((defeats, None)),
+            Some((n, _)) if n != defeats => {
+                *d = Some((defeats, Some(Instant::now())));
+                ABSENT_KILL_LOGGED.store(false, Ordering::Relaxed);
+            }
+            Some(_) => {}
+        }
+        d.and_then(|(_, at)| at).map(|at| at.elapsed())
+    });
+    if !crate::solo_rules::live_intro_by_walker() || !crate::solo_rules::live_wipe_reset_first() || lobby() != Some(LobbyState::Host) {
+        return;
+    }
+    let Some(roster) = crate::combat_caps::roster_now() else { return };
+    let places: Vec<(u64, crate::respawn_target::Spot)> = roster
+        .iter()
+        .filter_map(|id| crate::respawn_target::spot_from(*id).filter(|(_, at)| at.elapsed() <= wipe::PLACE_FRESH).map(|(s, _)| (*id, s)))
+        .collect();
+    let own = own_block();
+    let fight = fight_on();
+    let Ok(mut sent) = ABSENT_SENT.try_lock() else { return };
+    sent.retain(|id| places.iter().any(|(p, s)| p == id && !s.alive));
+    for (id, spot) in &places {
+        let dead_in_fight = !spot.alive && spot.fight;
+        let in_that = |block: u32| unseamless_core::boss_intro::loaded_with(block, spot.block);
+        let host_in = fight && own.is_some_and(in_that);
+        let other_in = places.iter().any(|(p, s)| p != id && s.alive && s.fight && in_that(s.block));
+        if other_in || !wipe::host_confirms_absent_fight(true, in_session(), host_in, dead_in_fight) || sent.contains(id) {
+            continue;
+        }
+        if wipe::defeat_holds_notice(since_defeat) {
+            if !ABSENT_KILL_LOGGED.swap(true, Ordering::Relaxed)
+                && crate::door_watch::take_line(&NOTICE_LINES, SPEC05_LINES_MAX, "boss_rules: notice lines")
+            {
+                log::info!(
+                    "boss_rules: absent-fight wipe not confirmed for {} (block {:#x}) - a boss was defeated {:.1} s ago: a kill, not a wipe",
+                    unseamless_core::diagnostics::peer_tag(*id),
+                    spot.block,
+                    since_defeat.unwrap_or_default().as_secs_f32()
+                );
+            }
+            continue;
+        }
+        sent.push(*id);
+        crate::progress::report(KIND_DEATH_RESET, spot.block, unseamless_core::boss_intro::absent_text(&wipe::blocks_text(&[spot.block]), *id));
+        log::info!(
+            "boss_rules: absent-fight wipe confirmed for {} (host not in the fight of block {:#x}) - notice sent",
+            unseamless_core::diagnostics::peer_tag(*id),
+            spot.block
+        );
+    }
+}
 /// The game's bar-off `0x1405ED570(slot)` (EMEVD 2003[11] DisplayBossHealthBar with "disabled": `0x14056D9B1`, its only
 /// caller): empties CSFeMan's slot (+0x5BF0 + slot * 0x20, through `0x14076EFF0`, slots 0-2 bounds-checked) and, with no
 /// bar left (`0x1405F0FE0`) and the player alive, calls the manager `[0x143D74F28]`'s `+0x10` with `0x140A31AF0(_, 0,
@@ -2102,6 +2818,10 @@ const SPEC05_LINES_MAX: u32 = 40;
 /// The hold's skip-reason lines (first [`SKIP_LINES_MAX`] a session per reason, one per own-death sequence).
 static SKIP_LINES: Mutex<ReasonLines> = Mutex::new(ReasonLines::new());
 const SKIP_LINES_MAX: u32 = 10;
+/// docs/plans/2026-12-08/13 decision 6: the "own death not held" line, one per own-death sequence (whatever the exit),
+/// at most [`NOT_HELD_MAX`] a session.
+static NOT_HELD: Mutex<NotHeldLines> = Mutex::new(NotHeldLines { sequence: None, count: 0 });
+const NOT_HELD_MAX: u32 = 10;
 /// The guard takes a bar down at most this often per arm.
 const GUARD_ACTS_MAX: u32 = 3;
 /// In a session on the last frame (the per-session line counts start again at its start).
@@ -2335,6 +3055,9 @@ fn new_session_lines() {
     if let Ok(mut l) = SKIP_LINES.lock() {
         *l = ReasonLines::new();
     }
+    if let Ok(mut l) = NOT_HELD.lock() {
+        *l = NotHeldLines { sequence: None, count: 0 };
+    }
     crate::flag_sync::wipe_lines_new_session();
 }
 
@@ -2369,14 +3092,81 @@ fn place_age_ms() -> u128 {
     crate::respawn_target::newest_place().map_or(0, |(_, age)| age.as_millis())
 }
 
-/// One skip-reason line (only for this player's own death; first 10 a session per reason, one per sequence).
-fn skip_line(why: Skip) {
+/// One skip-reason line (only for this player's own death; first 10 a session per reason, one per sequence). Returns
+/// whether it was written (docs/plans/2026-12-08/13: the scripted-loss line follows it, once per death).
+fn skip_line(why: Skip) -> bool {
     let Some(began) = OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner).began_in(crate::world_load::seq()) else {
-        return;
+        return false;
     };
     let due = SKIP_LINES.lock().map(|mut l| l.take(why, began)).unwrap_or(false);
     if due {
         log::info!("boss_rules: hold skipped ({}; copy {}, place message {})", why.text(), other_copy().text(), place_text());
+    }
+    due
+}
+
+/// docs/plans/2026-12-08/13 decision 6: the "own death not held" lines' budget (pure): one line per own-death sequence,
+/// whatever exit the first step took first, at most [`NOT_HELD_MAX`] a session.
+struct NotHeldLines {
+    sequence: Option<Instant>,
+    count: u32,
+}
+
+impl NotHeldLines {
+    fn take(&mut self, sequence: Instant) -> bool {
+        if self.sequence == Some(sequence) || self.count >= NOT_HELD_MAX {
+            return false;
+        }
+        self.sequence = Some(sequence);
+        self.count += 1;
+        true
+    }
+
+    /// Review of spec 13: a held sequence is marked as seen (no line, no budget), so the game's next first-step call
+    /// for the same death after a normal release (AFTER Normal) is not a false "not held" line.
+    fn mark(&mut self, sequence: Instant) {
+        self.sequence = Some(sequence);
+    }
+}
+
+/// The line's text (pure): `own death not held - {why} ({guest|host} alive {y|n}, fight {y|n}; first step {s} s after
+/// 0 HP)`. `guest`: this game hosts (the other player is the guest); `after_zero`: since this player's HP read 0.
+fn not_held_text(why: &str, guest: bool, other_alive: bool, fight: bool, after_zero: Option<Duration>) -> String {
+    let yn = |b: bool| if b { "y" } else { "n" };
+    let zero = match after_zero {
+        Some(d) => format!("first step {:.2} s after 0 HP", d.as_secs_f32()),
+        None => "0 HP time unknown".to_string(),
+    };
+    format!(
+        "boss_rules: own death not held - {why} ({} alive {}, fight {}; {zero})",
+        if guest { "guest" } else { "host" },
+        yn(other_alive),
+        yn(fight)
+    )
+}
+
+/// Decision 6: why this player's own death was not held, one line per sequence at the first step's exit (the host's
+/// death at 08:26:08 with the guest alive wrote nothing in build 24). Never waits on a busy lock (the event poll).
+fn not_held_line(why: &str) {
+    let Some(began) = OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner).began_in(crate::world_load::seq()) else {
+        return;
+    };
+    let due = NOT_HELD.try_lock().map(|mut l| l.take(began)).unwrap_or(false);
+    if !due {
+        return;
+    }
+    let other_alive = partner_alive().is_some() || place_says_alive();
+    let after_zero = DEAD_AT.try_lock().ok().and_then(|t| *t).map(|t| t.elapsed());
+    log::info!("{}", not_held_text(why, lobby() != Some(LobbyState::Client), other_alive, fight_recent(), after_zero));
+}
+
+/// Review of spec 13: the hold path marks this own-death sequence ([`NotHeldLines::mark`]). Never waits on a busy lock.
+fn not_held_mark() {
+    let Some(began) = OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner).began_in(crate::world_load::seq()) else {
+        return;
+    };
+    if let Ok(mut l) = NOT_HELD.try_lock() {
+        l.mark(began);
     }
 }
 
@@ -2471,6 +3261,16 @@ fn death_reset_pending(who: &str) {
     };
     if !crate::solo_rules::live_wipe_reset_first() {
         say("boss_rules: death reset pending received - ignored (wipe_reset_first is off)".to_string());
+        return;
+    }
+    // Spec 2026-12-08/04 review fix: an absent-fight notice names its one target (a broadcast; any other dead or held
+    // player must not take it as its own fight's wipe).
+    let Some((who, target)) = unseamless_core::boss_intro::split_absent(who) else {
+        say("boss_rules: death reset pending received - ignored (its target does not read)".to_string());
+        return;
+    };
+    if !unseamless_core::boss_intro::notice_names_me(target, crate::steam::self_steam_id()) {
+        say("boss_rules: death reset pending received - ignored (an absent-fight notice for another player)".to_string());
         return;
     }
     let Some(blocks) = wipe::parse_blocks(who) else {
@@ -2641,8 +3441,9 @@ fn load_end_guard(now: Instant) {
         let block = (handle >> 32) as u32;
         let its_fight = owed_record.as_ref().is_some_and(|o| o.bosses.contains(&handle) || o.blocks.contains(&block));
         let stale = wipe::stale_refill_window(since, started);
+        // Review of spec 13: any sender's place (a held third player's dead place every second must not hide the host's).
         let host_fighting =
-            crate::respawn_target::newest_place().is_some_and(|(s, age)| s.alive && s.fight && age < now.saturating_duration_since(g.at));
+            crate::respawn_target::any_place(|s, age| s.alive && s.fight && age < now.saturating_duration_since(g.at));
         let acts = wipe::guard_acts(true, owed, armed, its_fight, stale, host_fighting);
         let again = if late {
             format!(" (judged again: the host's notice confirmed the wipe {} ms after it filled)", now.saturating_duration_since(fill_at).as_millis())
@@ -2776,6 +3577,36 @@ mod tests {
             .collect();
         assert_eq!(texts.len(), Skip::COUNT);
         assert!(texts.iter().all(|t| !t.is_empty()));
+    }
+
+    /// docs/plans/2026-12-08/13 decision 6: one "own death not held" line per sequence whatever the exit, 10 a session;
+    /// the line names the other player's role, its life, the fight and the first step's delay after 0 HP.
+    #[test]
+    fn an_unheld_own_death_names_why_once() {
+        let mut l = NotHeldLines { sequence: None, count: 0 };
+        let t0 = Instant::now();
+        assert_eq!((0..60).filter(|_| l.take(t0)).count(), 1);
+        for i in 1..NOT_HELD_MAX {
+            assert!(l.take(t0 + Duration::from_secs(u64::from(i))));
+        }
+        assert!(!l.take(t0 + Duration::from_secs(600)), "10 a session");
+        let text = not_held_text(Skip::NoOtherAlive.text(), true, false, true, Some(Duration::from_millis(6_000)));
+        assert_eq!(text, "boss_rules: own death not held - no other player alive (guest alive n, fight y; first step 6.00 s after 0 HP)");
+        let text = not_held_text("x", false, true, false, None);
+        assert!(text.contains("(host alive y, fight n; 0 HP time unknown)"));
+    }
+
+    /// Review of spec 13: a held death's sequence is marked, so the first step's call after its normal release writes no
+    /// "not held" line and spends no budget; the next death's sequence still gets its line.
+    #[test]
+    fn a_held_death_released_normally_is_not_named_unheld() {
+        let mut l = NotHeldLines { sequence: None, count: 0 };
+        let t0 = Instant::now();
+        l.mark(t0);
+        assert!(!l.take(t0), "the same sequence after the release");
+        assert_eq!(l.count, 0);
+        assert!(l.take(t0 + Duration::from_secs(30)));
+        assert_eq!(l.count, 1);
     }
 
     /// docs/plans/2026-12-07b/03: the game polls the first step every frame while dead; 5 calls within 2 s are one
@@ -3294,5 +4125,46 @@ mod tests {
         assert!(cam_warm_due(None, Some(Instant::now())));
         assert!(!cam_warm_due(Some(Instant::now()), Some(Instant::now())));
         assert!(!cam_warm_due(None, None));
+    }
+
+    /// 2026-12-08 (spec 01, wired to spec 04's decision 9 at the build 25 merge): decision 7's rules (rule off: build
+    /// 24's answers; rule on: alive AND in this fight, an alive partner out of it counts as out), the step words of the
+    /// lines, and the three stop-byte reads charted as the chain reads them.
+    #[test]
+    fn the_death_driver_helpers() {
+        assert!(walker_rule());
+        // Rule off: build 24 (copy or place; seen down only).
+        assert!(hold_counts(false, true, false, Some(false), None));
+        assert!(hold_counts(false, false, true, None, None));
+        assert!(!hold_counts(false, false, false, Some(true), None));
+        assert!(down_or_out_here(false, true, true));
+        assert!(!down_or_out_here(false, false, true));
+        assert!(!others_out_here(false, true, false));
+        // Rule on: a fresh place decides (alive, fight bit, this area); with none, the living copy in the fight's chunk.
+        let place = |alive, fight, this_area| Some(wipe::PlaceView { alive, fresh: true, fight, this_area });
+        assert!(hold_counts(true, true, false, None, place(true, true, true)));
+        assert!(!hold_counts(true, true, false, Some(true), place(true, false, true)));
+        // Cross review of build 25: outside a boss fight the rule does not apply (`rule_here`), so a living partner
+        // beside an open-world death, its place saying no fight, holds it as in build 24.
+        assert!(hold_counts(wipe::walker_rule_applies(true, false), true, false, Some(true), place(true, false, true)));
+        assert!(!others_out_here(wipe::walker_rule_applies(true, false), true, false));
+        assert!(!hold_counts(true, true, true, Some(true), place(true, true, false)));
+        assert!(hold_counts(true, true, false, Some(true), None));
+        assert!(!hold_counts(true, true, false, Some(false), None));
+        assert!(hold_counts(true, true, false, None, None));
+        assert!(!hold_counts(true, false, false, None, None));
+        // A walker alone in its fight owes the wipe: out counts with the rule on.
+        assert!(down_or_out_here(true, false, true));
+        assert!(down_or_out_here(true, true, false));
+        assert!(!down_or_out_here(true, false, false));
+        assert!(others_out_here(true, true, false));
+        assert!(!others_out_here(true, true, true));
+        assert_eq!(step_word(DStep::GuestStep), "guest");
+        assert_eq!(step_word(DStep::HostStep), "host");
+        assert_eq!(step_word(DStep::StayReload), "stay-in-session reload");
+        // mov rax,[rdi] / mov rax,[rcx]; cmp byte [rax+0xC],0: the byte at the owner's +0xC.
+        for read in [STOP_READ_A_PROLOGUE, STOP_READ_B_PROLOGUE, STOP_READ_C_PROLOGUE] {
+            assert_eq!(&read[3..7], &[0x80, 0x78, STOP_BYTE as u8, 0x00]);
+        }
     }
 }

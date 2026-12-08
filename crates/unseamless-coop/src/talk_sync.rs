@@ -86,7 +86,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 /// `Progress` kind: the talker's NPC is on a line (`id` = base talk id, `who` = "name|esd|block|line").
 pub const KIND_LINE: u8 = 11;
@@ -378,8 +378,8 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 /// Install the update hook (boot, with `gameplay.solo_rules`).
@@ -401,7 +401,8 @@ pub fn install(base: usize) {
     // SAFETY: a byte-checked function entry; the callback only reads the script, and calls the game's own
     // talk start / end on this script's instance, on the thread that is updating it.
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "talk_sync: talk script update",
             base + UPDATE_OFFSET,
             |regs: *mut Registers| {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1712,7 +1713,8 @@ fn install_grace_probes(base: usize) {
         // SAFETY: a byte-checked function entry whose moved bytes hold no relative instruction; the body reads registers,
         // its own state and fields of the running script's live instance, and returns to the original.
         let hook = unsafe {
-            hook_closure_jmp_back(
+            crate::hook::place_jmp_back(
+                "talk_sync: MELINA_SPAWN_OFFSET",
                 spawn,
                 move |regs: *mut Registers| {
                     let _ = catch_unwind(AssertUnwindSafe(|| on_spawn(regs)));
@@ -1739,7 +1741,8 @@ fn install_grace_probes(base: usize) {
         // SAFETY: as build 23: a byte-checked function entry whose moved bytes hold no relative instruction; the body
         // only reads registers and (guarded) game fields and returns to the original (nothing is ever skipped).
         let hook = unsafe {
-            hook_closure_jmp_back(
+            crate::hook::place_jmp_back(
+                "talk_sync: MELINA_DISMISS_OFFSET",
                 dismiss,
                 move |regs: *mut Registers| {
                     let _ = catch_unwind(AssertUnwindSafe(|| on_dismiss(&*regs)));
@@ -1759,7 +1762,7 @@ fn install_grace_probes(base: usize) {
         // SAFETY: a byte-checked function entry (15 moved bytes, no relative operand); the body forwards the game's own
         // three arguments (rcx, edx, xmm2) unless it skips the call for the mirrored controller (the function returns
         // nothing its single caller reads).
-        match unsafe { ilhook::x64::hook_closure_retn(dismiss, gate_dismiss, CallbackOption::None, HookFlags::empty()) } {
+        match unsafe { crate::hook::place_retn("talk_sync: MELINA_DISMISS_OFFSET", dismiss, gate_dismiss, CallbackOption::None, HookFlags::empty()) } {
             Ok(h) => {
                 std::mem::forget(h);
                 crate::melina_mirror::dismiss_hooked();
@@ -1780,7 +1783,8 @@ fn install_grace_probes(base: usize) {
     // SAFETY: a byte-checked function entry whose moved bytes hold no relative instruction; the body only reads
     // registers, its own state and (guarded) game fields, and returns to the original.
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "talk_sync: TALK_START_HOOK_OFFSET",
             site,
             move |regs: *mut Registers| {
                 let _ = catch_unwind(AssertUnwindSafe(|| on_talk_start(regs)));

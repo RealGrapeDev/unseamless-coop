@@ -201,14 +201,15 @@ static BLEND_LOGS: AtomicU32 = AtomicU32::new(0);
 
 fn install_blend_hook(base: usize) {
     let site = base + BLEND_START;
-    if !(0..BLEND_START_BYTES.len()).all(|i| peek::<u8>(site + i) == BLEND_START_BYTES[i]) {
+    if !crate::patch::code_matches(site, &BLEND_START_BYTES) {
         log::warn!("join_speed: the lighting blend start at {site:#x} does not read as expected; not hooked");
         return;
     }
     // SAFETY: a byte-checked function entry whose stolen bytes (two moves) hold no relative instruction; the
     // callback only reads the arguments and logs.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "join_speed: BLEND_START",
             site,
             |regs: *mut ilhook::x64::Registers| {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -265,6 +266,11 @@ pub(crate) fn in_load() -> bool {
     in_load_at(CUR_STEP.load(Ordering::Relaxed))
 }
 
+/// The MoveMap step value now (`u32::MAX`: not read yet; spec 2026-12-08 02's member-state lines).
+pub(crate) fn current_step() -> u32 {
+    CUR_STEP.load(Ordering::Relaxed)
+}
+
 /// [`in_load`] for a step value: known (not the start value `u32::MAX`) and not the in-world step.
 fn in_load_at(step: u32) -> bool {
     step != u32::MAX && step != MOVE_MAP_STEP
@@ -297,14 +303,15 @@ static LIGHT_FIXES_LOGGED: AtomicU32 = AtomicU32::new(0);
 /// instant, as the load path does. Changes in the world keep their blend. Live switch `guest_instant_lighting`.
 fn install_area_light_hook(base: usize) {
     let site = base + AREA_LIGHT_UPDATE;
-    if !(0..AREA_LIGHT_HEAD.len()).all(|i| peek::<u8>(site + i) == AREA_LIGHT_HEAD[i]) {
+    if !crate::patch::code_matches(site, &AREA_LIGHT_HEAD) {
         log::warn!("join_speed: the area-lighting update at {site:#x} does not read as expected; not hooked");
         return;
     }
     // SAFETY: a byte-checked function entry whose stolen bytes hold no relative instruction; the callback writes
     // the controller's own request bytes (+8, +0x14) on the game thread, before the update reads them.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "join_speed: AREA_LIGHT_UPDATE",
             site,
             |regs: *mut ilhook::x64::Registers| {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -389,7 +396,7 @@ fn horse_cap() {
     }
     let bytes = if want { HORSE_READY_ON } else { HORSE_READY_OFF };
     // SAFETY: the landmark-checked 3-byte store in HorseWait, on the game thread between its calls.
-    match unsafe { crate::patch::apply(site as *mut u8, &bytes) } {
+    match unsafe { crate::patch::apply_named("join_speed: the HorseWait store", site as *mut u8, &bytes) } {
         Ok(_) if want => log::info!("join_speed: HorseWait capped at {} ms ({})", HORSE_CAP.as_millis(), horse_state()),
         Ok(_) => {}
         Err(e) => log::warn!("join_speed: HorseWait cap patch failed: {e:?}"),
@@ -520,7 +527,7 @@ fn open_reads() {
     }
     // SAFETY: the landmark-checked table in .text (0x76 bytes), read and written on the game thread, which
     // is where the read check runs.
-    match unsafe { crate::patch::apply(site as *mut u8, &[0u8; READ_TABLE_LEN]) } {
+    match unsafe { crate::patch::apply_named("join_speed: the TexStabilizeWait read table", site as *mut u8, &[0u8; READ_TABLE_LEN]) } {
         Ok(orig) => {
             log::info!("join_speed: this trip's reload reads every message type from TexStabilizeWait on");
             *open = Some((orig, Instant::now()));
@@ -538,7 +545,7 @@ fn close_reads() {
     }
     let site = READ_TABLE.load(Ordering::Relaxed);
     // SAFETY: the same table, its own bytes from before.
-    match unsafe { crate::patch::apply(site as *mut u8, orig) } {
+    match unsafe { crate::patch::apply_named("join_speed: the TexStabilizeWait read table", site as *mut u8, orig) } {
         Ok(_) => log::info!("join_speed: the read table is back ({:.1} s open, protocol {:?})", since.elapsed().as_secs_f32(), session_protocol()),
         Err(e) => log::warn!("join_speed: restoring the read table failed: {e:?}"),
     }
@@ -546,7 +553,7 @@ fn close_reads() {
 }
 
 fn install_tex_watch(base: usize) {
-    let reads = |site: usize, bytes: &[u8]| (0..bytes.len()).all(|k| peek::<u8>(site + k) == bytes[k]);
+    let reads = |site: usize, bytes: &[u8]| crate::patch::code_matches(site, bytes);
     if !TEX_QUERIES.iter().all(|(off, bytes)| reads(base + off, bytes)) {
         log::warn!("join_speed: a TexStabilizeWait query does not read as expected; its checks are not logged");
         return;
@@ -560,7 +567,8 @@ fn install_tex_watch(base: usize) {
     // SAFETY: a byte-checked function entry whose stolen bytes hold no relative instruction; the callback
     // makes the step's own queries and logs (registers untouched).
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "join_speed: TEX_STEP_OFFSET",
             site,
             |regs: *mut ilhook::x64::Registers| {
                 let _ = std::panic::catch_unwind(|| tex_watch((*regs).rcx as usize));
@@ -636,15 +644,15 @@ fn split_frame() {
 fn install_split_hooks(base: usize) {
     for (i, (name, va, prologue)) in SPLIT_HOOKS.iter().enumerate() {
         let site = base + (va - 0x1_4000_0000);
-        // SAFETY: reads of the mapped image's .text at a charted function entry.
-        if !(0..prologue.len()).all(|k| unsafe { ((site + k) as *const u8).read_volatile() } == prologue[k]) {
+        if !crate::patch::code_matches(site, prologue) {
             log::warn!("join_speed: {name} at {site:#x} does not read as expected; not timed");
             continue;
         }
         // SAFETY: a byte-checked function entry whose stolen bytes hold no relative instruction; the
         // callback only notes the time (registers untouched).
         let hook = unsafe {
-            ilhook::x64::hook_closure_jmp_back(
+            crate::hook::place_jmp_back(
+                name,
                 site,
                 move |_regs: *mut ilhook::x64::Registers| {
                     let _ = std::panic::catch_unwind(|| split_mark(i));
@@ -670,13 +678,13 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 
 pub fn install(base: usize) {
     let site = base + STEP_OFFSET;
-    // SAFETY: reads of the mapped image's .text at a charted function entry.
-    let ok = (0..STEP_PROLOGUE.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == STEP_PROLOGUE[i]);
+    let ok = crate::patch::code_matches(site, &STEP_PROLOGUE);
     if ok {
         // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the
         // callback reads one field of the step machine and logs.
         let hook = unsafe {
-            ilhook::x64::hook_closure_jmp_back(
+            crate::hook::place_jmp_back(
+                "join_speed: STEP_OFFSET",
                 site,
                 |regs: *mut ilhook::x64::Registers| {
                     let _ = std::panic::catch_unwind(|| {
@@ -801,7 +809,7 @@ fn skip_arrival() {
         return;
     }
     if ARRIVAL_STATE.load(Ordering::Relaxed) == 0 {
-        let ok = (0..ARRIVAL_SETTER_BYTES.len()).all(|i| peek::<u8>(base + ARRIVAL_SETTER + i) == ARRIVAL_SETTER_BYTES[i]);
+        let ok = crate::patch::code_matches(base + ARRIVAL_SETTER, &ARRIVAL_SETTER_BYTES);
         ARRIVAL_STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
         if !ok {
             log::warn!("join_speed: the load-in motion setter does not read as expected; the guest's arrival motion stays");
@@ -846,7 +854,7 @@ fn tex_cap() {
     }
     let bytes = if want { TEX_CAP_ON } else { TEX_CAP_OFF };
     // SAFETY: the landmark-checked immediate of MoveMapStep's constructor (2 bytes), read by new loads.
-    match unsafe { crate::patch::apply(site as *mut u8, &bytes) } {
+    match unsafe { crate::patch::apply_named("join_speed: the texture wait cap", site as *mut u8, &bytes) } {
         Ok(_) => log::info!("join_speed: texture wait cap for loads into another's world {}", if want { "1 s" } else { "30 s (vanilla)" }),
         Err(e) => log::warn!("join_speed: texture wait cap patch failed: {e:?}"),
     }
@@ -860,7 +868,7 @@ fn lod_wait() {
     }
     let bytes: [u8; 2] = if want { [0x90, 0x90] } else { [0x74, 0x17] };
     // SAFETY: the landmark-checked two-byte branch in CurrentLodBlockWait.
-    match unsafe { crate::patch::apply(site as *mut u8, &bytes) } {
+    match unsafe { crate::patch::apply_named("join_speed: the CurrentLodBlockWait branch", site as *mut u8, &bytes) } {
         Ok(_) => log::info!("join_speed: CurrentLodBlockWait {}", if want { "no longer waits for the blocks" } else { "waits for the blocks (vanilla)" }),
         Err(e) => log::warn!("join_speed: LOD wait patch failed: {e:?}"),
     }

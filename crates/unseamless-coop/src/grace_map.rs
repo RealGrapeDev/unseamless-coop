@@ -367,7 +367,8 @@ pub fn on_grace_check(this: usize) {
             return;
         }
         let entity = peek::<u32>(this + 0x20);
-        if entity == 0 || (peek::<u32>(base + REST_REQUEST_OFFSET) != entity && peek::<u32>(base + TOUCH_REQUEST_OFFSET) != entity) {
+        let rested = peek::<u32>(base + REST_REQUEST_OFFSET) == entity;
+        if entity == 0 || (!rested && peek::<u32>(base + TOUCH_REQUEST_OFFSET) != entity) {
             return;
         }
         let flag = crate::sdk::with_instance::<SoloParamRepository, _>(|repo| {
@@ -383,7 +384,14 @@ pub fn on_grace_check(this: usize) {
         }
         if write_own(fm, flag, true) {
             log::info!("grace_map: this guest rested at / touched grace {flag} (lit only in the host's world) — now in its own world too");
-            crate::flag_sync::show_notice("Site of grace added to your own world".to_string());
+            // docs/plans/2026-12-08/09-the-games-own-banners.md decision 4 (live switch `grace_banner_near`): logged, not
+            // shown, when the touch request came from the partner's 4079 or the partner's discovery was just announced
+            // here; kept for this guest's own touch or rest.
+            if crate::game_banner::hide_added_notice(flag, entity, !rested) {
+                log::info!("grace_map: 'Site of grace added to your own world' for grace {flag} kept in the log (the partner's discovery)");
+            } else {
+                crate::flag_sync::show_notice("Site of grace added to your own world".to_string());
+            }
         }
     });
 }
@@ -471,7 +479,7 @@ pub fn install(base: usize) {
     }
     // SAFETY: a byte-checked function entry with no relative instruction in its first 13 bytes; the body calls the
     // original and only lowers its answer.
-    match unsafe { ilhook::x64::hook_closure_retn(site, gate_pin_open, ilhook::x64::CallbackOption::None, ilhook::x64::HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("grace_map: PIN_OPEN_OFFSET", site, gate_pin_open, ilhook::x64::CallbackOption::None, ilhook::x64::HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!("grace_map: map pin open test hooked at {site:#x}");

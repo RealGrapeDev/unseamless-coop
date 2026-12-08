@@ -39,6 +39,8 @@ const HELD_GRACE: Duration = Duration::from_secs(1);
 const END_TOGETHER: Duration = Duration::from_secs(30);
 /// An own leave (F10 or the item) within this long stops a retry.
 const OWN_LEAVE_RECENT: Duration = Duration::from_secs(10);
+/// Spec 2026-12-08 02: a refusal belongs to a join end this close to it.
+const REFUSAL_WITH_END: Duration = Duration::from_secs(5);
 
 /// What an end means for the guest's retry series (spec 2026-12-07b/06, owner decision 4).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -377,6 +379,14 @@ impl AutoSessionFeature {
             in_session: crate::coop::session_flags().in_session,
             ready: crate::steam_ready::status() == crate::steam_ready::Status::Ready && crate::playstate::in_gameplay(),
             key: has_key.then(|| crate::state::with(|c| c.gameplay.connect_key.trim().to_ascii_uppercase())),
+            refused: crate::session_probe::last_refusal()
+                .filter(|(_, at)| *at >= since)
+                .map(|(joined, at)| (at.saturating_duration_since(joined).as_millis() as u64, at)),
+            reopen_mark: (crate::steam::reopen_from_host(), crate::steam::game_lobby_from_host()),
+            kick_reopen: crate::solo_rules::live_kick_reopen(),
+            host_in: crate::coop::linked_peer()
+                .and_then(crate::net_watch::last_in_age)
+                .and_then(|age| Instant::now().checked_sub(age)),
         };
         let out = self.retry.step(frame);
         for text in out.say {
@@ -412,6 +422,62 @@ struct RetryFrame<'a> {
     ready: bool,
     /// The connect key's name, if one is set.
     key: Option<String>,
+    /// Spec 2026-12-08 02: the last kick leave (0x81040007) since the last press: ms after its "joined", and when.
+    refused: Option<(u64, Instant)>,
+    /// The host's published reopen count (`u32::MAX`: none) and game session (0: none).
+    reopen_mark: (u32, u64),
+    /// Live switch `kick_reopen`.
+    kick_reopen: bool,
+    /// Spec 2026-12-08 02 (relink split): when the last game packet from the host (the side-channel partner) was read.
+    host_in: Option<Instant>,
+}
+
+/// A refused try's wait for the host's reopen (spec 2026-12-08 02).
+#[derive(Clone, Copy, Debug)]
+struct ReopenWait {
+    refused_at: Instant,
+    mark: (u32, u64),
+}
+
+/// Whether the host's mark moved since `before` (pure): a new game session (a withdrawn one, 0, is not yet a new one).
+/// A new reopen count alone is not: the host bumps it before its old session has ended, so the same lobby pass can still
+/// carry the old session's id (review of spec 02); the count is for the log.
+fn reopen_changed(before: (u32, u64), now: (u32, u64)) -> bool {
+    unseamless_core::session_join::reopen_seen(before.1, now.1)
+}
+
+/// A relink after a refusal (spec 2026-12-08 02): when it was refused, when its wait ended, and the first game packet
+/// from the host read after that (the Steam relay connect done; the rest up to "joined" is the handshake).
+#[derive(Clone, Copy, Debug)]
+struct Relink {
+    refused_at: Instant,
+    wait_end: Instant,
+    first_in: Option<Instant>,
+}
+
+impl Relink {
+    /// The relink's line at the join (pure).
+    fn line(&self, now: Instant) -> String {
+        let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_millis();
+        let split = match self.first_in {
+            Some(first) => format!(
+                "{} ms to the host's first game packet (Steam relay connect), {} ms from it to joined (handshake)",
+                ms(self.wait_end, first),
+                ms(first, now)
+            ),
+            None => format!("{} ms joining, no game packet from the host seen before joined", ms(self.wait_end, now)),
+        };
+        format!(
+            "auto_session: rejoined {} ms after the refusal ({} ms waiting for the reopen, {split})",
+            ms(self.refused_at, now),
+            ms(self.refused_at, self.wait_end)
+        )
+    }
+}
+
+/// The reopen count in a line.
+fn mark_text(count: u32) -> String {
+    if count == u32::MAX { "none".to_string() } else { count.to_string() }
 }
 
 /// What the retry series does on a frame.
@@ -436,6 +502,11 @@ struct Retrier {
     join_seen: Option<Instant>,
     /// Held failure sentences, and when they were taken.
     held: Vec<(String, Instant)>,
+    /// Spec 2026-12-08 02: the refusal last looked at, the wait for the host's reopen, and the relink's two parts
+    /// (when it was refused, when its wait ended) for the line at the next join.
+    refusal_seen: Option<Instant>,
+    reopen_wait: Option<ReopenWait>,
+    relink: Option<Relink>,
 }
 
 impl Retrier {
@@ -486,6 +557,36 @@ impl Retrier {
         } else {
             Retry::Nothing
         };
+        // Spec 2026-12-08 02: the host session refused the rejoin (its kick leave within 2 s of "joined"): not a failed
+        // try; the next one waits for the host's reopen (or 20 s).
+        let refused = match (f.join, f.refused) {
+            (Some((JoinEnd::SessionEndedByGame, end_at)), Some((ms, at)))
+                if fresh
+                    && f.kick_reopen
+                    && self.refusal_seen != Some(at)
+                    && end_at.max(at).saturating_duration_since(end_at.min(at)) <= REFUSAL_WITH_END
+                    && unseamless_core::session_join::refused_after_join(unseamless_core::session_join::REFUSED_CODE, ms) =>
+            {
+                Some((ms, at))
+            }
+            _ => None,
+        };
+        if let Some((ms, at)) = refused {
+            self.refusal_seen = Some(at);
+            self.reopen_wait = Some(ReopenWait { refused_at: at, mark: f.reopen_mark });
+            self.relink = None;
+            log::info!(
+                "auto_session: refused by the host session (0x81040007 {ms} ms after joined) - waiting for a reopen (usc_reopen {})",
+                mark_text(f.reopen_mark.0)
+            );
+        }
+        // The relink's first game packet from the host after its wait (the Steam relay connect done).
+        if let Some(relink) = self.relink.as_mut()
+            && relink.first_in.is_none()
+            && let Some(at) = f.host_in.filter(|at| *at >= relink.wait_end)
+        {
+            relink.first_in = Some(at);
+        }
         // The running series: ended, or its next try scheduled after an end that can pass.
         let mut time_up: Option<&'static str> = None;
         if let Some(series) = self.series.as_mut() {
@@ -502,6 +603,12 @@ impl Retrier {
                         SeriesEnd::TimeUp => "5 minutes".to_string(),
                     };
                     log::info!("auto-session: retry series ended: {words}");
+                    if end == SeriesEnd::Joined
+                        && let Some(relink) = self.relink.take()
+                    {
+                        log::info!("{}", relink.line(now));
+                    }
+                    self.reopen_wait = None;
                     if end == SeriesEnd::TimeUp {
                         time_up = Some(series.why);
                     }
@@ -509,6 +616,10 @@ impl Retrier {
                 }
                 None => {
                     if let Retry::Again(why) = kind {
+                        if refused.is_some() {
+                            // The refused try is not counted.
+                            series.tries = series.tries.saturating_sub(1);
+                        }
                         series.why = why;
                         series.next_at = Some(now + retry_gap(series.tries));
                     }
@@ -546,6 +657,25 @@ impl Retrier {
         // A try, when it is due.
         let Some(series) = self.series.as_mut() else { return out };
         out.running = true;
+        if let Some(wait) = self.reopen_wait {
+            let changed = reopen_changed(wait.mark, f.reopen_mark);
+            let waited = now.saturating_duration_since(wait.refused_at);
+            if !unseamless_core::session_join::reopen_wait_over(changed, waited.as_millis() as u64) {
+                return out;
+            }
+            self.reopen_wait = None;
+            self.relink = Some(Relink { refused_at: wait.refused_at, wait_end: now, first_in: None });
+            log::info!(
+                "auto_session: {} {} ms after the refusal (usc_reopen {} -> {}) - trying again",
+                if changed { "the host reopened its world" } else { "no reopen seen" },
+                waited.as_millis(),
+                mark_text(wait.mark.0),
+                mark_text(f.reopen_mark.0)
+            );
+            if series.next_at.is_some_and(|t| t > now) {
+                series.next_at = Some(now);
+            }
+        }
         if try_due(series, now, f.home, f.idle, f.in_session, f.ready) {
             series.tries += 1;
             series.tried_at = Some(now);
@@ -711,7 +841,71 @@ mod tests {
             in_session: false,
             ready: true,
             key: Some("F9".to_string()),
+            refused: None,
+            reopen_mark: (u32::MAX, 0),
+            kick_reopen: true,
+            host_in: None,
         }
+    }
+
+    /// Spec 2026-12-08 02: a rejoin the host session refused 159 ms after "joined" is not counted; the next try waits for
+    /// the host's reopen (a new usc_reopen) and goes at once when it comes, or after 20 s without one.
+    #[test]
+    fn a_refused_rejoin_waits_for_the_reopen_and_is_not_counted() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut r = Retrier::default();
+        let refused_frame = |now: Instant, mark: (u32, u64)| {
+            let mut f = frame(now, None, Some((JoinEnd::SessionEndedByGame, at(160))), &[]);
+            f.refused = Some((159, at(159)));
+            f.reopen_mark = mark;
+            f
+        };
+        // The end arms a series; its first try would be 3 s later, but it waits for the reopen.
+        let out = r.step(refused_frame(at(200), (0, 0x10)));
+        assert!(out.running && !out.try_now);
+        assert!(r.reopen_wait.is_some());
+        assert_eq!(r.series.map(|s| s.tries), Some(0));
+        assert!(!r.step(refused_frame(at(5_000), (0, 0x10))).try_now, "3 s passed, no reopen yet");
+        assert!(!r.step(refused_frame(at(6_000), (0, 0))).try_now, "the session withdrawn is not a reopen");
+        // The count bumped while the old session is still published (the host's leave is not done): no try yet.
+        assert!(!r.step(refused_frame(at(7_000), (1, 0x10))).try_now, "a new count with the old session");
+        assert!(!r.step(refused_frame(at(8_000), (1, 0))).try_now, "a new count with no session yet");
+        // The host's reopen (its new session): the try goes at once.
+        assert!(r.step(refused_frame(at(9_000), (1, 0x11))).try_now);
+        assert!(r.reopen_wait.is_none());
+        // The relink's split: the host's first game packet after the wait, then joined.
+        let mut f = refused_frame(at(10_000), (1, 0x11));
+        f.host_in = Some(at(8_500));
+        r.step(f);
+        assert!(r.relink.is_some_and(|l| l.first_in.is_none()), "a packet from before the wait is not the relay connect");
+        let mut f = refused_frame(at(12_000), (1, 0x11));
+        f.host_in = Some(at(11_500));
+        r.step(f);
+        assert_eq!(r.relink.and_then(|l| l.first_in), Some(at(11_500)));
+        let mut f = refused_frame(at(12_100), (1, 0x11));
+        f.host_in = Some(at(12_050));
+        r.step(f);
+        assert_eq!(r.relink.and_then(|l| l.first_in), Some(at(11_500)), "the first packet is kept");
+        let line = r.relink.map(|l| l.line(at(14_000))).unwrap_or_default();
+        assert!(line.contains("2500 ms to the host's first game packet") && line.contains("2500 ms from it to joined"), "{line}");
+        // Without a reopen: 20 s.
+        let mut r = Retrier::default();
+        r.step(refused_frame(at(200), (u32::MAX, 0x10)));
+        assert!(!r.step(refused_frame(at(19_000), (u32::MAX, 0x10))).try_now);
+        assert!(r.step(refused_frame(at(20_200), (u32::MAX, 0x10))).try_now);
+        // Off: build 24's retry (try 1 after 3 s, counted).
+        let mut r = Retrier::default();
+        let mut f = refused_frame(at(200), (0, 0x10));
+        f.kick_reopen = false;
+        r.step(f);
+        assert!(r.reopen_wait.is_none());
+        let mut f = refused_frame(at(3_300), (0, 0x10));
+        f.kick_reopen = false;
+        assert!(r.step(f).try_now);
+        assert!(!reopen_changed((0, 0x10), (1, 0x10)), "a count alone is not a reopen");
+        assert!(reopen_changed((0, 0x10), (0, 0x11)));
+        assert!(!reopen_changed((0, 0x10), (0, 0)));
     }
 
     #[test]

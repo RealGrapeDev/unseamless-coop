@@ -284,7 +284,8 @@ fn passed_on_text(name: &str, ids: &[u32]) -> String {
 }
 
 /// The host's on-screen message when its save got the acceptance from a guest (pure; short, plain words). Shown always
-/// (as a grace discovered or a great enemy defeated, `notice`), only for a guest's acceptance the host took
+/// (as a far partner's grace discovery, `notice`; build 25 dropped the boss text for the game's own banner, spec
+/// 2026-12-08/09), only for a guest's acceptance the host took
 /// (`melina::finish`): the host never saw it happen, unlike an item copy the game's own popup announces (`quiet_items`).
 fn host_notice_text(name: &str) -> String {
     format!("{name} accepted Melina's offer — Torrent's whistle is yours too")

@@ -18,23 +18,36 @@
 //!   is armed with the game's own command 128; the original update then runs the game's own Create / WaitActivate /
 //!   Active. The placement hook here moves her beside the sender's character as drawn here. Not created within 2 s:
 //!   unarmed. She is listen-only (talk_sync, solo_rules' env 56); this game's own 129 on her controller is skipped;
-//!   its own 128 on it hands her over, in any state (she stands in state 2 or 3). HIDE, 12 s without a SHOW, the
+//!   its own 128 on it hands her over, in any state (she stands in state 2 or 3). Not created within 2 s with
+//!   `melina_rearm` (spec 2026-12-08/08 decision 4): the SHOW goes back to pending with that script tried, so the next
+//!   script with the same key is armed (a block with several graces) and a heartbeat re-arms it (a watcher who walks up
+//!   later). HIDE, 12 s without a SHOW, the
 //!   sender gone or the session over: the game's own 129 from her script's update; a hide not finished within
 //!   [`rules::HIDE_WAIT`] (this player out of her controller's range) is let go and kept as a leftover. A load: the
 //!   instance's destructor deletes her. instant_leave's in-place switch: [`remove_before_switch`] (the mirror or the
 //!   leftover). No character pointer is kept: the sender's character is looked up by Steam id inside the placement
 //!   call.
 //! - The host relays a guest's SHOW / HIDE to the other guests (each message once).
+//!
+//! Where she stands (docs/plans/2026-12-08/08-melina-where-she-stands.md, PORT item 150; live switch `melina_spot`): the
+//! placement `0x140E9F740` reads the main player itself and STORES her spot and (0, yaw, 0, 0) into its two output
+//! locals (build 24's write before it was discarded: she stood beside the watching player, facing it). The hook is a
+//! returning one that always runs the original first. The sender (its own controller, [`SENT_CTRL`]) records what its
+//! game placed with its own block-local place ([`rules::Spot`]) and sends its first SHOW with it (1 s at most after its
+//! 128; each heartbeat carries her live spot). The receiver (the armed controller) overwrites its game's pick with
+//! [`rules::place_here`]: the block bridge, else the sender as drawn here, else the game's pick (logged).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use eldenring::cs::{CSSessionManager, LobbyState, PlayerIns, WorldChrMan};
+use eldenring::cs::{CSSessionManager, ChrIns, LobbyState, PlayerIns, WorldChrMan};
 use fromsoftware_shared::Subclass;
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
-use unseamless_core::melina_mirror::{self as rules, Arm, Create, Hide, Own128, Ready, RemoveStep, Show, Teardown};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
+use unseamless_core::melina_mirror::{
+    self as rules, Arm, Create, FirstShow, Hide, Own, Own128, Ready, RemoveStep, Show, Spot, Teardown, Unarmed, Via,
+};
 
 use crate::talk_sync::{CTRL_SPAWN_ASKED, CTRL_SPAWNED, CTRL_STATE, MELINA_DISMISS_OFFSET, MELINA_SPAWN_OFFSET, TI_CONTROLLER};
 
@@ -44,19 +57,33 @@ pub const KIND_MELINA_SHOW: u8 = 52;
 pub const KIND_MELINA_HIDE: u8 = 53;
 
 /// The placement `0x140E9F740(controller, &position, &orientation)`: its first 14 bytes are whole instructions with no
-/// relative operand (the hook moves them); the guard covers the next instruction too.
+/// relative operand (the hook moves them); the guard covers the next instruction too. It reads rcx, rdx and r8 only (no
+/// stack or float argument) and its single caller ignores al (research R-b, PORT item 150). The hook forwards the four
+/// register arguments (r9 inert), as every register-only returning hook.
 const MELINA_PLACE_OFFSET: usize = 0x1_40e9_f740 - 0x1_4000_0000;
 const MELINA_PLACE_PROLOGUE: [u8; 21] =
     [0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x88, 0xFE, 0xFF, 0xFF];
+/// The placement's trampoline type: what the returning hook forwards (hook.rs RETN_ARITY ties its row to it).
+type PlaceFn = extern "win64" fn(u64, u64, u64, u64) -> u64;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const PLACE_FORWARDS: usize = <PlaceFn as crate::hook::Arity>::ARGS;
 /// The ChrIns getters Create calls on the main player (`(chr, out16) -> out16`): position and orientation.
 const CHR_POS_GETTER_OFFSET: usize = 0x1_403f_0e20 - 0x1_4000_0000;
 const CHR_POS_GETTER_PROLOGUE: [u8; 13] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x49, 0x58, 0x48, 0x8B, 0xDA];
 const CHR_ROT_GETTER_OFFSET: usize = 0x1_403e_eb80 - 0x1_4000_0000;
 const CHR_ROT_GETTER_PROLOGUE: [u8; 13] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x49, 0x58, 0x48, 0x8B, 0xDA];
+/// The game's block-local transform `0x14061F570(&out, &position, &block_id) -> al` (three subtractions of the block's
+/// origin; the per-frame `block_position` refresh calls it with the player's origin block, research R-a): this player's
+/// own Havok position goes through it in the same call, so its local place and Havok position are one translation apart
+/// whatever the refresh's source (the mount while riding, a stored height) and its frame.
+const BLOCK_LOCAL_OFFSET: usize = 0x1_4061_f570 - 0x1_4000_0000;
+const BLOCK_LOCAL_PROLOGUE: [u8; 12] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x40];
 /// The controller's Remove step `0x140EA07B0(controller)`.
 const TALK_CHR_REMOVE_OFFSET: usize = 0x1_40ea_07b0 - 0x1_4000_0000;
 const TALK_CHR_REMOVE_PROLOGUE: [u8; 17] =
     [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x83, 0xB9, 0xA8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9];
+/// A talk instance's own talk range (a float; negative: WorldTalkMan's default), PORT item 132 research 2.
+const TI_TALK_RANGE: usize = 0x84;
 /// The sender's talk script stops updating (far away, unloaded) for this long: HIDE.
 const SCRIPT_GONE: Duration = Duration::from_secs(2);
 /// The created line waits this long for her own talk script's first update.
@@ -81,6 +108,7 @@ static SPAWN_HOOKED: AtomicBool = AtomicBool::new(false);
 static DISMISS_HOOKED: AtomicBool = AtomicBool::new(false);
 static PLACE_HOOKED: AtomicBool = AtomicBool::new(false);
 static GETTERS_OK: AtomicBool = AtomicBool::new(false);
+static LOCAL_OK: AtomicBool = AtomicBool::new(false);
 /// Something for the update hook to do (a sent Melina, a pending SHOW, a mirror): the fast path of every update.
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// The mirrored controller while it is armed (the placement acts only for it) and while the mirror stands (129 skip).
@@ -96,7 +124,29 @@ static GRACE_TI: AtomicUsize = AtomicUsize::new(0);
 static OWN_CALL: AtomicBool = AtomicBool::new(false);
 /// The sender of the armed mirror (its Steam id, wire only) and its name and spot, for the placement.
 static SENDER_STEAM: AtomicU64 = AtomicU64::new(0);
-static PLACE_INFO: Mutex<Option<(String, [f32; 3])>> = Mutex::new(None);
+static PLACE_INFO: Mutex<Option<PlaceInfo>> = Mutex::new(None);
+/// This game's own controller after its 128, while its first SHOW waits for the placement's spot (spec 2026-12-08/08).
+static SENT_CTRL: AtomicUsize = AtomicUsize::new(0);
+/// What this game's placement did for [`SENT_CTRL`]: (controller, her spot, this player's Havok position then).
+static SPOT: Mutex<Option<(usize, Spot, [f32; 3])>> = Mutex::new(None);
+/// Spec 2026-12-08/08: the re-arm lines (an unarmed SHOW going back to pending, and its later arms) have their own cap.
+const REARM_LINE_MAX: u32 = 40;
+static REARM_LINES: AtomicU32 = AtomicU32::new(0);
+const DRIFT_LINE_MAX: u32 = 60;
+static DRIFT_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// The armed mirror's sender, for the placement: name, its Havok position with the spot, the spot.
+#[derive(Clone)]
+struct PlaceInfo {
+    who: String,
+    pos: [f32; 3],
+    spot: Option<Spot>,
+}
+
+/// A 16-byte, 16-aligned buffer for the game's vector getters (they store with aligned moves).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct Vec4([f32; 4]);
 /// The talk start refusal is logged once per mirror.
 static REFUSED_LOGGED: AtomicBool = AtomicBool::new(false);
 /// The invitation probe: the last (instance, base, load) logged.
@@ -115,6 +165,12 @@ struct Sent {
     frames: u32,
     last_sent: Instant,
     last_update: Instant,
+    /// The first SHOW went out (spec 2026-12-08/08: it waits up to 1 s for the placement's spot).
+    told: bool,
+    /// Her live spot, this player's Havok position and when they were read: refreshed by every script update in the
+    /// [`rules::LIVE_LEAD`] before a heartbeat, taken by the heartbeat (review fix: the beat is sent from the frame tick,
+    /// which runs before the talk scripts' update, so a read made only once the beat was due rarely reached it).
+    live: Option<(Spot, [f32; 3], Instant)>,
 }
 
 struct Pending {
@@ -125,6 +181,8 @@ struct Pending {
     logged: Vec<&'static str>,
     /// A talk script with its key updated here (its arm was decided at least once).
     seen: bool,
+    /// Spec 2026-12-08/08 decision 4: the talk instances armed for it that did not create her (cleared by a heartbeat).
+    tried: Vec<usize>,
 }
 
 struct Mirror {
@@ -144,6 +202,12 @@ struct Mirror {
     /// When the hide was asked (a hide out of this player's range is let go after [`rules::HIDE_WAIT`]).
     hide_at: Option<Instant>,
     called: bool,
+    /// Spec 2026-12-08/08: the scripts tried for this SHOW before this one (carried back to pending on an unarm).
+    tried: Vec<usize>,
+    /// The latest heartbeat that carried a spot is waiting for its drift line; drift lines written; the +2 s one done.
+    beat_waiting: bool,
+    drift_lines: u32,
+    drift_first: bool,
 }
 
 impl Mirror {
@@ -190,8 +254,8 @@ fn peek<T: Copy + Default>(addr: usize) -> T {
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
-    // SAFETY: reads of the mapped image's .text at charted function entries.
-    (0..expected.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == expected[i])
+    // The game's bytes, read through every hook and patch this mod placed (spec 07, PORT item 149).
+    crate::patch::code_matches(site, expected)
 }
 
 fn line(text: &str) {
@@ -231,6 +295,95 @@ fn own_spot() -> Option<[f32; 3]> {
         Some([pos.0, pos.1, pos.2])
     })
     .flatten()
+}
+
+/// This game's main player's place in one read (active only): its block (`current_block_id`, level 00), its Havok
+/// position and that same position local to its block, through the game's own block-local transform with the origin
+/// block the per-frame `block_position` refresh uses (research R-a; review fix: the refresh takes the mount's position
+/// while riding and a stored height in a special-height state, and runs once a frame, so its `block_position` paired with
+/// the rider's live Havok position was off by the rider-to-mount offset or a frame's motion). Plus its yaw (the refresh's,
+/// for the sender's bearing line only). None: not active, no block, or the transform unavailable or refused (the
+/// receiver then places her by the drawn sender).
+fn own_place() -> Option<(Own, f32)> {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || !LOCAL_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    crate::sdk::with_instance::<WorldChrMan, _>(|w| {
+        let p = w.main_player.as_ref()?;
+        let player = &**p;
+        let chr = player.superclass();
+        if !chr.chr_flags1c8.is_active() {
+            return None;
+        }
+        let pos = chr.modules.physics.position;
+        let havok = [pos.0, pos.1, pos.2];
+        let block = i32::from(player.current_block_id) as u32;
+        if block == 0 || block == u32::MAX {
+            return None;
+        }
+        // The refresh's origin block (ChrIns +0x38 unless -1, else +0x3C).
+        let over = i32::from(chr.block_origin_override);
+        let origin = if over != -1 { over } else { i32::from(chr.block_origin) };
+        let local = block_local(base, havok, origin)?;
+        Some((Own { block, local, havok }, player.block_position.yaw))
+    })
+    .flatten()
+}
+
+/// A Havok position local to a block: the game's own transform (byte-checked at install), on the game thread.
+fn block_local(base: usize, pos: [f32; 3], block: i32) -> Option<[f32; 3]> {
+    if block == -1 || !pos.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let input = Vec4([pos[0], pos[1], pos[2], 1.0]);
+    let mut out = Vec4::default();
+    type Local = extern "win64" fn(*mut Vec4, *const Vec4, *const i32) -> u8;
+    // SAFETY: the byte-checked transform `(&out, &position, &block_id) -> al`: it reads three floats and the 4-byte block
+    // id from our own buffers, looks the block up through the game's own map manager (null-checked inside; false when
+    // the block is not found) and writes 12 bytes into our 16-byte buffer.
+    let ok = unsafe { std::mem::transmute::<usize, Local>(base + BLOCK_LOCAL_OFFSET)(&mut out, &input, &block) };
+    let local = [out.0[0], out.0[1], out.0[2]];
+    (ok != 0 && local.iter().all(|c| c.is_finite())).then_some(local)
+}
+
+/// Her spot and yaw as this game holds her: the byte-checked ChrIns getters on the controller's character (+0xA8), only
+/// while the controller has one in WaitActivate or Active AND the character is active (review fix: the game's own
+/// WaitActivate only tests the active flag, chr+0x1C8 bit 4, before her character is used; a character not active yet
+/// may lack the modules the getters walk). Called from inside her grace talk script's update (the controller is that
+/// script's, alive), on the game thread; no pointer is kept.
+fn her_spot(ctrl: usize) -> Option<([f32; 3], f32)> {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || ctrl < 0x10000 || !GETTERS_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let chr = peek::<usize>(ctrl + CTRL_SPAWNED);
+    if chr < 0x10000 || !(2..=3).contains(&peek::<u32>(ctrl + CTRL_STATE)) {
+        return None;
+    }
+    // SAFETY: a plain read of the live character's flag byte (no reference made); the controller's +0xA8 is set.
+    let active = unsafe { std::ptr::addr_of!((*(chr as *const ChrIns)).chr_flags1c8).read_volatile() }.is_active();
+    if !active || peek::<usize>(chr + std::mem::offset_of!(ChrIns, chr_ctrl)) < 0x10000 {
+        return None;
+    }
+    let (mut pos, mut rot) = (Vec4::default(), Vec4::default());
+    type Getter = extern "win64" fn(usize, *mut Vec4) -> *mut Vec4;
+    // SAFETY: the byte-checked ChrIns getters (`(chr, out16) -> out16`, the ones Create calls on the main player) on the
+    // live character of a controller in WaitActivate / Active, writing our own 16-aligned buffers.
+    unsafe {
+        std::mem::transmute::<usize, Getter>(base + CHR_POS_GETTER_OFFSET)(chr, &mut pos);
+        std::mem::transmute::<usize, Getter>(base + CHR_ROT_GETTER_OFFSET)(chr, &mut rot);
+    }
+    let at = [pos.0[0], pos.0[1], pos.0[2]];
+    (at.iter().all(|c| c.is_finite()) && rot.0[1].is_finite()).then_some((at, rot.0[1]))
+}
+
+/// The Havok position of the player with this Steam id as this game draws it (fully loaded, status 4), else None.
+fn sender_pos(steam: u64) -> Option<[f32; 3]> {
+    let chr = sender_chr(steam)?;
+    // SAFETY: a fully loaded PlayerIns of this game's player set found just now on this thread.
+    let p = unsafe { (*(chr as *const PlayerIns)).superclass().modules.physics.position };
+    Some([p.0, p.1, p.2])
 }
 
 /// The character of the player with this Steam id as this game draws it (fully loaded, status 4), else None.
@@ -280,19 +433,25 @@ pub fn install(base: usize) {
         code_reads(base + CHR_POS_GETTER_OFFSET, &CHR_POS_GETTER_PROLOGUE) && code_reads(base + CHR_ROT_GETTER_OFFSET, &CHR_ROT_GETTER_PROLOGUE),
         Ordering::Relaxed,
     );
+    LOCAL_OK.store(code_reads(base + BLOCK_LOCAL_OFFSET, &BLOCK_LOCAL_PROLOGUE), Ordering::Relaxed);
+    if !LOCAL_OK.load(Ordering::Relaxed) {
+        log::warn!("melina_mirror: the block-local transform differs; no block bridge (a mirrored Melina is placed by the sender as drawn here)");
+    }
     let site = base + MELINA_PLACE_OFFSET;
     if !GETTERS_OK.load(Ordering::Relaxed) || !code_reads(site, &MELINA_PLACE_PROLOGUE) {
         log::warn!("melina_mirror: the placement or the character getters differ; a mirrored Melina stands beside this player");
         return;
     }
-    // SAFETY: a byte-checked function entry whose 14 moved bytes are whole instructions with no relative operand; the
-    // body acts only for the armed controller and writes the two 16-byte locals its single caller passes.
+    // SAFETY: a byte-checked function entry whose 14 moved bytes are whole instructions with no relative operand (the
+    // first saves rsp in rax, which the trampoline does on its own new frame); the body always calls the original with
+    // the game's three register arguments (it reads no stack or float argument) and returns its value, then acts only
+    // for this game's own sent controller (reads its outputs) or the armed one (writes its two 16-byte outputs, the
+    // single caller's locals). Placed through spec 07's recorded wrapper (build 25 merge).
     let hook = unsafe {
-        hook_closure_jmp_back(
+        crate::hook::place_retn(
+            "melina_mirror: grace talk character placement",
             site,
-            |regs: *mut Registers| {
-                let _ = catch_unwind(AssertUnwindSafe(|| on_place(regs)));
-            },
+            gate_place,
             CallbackOption::None,
             HookFlags::empty(),
         )
@@ -301,7 +460,7 @@ pub fn install(base: usize) {
         Ok(h) => {
             std::mem::forget(h);
             PLACE_HOOKED.store(true, Ordering::Relaxed);
-            log::info!("melina_mirror: the grace talk character's placement hooked at {site:#x}");
+            log::info!("melina_mirror: the grace talk character's placement hooked at {site:#x} (returning)");
         }
         Err(e) => log::warn!("melina_mirror: hooking the placement failed: {e:?}"),
     }
@@ -315,40 +474,117 @@ pub(crate) fn dismiss_hooked() {
     DISMISS_HOOKED.store(true, Ordering::Relaxed);
 }
 
-/// The placement's entry: for the armed controller, the position and orientation of the sender's character as drawn
-/// here go into the caller's two locals (the game's own getters, as Create called them on the main player).
-fn on_place(regs: *mut Registers) {
+/// The placement's returning hook: the game's own placement always runs first; then the sender records what it placed
+/// and the receiver overwrites its pick (spec 2026-12-08/08).
+fn gate_place(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook's saved registers of this call (read only).
     let r = unsafe { &*regs };
-    let ctrl = r.rcx as usize;
-    if ctrl < 0x10000 || ARMED_CTRL.load(Ordering::Relaxed) != ctrl || !crate::solo_rules::live_melina_mirror() {
+    // SAFETY: `ori` is ilhook's trampoline of the placement `(controller, &position, &orientation)`; its single caller
+    // sets rcx, rdx and r8 and nothing else it reads (r9 goes along inert, as every register-only returning hook).
+    let f: PlaceFn = unsafe { std::mem::transmute(ori) };
+    let ret = f(r.rcx, r.rdx, r.r8, r.r9);
+    let _ = catch_unwind(AssertUnwindSafe(|| after_place(r.rcx as usize, r.rdx as usize, r.r8 as usize)));
+    ret as usize
+}
+
+fn place_line() -> bool {
+    crate::door_watch::take_line(&PLACE_LINES, PLACE_LINE_MAX, "melina_mirror: placement lines")
+}
+
+fn fmt3(v: [f32; 3]) -> String {
+    format!("({:.2},{:.2},{:.2})", v[0], v[1], v[2])
+}
+
+/// After the game's placement: [rdx] holds her spot (x, y, z, w) and [r8] (0, yaw, 0, 0), both the caller's locals.
+fn after_place(ctrl: usize, pos: usize, rot: usize) {
+    if ctrl < 0x10000 || pos < 0x10000 || rot < 0x10000 || !crate::solo_rules::live_melina_mirror() || !crate::solo_rules::live_melina_spot() {
         return;
     }
-    let (pos, rot) = (r.rdx as usize, r.r8 as usize);
-    let base = BASE.load(Ordering::Relaxed);
-    if pos < 0x10000 || rot < 0x10000 || base == 0 {
-        return;
+    // SAFETY: the two 16-byte locals the placement's single caller passed, which the original just stored.
+    let (game_pos, game_rot) = unsafe { ((pos as *const [f32; 4]).read_volatile(), (rot as *const [f32; 4]).read_volatile()) };
+    // The armed controller first (review fix): an armed controller is never this game's own sent one.
+    if ARMED_CTRL.load(Ordering::Relaxed) == ctrl {
+        receiver_place(pos, rot, game_pos, game_rot);
+    } else if SENT_CTRL.load(Ordering::Relaxed) == ctrl {
+        sender_placed(ctrl, game_pos, game_rot);
     }
-    let (who, spot) = PLACE_INFO.try_lock().ok().and_then(|p| p.clone()).unwrap_or_else(|| ("the other player".to_string(), [0.0; 3]));
-    let Some(chr) = sender_chr(SENDER_STEAM.load(Ordering::Relaxed)) else {
-        if crate::door_watch::take_line(&PLACE_LINES, PLACE_LINE_MAX, "melina_mirror: placement lines") {
-            log::info!("melina_mirror: sender not drawn: left at this player");
+}
+
+/// The sent Melina is forgotten without a HIDE (the session ended): nothing of it stays for the placement (review fix:
+/// a stale [`SENT_CTRL`] made a later placement on that controller record a spot for no SHOW, or skip a receiver's).
+fn drop_sent(st: &mut St) {
+    st.sent = None;
+    SENT_CTRL.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = SPOT.try_lock() {
+        *g = None;
+    }
+}
+
+/// The sender: where its game placed her, with this player's place in the same call.
+fn sender_placed(ctrl: usize, game_pos: [f32; 4], game_rot: [f32; 4]) {
+    let her = [game_pos[0], game_pos[1], game_pos[2]];
+    let Some((own, own_yaw)) = own_place() else {
+        if place_line() {
+            log::info!("melina_mirror: placed here by the game at {} but this player's place could not be read: no spot sent", fmt3(her));
         }
         return;
     };
-    type Getter = extern "win64" fn(usize, usize) -> usize;
-    // SAFETY: the byte-checked ChrIns getters (`(chr, out16) -> out16`) on a fully loaded PlayerIns of this game's
-    // player set, writing the caller's own 16-byte locals (Create filled them with the same getters).
-    let at = unsafe {
-        std::mem::transmute::<usize, Getter>(base + CHR_POS_GETTER_OFFSET)(chr, pos);
-        std::mem::transmute::<usize, Getter>(base + CHR_ROT_GETTER_OFFSET)(chr, rot);
-        (pos as *const [f32; 4]).read_volatile()
-    };
-    let d = ((at[0] - spot[0]).powi(2) + (at[1] - spot[1]).powi(2) + (at[2] - spot[2]).powi(2)).sqrt();
-    if crate::door_watch::take_line(&PLACE_LINES, PLACE_LINE_MAX, "melina_mirror: placement lines") {
+    let spot = Spot::placed(her, game_rot[1], own);
+    if let Ok(mut s) = SPOT.try_lock() {
+        *s = Some((ctrl, spot, own.havok));
+    }
+    if place_line() {
+        let (dx, dz) = (her[0] - own.havok[0], her[2] - own.havok[2]);
+        let bearing = rules::yaw_diff_deg(dx.atan2(dz), own_yaw);
         log::info!(
-            "melina_mirror: placement moved to {who} as drawn here ({:.1},{:.1},{:.1}); {d:.1} m from the sender's spot",
-            at[0], at[1], at[2]
+            "melina_mirror: placed here by the game: block {:#x} local {} havok {} yaw {:.1} deg, {:.2} m from this player at bearing {:.0} deg (side {})",
+            spot.block,
+            fmt3(spot.local),
+            fmt3(spot.havok),
+            spot.yaw.to_degrees(),
+            rules::dist(her, own.havok),
+            bearing,
+            if bearing >= 0.0 { "+" } else { "-" }
+        );
+    }
+}
+
+/// The receiver: her spot and yaw as on the sender's game, written over the game's own pick.
+fn receiver_place(pos: usize, rot: usize, game_pos: [f32; 4], game_rot: [f32; 4]) {
+    let Some(info) = PLACE_INFO.try_lock().ok().and_then(|p| p.clone()) else { return };
+    if info.spot.is_none() {
+        if place_line() {
+            log::info!("melina_mirror: no spot from the sender (older build, or its placement did not run): the game's own placement beside this player");
+        }
+        return;
+    }
+    let own = own_place().map(|(o, _)| o);
+    let drawn = sender_pos(SENDER_STEAM.load(Ordering::Relaxed));
+    let (new_pos, new_rot, via) = rules::place_here(own, info.spot, info.pos, drawn, game_pos, game_rot);
+    if via != Via::Own {
+        // SAFETY: the placement's two output locals (16 bytes each, its single caller's), on this thread, after the
+        // original stored them; Create copies them into its create request next.
+        unsafe {
+            (pos as *mut [f32; 4]).write_volatile(new_pos);
+            (rot as *mut [f32; 4]).write_volatile(new_rot);
+        }
+    }
+    if place_line() {
+        let at = [new_pos[0], new_pos[1], new_pos[2]];
+        let game = [game_pos[0], game_pos[1], game_pos[2]];
+        let both = info.spot.and_then(|s| Some((own.and_then(|o| rules::bridge(o, s))?, rules::drawn(s, info.pos, drawn?)?)));
+        let check = both.map_or_else(|| "n/a".to_string(), |(b, d)| format!("{:.2} m", rules::dist(b, d)));
+        let mine = own.map_or_else(|| "?".to_string(), |o| format!("{:.2}", rules::dist(o.havok, at)));
+        log::info!(
+            "melina_mirror: placed as on {}'s game via {}: {} yaw {:.1} deg; the game's own pick {} yaw {:.1} deg was {:.2} m / {:.1} deg away; block bridge vs drawn sender {check}; this player {mine} m from her",
+            info.who,
+            via.word(),
+            fmt3(at),
+            new_rot[1].to_degrees(),
+            fmt3(game),
+            game_rot[1].to_degrees(),
+            rules::dist(at, game),
+            rules::yaw_diff_deg(new_rot[1], game_rot[1])
         );
     }
 }
@@ -444,6 +680,9 @@ fn sender_update(st: &mut St, ti: usize, load: u32, now: Instant) {
     let ctrl = peek::<usize>(ti + TI_CONTROLLER);
     s.last_update = now;
     s.frames += 1;
+    if ctrl == s.ctrl {
+        sender_spot(s, ctrl, now);
+    }
     let why = if ctrl != s.ctrl {
         Some("her controller changed")
     } else {
@@ -465,9 +704,75 @@ fn sender_update(st: &mut St, ti: usize, load: u32, now: Instant) {
     }
 }
 
+/// Her live spot as the sender's game holds her now, with this player's Havok position (inside her grace talk
+/// script's update).
+fn live_spot(ctrl: usize) -> Option<(Spot, [f32; 3])> {
+    let (her, yaw) = her_spot(ctrl)?;
+    let (own, _) = own_place()?;
+    Some((Spot::placed(her, yaw, own), own.havok))
+}
+
+/// The sender's spot (spec 2026-12-08/08, inside its grace talk script's update): the first SHOW goes out with the
+/// spot its game's placement recorded (or her live spot when she already stood), at most [`rules::SPOT_WAIT`] after
+/// the 128; in the [`rules::LIVE_LEAD`] before each heartbeat every update reads her live spot again (the frame tick's
+/// heartbeat takes the newest, at most a frame old).
+fn sender_spot(s: &mut Sent, ctrl: usize, now: Instant) {
+    let want = crate::solo_rules::live_melina_spot() && PLACE_HOOKED.load(Ordering::Relaxed);
+    if s.told {
+        if want
+            && rules::live_read_due(s.created, s.last_sent, now)
+            && let Some((spot, p)) = live_spot(ctrl)
+        {
+            s.live = Some((spot, p, now));
+        }
+        return;
+    }
+    let placed = SPOT.try_lock().ok().and_then(|g| (*g).filter(|(c, _, _)| *c == ctrl)).map(|(_, spot, p)| (spot, p));
+    let live = if placed.is_none() && want { live_spot(ctrl) } else { None };
+    let first = rules::first_show(want, placed.is_some(), live.is_some(), now.saturating_duration_since(s.at));
+    let spot = match first {
+        FirstShow::Wait => return,
+        FirstShow::Placed => placed,
+        FirstShow::Live => live,
+        FirstShow::NoSpot => {
+            if want {
+                let her = if peek::<usize>(ctrl + CTRL_SPAWNED) == 0 { "null" } else { "set" };
+                line(&format!(
+                    "melina_mirror: SHOW sent without her spot: the placement did not run within 1 s (state {}, +0xA8 {her})",
+                    peek::<u32>(ctrl + CTRL_STATE)
+                ));
+            }
+            None
+        }
+    };
+    if let Some((spot, p)) = spot {
+        s.show.spot = Some(spot);
+        s.show.pos = p;
+    }
+    s.told = true;
+    s.last_sent = now;
+    SENT_CTRL.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = SPOT.try_lock() {
+        *g = None;
+    }
+    if lobby().is_some() {
+        crate::progress::report(KIND_MELINA_SHOW, s.show.seq, s.show.encode());
+        if first == FirstShow::Live {
+            line("melina_mirror: SHOW sent with her live spot (she already stood)");
+        }
+    }
+}
+
 /// The sender tells the others she went, and forgets her.
 fn send_hide(st: &mut St, anim: i32, seconds: f32, why: &str) {
     let Some(s) = st.sent.take() else { return };
+    if SENT_CTRL.load(Ordering::Relaxed) == s.ctrl {
+        SENT_CTRL.store(0, Ordering::Relaxed);
+    }
+    if !s.told {
+        line(&format!("melina_mirror: dismissed before her SHOW went out ({why}) - nothing told"));
+        return;
+    }
     if lobby().is_some() {
         let h = Hide { name: s.show.name.clone(), origin: s.show.origin, seq: s.show.seq, anim, seconds, why: why.to_string() };
         crate::progress::report(KIND_MELINA_HIDE, s.show.seq, h.encode());
@@ -496,13 +801,18 @@ fn mirror_update(st: &mut St, ctrl: usize, now: Instant) {
                     // SAFETY: the controller's own spawn request byte (command 128 sets it), on the thread updating it.
                     unsafe { ((ctrl + CTRL_SPAWN_ASKED) as *mut u8).write_volatile(0) };
                 }
-                line(&format!("melina_mirror: not created within 2 s: state {state} - unarmed"));
-                forget_mirror(st);
+                if rules::unarmed(crate::solo_rules::live_melina_rearm()) == Unarmed::Pending {
+                    unarm_to_pending(st, state, asked, now);
+                } else {
+                    line(&format!("melina_mirror: not created within 2 s: state {state} - unarmed"));
+                    forget_mirror(st);
+                }
                 return;
             }
             Create::Wait => {}
         }
     }
+    drift_check(m, ctrl, now);
     if let Some((frames, at)) = m.created
         && !m.created_logged
         && (m.her_script.is_some() || now.saturating_duration_since(at) >= HER_SCRIPT_WAIT)
@@ -531,6 +841,73 @@ fn mirror_update(st: &mut St, ctrl: usize, now: Instant) {
     }
 }
 
+/// Spec 2026-12-08/08 decision 4: the armed script did not create her within 2 s: its SHOW goes back to pending with
+/// that script tried (the next script with the same key is armed; a heartbeat clears the tried list for a re-arm).
+fn unarm_to_pending(st: &mut St, state: u32, asked: u8, now: Instant) {
+    let Some(m) = st.mirror.take() else { return };
+    ARMED_CTRL.store(0, Ordering::Relaxed);
+    MIRROR_CTRL.store(0, Ordering::Relaxed);
+    HER_TI.store(0, Ordering::Relaxed);
+    LISTEN_ONLY.store(false, Ordering::Relaxed);
+    st.done.retain(|d| *d != (m.show.origin, m.show.seq));
+    let mut tried = m.tried;
+    tried.push(m.ti);
+    let away = expected_spot(&m.show).and_then(|at| Some(rules::dist(own_place()?.0.havok, at)));
+    // The script's own talk range (+0x84; negative: WorldTalkMan's default 17 m, PORT item 132 research 2), read inside
+    // that script's update.
+    let range = peek::<f32>(m.ti + TI_TALK_RANGE);
+    let range = if range.is_finite() && range >= 0.0 { format!("{range:.1} m") } else { "default".to_string() };
+    if crate::door_watch::take_line(&REARM_LINES, REARM_LINE_MAX, "melina_mirror: re-arm lines") {
+        log::info!(
+            "melina_mirror: script {:#x} at {} m (her spot from this player; talk range {range}) not created in 2 s (controller state {state}, spawn asked {asked}) - trying the next script with key (ESD {}, block {:#x}); SHOW kept pending for a heartbeat re-arm",
+            m.ti,
+            away.map_or_else(|| "?".to_string(), |d| format!("{d:.1}")),
+            m.show.esd,
+            m.show.block
+        );
+    }
+    if st.pending.len() < 8 {
+        st.pending.push(Pending { show: m.show, first: now, last_beat: m.last_beat, logged: Vec::new(), seen: true, tried });
+    }
+}
+
+/// Where the sender's spot is in this game (the block bridge, else the sender as drawn here), if it can be told.
+fn expected_spot(show: &Show) -> Option<[f32; 3]> {
+    let spot = show.spot?;
+    let own = own_place().map(|(o, _)| o);
+    let (at, _, via) = rules::place_here(own, Some(spot), show.pos, sender_pos(show.steam), [0.0; 4], [0.0; 4]);
+    (via != Via::Own).then_some([at[0], at[1], at[2]])
+}
+
+/// The drift line (spec 2026-12-08/08): her spot here against the sender's spot, 2 s after her creation and after each
+/// heartbeat that carried a spot (at most [`rules::DRIFT_LINES`] per mirror): whether her talk ESD turns her toward
+/// the talker on the sender's game.
+fn drift_check(m: &mut Mirror, ctrl: usize, now: Instant) {
+    let created_for = m.created.map(|(_, at)| now.saturating_duration_since(at));
+    if !rules::drift_due(created_for, m.drift_first, m.beat_waiting, m.drift_lines) || !crate::solo_rules::live_melina_spot() {
+        return;
+    }
+    m.drift_first = true;
+    m.beat_waiting = false;
+    m.drift_lines += 1;
+    let Some(spot) = m.show.spot else { return };
+    let Some((her, yaw)) = her_spot(ctrl) else { return };
+    let Some(want) = expected_spot(&m.show) else {
+        if crate::door_watch::take_line(&DRIFT_LINES, DRIFT_LINE_MAX, "melina_mirror: drift lines") {
+            log::info!("melina_mirror: her spot here {} yaw {:.1} deg; {}'s spot cannot be bridged here", fmt3(her), yaw.to_degrees(), m.show.name);
+        }
+        return;
+    };
+    if crate::door_watch::take_line(&DRIFT_LINES, DRIFT_LINE_MAX, "melina_mirror: drift lines") {
+        log::info!(
+            "melina_mirror: her spot here vs {}'s live spot: {:.2} m, {:.1} deg",
+            m.show.name,
+            rules::dist(her, want),
+            rules::yaw_diff_deg(yaw, spot.yaw)
+        );
+    }
+}
+
 /// This game's own command 129 on the mirrored controller (through the hooked entry; the hook lets the own call go).
 fn dismiss(ctrl: usize, anim: i32, seconds: f32) {
     let base = BASE.load(Ordering::Relaxed);
@@ -546,6 +923,12 @@ fn dismiss(ctrl: usize, anim: i32, seconds: f32) {
 
 fn arm_update(st: &mut St, ti: usize, ctrl: usize, key: (i32, u32), load: u32, now: Instant) {
     let Some(i) = st.pending.iter().position(|p| (p.show.esd, p.show.block) == key) else { return };
+    // Spec 2026-12-08/08 decision 4: a script already armed for this SHOW without creating her is skipped (the next
+    // script with the same key gets its turn; a heartbeat clears the list).
+    if !rules::arm_candidate(&st.pending[i].tried, ti) {
+        st.pending[i].seen = true;
+        return;
+    }
     let own = st.sent.is_some();
     let seq_seen = st.done.contains(&(st.pending[i].show.origin, st.pending[i].show.seq));
     let (state, spawned, asked) = if ctrl >= 0x10000 {
@@ -579,7 +962,7 @@ fn arm_update(st: &mut St, ti: usize, ctrl: usize, key: (i32, u32), load: u32, n
             ARMED_CTRL.store(ctrl, Ordering::Relaxed);
             SENDER_STEAM.store(show.steam, Ordering::Relaxed);
             if let Ok(mut info) = PLACE_INFO.try_lock() {
-                *info = Some((show.name.clone(), show.pos));
+                *info = Some(PlaceInfo { who: show.name.clone(), pos: show.pos, spot: show.spot });
             }
             type Spawn = extern "win64" fn(usize, i32, i32, i32, i32, i32, u8, f32, f32);
             OWN_CALL.store(true, Ordering::Relaxed);
@@ -601,17 +984,25 @@ fn arm_update(st: &mut St, ti: usize, ctrl: usize, key: (i32, u32), load: u32, n
             };
             OWN_CALL.store(false, Ordering::Relaxed);
             let taken = peek::<u8>(ctrl + CTRL_SPAWN_ASKED) != 0;
-            st.pending.remove(i);
+            let tried = st.pending.remove(i).tried;
             st.done.push((show.origin, show.seq));
             if !taken {
                 ARMED_CTRL.store(0, Ordering::Relaxed);
                 line(&format!("melina_mirror: {} has Melina (ESD {} block {:#x}) - not shown: controller busy {state}", show.name, show.esd, show.block));
                 return;
             }
-            line(&format!(
-                "melina_mirror: {} has Melina (ESD {} block {:#x}) - armed this game's controller (state None)",
-                show.name, show.esd, show.block
-            ));
+            let text = format!(
+                "melina_mirror: {} has Melina (ESD {} block {:#x}) - armed this game's controller (state None){}",
+                show.name,
+                show.esd,
+                show.block,
+                if tried.is_empty() { String::new() } else { format!(" of script {ti:#x}, {} tried before", tried.len()) }
+            );
+            if tried.is_empty() {
+                line(&text);
+            } else if crate::door_watch::take_line(&REARM_LINES, REARM_LINE_MAX, "melina_mirror: re-arm lines") {
+                log::info!("{text}");
+            }
             MIRROR_CTRL.store(ctrl, Ordering::Relaxed);
             REFUSED_LOGGED.store(false, Ordering::Relaxed);
             st.mirror = Some(Mirror {
@@ -629,6 +1020,10 @@ fn arm_update(st: &mut St, ti: usize, ctrl: usize, key: (i32, u32), load: u32, n
                 hide: None,
                 hide_at: None,
                 called: false,
+                tried,
+                beat_waiting: false,
+                drift_lines: 0,
+                drift_first: false,
             });
         }
     }
@@ -662,7 +1057,7 @@ pub(crate) fn on_128(rcx: usize, is_script_ctrl: bool, state: u32, script: usize
         forget_mirror(st);
     }
     if lobby().is_none() {
-        st.sent = None;
+        drop_sent(st);
         busy_now(st);
         return;
     }
@@ -677,14 +1072,27 @@ pub(crate) fn on_128(rcx: usize, is_script_ctrl: bool, state: u32, script: usize
         block: key.1,
         args,
         pos: own_spot().unwrap_or([0.0; 3]),
+        spot: None,
     };
-    crate::progress::report(KIND_MELINA_SHOW, show.seq, show.encode());
+    // Spec 2026-12-08/08: with `melina_spot` the first SHOW waits (at most 1 s) for the spot the placement records;
+    // off (or no placement hook): sent now without one, as build 24.
+    let wait_spot = crate::solo_rules::live_melina_spot() && PLACE_HOOKED.load(Ordering::Relaxed);
+    if wait_spot {
+        if let Ok(mut g) = SPOT.try_lock() {
+            *g = None;
+        }
+        SENT_CTRL.store(rcx, Ordering::Relaxed);
+    } else {
+        SENT_CTRL.store(0, Ordering::Relaxed);
+        crate::progress::report(KIND_MELINA_SHOW, show.seq, show.encode());
+    }
     let shown: Vec<String> = args.iter().enumerate().map(|(i, a)| if i >= 6 { format!("{:.3}", f32::from_bits(*a)) } else { (*a as i32).to_string() }).collect();
     line(&format!(
-        "melina_mirror: Melina shown here by talk script {script:#x} (ESD {} block {:#x}) args [{}] - told the other players",
+        "melina_mirror: Melina shown here by talk script {script:#x} (ESD {} block {:#x}) args [{}] - {}",
         key.0,
         key.1,
-        shown.join(", ")
+        shown.join(", "),
+        if wait_spot { "the SHOW waits for her spot" } else { "told the other players" }
     ));
     st.sent = Some(Sent {
         show,
@@ -697,6 +1105,8 @@ pub(crate) fn on_128(rcx: usize, is_script_ctrl: bool, state: u32, script: usize
         frames: 0,
         last_sent: now,
         last_update: now,
+        told: !wait_spot,
+        live: None,
     });
     busy_now(st);
 }
@@ -787,7 +1197,7 @@ fn frame() {
         }
     }
     if lobby.is_none() {
-        st.sent = None;
+        drop_sent(st);
         st.pending.clear();
         // The session's end: a mirror is hidden below through the game's own 129 from her script's next update (where
         // her instance is known to be alive; review fix: no Remove from this tick, whose only liveness proof would be
@@ -798,9 +1208,19 @@ fn frame() {
     if let Some(s) = st.sent.as_mut() {
         if now.saturating_duration_since(s.last_update) >= SCRIPT_GONE {
             send_hide(st, rules::DISMISS_ANIM, rules::DISMISS_SECONDS, "her talk script stopped updating here");
-        } else if rules::heartbeat_due(s.created, s.last_sent, now) {
+        } else if s.told && rules::heartbeat_due(s.created, s.last_sent, now) {
             s.last_sent = now;
-            crate::progress::report(KIND_MELINA_SHOW, s.show.seq, s.show.encode());
+            // Spec 2026-12-08/08: her live spot when read for this beat (else the creation spot), so a receiver armed by
+            // a heartbeat gets where she stands now.
+            let mut show = s.show.clone();
+            if let Some((spot, p, at)) = s.live.take()
+                && rules::live_fresh(now.saturating_duration_since(at))
+                && crate::solo_rules::live_melina_spot()
+            {
+                show.spot = Some(spot);
+                show.pos = p;
+            }
+            crate::progress::report(KIND_MELINA_SHOW, show.seq, show.encode());
         }
     }
     // Receiver: a mirror whose sender went quiet or left is hidden from its script's next update.
@@ -869,6 +1289,12 @@ fn receive(st: &mut St, kind: u8, from: u64, who: &str, lobby: Option<LobbyState
         if let Some(m) = st.mirror.as_mut() {
             if (m.show.origin, m.show.seq) == (origin, seq) {
                 m.last_beat = now;
+                // Spec 2026-12-08/08: the heartbeat's live spot, for the drift line.
+                if show.spot.is_some() {
+                    m.beat_waiting = true;
+                    m.show.spot = show.spot;
+                    m.show.pos = show.pos;
+                }
                 return;
             }
             if m.show.origin == origin {
@@ -880,11 +1306,18 @@ fn receive(st: &mut St, kind: u8, from: u64, who: &str, lobby: Option<LobbyState
         }
         if let Some(p) = st.pending.iter_mut().find(|p| (p.show.origin, p.show.seq) == (origin, seq)) {
             p.last_beat = now;
+            // Spec 2026-12-08/08: the heartbeat's live spot, and a re-arm of the scripts already tried.
+            if show.spot.is_some() {
+                p.show = show;
+            }
+            if crate::solo_rules::live_melina_rearm() {
+                p.tried.clear();
+            }
             return;
         }
         st.pending.retain(|p| p.show.origin != origin);
         if st.pending.len() < 8 {
-            st.pending.push(Pending { show, first: now, last_beat: now, logged: Vec::new(), seen: false });
+            st.pending.push(Pending { show, first: now, last_beat: now, logged: Vec::new(), seen: false, tried: Vec::new() });
         }
         return;
     }
@@ -1015,6 +1448,46 @@ mod tests {
         assert!(MELINA_PLACE_PROLOGUE.len() >= 14);
         assert_eq!(CHR_POS_GETTER_PROLOGUE, CHR_ROT_GETTER_PROLOGUE);
         assert_eq!(TALK_CHR_REMOVE_PROLOGUE.len(), 17);
+        // The block-local transform's guard: its first five whole instructions (called, not hooked).
+        assert_eq!(BLOCK_LOCAL_PROLOGUE.len(), 12);
+    }
+
+    /// Review fix: a sent Melina dropped without a HIDE (the session ended while her first SHOW waited for its spot)
+    /// leaves no controller for the placement, so a later placement on that controller is never taken for a sender's.
+    #[test]
+    fn a_dropped_sent_leaves_no_sender_controller() {
+        let now = Instant::now();
+        let show = Show {
+            name: "p".to_string(),
+            origin: token(),
+            steam: 0,
+            seq: 1,
+            esd: 1000,
+            block: 0x0A00_0000,
+            args: [2180, 21_800_000, 1, 3000, 20000, 1, 2.0f32.to_bits(), 1.047f32.to_bits()],
+            pos: [0.0; 3],
+            spot: None,
+        };
+        let ctrl = 0x7FF2_0000;
+        let sent = Sent {
+            show,
+            ctrl,
+            ti: 0x7FF3_0000,
+            load: 1,
+            at: now,
+            created: false,
+            frames: 0,
+            last_sent: now,
+            last_update: now,
+            told: false,
+            live: None,
+        };
+        let mut st = St { sent: Some(sent), ..St::default() };
+        SENT_CTRL.store(ctrl, Ordering::Relaxed);
+        drop_sent(&mut st);
+        assert!(st.sent.is_none());
+        assert_eq!(SENT_CTRL.load(Ordering::Relaxed), 0);
+        assert!(SPOT.lock().map(|g| g.is_none()).unwrap_or(false));
     }
 
     /// A SHOW of this game's own token (relayed back by the host) is ignored; a guest's SHOW on the host is relayed
@@ -1032,6 +1505,7 @@ mod tests {
             block: 0x0A00_0000,
             args: [2180, 21_800_000, 1, 3000, 20000, 1, 2.0f32.to_bits(), 1.047f32.to_bits()],
             pos: [0.0; 3],
+            spot: None,
         };
         let own = Show { origin: token(), ..show.clone() };
         receive(&mut st, KIND_MELINA_SHOW, 5, &own.encode(), Some(LobbyState::Client), now);
@@ -1066,6 +1540,7 @@ mod tests {
             block: 0x0A00_0000,
             args: [2180, 21_800_000, 1, 3000, 20000, 1, 2.0f32.to_bits(), 1.047f32.to_bits()],
             pos: [0.0; 3],
+            spot: None,
         };
         let mirror = Some(Mirror {
             show: show.clone(),
@@ -1082,6 +1557,10 @@ mod tests {
             hide: None,
             hide_at: None,
             called: false,
+            tried: Vec::new(),
+            beat_waiting: false,
+            drift_lines: 0,
+            drift_first: false,
         });
         let mut st = St { mirror, ..St::default() };
         let next = Show { seq: 2, ..show.clone() };

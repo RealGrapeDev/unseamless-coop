@@ -44,8 +44,7 @@ fn install_update_hook() {
         Err(_) => return,
     };
     let site = base + WORLD_TIME_UPDATE_OFFSET;
-    // SAFETY: reads of the mapped image's .text at a charted function entry.
-    let ok = (0..WORLD_TIME_UPDATE_PROLOGUE.len()).all(|i| unsafe { ((site + i) as *const u8).read_volatile() } == WORLD_TIME_UPDATE_PROLOGUE[i]);
+    let ok = crate::patch::code_matches(site, &WORLD_TIME_UPDATE_PROLOGUE);
     if !ok {
         log::warn!("world-time: the clock update at {site:#x} does not read as expected; the lock writes every frame");
         return;
@@ -53,7 +52,8 @@ fn install_update_hook() {
     // SAFETY: a byte-checked function entry with no relative instructions in the stolen bytes; the
     // callback edits only the clock's own pending target, on the thread running its update.
     let hook = unsafe {
-        ilhook::x64::hook_closure_jmp_back(
+        crate::hook::place_jmp_back(
+            "world_time: WORLD_TIME_UPDATE_OFFSET",
             site,
             |regs: *mut ilhook::x64::Registers| {
                 let _ = std::panic::catch_unwind(|| {

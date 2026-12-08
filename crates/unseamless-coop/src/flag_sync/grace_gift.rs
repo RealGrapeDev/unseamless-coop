@@ -16,7 +16,6 @@
 use std::cell::Cell;
 use std::sync::atomic::AtomicI32;
 
-use ilhook::x64::hook_closure_jmp_back;
 
 use super::*;
 
@@ -135,6 +134,21 @@ pub(super) fn grace_talk_now(base: usize) -> Option<bool> {
     }
 }
 
+/// The talk ESD id of the talk command running now (the executor whose command function was entered last on this
+/// thread): None when the executor hook is not in or the executor is not readable as one (docs/plans/2026-12-08/06,
+/// research 6: the stone setter and the stone flags read it).
+pub(super) fn talk_esd_now(base: usize) -> Option<i32> {
+    if !TALK_EVENT_HOOKED.load(Ordering::Relaxed) || base == 0 {
+        return None;
+    }
+    let exec = CURRENT_TALK_EVENT.try_with(Cell::get).unwrap_or(0);
+    // The executor entered last may be long gone: one memory check (callers ask once per stone set or Talk flag).
+    if exec < 0x10000 || !crate::door_watch::readable_always(exec, 0x20) || peek::<usize>(exec) != base + TALK_EVENT_VTABLE_OFFSET {
+        return None;
+    }
+    Some(peek::<i32>(exec + TALK_EVENT_ESD))
+}
+
 /// Hooks the executor's command function (after the direct give is hooked).
 pub(super) fn install(base: usize) {
     let site = base + TALK_EVENT_RUN_OFFSET;
@@ -150,7 +164,7 @@ pub(super) fn install(base: usize) {
         }));
     };
     // SAFETY: a byte-checked function entry; the callback only stores `rcx` in a thread-local.
-    let hook = unsafe { hook_closure_jmp_back(site, body, CallbackOption::None, HookFlags::empty()) };
+    let hook = unsafe { crate::hook::place_jmp_back("grace_gift: TALK_EVENT_RUN_OFFSET", site, body, CallbackOption::None, HookFlags::empty()) };
     match hook {
         Ok(h) => {
             std::mem::forget(h);

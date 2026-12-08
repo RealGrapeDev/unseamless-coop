@@ -12,7 +12,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 const MODE_SWITCH_OFFSET: usize = 0x1_405d_20c0 - 0x1_4000_0000;
 const MODE_SWITCH_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xFA, 0x48, 0x8B, 0xD9];
@@ -120,7 +120,7 @@ pub fn install(base: usize) {
         return;
     }
     // SAFETY: a byte-verified entry (mov/push/sub only in the stolen bytes); the body calls the original, then reads.
-    match unsafe { hook_closure_retn(site, log_mode_switch, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("quest_watch: MODE_SWITCH_OFFSET", site, log_mode_switch, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!("quest_watch: the flag mode switch hooked at {site:#x}");

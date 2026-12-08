@@ -72,6 +72,12 @@ pub struct Facts {
     pub in_fight_bosses: bool,
     /// The boss itself is alive (HP above 0): a killed boss is never acted on.
     pub boss_alive: bool,
+    /// docs/plans/2026-12-08/13 (decision 3): the boss is active, its handle in one of this game's boss bar slots now
+    /// (a boss whose bar went down in the fight's 15 s tail, reset or left behind, is not). Only fix B (the lone
+    /// replan) asks it.
+    pub boss_active: bool,
+    /// Same decision: this game's player is in the boss's fight (boss_rules' own fight mark, not boss_watch's latch).
+    pub this_in_fight: bool,
     /// Its current target.
     pub target: Target,
     /// This game's player is dead (HP 0) or held by boss_rules.
@@ -115,7 +121,7 @@ pub fn retarget(f: &Facts) -> Act {
             Act::Clear
         }
         Target::Nothing
-            if (!f.this_dead_or_held || f.other_alive_in_fight)
+            if fix_b_gate(f).is_none()
                 && f.no_target_for >= NO_TARGET_FOR
                 && f.replans_this_fight < REPLANS_MAX
                 && waited(f.since_last_replan, REPLAN_EVERY) =>
@@ -125,6 +131,58 @@ pub fn retarget(f: &Facts) -> Act {
         _ => Act::Leave,
     }
 }
+
+/// Why fix B (the lone replan of a boss with no target) is held back by docs/plans/2026-12-08/13 decision 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixBSkip {
+    /// The boss is not active: no boss bar slot holds it now.
+    Inactive,
+    /// No living player is in its fight (this player dead, held or out of the fight, and nobody else alive in it).
+    NoPlayer,
+}
+
+impl FixBSkip {
+    pub fn text(self) -> &'static str {
+        match self {
+            FixBSkip::Inactive => "inactive",
+            FixBSkip::NoPlayer => "no player in its fight",
+        }
+    }
+}
+
+/// Fix B's gate (pure, docs/plans/2026-12-08/13 decision 3): only an active boss ([`Facts::boss_active`]) with a living
+/// player in its fight (this player alive and in it, or another player alive in it) gets the lone replan. Build 24 asked
+/// only "this player alive, or another alive" (5 replans on a reset field boss whose bar was down, both players gone).
+pub fn fix_b_gate(f: &Facts) -> Option<FixBSkip> {
+    if !f.boss_active {
+        Some(FixBSkip::Inactive)
+    } else if !((!f.this_dead_or_held && f.this_in_fight) || f.other_alive_in_fight) {
+        Some(FixBSkip::NoPlayer)
+    } else {
+        None
+    }
+}
+
+/// Whether fix B would have replanned this boss but [`fix_b_gate`] holds it back (pure; the skip line's test): the same
+/// facts with the gate open give [`Act::Replan`].
+pub fn fix_b_skipped(f: &Facts) -> Option<FixBSkip> {
+    let why = fix_b_gate(f)?;
+    let open = Facts { boss_active: true, this_in_fight: true, this_dead_or_held: false, ..*f };
+    (f.target == Target::Nothing && retarget(&open) == Act::Replan).then_some(why)
+}
+
+/// docs/plans/2026-12-08/13 decision 4: whether a boss's target is the dead, held guest copy while this (host) player
+/// lives (pure): the host in a session, the fight on, the boss alive, its target a peer copy at HP 0 whose player's fresh
+/// place message says dead (held). PORT item 129's R1b (does the AI's own search keep a 0 HP PlayerIns?) is not
+/// settled, so the host only logs this case ([`PEER_CLEAR_BUILT`]); a copy above 0 HP with its death flag still set
+/// (a revived copy) never counts.
+pub fn dead_peer_target(host_in_session: bool, fight_on: bool, boss_alive: bool, target: Target, copy_hp: Option<i32>, copy_held: bool, this_alive: bool) -> bool {
+    host_in_session && fight_on && boss_alive && target == Target::PeerCopy && copy_hp.is_some_and(|h| h <= 0) && copy_held && this_alive
+}
+
+/// Decision 4's clear and replan for [`dead_peer_target`] is built only once R1b is settled (PORT items 129, 155):
+/// build 25 logs the case only.
+pub const PEER_CLEAR_BUILT: bool = false;
 
 /// Whether this frame's target is a re-pick of the dead host (pure): this player again within [`REPICK_WINDOW`] of a
 /// clear (`since_clear`) that has not counted a re-pick yet (`counted`).
@@ -152,6 +210,8 @@ mod tests {
             fight_on: true,
             in_fight_bosses: true,
             boss_alive: true,
+            boss_active: true,
+            this_in_fight: true,
             target,
             this_dead_or_held: true,
             other_alive_in_fight: true,
@@ -314,6 +374,63 @@ mod tests {
         for target in [Target::ThisPlayer, Target::Nothing] {
             assert_eq!(retarget(&Facts { boss_alive: false, no_target_for: S(9), ..base(target) }), Act::Leave);
         }
+    }
+
+    /// docs/plans/2026-12-08/13 decision 3: fix B only for an active boss with a living player in its fight (build 24's
+    /// log: 5 replans on a reset field boss, its bar down, both players gone).
+    #[test]
+    fn fix_b_needs_an_active_boss_with_a_player() {
+        let none = |active: bool, in_fight: bool, dead: bool, other: bool| Facts {
+            boss_active: active,
+            this_in_fight: in_fight,
+            this_dead_or_held: dead,
+            other_alive_in_fight: other,
+            no_target_for: S(5),
+            ..base(Target::Nothing)
+        };
+        // Active, this player alive in the fight: replan.
+        assert_eq!(retarget(&none(true, true, false, false)), Act::Replan);
+        assert_eq!(fix_b_skipped(&none(true, true, false, false)), None);
+        // Active, only the other player alive in it: replan.
+        assert_eq!(retarget(&none(true, false, true, true)), Act::Replan);
+        // The live case: the bar down (inactive), both gone.
+        assert_eq!(retarget(&none(false, true, false, false)), Act::Leave);
+        assert_eq!(fix_b_skipped(&none(false, true, false, false)), Some(FixBSkip::Inactive));
+        assert_eq!(fix_b_skipped(&none(false, false, false, true)), Some(FixBSkip::Inactive));
+        // Active, but this player is out of the fight and nobody else alive in it.
+        assert_eq!(retarget(&none(true, false, false, false)), Act::Leave);
+        assert_eq!(fix_b_skipped(&none(true, false, false, false)), Some(FixBSkip::NoPlayer));
+        // Dead host, nobody else alive: no player.
+        assert_eq!(fix_b_gate(&none(true, true, true, false)), Some(FixBSkip::NoPlayer));
+        // No skip line when fix B would not have acted anyway (too soon, or a target).
+        assert_eq!(fix_b_skipped(&Facts { no_target_for: S(1), ..none(false, true, false, false) }), None);
+        assert_eq!(fix_b_skipped(&Facts { target: Target::Other, ..none(false, true, false, false) }), None);
+        assert_eq!(fix_b_skipped(&Facts { switch: false, ..none(false, true, false, false) }), None);
+        // Fix A (the clear of a boss on the dead host) is not gated by it.
+        let a = Facts { boss_active: false, this_in_fight: false, ..base(Target::ThisPlayer) };
+        assert_eq!(retarget(&a), Act::Clear);
+        assert_eq!(FixBSkip::Inactive.text(), "inactive");
+        assert_eq!(FixBSkip::NoPlayer.text(), "no player in its fight");
+    }
+
+    /// docs/plans/2026-12-08/13 decision 4: only a peer copy at HP 0 that is held, while the host lives; log only.
+    #[test]
+    fn a_dead_held_peer_target_is_named_only() {
+        let yes = |hp: Option<i32>, held: bool, alive: bool, target: Target| dead_peer_target(true, true, true, target, hp, held, alive);
+        assert!(yes(Some(0), true, true, Target::PeerCopy));
+        assert!(yes(Some(-5), true, true, Target::PeerCopy));
+        // Build 24's 100 "dead" lines: a revived copy at HP 522 with its death flag still set.
+        assert!(!yes(Some(522), true, true, Target::PeerCopy));
+        assert!(!yes(None, true, true, Target::PeerCopy));
+        // Not held (no fresh place saying dead): the game's own death of the copy, left alone.
+        assert!(!yes(Some(0), false, true, Target::PeerCopy));
+        // The host dead too: that is fix A's case or a wipe.
+        assert!(!yes(Some(0), true, false, Target::PeerCopy));
+        assert!(!yes(Some(0), true, true, Target::ThisPlayer));
+        assert!(!dead_peer_target(false, true, true, Target::PeerCopy, Some(0), true, true));
+        assert!(!dead_peer_target(true, false, true, Target::PeerCopy, Some(0), true, true));
+        assert!(!dead_peer_target(true, true, false, Target::PeerCopy, Some(0), true, true));
+        const { assert!(!PEER_CLEAR_BUILT) };
     }
 
     #[test]

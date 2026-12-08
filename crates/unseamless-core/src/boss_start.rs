@@ -129,6 +129,8 @@ pub enum HostWait {
     Cutscene,
     Dead,
     Held,
+    /// The hold state could not be read (spec 2026-12-08/04 decision 10): still waits, said apart from a real hold.
+    HoldUnknown,
 }
 
 impl HostWait {
@@ -139,6 +141,7 @@ impl HostWait {
             HostWait::Cutscene => "in a cutscene",
             HostWait::Dead => "dead",
             HostWait::Held => "held",
+            HostWait::HoldUnknown => "hold state unreadable",
         }
     }
 }
@@ -159,10 +162,11 @@ pub fn host_ready(loaded: Option<bool>, joining: Option<bool>, cutscene_quiet_1s
     if alive != Some(true) {
         return Err(HostWait::Dead);
     }
-    if held != Some(false) {
-        return Err(HostWait::Held);
+    match held {
+        Some(false) => Ok(()),
+        Some(true) => Err(HostWait::Held),
+        None => Err(HostWait::HoldUnknown),
     }
-    Ok(())
 }
 
 /// Whether the cutscene input reads quiet (pure): nothing plays now and nothing played for [`CUTSCENE_QUIET`]. `None` for
@@ -529,21 +533,21 @@ impl LineBudget {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // The instruction lists as dumped by door_watch in the 2026-12-08 logs (bank, index; at most the first 80).
     // 31032810 the cave (3[26] own world and Inside(10000, 31032800), then 2003[69], 2004[1], 2003[11]); 10002810 Godrick
     // (two Inside(10000, 10002800) waits: the first encounter with the intro 2002[11], the repeat); 10002860 Margit; 9005800
     // the fog gate (two 3[2] on 10000, no bar, no 2004[1]).
-    const MARGIT_10002860: [(u32, u32); 49] = [
+    pub(crate) const MARGIT_10002860: [(u32, u32); 49] = [
         (1003, 101), (2004, 5), (2004, 39), (2004, 4), (1000, 4), (1014, 0), (2004, 1), (1003, 12), (2003, 66),
         (4, 3), (4, 31), (4, 31), (4, 31), (4, 31), (1000, 2), (1003, 101), (1003, 101), (2004, 5), (2004, 73),
         (3, 26), (3, 3), (0, 0), (3, 23), (0, 0), (3, 0), (0, 0), (2004, 73), (1003, 12), (2009, 8), (1003, 12),
         (2002, 11), (1000, 3), (2002, 3), (1001, 6), (2004, 5), (2003, 18), (2003, 69), (1000, 103), (1014, 1),
         (3, 0), (3, 2), (0, 0), (1003, 12), (2009, 8), (1014, 2), (2004, 1), (2004, 34), (2003, 11), (2003, 69),
     ];
-    const GODRICK_10002810: [(u32, u32); 73] = [
+    pub(crate) const GODRICK_10002810: [(u32, u32); 73] = [
         (1003, 101), (2004, 5), (2004, 39), (2004, 4), (2005, 3), (2005, 3), (2005, 3), (1003, 101), (2005, 3),
         (2005, 3), (1000, 4), (1014, 10), (2005, 3), (2005, 3), (1000, 4), (1014, 0), (2005, 6), (2004, 1), (4, 3),
         (4, 3), (4, 3), (4, 3), (4, 3), (1000, 2), (1003, 101), (2003, 18), (2005, 3), (2005, 3), (2005, 3),
@@ -660,6 +664,17 @@ mod tests {
         assert!(!log.step(1, 31032810, true, Ask::CopyUnreadable(0), Ok(()), Instant::now()).unreadable_line);
     }
 
+    /// Spec 2026-12-08/04 decision 10: an unreadable hold still waits, but says so apart from a real hold.
+    #[test]
+    fn host_ready_with_a_none_hold_waits_unknown() {
+        let (t, f) = (Some(true), Some(false));
+        assert_eq!(host_ready(t, f, t, t, None), Err(HostWait::HoldUnknown));
+        assert_eq!(HostWait::HoldUnknown.text(), "hold state unreadable");
+        assert_ne!(host_ready(t, f, t, t, None), host_ready(t, f, t, t, t));
+        // An earlier failing input still names the wait first.
+        assert_eq!(host_ready(t, f, t, f, None), Err(HostWait::Dead));
+    }
+
     #[test]
     fn host_ready_table() {
         let t = Some(true);
@@ -676,7 +691,7 @@ mod tests {
         assert_eq!(host_ready(t, None, t, t, f), Err(HostWait::Joining));
         assert_eq!(host_ready(t, f, None, t, f), Err(HostWait::Cutscene));
         assert_eq!(host_ready(t, f, t, None, f), Err(HostWait::Dead));
-        assert_eq!(host_ready(t, f, t, t, None), Err(HostWait::Held));
+        assert_eq!(host_ready(t, f, t, t, None), Err(HostWait::HoldUnknown));
         // The first failing input names the wait.
         assert_eq!(host_ready(f, t, f, f, t), Err(HostWait::Loading));
         // The cutscene input: quiet only after a full second with nothing playing.

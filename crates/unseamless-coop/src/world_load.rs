@@ -11,10 +11,36 @@ use fromsoftware_shared::Subclass;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU32 = AtomicU32::new(0);
+/// Review of docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md: the session roster's changes as this game saw
+/// them (combat_caps' roster read, once a second in the world).
+static ROSTER_EPOCH: AtomicU32 = AtomicU32::new(0);
 
 /// How many loads this game has finished (bumped on the frame its player becomes active).
 pub fn seq() -> u32 {
     SEQ.load(Ordering::Relaxed)
+}
+
+/// Whether this game's player was active at this frame's [`tick`] (false during a load, a reload or a respawn):
+/// world_mirror.rs trusts its learned flag heap only while it is (spec 2026-12-08/10 review).
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// A member joined or left this game's session (combat_caps, game thread).
+pub fn roster_changed() {
+    ROSTER_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The scope of the per-key log budgets (`log_budgets`, spec 2026-12-08/14): a new load, or a member joining or leaving
+/// the session. The host can stay in one load through a guest's join, instant leave and rejoin in place; each of those
+/// starts the budgets over, so the rejoin's flag lines are written again.
+pub fn log_scope() -> u64 {
+    log_scope_of(seq(), ROSTER_EPOCH.load(Ordering::Relaxed))
+}
+
+/// [`log_scope`] from its two counters (pure).
+fn log_scope_of(seq: u32, roster: u32) -> u64 {
+    (u64::from(seq) << 32) | u64::from(roster)
 }
 
 /// A world change with no load (instant_leave.rs: a guest back in its own world in place): the modules that act once
@@ -38,5 +64,20 @@ pub fn tick() {
         crate::leave_watch::arm(crate::leave_watch::Arm::Load);
     } else if !active {
         ACTIVE.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review of spec 2026-12-08/14: the log budgets' scope moves on a load and on a roster change, and never repeats.
+    #[test]
+    fn the_log_scope_moves_on_a_load_or_a_roster_change() {
+        let a = log_scope_of(16, 0);
+        assert_ne!(a, log_scope_of(16, 1), "a guest left in place");
+        assert_ne!(log_scope_of(16, 1), log_scope_of(16, 2), "and rejoined");
+        assert_ne!(a, log_scope_of(17, 0), "a load");
+        assert_ne!(log_scope_of(1, 0), log_scope_of(0, 1));
     }
 }

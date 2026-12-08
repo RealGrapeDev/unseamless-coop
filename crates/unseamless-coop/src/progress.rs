@@ -4,6 +4,7 @@
 //! across the side channel ([`drain_outgoing`], [`deliver`]).
 
 use std::sync::Mutex;
+use std::thread::Thread;
 
 pub use unseamless_core::peer::ProgressEvent;
 
@@ -16,12 +17,33 @@ static SESSION_RECEIVED: Mutex<Vec<ProgressEvent>> = Mutex::new(Vec::new());
 const MAX_QUEUED: usize = 512;
 const MAX_SESSION_QUEUED: usize = 32;
 
+/// The side-channel driver's thread (coop.rs sets it at the session loop's start): a parry claim or answer wakes it.
+static DRIVER: Mutex<Option<Thread>> = Mutex::new(None);
+
+/// Driver thread: this thread runs the session loop now (docs/plans/2026-12-08/05-one-parry-verdict.md).
+pub fn set_driver(thread: Thread) {
+    if let Ok(mut d) = DRIVER.lock() {
+        *d = Some(thread);
+    }
+}
+
+/// Whether a kind wakes the driver at once (pure): the parry claim and answer words (plan 2026-12-08/05).
+fn wakes_driver(kind: u8) -> bool {
+    kind == crate::claim_watch::KIND_PARRY_CLAIM || kind == crate::claim_watch::KIND_PARRY_ANSWER
+}
+
 /// Game thread: report a piece of progress made by this game's player `who`.
 pub fn report(kind: u8, id: u32, who: String) {
     if let Ok(mut q) = OUTGOING.lock()
         && q.len() < MAX_QUEUED
     {
         q.push((kind, id, who));
+    }
+    if wakes_driver(kind)
+        && let Ok(d) = DRIVER.try_lock()
+        && let Some(t) = d.as_ref()
+    {
+        t.unpark();
     }
 }
 
@@ -71,6 +93,12 @@ pub fn deliver(events: Vec<ProgressEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_parry_words_wake_the_driver() {
+        assert!(wakes_driver(49) && wakes_driver(50));
+        assert!(!wakes_driver(48) && !wakes_driver(crate::session_flow::KIND_SESSION));
+    }
 
     #[test]
     fn session_messages_have_their_own_queue() {

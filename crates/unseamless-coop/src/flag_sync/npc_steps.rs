@@ -332,10 +332,7 @@ fn learn(b: &mut Buf, lo: u32, hi: u32) {
 /// Byte-check the batch call sites (install, after the setter hook).
 pub(super) fn install(base: usize) {
     let set = base + SET_FLAG_OFFSET;
-    let calls = |ret: usize| {
-        let site = base + ret - 5;
-        peek::<u8>(site) == 0xE8 && (base + ret).wrapping_add_signed(peek::<i32>(site + 1) as isize) == set
-    };
+    let calls = |ret: usize| crate::patch::call_target(base + ret - 5) == Some(set);
     let ok = calls(RET_BATCH_PLAIN)
         && code_reads(base + RET_BATCH_PLAIN, &PLAIN_AFTER)
         && calls(RET_BATCH_NET)

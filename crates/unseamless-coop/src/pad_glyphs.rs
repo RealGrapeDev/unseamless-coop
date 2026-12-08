@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::pad_glyphs as core;
 use unseamless_core::pad_glyphs::PadStyle;
 use windows::Win32::System::LibraryLoader::GetModuleHandleA;
@@ -901,7 +901,7 @@ fn install_glyphs(base: usize) -> bool {
     let site = base + NAME_OFFSET;
     // SAFETY: a byte-verified entry (mov/push/sub/mov/mov in the moved bytes, nothing relative); the body calls the
     // original first and returns its pointer or one to an immortal string of ours.
-    match unsafe { hook_closure_retn(site, name_hook, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("pad_glyphs: NAME_OFFSET", site, name_hook, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!("pad_glyphs: glyph names hooked at {site:#x}");
@@ -955,7 +955,7 @@ fn install_menu(base: usize) -> bool {
     // H2 first: it is inert without a swapped list, which only H1 makes.
     // SAFETY: a byte-verified entry (push/sub/mov/mov/mov in the moved bytes, nothing relative); the body runs the
     // original exactly once.
-    match unsafe { hook_closure_retn(base + SELECT_OFFSET, select_hook, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("pad_glyphs: SELECT_OFFSET", base + SELECT_OFFSET, select_hook, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => std::mem::forget(h),
         Err(e) => {
             log::error!("pad_glyphs: hooking the row's selection callback failed: {e:?}");
@@ -964,7 +964,7 @@ fn install_menu(base: usize) -> bool {
     }
     // SAFETY: a byte-verified entry (three `mov [rsp+..], reg` in the moved bytes); the body answers itself only
     // for a row that carries our table and calls the original otherwise.
-    match unsafe { hook_closure_retn(base + ROW_FIND_OFFSET, find_hook, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("pad_glyphs: ROW_FIND_OFFSET", base + ROW_FIND_OFFSET, find_hook, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => std::mem::forget(h),
         Err(e) => {
             log::error!("pad_glyphs: hooking the row's find failed: {e:?}");
@@ -986,7 +986,7 @@ fn image_size(base: usize) -> usize {
 /// return address to its node by the image itself.
 fn probe_site_ok(base: usize, size: usize, i: usize) -> bool {
     let site = base + PROBE_CALL_RVAS[i];
-    if peek::<u8>(site) != 0xE8 || call_target(site) != base + NODE_SHOW_OFFSET {
+    if crate::patch::call_target(site) != Some(base + NODE_SHOW_OFFSET) {
         return false;
     }
     lea_loads_name(base, size, site - NAME_LEA_BACK[usize::from(i >= KEY_SITES)], PROBE_NAMES[i])
@@ -998,7 +998,8 @@ fn lea_loads_name(base: usize, size: usize, lea: usize, name: &str) -> bool {
     if !crate::patch::code_matches(lea, &[0x4C, 0x8D, 0x05]) {
         return false;
     }
-    let text = (lea + 7).wrapping_add(peek::<i32>(lea + 3) as isize as usize);
+    let code = crate::patch::code_bytes::<7>(lea);
+    let text = (lea + 7).wrapping_add(i32::from_le_bytes([code[3], code[4], code[5], code[6]]) as isize as usize);
     let name = name.as_bytes();
     if text < base || text - base + name.len() + 1 > size {
         return false;
@@ -1014,12 +1015,7 @@ fn pc_picture_ok(base: usize, size: usize) -> bool {
         return false;
     }
     let call = lea + PC_PICTURE_CALL_AFTER;
-    peek::<u8>(call) == 0xE8 && call_target(call) == base + PC_PICTURE_SETUP_OFFSET
-}
-
-/// The target of the `call rel32` at `site`.
-fn call_target(site: usize) -> usize {
-    (site + CALL_LEN).wrapping_add(peek::<i32>(site + 1) as isize as usize)
+    crate::patch::call_target(call) == Some(base + PC_PICTURE_SETUP_OFFSET)
 }
 
 fn install_probe(base: usize) -> bool {
@@ -1059,7 +1055,7 @@ fn install_probe(base: usize) -> bool {
     for (what, offset, body) in hooks {
         // SAFETY: byte-verified entries (mov/push/sub and `lea` from rsp in the moved bytes, nothing relative); the
         // callbacks read registers and one stack word and write only our atomics.
-        match unsafe { hook_closure_jmp_back(base + offset, body, CallbackOption::None, HookFlags::empty()) } {
+        match unsafe { crate::hook::place_jmp_back(what, base + offset, body, CallbackOption::None, HookFlags::empty()) } {
             Ok(h) => std::mem::forget(h),
             Err(e) => {
                 log::error!("pad_glyphs: hooking {what} failed: {e:?}");

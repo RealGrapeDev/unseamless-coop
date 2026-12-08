@@ -444,6 +444,47 @@ const LINK_REPAIR_LINE: &str = "coop: repairing the side channel to ";
 const RETRY_TRY_LINE: &str = "auto-session: retry ";
 /// Spec 2026-12-07c/01: the standup manager's refusing session-request callback answered a P2P session request.
 const REFUSED_LINE: &str = "session-probe: standup manager refused P2P session request #";
+/// Spec 2026-12-08 02 (member-state probes): the game's transport reported a member disconnected, and a member's close
+/// state ran after it (the travel drop's path).
+const MEMBER_DISCONNECTED_LINE: &str = "session_probe: member member-disconnected ";
+const MEMBER_CLOSE_LINE: &str = "session_probe: member member-close ";
+
+/// Cross review of build 25: a partner's goodbye (session_flow) and this game's own (coop): a member close after one is
+/// a normal leave, not a drop.
+const PEER_GOODBYE_LINE: &str = "session_flow: goodbye from ";
+const OWN_GOODBYE_LINE: &str = "coop: said goodbye";
+
+/// The first `peer-` tag after `marker` in `line` (trailing punctuation dropped).
+fn tag_after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    let (_, rest) = line.split_once(marker)?;
+    rest.split_whitespace().find(|w| w.starts_with("peer-")).map(|w| w.trim_end_matches([':', ',', ';']))
+}
+
+/// A member close after a transport "disconnected" line (pure). Cross review of build 25: paired by the member's peer
+/// tag (another member's close does not count), and left out when a goodbye (the partner's, or this game's own leave)
+/// came since that member's last close: a normal leave, not a drop.
+fn closed_by_transport(text: &str) -> bool {
+    // Per peer: the line of its last disconnect, of its last goodbye, and of its last close.
+    let mut peers: std::collections::HashMap<&str, (Option<usize>, Option<usize>, usize)> = std::collections::HashMap::new();
+    let mut own_bye: Option<usize> = None;
+    for (i, line) in text.lines().enumerate() {
+        if line.contains(OWN_GOODBYE_LINE) {
+            own_bye = Some(i);
+        } else if let Some(tag) = tag_after(line, PEER_GOODBYE_LINE) {
+            peers.entry(tag).or_insert((None, None, 0)).1 = Some(i);
+        } else if let Some(tag) = tag_after(line, MEMBER_DISCONNECTED_LINE) {
+            peers.entry(tag).or_insert((None, None, 0)).0 = Some(i);
+        } else if let Some(tag) = tag_after(line, MEMBER_CLOSE_LINE) {
+            let p = peers.entry(tag).or_insert((None, None, 0));
+            let since = |at: Option<usize>| at.is_some_and(|a| a >= p.2);
+            if since(p.0) && !since(p.1) && !since(own_bye) {
+                return true;
+            }
+            *p = (None, None, i);
+        }
+    }
+    false
+}
 
 /// One retry try line: `auto-session: retry ` then a digit (the armed line goes on with `series`) (pure).
 fn is_retry_try(line: &str) -> bool {
@@ -483,6 +524,9 @@ pub fn log_flags(text: &str) -> Vec<&'static str> {
     if text.contains(REFUSED_LINE) {
         flags.push("session request refused");
     }
+    if closed_by_transport(text) {
+        flags.push("member closed by transport");
+    }
     flags
 }
 
@@ -509,6 +553,7 @@ fn staged_flags(root: &Path, names: &[String]) -> Vec<&'static str> {
         "link repaired",
         "retried by itself",
         "session request refused",
+        "member closed by transport",
     ];
     flags.sort_by_key(|f| order.iter().position(|o| o == f));
     flags
@@ -727,6 +772,49 @@ mod tests {
         std::fs::write(folder.join("logs").join("b.log"), format!("{other}\n")).unwrap();
         let names: Vec<String> = vec!["logs/a.log".into(), "logs/b.log".into()];
         assert_eq!(staged_flags(&folder, &names), ["retried by itself", "session request refused"]);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Spec 2026-12-08 02: a member close after the transport's "disconnected" raises its flag, last in the order; a close
+    /// alone or a disconnect alone does not.
+    #[test]
+    fn member_closed_by_transport_flag() {
+        let disconnected = "08:21:09 INFO session_probe: member member-disconnected 3 ms ago - member 0x1 peer-ab12 +0x150 1";
+        let close = "08:21:09 INFO session_probe: member member-close 1 ms ago - member 0x1 peer-ab12 +0x150 1 +0x68 0";
+        let refused = "12:00:04 INFO session-probe: standup manager refused P2P session request #1 from peer-ab12 | link none";
+        assert_eq!(log_flags(&format!("{disconnected}
+{close}
+")), ["member closed by transport"]);
+        assert_eq!(log_flags(close), Vec::<&str>::new(), "a close with no transport disconnect");
+        assert_eq!(log_flags(disconnected), Vec::<&str>::new(), "a disconnect not closed");
+        assert_eq!(log_flags(&format!("{close}
+{disconnected}
+")), Vec::<&str>::new(), "the close came first");
+        assert_eq!(log_flags(&format!("{disconnected}
+{close}
+{refused}
+")), ["session request refused", "member closed by transport"]);
+        // Cross review of build 25: paired by peer; a goodbye (the partner's or this game's own) makes it a leave.
+        let other_close = close.replace("peer-ab12", "peer-cd34");
+        assert_eq!(log_flags(&format!("{disconnected}\n{other_close}\n")), Vec::<&str>::new(), "another member's close");
+        let bye = "08:21:08 INFO session_flow: goodbye from peer-ab12: left";
+        assert_eq!(log_flags(&format!("{bye}\n{disconnected}\n{close}\n")), Vec::<&str>::new(), "the partner said goodbye");
+        let own = "08:21:08 INFO coop: said goodbye (code 1)";
+        assert_eq!(log_flags(&format!("{own}\n{disconnected}\n{close}\n")), Vec::<&str>::new(), "this game left");
+        // A goodbye before an earlier close does not cover a later drop of the same member.
+        assert_eq!(
+            log_flags(&format!("{bye}\n{disconnected}\n{close}\n{disconnected}\n{close}\n")),
+            ["member closed by transport"],
+            "a later drop after a rejoin"
+        );
+        let folder = temp_folder("flags-member-close");
+        std::fs::write(folder.join("logs").join("a.log"), format!("{disconnected}
+{close}
+")).unwrap();
+        std::fs::write(folder.join("logs").join("b.log"), format!("{refused}
+")).unwrap();
+        let names: Vec<String> = vec!["logs/a.log".into(), "logs/b.log".into()];
+        assert_eq!(staged_flags(&folder, &names), ["session request refused", "member closed by transport"]);
         let _ = std::fs::remove_dir_all(&folder);
     }
 

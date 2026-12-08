@@ -94,11 +94,17 @@ fn roster_due(last: Option<&RosterKey>, key: &RosterKey, since_secs: f32, suppre
     last != Some(key) || suppressed > 0 || since_secs >= ROSTER_EVERY_SECS
 }
 
-// Raw discriminants of the SDK enums we read as `u8` (see the module-level safety note). Values from
-// `eldenring::cs::{ChrLoadStatus, ChrUpdateType}` at the pinned rev `8c67a84`; re-derive by reading
-// those enums if a future SDK bump renumbers them.
-pub(crate) const STATUS_ACTIVE: u8 = 2; // ChrLoadStatus::Active
-const UPDATE_REMOTE: u8 = 4; // ChrUpdateType::Remote
+// Raw entry bytes we read as `u8` (see the module-level safety note). 2.7.2.0 does not use the SDK's
+// `ChrLoadStatus` numbering: a live character's entry reads 4 at +8 (the SDK's `chr_load_status`, its
+// `ReadyForActivation`) and 4 at +9 (`chr_update_type`, the entry's target state); 2/2 is a loaded but
+// inactive character (research 2026-12-08, PORT item 157: the build 24 census on the host had 15 enemies
+// at 4/4 and 45 at 2/2, this player and a present partner always 4/4, a partner away or loading 2/2;
+// claim_watch, boss_rules and the other set walks of this fork already gate on 4). Build 24 and earlier
+// gated on the SDK's `Active` = 2 here: the detail and the camera lever only ever read inactive entries.
+pub(crate) const STATUS_ACTIVE: u8 = 4;
+/// The entry's +9 byte for a live (and so, for another player, networked) phantom: the SDK names 4 `Remote`; in
+/// 2.7.2.0 every live entry reads 4 there, this player's own included (it is excluded by address).
+const UPDATE_REMOTE: u8 = 4;
 
 /// One `player_chr_set` slot as the probe sees it. Entry-level fields are always readable; `detail`
 /// is `Some` only for an `Active` entry (the only status at which dereferencing the `ChrIns` is
@@ -177,15 +183,16 @@ fn phantom_tag(addr: usize) -> String {
     format!("p{:06x}", (addr >> 4) & 0xff_ffff)
 }
 
-/// Render a raw `ChrLoadStatus` as `2 (Active)`. An unnamed value is a genuine finding, not noise —
-/// print it rather than hiding it behind a `Debug` impl that couldn't have been constructed.
+/// Render a raw entry status as `4 (Active)`. An unnamed value is a genuine finding, not noise —
+/// print it rather than hiding it behind a `Debug` impl that couldn't have been constructed. 2 and 4 are
+/// named as 2.7.2.0 uses them ([`STATUS_ACTIVE`], PORT item 157); the others keep the SDK's names.
 fn status_text(raw: u8) -> String {
     let name = match raw {
         0 => "Unloaded",
         1 => "Initializing",
-        2 => "Active",
+        2 => "Inactive",
         3 => "NetworkInitializing",
-        4 => "ReadyForActivation",
+        4 => "Active",
         5 => "Unloading",
         _ => return format!("{raw} (UNKNOWN)"),
     };
@@ -239,6 +246,9 @@ pub struct PresenceProbe {
     census_last: String,
     /// `log_budgets`: what the last roster line showed (None: none since the world came back).
     roster_shown: Option<RosterKey>,
+    /// Spec 2026-12-08/14 (`log_budgets`): the census line's gate (the players' part changed, or 30 s) and its clock.
+    census_steady: unseamless_core::log_budget::Steady,
+    census_origin: Option<std::time::Instant>,
 }
 
 impl PresenceProbe {
@@ -255,6 +265,8 @@ impl PresenceProbe {
             announced: false,
             census_last: String::new(),
             roster_shown: None,
+            census_steady: Default::default(),
+            census_origin: None,
         }
     }
 }
@@ -263,6 +275,29 @@ impl Default for PresenceProbe {
     fn default() -> Self {
         Self::new()
     }
+}
+
+impl PresenceProbe {
+    /// docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md decision 1 (`log_budgets`): a changed census is written
+    /// when its players' part changed, else at most every 30 s (build 24: every change, about every 5 s; 295 lines on the
+    /// host, mostly the map characters' counts moving).
+    fn census_due(&mut self, line: &str) -> bool {
+        if !crate::solo_rules::live_log_budgets() {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        let at = now.saturating_duration_since(*self.census_origin.get_or_insert(now)).as_secs_f64();
+        self.census_steady.due(census_key(line), at, unseamless_core::log_budget::STEADY_SECS)
+    }
+}
+
+/// The census line's key (pure): a hash of its players' part (`players status/target/mask ...`), 0 when it has none.
+fn census_key(line: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Some(players) = line.split("| players ").nth(1) else { return 0 };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    players.hash(&mut h);
+    h.finish()
 }
 
 impl Feature for PresenceProbe {
@@ -280,6 +315,7 @@ impl Feature for PresenceProbe {
         if tick.frame.is_multiple_of(300)
             && let Some(line) = crate::sdk::with_instance::<WorldChrMan, _>(chr_census)
             && line != self.census_last
+            && self.census_due(&line)
         {
             log::info!("presence-probe: world characters by load status/update type: {line}");
             self.census_last = line;
@@ -917,6 +953,26 @@ where
 mod tests {
     use super::*;
 
+    /// PORT item 157: a live entry is 4 in 2.7.2.0 (2 is inactive), and the lines name them so.
+    #[test]
+    fn a_live_entry_is_status_4() {
+        assert_eq!(STATUS_ACTIVE, 4);
+        assert_eq!(status_text(STATUS_ACTIVE), "4 (Active)");
+        assert_eq!(status_text(2), "2 (Inactive)");
+        assert_eq!(UPDATE_REMOTE, 4);
+    }
+
+    /// Spec 2026-12-08/14 decision 1: the census is keyed by its players' part only.
+    #[test]
+    fn the_census_is_keyed_by_its_players() {
+        let a = census_key("0 (Unloaded)/0 (Local)=240 | held masks 0x0=240 | players status/target/mask 0:4/4/0x0");
+        let b = census_key("0 (Unloaded)/0 (Local)=217 | held masks 0x7b4=185 | players status/target/mask 0:4/4/0x0");
+        let c = census_key("0 (Unloaded)/0 (Local)=217 | held masks 0x7b4=185 | players status/target/mask 0:4/4/0x0 1:2/2/0x0");
+        assert_eq!(a, b, "the map characters' counts move: same key");
+        assert_ne!(a, c, "a player came: a new key");
+        assert_eq!(census_key("no players part"), 0);
+    }
+
     /// Spec 2026-12-07c/11 decision 2 (`log_budgets`): the roster is written the first time, when a phantom, its status,
     /// update type or block, the self-exclusion or this player's block changes, when edge lines were suppressed, and
     /// otherwise every 30 s (a phantom walking is no change).
@@ -932,7 +988,7 @@ mod tests {
         assert!(!roster_due(Some(&shown), &key(STATUS_ACTIVE, "m10_00_00_00"), 1.0, 0), "same roster");
         assert!(!roster_due(Some(&shown), &shown, 29.9, 0));
         assert!(roster_due(Some(&shown), &shown, ROSTER_EVERY_SECS, 0), "30 s since the last line");
-        assert!(roster_due(Some(&shown), &key(4, "m10_00_00_00"), 1.0, 0), "a status change");
+        assert!(roster_due(Some(&shown), &key(2, "m10_00_00_00"), 1.0, 0), "a status change");
         assert!(roster_due(Some(&shown), &key(STATUS_ACTIVE, "m60_42_36_00"), 1.0, 0), "another block");
         assert!(roster_due(Some(&shown), &RosterKey { exclusion_ok: false, ..shown.clone() }, 1.0, 0));
         assert!(roster_due(Some(&shown), &RosterKey { phantoms: Vec::new(), ..shown.clone() }, 1.0, 0), "the phantom left");

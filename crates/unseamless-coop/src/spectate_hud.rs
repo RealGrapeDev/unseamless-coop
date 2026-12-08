@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 /// Progress kind: this player's HUD gauges (`who` = eight numbers), sent while another player asks or is dead.
 pub const KIND_VITALS: u8 = 24;
@@ -110,7 +110,7 @@ pub fn install(base: usize) {
         return;
     }
     // SAFETY: a byte-checked function entry; the body calls the original first.
-    match unsafe { hook_closure_retn(site, gate_fill, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("spectate_hud: GAUGE_FILL_OFFSET", site, gate_fill, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             log::info!("spectate_hud: the HUD gauge fill hooked at {site:#x}");

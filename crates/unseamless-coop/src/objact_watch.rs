@@ -47,7 +47,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 use crate::door_watch::{Known, cap_open, take_line};
 
@@ -475,7 +475,7 @@ pub fn install(base: usize) {
         };
         // SAFETY: a byte-checked function entry whose stolen bytes (14 or more) hold no relative instruction; the
         // callback only reads registers and logs, then the original runs unchanged.
-        let hook = unsafe { hook_closure_jmp_back(site, callback, CallbackOption::None, HookFlags::empty()) };
+        let hook = unsafe { crate::hook::place_jmp_back(name, site, callback, CallbackOption::None, HookFlags::empty()) };
         match hook {
             Ok(h) => {
                 std::mem::forget(h);
@@ -609,7 +609,7 @@ fn after_finder(man: usize) {
         }
         (changed, walk, summary)
     };
-    if changed && take_line(&FINDER_LOGS, FINDER_LOG_MAX, "objact_watch: finder") {
+    if changed && solo_gate(&FINDER_GATE) && take_line(&FINDER_LOGS, FINDER_LOG_MAX, "objact_watch: finder") {
         let inputs = LATEST.try_lock().ok().and_then(|l| *l).map_or_else(|| "inputs ?".to_string(), |i| inputs_text(&i));
         log::info!(
             "objact_watch: L{load} finder {man:#x}: candidate {} abp {} ({}, {}) {} | enable {} pressed this frame {} shown row {} | {inputs} ({})",
@@ -848,6 +848,31 @@ pub fn tick() {
     });
 }
 
+/// docs/plans/2026-12-08/14-smaller-logs-and-missing-probes.md decision 1 (`log_budgets`): outside a session (the title
+/// screen, a game alone) the finder's lines and its input lines are each written at most every 30 s; in a session every
+/// change, as before (the door prompts these lines diagnose are a session's). (gate, its clock origin)
+type SoloGate = Mutex<Option<(Instant, unseamless_core::log_budget::Steady)>>;
+static FINDER_GATE: SoloGate = Mutex::new(None);
+static INPUTS_GATE: SoloGate = Mutex::new(None);
+static SOLO_GATE_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a finder line is written now (game thread; a busy gate writes it).
+fn solo_gate(gate: &SoloGate) -> bool {
+    if !crate::solo_rules::live_log_budgets() {
+        return true;
+    }
+    let in_session = crate::solo_rules::in_session();
+    let now = Instant::now();
+    let Ok(mut g) = gate.try_lock() else { return true };
+    let (origin, steady) = g.get_or_insert_with(|| (now, Default::default()));
+    let due =
+        unseamless_core::log_budget::out_of_session_due(steady, in_session, now.saturating_duration_since(*origin).as_secs_f64(), unseamless_core::log_budget::STEADY_SECS);
+    if !due && !SOLO_GATE_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::info!("log_budgets: door-prompt finder lines outside a session are written at most every 30 s");
+    }
+    due
+}
+
 /// The finder's game-wide inputs, once per frame; a line once a new value has held for [`INPUTS_SETTLE`].
 fn inputs_frame() {
     let load = crate::world_load::seq();
@@ -868,6 +893,7 @@ fn inputs_frame() {
         settle.step(inputs, Instant::now())
     };
     if let Some(v) = settled
+        && solo_gate(&INPUTS_GATE)
         && take_line(&INPUT_LOGS, INPUT_LOG_MAX, "objact_watch: finder inputs")
     {
         log::info!("objact_watch: L{load} finder inputs (held {} s): {} ({})", INPUTS_SETTLE.as_secs(), inputs_text(&v), crate::door_watch::who_line());

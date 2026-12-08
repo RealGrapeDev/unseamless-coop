@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{GameDataMan, WorldChrMan};
-use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 use crate::solo_rules::{Live, live};
 
@@ -121,7 +121,7 @@ pub fn install(base: usize) {
     }
     // SAFETY: a byte-checked function entry with no relative instruction in its 20 stolen bytes; the body calls the
     // original with the same three arguments unless this module's own leave already brought the player home.
-    match unsafe { hook_closure_retn(site, go_home_hook, CallbackOption::None, HookFlags::empty()) } {
+    match unsafe { crate::hook::place_retn("instant_leave: OnLeave_Limit", site, go_home_hook, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
             READY.store(1, Ordering::Relaxed);

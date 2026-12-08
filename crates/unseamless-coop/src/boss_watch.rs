@@ -242,6 +242,40 @@ pub(crate) fn target_now(handle: u64) -> Option<(Target, u64)> {
     st.bosses.iter().find(|b| b.handle == handle).map(|b| (b.target, b.target_handle))
 }
 
+/// The lines of [`guest_start_line`] this session.
+static GUEST_START_LINES: AtomicU32 = AtomicU32::new(0);
+const GUEST_START_LINES_MAX: u32 = 60;
+
+/// Spec 2026-12-08/04's log list (boss_intro, on the host after a guest started a boss, once a second for 10 s): every
+/// boss bar slot's boss as this game reads it: its anim, HP and AI target ("no AI of this game" when its AI does not
+/// run here: who runs the boss for the guest). Log only, with `boss_target_watch` on; line `n` of `of`.
+pub(crate) fn guest_start_line(n: u32, of: u32) {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || !crate::solo_rules::live_boss_target_watch() {
+        return;
+    }
+    let Some(p) = players() else { return };
+    let mut parts = Vec::new();
+    for handle in crate::boss_rules::boss_view().bars {
+        if handle == 0 || handle as u32 == u32::MAX {
+            continue;
+        }
+        match boss_chr(handle) {
+            Ok(chr) => {
+                let read = read_target(base, chr, &p);
+                parts.push(boss_text(handle, chr, &read, &p, false));
+            }
+            Err(why) => parts.push(format!("boss {handle:#x} {why}")),
+        }
+    }
+    if parts.is_empty() {
+        parts.push("no boss bar up".to_string());
+    }
+    if take_line(&GUEST_START_LINES, GUEST_START_LINES_MAX, "boss_watch: guest start lines") {
+        log::info!("boss_watch: after a guest start ({n}/{of}): {}", parts.join("; "));
+    }
+}
+
 /// Byte-check the functions this module calls (no hook). One line each for the read and the fix; the reserved fix D
 /// names why it is not built.
 pub fn install(base: usize) {
@@ -492,8 +526,11 @@ fn target_hp(read: &Read, p: &Players, held: bool) -> Option<(i32, &'static str)
     let ChrState { hp, dead_flag, .. } = chr_state(chr)?;
     let state = if read.target == Target::ThisPlayer && held {
         "held"
-    } else if hp <= 0 || dead_flag {
+    } else if hp <= 0 {
         "dead"
+    } else if dead_flag {
+        // docs/plans/2026-12-08/13: build 24 called this "dead" (100 lines of a revived copy at HP 522 fighting).
+        "alive, death flag set"
     } else {
         "alive"
     };
@@ -523,6 +560,10 @@ struct Boss {
     readback_at: Option<Instant>,
     /// Its "not readable" line was written (once a fight).
     unread_logged: bool,
+    /// docs/plans/2026-12-08/13: the "fix B skipped" line was written for this stretch with no target.
+    skip_logged: bool,
+    /// Same spec (decision 4): the "targets the dead guest copy" line was written while that case lasts.
+    peer_logged: bool,
 }
 
 impl Boss {
@@ -541,6 +582,8 @@ impl Boss {
             replans: 0,
             readback_at: None,
             unread_logged: false,
+            skip_logged: false,
+            peer_logged: false,
         }
     }
 }
@@ -788,6 +831,11 @@ fn host_frame(st: &mut State, base: usize, p: &Players, handles: &[u64; 3], me: 
     st.was_dead = dead;
     let others = crate::boss_rules::others_alive();
     let other_alive = others > 0 || crate::respawn_target::living_in_fight();
+    // docs/plans/2026-12-08/13: the boss bar slots now (decision 3: an active boss is in one), this player's own fight
+    // mark, and whether the other player's fresh place says dead (decision 4: a held guest sends it, spec decision 1).
+    let bars = crate::boss_rules::boss_view().bars;
+    let this_in_fight = crate::boss_rules::fight_on();
+    let other_held = crate::respawn_target::any_place(|s, age| !s.alive && age <= unseamless_core::wipe::PLACE_FRESH);
     if cx.watch {
         copies_lines(st, p, cx);
     }
@@ -858,13 +906,16 @@ fn host_frame(st: &mut State, base: usize, p: &Players, handles: &[u64; 3], me: 
                 log::info!("boss_retarget: boss {handle:#x} 1 s later: target {}", read.name());
             }
         }
+        let boss_alive = chr_state(chr).is_some_and(|c| c.hp > 0);
         let facts = Facts {
             host: true,
             in_session: true,
             switch: cx.fix,
             fight_on: true,
             in_fight_bosses: true,
-            boss_alive: chr_state(chr).is_some_and(|c| c.hp > 0),
+            boss_alive,
+            boss_active: bars.contains(&handle),
+            this_in_fight,
             target: read.target,
             this_dead_or_held: dead || held,
             other_alive_in_fight: other_alive,
@@ -876,6 +927,33 @@ fn host_frame(st: &mut State, base: usize, p: &Players, handles: &[u64; 3], me: 
             replans_this_fight: b.replans,
         };
         let act = boss_target::retarget(&facts);
+        // docs/plans/2026-12-08/13 decision 3: fix B held back by its new gate, one line per stretch with no target.
+        if read.target != Target::Nothing {
+            b.skip_logged = false;
+        } else if !b.skip_logged
+            && let Some(why) = boss_target::fix_b_skipped(&facts)
+        {
+            b.skip_logged = true;
+            if fight_line(&mut lines.retarget, RETARGET_LINES_MAX, "boss_retarget") {
+                log::info!("boss_watch: fix B skipped - boss {handle:#x} {}", why.text());
+            }
+        }
+        // Decision 4 (log only in build 25: PORT item 129's R1b is not settled, PORT item 155): a boss on the dead, held
+        // guest's copy while this host lives.
+        let copy_hp = read.tag.and_then(|i| p.slots.get(i).copied().flatten()).and_then(|s| chr_state(s.chr)).map(|c| c.hp);
+        let peer = cx.fix && boss_target::dead_peer_target(true, true, boss_alive, read.target, copy_hp, other_held, !dead && !held);
+        if !peer {
+            b.peer_logged = false;
+        } else if !b.peer_logged {
+            b.peer_logged = true;
+            if fight_line(&mut lines.retarget, RETARGET_LINES_MAX, "boss_retarget") {
+                log::info!(
+                    "boss_watch: boss {handle:#x} targets the dead guest copy #{} - {}",
+                    read.tag.unwrap_or(usize::MAX),
+                    if boss_target::PEER_CLEAR_BUILT { "cleared and replanned" } else { "logged only" }
+                );
+            }
+        }
         if act == Act::Leave || !act_allowed(chr, act) {
             continue;
         }
@@ -1118,6 +1196,8 @@ mod tests {
             fight_on: matches!(l, FightLatch::On { .. } | FightLatch::Dead { .. }),
             in_fight_bosses: true,
             boss_alive: true,
+            boss_active: true,
+            this_in_fight: false,
             target: Target::ThisPlayer,
             this_dead_or_held: true,
             other_alive_in_fight: true,
