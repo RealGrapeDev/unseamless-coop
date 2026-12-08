@@ -41,6 +41,7 @@ entry points.
 | `CreateFileW` save-redirect detour | `saves.rs` | ilhook trampoline (`extern "win64"`) | **added** |
 | session create/join probe detours | `session_probe.rs` | ilhook trampoline (`extern "win64"`) | **yes** (in `log_initiation`) — gated (`[debug.probes] session_probe`), off by default |
 | stay-connected leave gates | `stay_connected.rs` | ilhook trampoline (`extern "win64"`) | **yes** — each callback's whole decision body (`gate_leave_session` / `gate_leave_inline`) is wrapped in `catch_unwind`, defaulting to vanilla (forward / jump-to-`ori`) on a panic; only the foreign forward-call to the game trampoline sits outside the firewall (as it must). Gated (`gameplay.stay_connected`), off by default |
+| standup manager session-request callback (`standup_refuse_session`) | `session_probe.rs` | the game's P2P request handler / admit path (`extern "win64"`, inside `SteamAPI_RunCallbacks`) | not needed: panic-free by construction (two atomic stores and `return 1`; no allocation, lock or log). Spec 2026-12-07c/01, PORT item 126 |
 | code patch (`apply`) | `patch.rs` | — (not an entry point) | n/a |
 | Steam networking send/receive/methods | `steam.rs` | — (us → Steam) | n/a |
 | Steam lobby discovery (rung 4) | `steam.rs` | — (us → Steam; poll via `ISteamUtils`) | n/a (poll-based — no foreign→us boundary; see note) |
@@ -132,6 +133,12 @@ peer SteamID), so a panic is unlikely, but the firewall makes the path sound by 
 than relying on a later re-audit.
 Added in the parallel rung-3-RE-prep lane; cross-referenced here so the boundary enumeration stays
 complete.
+
+### `session_probe.rs` — the standup manager's session-request callback (no firewall needed)
+Spec 2026-12-07c/01 (PORT item 126): the standup's connection creator copies `standup_refuse_session` to the manager's
+`+0x40`, which the game calls (`extern "win64"`) from its P2P session-request handler and admit path, on the main thread
+inside `SteamAPI_RunCallbacks` with the dispatcher's lock held. Its body is a `fetch_add` and a `store` on two atomics
+and `return 1`: nothing in it can panic, allocate, lock or log, so no `catch_unwind` is needed (as `proxy.rs`).
 
 ### `patch.rs` — in-place code patch (not an entry point)
 `apply` / `nop_landmark` patch the live game image once, at install, on our own init thread. Nothing

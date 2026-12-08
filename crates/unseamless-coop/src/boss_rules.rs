@@ -114,6 +114,7 @@ use std::time::{Duration, Instant};
 use eldenring::cs::{CSSessionManager, LobbyState, WorldChrMan, WorldChrManDbg};
 use fromsoftware_shared::Subclass;
 use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
+use unseamless_core::wipe::{self, Cam, WipeWhy};
 
 const FIGHT_RECENT: Duration = Duration::from_secs(15);
 const PARTNER_GONE: Duration = Duration::from_secs(3);
@@ -233,6 +234,8 @@ struct Early {
     dead_at: Option<Instant>,
     spectate_began: Option<Instant>,
     cam_probe_done: bool,
+    /// Spec 2026-12-07c/05: the camera's place line (waiting for a living copy), once per hold.
+    wait_logged: bool,
 }
 
 /// What the first step does after a release, until this player is alive again or a load ran.
@@ -298,7 +301,8 @@ impl OwnDeath {
 
     /// The watchdog, once a frame: `held` (or loading) restarts its time, a load or HP back above the floor ends it.
     /// Returns the time since the death began when its "stuck" line is due (once per death).
-    fn watchdog(&mut self, load: u32, held: bool, recovered: bool, now: Instant) -> Option<Duration> {
+    /// 2026-12-07c (spec 05, decision 8): `others_down` (every other player reads down, by copy and place) waits 20 s.
+    fn watchdog(&mut self, load: u32, held: bool, recovered: bool, now: Instant, others_down: bool) -> Option<Duration> {
         let since = self.unheld_since?;
         if self.load != Some(load) || recovered {
             self.unheld_since = None;
@@ -309,7 +313,7 @@ impl OwnDeath {
             return None;
         }
         let unheld = now.saturating_duration_since(since);
-        if !unseamless_core::death_restart::stuck_due(unheld, false, false, self.reported) {
+        if !unseamless_core::death_restart::stuck_due(unheld, false, false, self.reported, others_down) {
             return None;
         }
         self.reported = true;
@@ -1105,11 +1109,15 @@ fn death_watchdog() {
     let held = held();
     let hp = crate::solo_rules::own_hp();
     let recovered = hp.is_some_and(|h| h > unseamless_core::death_restart::HP_FLOOR);
+    // Spec 2026-12-07c/05 (decision 8): asked only while this player's own death is watched.
+    let watched = OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner).unheld_since.is_some();
+    let others_down = watched && in_session() && !alive_by_copy_or_place();
     let due = OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner).watchdog(
         crate::world_load::seq(),
         held || hp.is_none(),
         recovered,
         now,
+        others_down,
     );
     let Some(since) = due else { return };
     let (decision, rva) = crate::solo_rules::last_go_home();
@@ -1131,6 +1139,14 @@ fn partner_rests() -> (u32, u32) {
 
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
+    // Spec 2026-12-07c/05: the game's bar-off (called by the load-end guard only; never hooked).
+    let bar_off_ok = code_reads(base + BAR_OFF_OFFSET, &BAR_OFF_PROLOGUE);
+    BAR_OFF_OK.store(bar_off_ok, Ordering::Relaxed);
+    if bar_off_ok {
+        log::info!("boss_rules: the bar-off at {:#x} reads as charted (the load-end guard may call it)", base + BAR_OFF_OFFSET);
+    } else {
+        log::warn!("boss_rules: the bar-off at {:#x} does not read as expected; the load-end guard only logs", base + BAR_OFF_OFFSET);
+    }
     type Body = fn(*mut Registers, usize) -> usize;
     let hooks: [(&str, usize, &[u8], Body); 4] = [
         ("death sequence start", base + DEATH_START_OFFSET, &DEATH_START_PROLOGUE, gate_start),
@@ -1225,6 +1241,10 @@ fn frame() {
     if let Ok(mut t) = NO_CUTSCENE_SINCE.lock() {
         *t = cutscene_off_since(*t, playing, now);
     }
+    // Spec 2026-12-07c/05: the wipe's life and the load-end guard, before the bars are read (a bar it takes down is
+    // not read as a fight this frame).
+    wipe_frame(now);
+    load_end_guard(now);
     // 2026-12-05 (`fight_needs_boss_here`): a bar counts only while its boss is in this player's area; the filtered
     // test runs (and logs its slots) in a session whatever the switch says.
     let rule = crate::solo_rules::live_fight_needs_boss_here();
@@ -1439,6 +1459,18 @@ pub fn held() -> bool {
     HELD.try_lock().ok().is_some_and(|h| h.is_some()) || EARLY.try_lock().ok().is_some_and(|h| h.is_some())
 }
 
+/// [`held`] with a busy lock told apart (boss_start's host-ready check, where unknown is "not ready"): None when a lock is
+/// held elsewhere (the save entry's hook at times) and the other one does not already say held.
+pub(crate) fn held_known() -> Option<bool> {
+    let held = HELD.try_lock().ok().map(|h| h.is_some());
+    let early = EARLY.try_lock().ok().map(|h| h.is_some());
+    match (held, early) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
 /// Whether this game's player's death was held and has just been released (until it is alive again or a load ran):
 /// the respawn that follows may go next to a living player (respawn_target).
 pub(crate) fn released_from_hold() -> bool {
@@ -1519,7 +1551,13 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
     // story move), with the hold on or off.
     let note = catch_unwind(note_death_start).unwrap_or_default();
     let skip = catch_unwind(AssertUnwindSafe(|| {
+        // Spec 2026-12-07c/05: each early exit for this player's own death writes its reason (first 10 a session per
+        // reason, one per sequence; the release path and an existing hold are not skips).
+        let own_dead = note.own && crate::solo_rules::player_alive() == Some(false);
         if !death_hold_on() {
+            if own_dead {
+                skip_line(if crate::solo_rules::live_death_hold() { Skip::NotArmed } else { Skip::SwitchOff });
+            }
             return false;
         }
         let Ok(mut after) = AFTER.lock() else { return false };
@@ -1542,9 +1580,37 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
         }
         // 2026-12-07b (`death_move_follows`): a guest's own story move after the boss here was beaten is not held.
         if note.guest_story {
+            if own_dead {
+                skip_line(Skip::GuestStory);
+            }
             return false;
         }
-        if !in_session() || partner_alive().is_none() {
+        if !in_session() {
+            if own_dead {
+                skip_line(Skip::NotInSession);
+            }
+            return false;
+        }
+        // Spec 2026-12-07c/05 (decision 7, `hold_by_place`): the other player is alive by this game's copy of it, or by
+        // its fresh place message in this fight (sweep F6: a copy rebuilt by the host's own load read not alive).
+        let by_copy = partner_alive().is_some();
+        let by_place = !by_copy && place_says_alive();
+        if !by_copy && !by_place {
+            if own_dead {
+                skip_line(Skip::NoOtherAlive);
+                // Decision 1 / 9: no one else alive while this player's fight was on: a wipe. Review (findings 9, 11):
+                // only when the others are SEEN down (every other copy at status 4 reads dead, or a fresh place says
+                // dead); a missing or rebuilding copy with no fresh place is unknown, not a wipe.
+                if crate::solo_rules::live_wipe_reset_first() && fight_recent() {
+                    let down_seen = others_seen_down() || place_says_dead();
+                    if wipe::wipe_here(true, true, true, false, down_seen) {
+                        drop(early);
+                        note_wipe(WipeWhy::AllDownHere, &[], None);
+                    } else {
+                        no_wipe_line();
+                    }
+                }
+            }
             return false;
         }
         // 2026-12-03 (test 2): the first step also runs on the host when a guest dies. Only this game's own death is
@@ -1563,6 +1629,7 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
         // The world owner's death in a scripted loss plays the story on (review 2026-12-03, test 2's log: the Grafted
         // Scion's loss cutscene came only after the hold let go): never held.
         if lobby() != Some(LobbyState::Client) && scripted_loss_here() {
+            skip_line(Skip::ScriptedLoss);
             log::info!("boss_rules: died in a scripted loss (map {:#x}) — the game's own story runs, not held", own_block().unwrap_or(0));
             return false;
         }
@@ -1586,12 +1653,16 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
             dead_at,
             spectate_began: None,
             cam_probe_done: false,
+            wait_logged: false,
         });
         log::info!(
             "boss_rules: died with another player alive — holding the death sequence (no YOU DIED){} — {}",
             if fight_recent() { " in a boss fight" } else { "" },
             mark_text(dead_at.map(|t| t.elapsed()))
         );
+        if by_place && crate::door_watch::take_line(&PLACE_LINES, SPEC05_LINES_MAX, "boss_rules: holds by place") {
+            log::info!("boss_rules: held by the other player's place (copy {}, place alive {} ms ago)", other_copy().text(), place_age_ms());
+        }
         true
     }))
     .unwrap_or(false);
@@ -1622,11 +1693,10 @@ fn early_frame() {
     let Ok(mut guard) = EARLY.lock() else { return };
     let Some(early) = guard.as_mut() else { return };
     let partner = partner_alive();
-    match (partner, early.partner_missing_since) {
-        (Some(_), _) => early.partner_missing_since = None,
-        (None, None) => early.partner_missing_since = Some(Instant::now()),
-        _ => {}
-    }
+    // Spec 2026-12-07c/05 (decision 7, `hold_by_place`): a fresh place message saying alive keeps the hold too; the
+    // missing time starts only when neither the copy nor the place says alive (off: the copy alone, build 23).
+    let by_place = partner.is_none() && place_says_alive();
+    early.partner_missing_since = wipe::missing_since(early.partner_missing_since, partner.is_some() || by_place, Instant::now());
     // 2026-12-03 (follow_host): a living player on a trip (or moved by a cutscene) is not "gone"; once its new place
     // has arrived, this player respawns there quietly.
     let trip = crate::follow_host::trip_state();
@@ -1648,6 +1718,7 @@ fn early_frame() {
     }
     // Review of spec 03: this guest's own story move seen right after the hold began (owner decision 6).
     let own_story = guest_story_after_hold();
+    let mut all_gone = false;
     let normal = if own_story {
         Some("this guest's own story move (its death after the boss here was beaten)")
     } else if BOSS_DEFEATS.load(Ordering::Relaxed) != early.defeats {
@@ -1655,6 +1726,7 @@ fn early_frame() {
     } else if partner_rests() != early.rests {
         Some("a living player rested at a grace")
     } else if early.partner_missing_since.is_some_and(|t| t.elapsed() >= partner_gone_after()) {
+        all_gone = true;
         Some("every other player is down or gone")
     } else if !in_session() {
         Some("the session ended")
@@ -1668,6 +1740,10 @@ fn early_frame() {
     if let Some(why) = normal {
         let early = guard.take().expect("checked above");
         drop(guard);
+        // Spec 2026-12-07c/05 (decision 1 / 9): a held death let go because every other player is down, in a fight: a wipe.
+        if all_gone && crate::solo_rules::live_wipe_reset_first() && wipe::wipe_here(in_session(), fight_recent(), true, false, true) {
+            note_wipe(WipeWhy::HeldReleased, &[], None);
+        }
         release_early(early, why, false, None);
         if own_story {
             mark_guest_story("released from the hold: it moves on by itself");
@@ -1740,7 +1816,7 @@ fn early_frame() {
     // 2026-12-05b (`spectate_at_death_end`): spectating begins on the first frame after the game's death mark (the
     // hold), still after every release check above; off: build 20's 4 s. The camera probe runs either way.
     if spectate_due(early.since.elapsed(), crate::solo_rules::live_spectate_at_death_end()) {
-        spectate_early(early, partner);
+        spectate_early(early, partner, by_place);
     }
     cam_probe(early);
 }
@@ -1753,9 +1829,35 @@ fn note_debounce(early: &mut Early) {
     }
 }
 
-fn spectate_early(early: &mut Early, partner: Option<usize>) {
+/// The camera of a held death. Spec 2026-12-07c/05 (decision 7): the living copy; when there is none and the place
+/// says alive (`by_place`), the death camera stays (one line naming the copy it would have followed) until a copy reads
+/// alive. Review (finding 10): the spec's "follow the copy at status 4 although it reads dead" is not built: that copy
+/// is the one the game replaces when the other player re-enters after its reload, and nothing charted shows that the
+/// game clears the camera override (WorldChrManDbg +0xB8, read every frame by the camera and the button player
+/// `0x140509040`) before it frees a remote PlayerIns; build 23 only ever pointed it at a living copy.
+fn spectate_early(early: &mut Early, partner: Option<usize>, by_place: bool) {
     let on = crate::solo_rules::live_boss_spectate();
-    let target = if on { partner } else { None };
+    let copy = if partner.is_none() && by_place { other_copy() } else { CopyState::None };
+    let at_four = match copy {
+        CopyState::Alive(a) | CopyState::Dead(a) => Some(a),
+        CopyState::None | CopyState::Stale => None,
+    };
+    let cam = wipe::camera(partner.is_some(), at_four.is_some(), by_place);
+    let aim = if cam == Cam::Copy { partner } else { None };
+    let target = if on { aim } else { None };
+    if on && by_place && cam != Cam::Copy && !early.wait_logged {
+        early.wait_logged = true;
+        if crate::door_watch::take_line(&PLACE_LINES, SPEC05_LINES_MAX, "boss_rules: holds by place") {
+            let would = match (cam, at_four) {
+                (Cam::CopyByPlace, Some(a)) => format!("its copy {a:#x} reads {}, not followed until it reads alive", copy.text()),
+                _ => format!("no copy here, copy {}", copy.text()),
+            };
+            log::info!(
+                "boss_rules: spectate waits for the partner's living copy (place alive {} ms ago; {would}) - death camera kept",
+                place_age_ms()
+            );
+        }
+    }
     if target == early.cam_target {
         return;
     }
@@ -1966,9 +2068,715 @@ fn rune_log_step(amount: i32, logged: u32) -> (bool, u32) {
     (true, logged + 1)
 }
 
+// ---- docs/plans/2026-12-07c/05-boss-wipe-and-grace.md (live switches `wipe_reset_first`, `hold_by_place`) ----
+
+/// Progress kind 51: the host's "death reset pending" notice (`id` = the fight's first block, `who` = its blocks in hex,
+/// no name). Sent from solo_rules' go-home only after a wipe the host saw (decision 9); a living guest ignores it. A
+/// build 23 peer logs it as an unknown kind and ignores it.
+pub(crate) const KIND_DEATH_RESET: u8 = 51;
+/// The game's bar-off `0x1405ED570(slot)` (EMEVD 2003[11] DisplayBossHealthBar with "disabled": `0x14056D9B1`, its only
+/// caller): empties CSFeMan's slot (+0x5BF0 + slot * 0x20, through `0x14076EFF0`, slots 0-2 bounds-checked) and, with no
+/// bar left (`0x1405F0FE0`) and the player alive, calls the manager `[0x143D74F28]`'s `+0x10` with `0x140A31AF0(_, 0,
+/// 0)` and tail-jumps `0x140257C90`. It hands a null CSFeMan or a null manager to the game's error routine, so both are
+/// read first. No send, no session change, no load (static analysis of 2.7.2.0, docs/PORT-2.7.2.0.md item 130).
+const BAR_OFF_OFFSET: usize = 0x1_405e_d570 - 0x1_4000_0000;
+const BAR_OFF_PROLOGUE: [u8; 8] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xD9];
+/// The manager the bar-off calls when no bar is left (`[0x143D74F28]`, its `+0x10`).
+const BAR_OFF_MANAGER_OFFSET: usize = 0x1_43d7_4f28 - 0x1_4000_0000;
+/// The bar-off reads as charted (install).
+static BAR_OFF_OK: AtomicBool = AtomicBool::new(false);
+/// A wipe this game owes (guest) or saw (host), until the first load end after it + `OWED_AFTER_LOAD`, or the session's
+/// end.
+static WIPE_OWED: Mutex<Option<WipeOwed>> = Mutex::new(None);
+/// The load-end guard (a guest in a session, `wipe_reset_first`): armed `GUARD_ARMED` at each own load end.
+static GUARD: Mutex<Option<Guard>> = Mutex::new(None);
+/// The last load the guard and the wipe's load-end check saw.
+static GUARD_LOAD: AtomicU32 = AtomicU32::new(0);
+/// Lines of this spec (wipe owed, notices, the guard, holds by place), each family capped per session (review, finding
+/// 7: the counts start again at each session's start, [`new_session_lines`]).
+static WIPE_LINES: AtomicU32 = AtomicU32::new(0);
+static NOTICE_LINES: AtomicU32 = AtomicU32::new(0);
+static GUARD_LINES: AtomicU32 = AtomicU32::new(0);
+static PLACE_LINES: AtomicU32 = AtomicU32::new(0);
+const SPEC05_LINES_MAX: u32 = 40;
+/// The hold's skip-reason lines (first [`SKIP_LINES_MAX`] a session per reason, one per own-death sequence).
+static SKIP_LINES: Mutex<ReasonLines> = Mutex::new(ReasonLines::new());
+const SKIP_LINES_MAX: u32 = 10;
+/// The guard takes a bar down at most this often per arm.
+const GUARD_ACTS_MAX: u32 = 3;
+/// In a session on the last frame (the per-session line counts start again at its start).
+static SPEC05_SESSION: AtomicBool = AtomicBool::new(false);
+/// The load (`seq + 1`) whose "no wipe noted" line was written (once per load).
+static NO_WIPE_LOAD: AtomicU32 = AtomicU32::new(0);
+/// The last own load end (its number and when), for a host's notice that comes just after a guest's death restart.
+static LOAD_END_AT: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+/// Review (findings 9, 11): the host's notice counts for a guest whose own death restart's load ended this recently
+/// (the host's notice is sent at its own go-home, which can follow the guest's reload when the host died first).
+const NOTICE_AFTER_RESTART: Duration = Duration::from_secs(10);
+
+/// A wipe owed (decision 1) or, on the host, seen here (decision 9).
+#[derive(Clone, Debug)]
+pub(crate) struct WipeOwed {
+    /// The fight's map blocks (its bar slots' bosses, else this player's block).
+    pub blocks: Vec<u32>,
+    /// The fight's bosses (bar slot handles).
+    pub bosses: Vec<u64>,
+    pub why: WipeWhy,
+    /// Review (findings 9, 11): the host's notice (kind 51) confirmed it. A guest acts (its reset, the load-end check,
+    /// the guard, a followed reset's whole block) only on a confirmed wipe ([`wipe::guest_acts`]).
+    pub confirmed: bool,
+    /// When it was set, in which load, and when the first load end after it came.
+    pub at: Instant,
+    load: u32,
+    load_end: Option<Instant>,
+    /// The load-end check of the reset ran (once per wipe).
+    checked: bool,
+}
+
+/// The load-end guard of one load.
+struct Guard {
+    load: u32,
+    at: Instant,
+    /// Each slot's handle when last seen (a new non-empty handle is a fill).
+    seen: [u64; 3],
+    acts: u32,
+    /// Fills without a wipe owed, for their 5 s follow-up line: (slot, when, handle).
+    follow: Vec<(usize, Instant, u64)>,
+    /// Review (findings 9, 11): fills seen with no confirmed wipe, judged again by their own fill time if the host's
+    /// notice confirms the wipe while the guard is armed (the notice can come after this guest's load end): (slot,
+    /// handle, when it filled).
+    unconfirmed: Vec<(usize, u64, Instant)>,
+}
+
+/// Why the first step did not hold this player's own death (the reason lines).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Skip {
+    SwitchOff,
+    NotArmed,
+    GuestStory,
+    NotInSession,
+    NoOtherAlive,
+    ScriptedLoss,
+}
+
+impl Skip {
+    const COUNT: usize = 6;
+
+    fn text(self) -> &'static str {
+        match self {
+            Skip::SwitchOff => "switch off",
+            Skip::NotArmed => "not armed: the death sequence's first step is not hooked",
+            Skip::GuestStory => "a guest's own story move",
+            Skip::NotInSession => "not in a session",
+            Skip::NoOtherAlive => "no other player alive",
+            Skip::ScriptedLoss => "scripted-loss map",
+        }
+    }
+}
+
+/// The reason lines' budget (pure): one line per reason per own-death sequence (the game polls the first step every
+/// frame while dead), at most [`SKIP_LINES_MAX`] a session per reason.
+struct ReasonLines {
+    sequence: [Option<Instant>; Skip::COUNT],
+    counts: [u32; Skip::COUNT],
+}
+
+impl ReasonLines {
+    const fn new() -> Self {
+        ReasonLines { sequence: [None; Skip::COUNT], counts: [0; Skip::COUNT] }
+    }
+
+    /// Whether `why`'s line is written for the sequence that began at `sequence`.
+    fn take(&mut self, why: Skip, sequence: Instant) -> bool {
+        let i = why as usize;
+        if self.sequence[i] == Some(sequence) || self.counts[i] >= SKIP_LINES_MAX {
+            return false;
+        }
+        self.sequence[i] = Some(sequence);
+        self.counts[i] += 1;
+        true
+    }
+}
+
+/// This game's copy of the other player (the first other entry of the player set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyState {
+    None,
+    /// At entry status 4, alive ([`remote_alive`]).
+    Alive(usize),
+    /// At entry status 4, reading dead (death flag or HP 0).
+    Dead(usize),
+    /// Present at another status (being rebuilt).
+    Stale,
+}
+
+impl CopyState {
+    fn text(self) -> &'static str {
+        match self {
+            CopyState::None => "none",
+            CopyState::Alive(_) => "alive",
+            CopyState::Dead(_) => "dead",
+            CopyState::Stale => "stale",
+        }
+    }
+}
+
+/// [`CopyState`] now: the first alive copy at status 4, else the first copy at status 4, else stale if any other
+/// player's character is in the set.
+fn other_copy() -> CopyState {
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize);
+        let set = &wcm.player_chr_set;
+        let mut state = CopyState::None;
+        for i in 0..set.capacity as usize {
+            // SAFETY: an index inside the set's entry array.
+            let entry = unsafe { set.entries.as_ptr().add(i) };
+            // SAFETY: plain reads of the entry's pointer and status (raw byte).
+            let (chr, status) = unsafe {
+                (
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)),
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status).cast::<u8>()),
+                )
+            };
+            let Some(chr) = chr else { continue };
+            let addr = chr.as_ptr() as usize;
+            if Some(addr) == main {
+                continue;
+            }
+            if status != 4 {
+                if state == CopyState::None {
+                    state = CopyState::Stale;
+                }
+                continue;
+            }
+            // SAFETY: a remote player at the normal active status.
+            if remote_alive(unsafe { chr.as_ref() }) {
+                return CopyState::Alive(addr);
+            }
+            if !matches!(state, CopyState::Dead(_)) {
+                state = CopyState::Dead(addr);
+            }
+        }
+        state
+    })
+    .unwrap_or(CopyState::None)
+}
+
+/// The map a held death's place test compares with: this fight's bosses' blocks while a fight is recent, else this
+/// player's own block (decision 7: "in this fight's map").
+fn this_fight_map() -> Option<u32> {
+    if fight_recent() {
+        let bosses = FIGHT_BOSSES.lock().map(|b| *b).unwrap_or([u64::MAX; 3]);
+        if let Some(&b) = wipe::fight_blocks(&bosses, None).first() {
+            return Some(b);
+        }
+    }
+    own_block()
+}
+
+/// Review (findings 9, 11): every other player's copy in this game is present at entry status 4 and reads dead (at
+/// least one). A copy missing or at another status (being rebuilt) is unknown, not down.
+fn others_seen_down() -> bool {
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize);
+        let set = &wcm.player_chr_set;
+        let mut dead = 0;
+        for i in 0..set.capacity as usize {
+            // SAFETY: an index inside the set's entry array.
+            let entry = unsafe { set.entries.as_ptr().add(i) };
+            // SAFETY: plain reads of the entry's pointer and status (raw byte).
+            let (chr, status) = unsafe {
+                (
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)),
+                    std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status).cast::<u8>()),
+                )
+            };
+            let Some(chr) = chr else { continue };
+            if Some(chr.as_ptr() as usize) == main {
+                continue;
+            }
+            // SAFETY: a remote player at the normal active status.
+            if status != 4 || remote_alive(unsafe { chr.as_ref() }) {
+                return false;
+            }
+            dead += 1;
+        }
+        dead > 0
+    })
+    .unwrap_or(false)
+}
+
+/// Review (findings 9, 11): the other player's fresh place message (2 s, this fight's area) says dead.
+fn place_says_dead() -> bool {
+    fight_recent()
+        && this_fight_map().and_then(|m| crate::respawn_target::fresh_place_alive(wipe::PLACE_FRESH, m)) == Some(false)
+}
+
+/// Once per load: this player's death in a fight found no one alive, but nobody was seen down.
+fn no_wipe_line() {
+    let mark = crate::world_load::seq().wrapping_add(1);
+    if NO_WIPE_LOAD.swap(mark, Ordering::Relaxed) == mark {
+        return;
+    }
+    if crate::door_watch::take_line(&WIPE_LINES, SPEC05_LINES_MAX, "boss_rules: wipe lines") {
+        log::info!(
+            "boss_rules: no wipe noted - no other player reads alive, but none is seen down (copy {}, place message {}): unknown, not a wipe",
+            other_copy().text(),
+            place_text()
+        );
+    }
+}
+
+/// Review (finding 7): this spec's line counts are per session; they start again when a session begins.
+fn new_session_lines() {
+    for c in [&WIPE_LINES, &NOTICE_LINES, &GUARD_LINES, &PLACE_LINES] {
+        c.store(0, Ordering::Relaxed);
+    }
+    if let Ok(mut l) = SKIP_LINES.lock() {
+        *l = ReasonLines::new();
+    }
+    crate::flag_sync::wipe_lines_new_session();
+}
+
+/// Whether the other player's fresh place message says alive in this fight (decision 7; `hold_by_place` on, a fight
+/// recent).
+fn place_says_alive() -> bool {
+    if !crate::solo_rules::live_hold_by_place() || !fight_recent() {
+        return false;
+    }
+    let place = this_fight_map()
+        .and_then(|m| crate::respawn_target::fresh_place_alive(wipe::PLACE_FRESH, m))
+        .map(|alive| (alive, Duration::ZERO, true));
+    wipe::other_alive(false, true, place)
+}
+
+/// Decision 7: another player is alive by this game's copy of it, or by its fresh place message.
+fn alive_by_copy_or_place() -> bool {
+    let copy = partner_alive().is_some();
+    wipe::other_alive(copy, false, None) || place_says_alive()
+}
+
+/// The place message's part of the lines: "{age} ms ago says alive|dead" or "none".
+fn place_text() -> String {
+    match crate::respawn_target::newest_place() {
+        Some((s, age)) => format!("{} ms ago says {}", age.as_millis(), if s.alive { "alive" } else { "dead" }),
+        None => "none".to_string(),
+    }
+}
+
+/// The age of the newest place message, in ms, for the lines.
+fn place_age_ms() -> u128 {
+    crate::respawn_target::newest_place().map_or(0, |(_, age)| age.as_millis())
+}
+
+/// One skip-reason line (only for this player's own death; first 10 a session per reason, one per sequence).
+fn skip_line(why: Skip) {
+    let Some(began) = OWN_DEATH.lock().unwrap_or_else(PoisonError::into_inner).began_in(crate::world_load::seq()) else {
+        return;
+    };
+    let due = SKIP_LINES.lock().map(|mut l| l.take(why, began)).unwrap_or(false);
+    if due {
+        log::info!("boss_rules: hold skipped ({}; copy {}, place message {})", why.text(), other_copy().text(), place_text());
+    }
+}
+
+/// Sets (or widens) the wipe this game owes or saw (decision 1 / 9) and writes its line once per load. `after_load`: the
+/// host's notice taken just after this guest's death restart load ended (at that moment): the wipe belongs to the load
+/// before, whose load end that was.
+fn note_wipe(why: WipeWhy, extra: &[u32], after_load: Option<Instant>) {
+    let bosses: Vec<u64> =
+        FIGHT_BOSSES.lock().map(|b| b.iter().copied().filter(|h| *h as u32 != u32::MAX).collect()).unwrap_or_default();
+    let mut blocks = wipe::fight_blocks(&bosses, own_block());
+    for b in extra {
+        if *b != 0 && *b != u32::MAX && !blocks.contains(b) {
+            blocks.push(*b);
+        }
+    }
+    let now = Instant::now();
+    let (load, load_end) = match after_load {
+        Some(t) => (crate::world_load::seq().wrapping_sub(1), Some(t)),
+        None => (crate::world_load::seq(), None),
+    };
+    let confirmed = why == WipeWhy::HostNotice;
+    let mut owed = WIPE_OWED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(o) = owed.as_mut().filter(|o| o.load == load && (after_load.is_some() || o.load_end.is_none())) {
+        for b in blocks {
+            if !o.blocks.contains(&b) {
+                o.blocks.push(b);
+            }
+        }
+        let newly = confirmed && !o.confirmed;
+        o.confirmed |= confirmed;
+        drop(owed);
+        if newly && crate::door_watch::take_line(&WIPE_LINES, SPEC05_LINES_MAX, "boss_rules: wipe lines") {
+            log::info!("boss_rules: wipe owed - confirmed by the host's notice");
+        }
+        return;
+    }
+    let line = blocks_line(&blocks);
+    let boss_line = bosses.iter().map(|h| format!("{h:#x}")).collect::<Vec<_>>().join(", ");
+    *owed = Some(WipeOwed { blocks, bosses, why, confirmed, at: now, load, load_end, checked: false });
+    drop(owed);
+    if crate::door_watch::take_line(&WIPE_LINES, SPEC05_LINES_MAX, "boss_rules: wipe lines") {
+        let guest = lobby() == Some(LobbyState::Client);
+        log::info!(
+            "boss_rules: wipe owed - blocks [{line}] bosses [{boss_line}] ({}){}",
+            why.text(),
+            if guest && !confirmed { "; acted on only once the host's notice confirms it" } else { "" }
+        );
+    }
+}
+
+/// `0xa000000, 0x3c2a2400` (for the lines).
+fn blocks_line(blocks: &[u32]) -> String {
+    blocks.iter().map(|b| format!("{b:#x}")).collect::<Vec<_>>().join(", ")
+}
+
+/// The wipe this guest owes (or the host saw), if any.
+pub(crate) fn wipe_owed() -> Option<WipeOwed> {
+    WIPE_OWED.lock().ok().and_then(|o| o.clone())
+}
+
+/// The wipe a guest acts on (review, findings 9 and 11): owed and confirmed by the host's notice.
+pub(crate) fn wipe_to_act_on() -> Option<WipeOwed> {
+    wipe_owed().filter(|o| wipe::guest_acts(o.confirmed))
+}
+
+/// Whether this game saw a wipe itself (its own death found no one alive in a fight, or its hold was let go because
+/// every other player is down or gone): solo_rules' go-home sends the notice on the host then.
+pub(crate) fn wiped_here() -> bool {
+    WIPE_OWED.lock().ok().is_some_and(|o| o.as_ref().is_some_and(|o| o.why.seen_here()))
+}
+
+/// The blocks a followed world reset clears whole (decision 4): only a confirmed wipe's, while it is owed. Review
+/// (findings 1, 12): not the last fight's bosses' blocks (`FIGHT_BOSSES` is never cleared), so a rest or a field death
+/// long after a fight keeps build 23's newest-56 rule with every cleared flag asked about.
+pub(crate) fn reset_fight_blocks() -> Vec<u32> {
+    wipe_to_act_on().map(|o| o.blocks).unwrap_or_default()
+}
+
+/// From flag_sync's progress dispatch: the host's "death reset pending" (kind 51, decision 9).
+pub(crate) fn on_death_reset_pending(who: &str) {
+    let _ = catch_unwind(AssertUnwindSafe(|| death_reset_pending(who)));
+}
+
+fn death_reset_pending(who: &str) {
+    if lobby() != Some(LobbyState::Client) {
+        return;
+    }
+    let say = |text: String| {
+        if crate::door_watch::take_line(&NOTICE_LINES, SPEC05_LINES_MAX, "boss_rules: death reset notices") {
+            log::info!("{text}");
+        }
+    };
+    if !crate::solo_rules::live_wipe_reset_first() {
+        say("boss_rules: death reset pending received - ignored (wipe_reset_first is off)".to_string());
+        return;
+    }
+    let Some(blocks) = wipe::parse_blocks(who) else {
+        say("boss_rules: death reset pending received - ignored (its blocks do not read)".to_string());
+        return;
+    };
+    let dead = crate::solo_rules::player_alive() == Some(false);
+    let this_held = held();
+    let restart = own_death_restart() || released_from_hold();
+    // Review (findings 9, 11): a guest whose own death restart's load ended moments ago is still in that wipe (the host
+    // died first and its go-home came after the guest's reload).
+    let after_load = if dead || this_held || restart { None } else { restart_load_ended() };
+    if !wipe::owe_on_notice(dead, this_held, restart || after_load.is_some()) {
+        say("boss_rules: death reset pending received - ignored (this player is alive)".to_string());
+        return;
+    }
+    let what = if dead {
+        "dead".to_string()
+    } else if this_held {
+        "held".to_string()
+    } else if let Some(t) = after_load {
+        format!("restarted: its death restart's load ended {} ms ago", t.elapsed().as_millis())
+    } else {
+        "restarting".to_string()
+    };
+    say(format!("boss_rules: death reset pending received - wipe owed (this player {what}; blocks [{}])", blocks_line(&blocks)));
+    note_wipe(WipeWhy::HostNotice, &blocks, after_load);
+}
+
+/// When this guest's own death restart's load ended, if that was the last load and within [`NOTICE_AFTER_RESTART`].
+fn restart_load_ended() -> Option<Instant> {
+    if crate::solo_rules::last_load_kind() != crate::leave_watch::Arm::DeathLoad {
+        return None;
+    }
+    let load = crate::world_load::seq();
+    LOAD_END_AT
+        .lock()
+        .ok()
+        .and_then(|l| *l)
+        .filter(|(l, t)| *l == load && t.elapsed() <= NOTICE_AFTER_RESTART)
+        .map(|(_, t)| t)
+}
+
+/// Per frame, first: the wipe's life (dropped at the session's end or `OWED_AFTER_LOAD` after the first load end after
+/// it), and at each own load end the wipe's reset check (flag_sync) and the guard's arm.
+fn wipe_frame(now: Instant) {
+    let load = crate::world_load::seq();
+    let session = in_session();
+    if session && !SPEC05_SESSION.swap(true, Ordering::Relaxed) {
+        new_session_lines();
+    } else if !session {
+        SPEC05_SESSION.store(false, Ordering::Relaxed);
+    }
+    let new_load = GUARD_LOAD.swap(load, Ordering::Relaxed) != load;
+    let mut check: Option<(Vec<u32>, Instant)> = None;
+    if let Ok(mut owed) = WIPE_OWED.lock() {
+        let drop_it = match owed.as_mut() {
+            None => false,
+            Some(_) if !session => true,
+            Some(o) => {
+                if o.load != load && o.load_end.is_none() {
+                    o.load_end = Some(now);
+                }
+                // Review (findings 9, 11): the load-end check only for a wipe the host's notice confirmed; a notice that
+                // comes after the load end confirms it later, and the check runs then.
+                if o.load != load && !o.checked && wipe::guest_acts(o.confirmed) {
+                    o.checked = true;
+                    check = Some((o.blocks.clone(), o.at));
+                }
+                o.load_end.is_some_and(|t| now.saturating_duration_since(t) >= wipe::OWED_AFTER_LOAD)
+            }
+        };
+        if drop_it {
+            *owed = None;
+        }
+    }
+    let guest = lobby() == Some(LobbyState::Client);
+    let on = crate::solo_rules::live_wipe_reset_first();
+    if let Some((blocks, at)) = check
+        && guest
+        && on
+    {
+        crate::flag_sync::wipe_load_end(&blocks, at);
+    }
+    if !new_load {
+        return;
+    }
+    if let Ok(mut l) = LOAD_END_AT.lock() {
+        *l = Some((load, now));
+    }
+    if let Ok(mut g) = GUARD.lock() {
+        *g = (guest && session && on)
+            .then(|| Guard { load, at: now, seen: [u64::MAX; 3], acts: 0, follow: Vec::new(), unconfirmed: Vec::new() });
+    }
+}
+
+/// The load-end guard (decision 3), every frame before the bars are read: a slot that fills while armed is logged;
+/// with a wipe owed the fight ends and the game's bar-off takes the bar down; without one the host's place is logged
+/// now and 5 s later, nothing written.
+fn load_end_guard(now: Instant) {
+    let Ok(mut guard) = GUARD.lock() else { return };
+    let Some(g) = guard.as_mut() else { return };
+    let since = now.saturating_duration_since(g.at);
+    let armed = wipe::guard_armed(since);
+    if !armed && g.follow.is_empty() {
+        *guard = None;
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    let fe = peek::<usize>(base + FE_MAN_OFFSET);
+    let handles: [u64; 3] = if fe >= 0x10000 {
+        [0, 1, 2].map(|slot| peek::<u64>(fe + BOSS_BARS + slot * 0x20 + 8))
+    } else {
+        [u64::MAX; 3]
+    };
+    // The follow-ups (log only).
+    let mut due = Vec::new();
+    g.follow.retain(|&(slot, at, handle)| {
+        let ready = now.saturating_duration_since(at) >= wipe::GUARD_FOLLOW_UP;
+        if ready {
+            due.push((slot, handle));
+        }
+        !ready
+    });
+    for (slot, handle) in due {
+        if crate::door_watch::take_line(&GUARD_LINES, SPEC05_LINES_MAX, "boss_rules: load-end guard lines") {
+            log::info!(
+                "boss_rules: bar slot {slot} (boss {handle:#x}) 5 s later: host place {}; slot now {} - left as is",
+                host_place_text(),
+                if handles[slot] as u32 == u32::MAX { "empty" } else { "filled" }
+            );
+        }
+    }
+    if !armed {
+        return;
+    }
+    let load = g.load;
+    let owed_record = wipe_to_act_on();
+    // (slot, handle, when it filled, judged again after a late confirmation)
+    let mut fills: Vec<(usize, u64, Instant, bool)> = Vec::new();
+    for (slot, &handle) in handles.iter().enumerate() {
+        let filled = handle as u32 != u32::MAX;
+        if !filled || g.seen[slot] == handle {
+            g.seen[slot] = handle;
+            continue;
+        }
+        g.seen[slot] = handle;
+        fills.push((slot, handle, now, false));
+    }
+    if owed_record.is_some() {
+        for (slot, handle, at) in std::mem::take(&mut g.unconfirmed) {
+            if handles[slot] == handle {
+                fills.push((slot, handle, at, true));
+            }
+        }
+    }
+    for (slot, handle, fill_at, late) in fills {
+        // Review (findings 8, 9, 11): only a wipe the host's notice confirmed, only its own fight's bar, only the
+        // stale refill that comes with the load's first event scripts (judged by the fill's own time), and never
+        // while the host's place (sent since this load ended) says it fights: a real retry keeps its bar.
+        let owed = owed_record.is_some();
+        let since = fill_at.saturating_duration_since(g.at);
+        let started = crate::draw_watch::events_started(load).map(|t| fill_at.saturating_duration_since(t));
+        let events = match started {
+            Some(d) => format!("{} ms after events started", d.as_millis()),
+            None => "events not started as far as draw_watch saw".to_string(),
+        };
+        let block = (handle >> 32) as u32;
+        let its_fight = owed_record.as_ref().is_some_and(|o| o.bosses.contains(&handle) || o.blocks.contains(&block));
+        let stale = wipe::stale_refill_window(since, started);
+        let host_fighting =
+            crate::respawn_target::newest_place().is_some_and(|(s, age)| s.alive && s.fight && age < now.saturating_duration_since(g.at));
+        let acts = wipe::guard_acts(true, owed, armed, its_fight, stale, host_fighting);
+        let again = if late {
+            format!(" (judged again: the host's notice confirmed the wipe {} ms after it filled)", now.saturating_duration_since(fill_at).as_millis())
+        } else {
+            String::new()
+        };
+        if crate::door_watch::take_line(&GUARD_LINES, SPEC05_LINES_MAX, "boss_rules: load-end guard lines") {
+            let verdict = if acts {
+                "takes it down".to_string()
+            } else if !owed {
+                format!("no confirmed wipe{}", if wipe_owed().is_some() { " (one owed, not confirmed by the host)" } else { "" })
+            } else if !its_fight {
+                "leaves it (another fight's bar)".to_string()
+            } else if !stale {
+                "leaves it (past the stale refill's window: a real attempt)".to_string()
+            } else {
+                "leaves it (the host's place says it fights)".to_string()
+            };
+            log::info!(
+                "boss_rules: bar slot {slot} filled {} ms after load end ({events}): boss {handle:#x} block {block:#x}; wipe owed {owed}{}; host place {}; guard {verdict}{again}",
+                since.as_millis(),
+                match &owed_record {
+                    Some(o) if o.bosses.contains(&handle) => " (its boss)",
+                    Some(o) if o.blocks.contains(&block) => " (its block)",
+                    Some(_) => " (another boss)",
+                    None => "",
+                },
+                host_place_text()
+            );
+        }
+        if acts {
+            if g.acts >= GUARD_ACTS_MAX {
+                continue;
+            }
+            g.acts += 1;
+            end_stale_fight(slot);
+        } else if !late {
+            if !owed {
+                g.unconfirmed.push((slot, handle, fill_at));
+            }
+            g.follow.push((slot, now, handle));
+        }
+    }
+}
+
+/// The host's place for the guard's lines: "alive {a} fight {f} ({age} ms ago)" or "none".
+fn host_place_text() -> String {
+    match crate::respawn_target::newest_place() {
+        Some((s, age)) => format!("alive {} fight {} ({} ms ago)", s.alive, s.fight, age.as_millis()),
+        None => "none".to_string(),
+    }
+}
+
+/// A stale bar after a wipe: the bar comes down through the game's own bar-off and this game's fight ends (its place
+/// goes out on the next tick). Review (finding 5): when the bar-off is not available nothing is written (the bar would
+/// turn the fight back on the next frame): one line only.
+fn end_stale_fight(slot: usize) {
+    if let Err(why) = bar_off_ready() {
+        if crate::door_watch::take_line(&GUARD_LINES, SPEC05_LINES_MAX, "boss_rules: load-end guard lines") {
+            log::info!("boss_rules: stale bar after a wipe - bar-off not available ({why}); nothing written, the bar stays");
+        }
+        return;
+    }
+    bar_off(slot);
+    if let Ok(mut f) = FIGHT_ON.lock() {
+        *f = None;
+    }
+    if let Ok(mut t) = LAST_FIGHT.lock() {
+        *t = None;
+    }
+    if FIGHT_WAS.swap(false, Ordering::Relaxed) {
+        crate::respawn_target::send_soon();
+    }
+    if crate::door_watch::take_line(&GUARD_LINES, SPEC05_LINES_MAX, "boss_rules: load-end guard lines") {
+        log::info!("boss_rules: stale bar after a wipe - fight ended, bar taken down by the game's bar-off (slot {slot})");
+    }
+}
+
+/// Whether the game's bar-off may be called now (its code as charted, both globals it would report as null present,
+/// no load running).
+fn bar_off_ready() -> Result<(), &'static str> {
+    if !BAR_OFF_OK.load(Ordering::Relaxed) {
+        return Err("its code does not read as charted");
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    if peek::<usize>(base + FE_MAN_OFFSET) < 0x10000 {
+        return Err("no CSFeMan");
+    }
+    let manager = peek::<usize>(base + BAR_OFF_MANAGER_OFFSET);
+    if manager < 0x10000 || peek::<usize>(manager + 0x10) < 0x10000 {
+        return Err("no sound manager");
+    }
+    if crate::join_speed::loading() || crate::join_speed::in_load() {
+        return Err("a load runs");
+    }
+    Ok(())
+}
+
+/// The game's bar-off for `slot` (see [`BAR_OFF_PROLOGUE`]), on the game thread, outside a load; only after
+/// [`bar_off_ready`] said yes on the same frame.
+fn bar_off(slot: usize) {
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: a byte-checked entry taking one i32 (the slot, 0-2, which it bounds-checks itself), called on the game
+    // thread (the per-frame tick) as the event handler calls it, with both globals it would report as null read first.
+    let f: extern "win64" fn(i32) = unsafe { std::mem::transmute(base + BAR_OFF_OFFSET) };
+    f(slot as i32);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/plans/2026-12-07c/05: the first step is polled every frame while dead; each reason writes one line per own
+    /// death sequence, at most 10 a session per reason, and reasons do not share a budget.
+    #[test]
+    fn one_reason_line_per_reason() {
+        let mut lines = ReasonLines::new();
+        let t0 = Instant::now();
+        let first = (0..60).filter(|_| lines.take(Skip::NoOtherAlive, t0)).count();
+        assert_eq!(first, 1, "one line for the sequence's many calls");
+        assert!(lines.take(Skip::NotInSession, t0), "another reason has its own line");
+        assert!(lines.take(Skip::NoOtherAlive, t0 + Duration::from_secs(5)), "a new sequence");
+        for i in 3..=SKIP_LINES_MAX {
+            assert!(lines.take(Skip::NoOtherAlive, t0 + Duration::from_secs(5 * u64::from(i))));
+        }
+        assert!(!lines.take(Skip::NoOtherAlive, t0 + Duration::from_secs(500)), "10 a session");
+        assert!(lines.take(Skip::ScriptedLoss, t0 + Duration::from_secs(500)));
+        let texts: Vec<&str> = [Skip::SwitchOff, Skip::NotArmed, Skip::GuestStory, Skip::NotInSession, Skip::NoOtherAlive, Skip::ScriptedLoss]
+            .iter()
+            .map(|s| s.text())
+            .collect();
+        assert_eq!(texts.len(), Skip::COUNT);
+        assert!(texts.iter().all(|t| !t.is_empty()));
+    }
 
     /// docs/plans/2026-12-07b/03: the game polls the first step every frame while dead; 5 calls within 2 s are one
     /// sequence (one line), a call after a longer gap or in another load is a new one.
@@ -2005,26 +2813,31 @@ mod tests {
     fn the_death_watchdog_reports_once() {
         let mut d = OwnDeath::new();
         let t0 = Instant::now();
-        assert_eq!(d.watchdog(3, false, false, t0), None);
+        assert_eq!(d.watchdog(3, false, false, t0, false), None);
         d.own_call(3, t0);
-        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(9)), None);
-        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(10)), Some(Duration::from_secs(10)));
-        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(20)), None);
+        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(9), false), None);
+        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(10), false), Some(Duration::from_secs(10)));
+        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(20), false), None);
         // Held for a while: the time starts again when the hold ends.
         let mut h = OwnDeath::new();
         h.own_call(3, t0);
-        assert_eq!(h.watchdog(3, true, false, t0 + Duration::from_secs(30)), None);
-        assert_eq!(h.watchdog(3, false, false, t0 + Duration::from_secs(35)), None);
-        assert_eq!(h.watchdog(3, false, false, t0 + Duration::from_secs(40)), Some(Duration::from_secs(40)));
+        assert_eq!(h.watchdog(3, true, false, t0 + Duration::from_secs(30), false), None);
+        assert_eq!(h.watchdog(3, false, false, t0 + Duration::from_secs(35), false), None);
+        assert_eq!(h.watchdog(3, false, false, t0 + Duration::from_secs(40), false), Some(Duration::from_secs(40)));
         // A load ends it.
         let mut l = OwnDeath::new();
         l.own_call(3, t0);
-        assert_eq!(l.watchdog(4, false, false, t0 + Duration::from_secs(11)), None);
-        assert_eq!(l.watchdog(3, false, false, t0 + Duration::from_secs(12)), None);
+        assert_eq!(l.watchdog(4, false, false, t0 + Duration::from_secs(11), false), None);
+        assert_eq!(l.watchdog(3, false, false, t0 + Duration::from_secs(12), false), None);
         // HP back above the floor ends it.
         let mut r = OwnDeath::new();
         r.own_call(3, t0);
-        assert_eq!(r.watchdog(3, false, true, t0 + Duration::from_secs(11)), None);
+        assert_eq!(r.watchdog(3, false, true, t0 + Duration::from_secs(11), false), None);
+        // Spec 2026-12-07c/05 (decision 8): with every other player down it waits 20 s.
+        let mut w = OwnDeath::new();
+        w.own_call(3, t0);
+        assert_eq!(w.watchdog(3, false, false, t0 + Duration::from_secs(10), true), None);
+        assert_eq!(w.watchdog(3, false, false, t0 + Duration::from_secs(20), true), Some(Duration::from_secs(20)));
     }
 
     /// Every scripted-loss map has its story row (boss flag, post-loss grace), and the rows agree with the moves.

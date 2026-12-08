@@ -40,6 +40,9 @@ pub const SEQUENCE_GAP: Duration = Duration::from_secs(2);
 pub const OWN_DEATH_FRESH: Duration = Duration::from_secs(30);
 /// The watchdog: this long after this player's own death began (not held, no load), the restart is called stuck.
 pub const STUCK_AFTER: Duration = Duration::from_secs(10);
+/// 2026-12-07c (spec 05, decision 8): the watchdog's limit while every other player reads down (a wipe: the guest's
+/// go-home waits for "everyone is down", G4's near-miss came 10 s after its death, 0.6 s before its go-home ran).
+pub const STUCK_AFTER_ALL_DOWN: Duration = Duration::from_secs(20);
 /// A guest's own story move: its respawn point became the post-loss grace within this long of its own death's start
 /// (either side). Test 8's guest (G1): the host's fall made the guest's own event set it 2.45 s BEFORE the event killed
 /// the guest (the host moved first: held, build 22); the host's own fall: HP first, the flag and the respawn point
@@ -186,9 +189,10 @@ pub fn site_calls_go_home(opcode: u8, ret: usize, rel32: i32, wrapper: usize) ->
 }
 
 /// The watchdog's verdict: this player's own death has run `unheld_for` without a hold, no load came, and it was not
-/// reported yet.
-pub fn stuck_due(unheld_for: Duration, loaded: bool, held: bool, reported: bool) -> bool {
-    !loaded && !held && !reported && unheld_for >= STUCK_AFTER
+/// reported yet. 2026-12-07c (spec 05): `others_down` (every other player reads down) waits [`STUCK_AFTER_ALL_DOWN`].
+pub fn stuck_due(unheld_for: Duration, loaded: bool, held: bool, reported: bool, others_down: bool) -> bool {
+    let limit = if others_down { STUCK_AFTER_ALL_DOWN } else { STUCK_AFTER };
+    !loaded && !held && !reported && unheld_for >= limit
 }
 
 /// Whether this player's place goes out as dead (respawn_target; cross review of the merged batch): the switch on, this
@@ -433,11 +437,23 @@ mod tests {
 
     #[test]
     fn the_watchdog_fires_once_after_ten_unheld_seconds() {
-        assert!(stuck_due(STUCK_AFTER, false, false, false));
-        assert!(!stuck_due(STUCK_AFTER - Duration::from_millis(1), false, false, false));
-        assert!(!stuck_due(STUCK_AFTER, true, false, false));
-        assert!(!stuck_due(STUCK_AFTER, false, true, false));
-        assert!(!stuck_due(STUCK_AFTER, false, false, true));
+        assert!(stuck_due(STUCK_AFTER, false, false, false, false));
+        assert!(!stuck_due(STUCK_AFTER - Duration::from_millis(1), false, false, false, false));
+        assert!(!stuck_due(STUCK_AFTER, true, false, false, false));
+        assert!(!stuck_due(STUCK_AFTER, false, true, false, false));
+        assert!(!stuck_due(STUCK_AFTER, false, false, true, false));
+    }
+
+    /// Spec 2026-12-07c/05 decision 8: with every other player down the stuck line waits 20 s (G4's guest went home
+    /// through "everyone is down" 10.6 s after its death).
+    #[test]
+    fn the_watchdog_waits_20_s_when_everyone_is_down() {
+        assert!(!stuck_due(STUCK_AFTER, false, false, false, true));
+        assert!(!stuck_due(Duration::from_millis(10_600), false, false, false, true));
+        assert!(!stuck_due(STUCK_AFTER_ALL_DOWN - Duration::from_millis(1), false, false, false, true));
+        assert!(stuck_due(STUCK_AFTER_ALL_DOWN, false, false, false, true));
+        assert!(!stuck_due(STUCK_AFTER_ALL_DOWN, false, false, true, true), "once per death");
+        assert!(!stuck_due(STUCK_AFTER_ALL_DOWN, true, false, false, true), "a load ends it");
     }
 
     /// Cross review: a stray HP-floor mark (the host at 1 HP in the Scion's normal loss, marked by the first step's

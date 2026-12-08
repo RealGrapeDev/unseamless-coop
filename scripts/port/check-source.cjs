@@ -104,6 +104,25 @@ for (const { text } of sources) {
   }
 }
 
+// ---- vtable slots ------------------------------------------------------------------
+// A hook on a condition's test found through its RTTI vtable: the slot must still hold the hooked function (boss_start
+// checks the same slot at install). docs/plans/2026-12-07c/03-boss-starts-for-either-player.md, PORT item 128.
+const VTABLE_SLOTS = [{ vtable: 'REGION_SIDE_VTABLE_OFFSET', slot: 1, target: 'REGION_SIDE_TEST_OFFSET' }];
+out.vtableSlots = [];
+for (const v of VTABLE_SLOTS) {
+  const vt = consts.get(v.vtable);
+  const target = consts.get(v.target);
+  if (!vt || !target) {
+    out.vtableSlots.push(`${v.vtable} slot ${v.slot}: missing constant`);
+    failures.push(`vtable slot ${v.vtable}[${v.slot}]: missing constant (${v.vtable}, ${v.target})`);
+    continue;
+  }
+  const slots = pe.slots(vt.rva, v.slot + 1);
+  const ok = slots[v.slot] === target.rva;
+  out.vtableSlots.push(`${v.vtable} slot ${v.slot} at ${hex(BASE + vt.rva)}: ${ok ? 'matches' : 'DOES NOT MATCH'} (${hex(BASE + target.rva)})`);
+  if (!ok) failures.push(`${v.vtable} slot ${v.slot} is not ${v.target} (${hex(BASE + target.rva)})`);
+}
+
 // ---- boot-patch patterns --------------------------------------------------------
 const execSections = pe.sections.filter((s) => s.exec);
 const parsePattern = (text) => text.trim().split(/\s+/).map((t) => (t === '?' ? -1 : parseInt(t, 16)));
@@ -159,6 +178,10 @@ const ARITY_TARGETS = [
   { hook: 'coop_messages: co-op message queue (row)', file: 'coop_messages.rs', site: 'QUEUE_OFFSET' },
   { hook: 'net_trace: the per-member read', file: 'net_trace.rs', site: 'READ_OFFSET' },
   { hook: 'sign_watch: the NPC sign add', file: 'sign_watch.rs', site: 'SIGN_ADD_OFFSET' },
+  // Register arguments only (rcx, edx, xmm2): listed so a caller that ever passes a stack argument fails here (spec
+  // 2026-12-07c/07, PORT item 132).
+  { hook: 'talk_sync: talk command 129 (dismiss)', file: 'talk_sync.rs', site: 'MELINA_DISMISS_OFFSET' },
+  { hook: 'sign_watch: the sign context', file: 'sign_watch.rs', site: 'SIGN_CONTEXT_OFFSET' },
 ];
 // The store to an outgoing stack slot [rsp+d] (d = 0x20..0x58) that starts at `at`: { slots (a 16-byte store covers
 // two), len }, or null. Encodings: mov r/m,r (88/89), mov r/m,imm (C6/C7 /0), movss/movsd (F3/F2 0F 11), movups/movaps
@@ -262,6 +285,13 @@ const CALL_SITES = [
   { name: 'DEATH_SITE_RVAS[0]', target: 'GO_HOME_WRAPPER_RVA', fn: 'DEATH_SITE_FN_RVAS[0]' },
   { name: 'DEATH_SITE_RVAS[1]', target: 'GO_HOME_WRAPPER_RVA', fn: 'DEATH_SITE_FN_RVAS[1]' },
   { name: 'BOSS_CLEAR_RET_RVA', target: 'GO_HOME_WRAPPER_RVA', fn: null },
+  // A guest's Roundtable trip (spec 2026-12-07c/07, PORT item 132): the WarpPlayer entry's call of the warp core, whose
+  // return address the warp-core hooks see.
+  { name: 'TRIP_CORE_RET_RVA', target: 'WARP_CORE_OFFSET', fn: 'TRIP_WARP_OFFSET' },
+  // docs/plans/2026-12-07/03-fast-enemy-sync.md: the 0x04 sender's call of the timer check (enemy_sync answers "due"
+  // only for it), and the enemy copy's record apply called from its manipulator's update (partner_motion's floor).
+  { name: 'SENDER_RETURN_OFFSET', target: 'TIMER_OFFSET', fn: 'SENDER_FN_OFFSET' },
+  { name: 'ENEMY_APPLY_RETURN_OFFSET', target: 'ENEMY_APPLY_OFFSET', fn: 'ENEMY_UPDATE_OFFSET' },
 ];
 out.callSites = [];
 for (const s of CALL_SITES) {
@@ -290,6 +320,58 @@ for (const s of CALL_SITES) {
 const wrapper = consts.get('GO_HOME_WRAPPER_RVA');
 const hooked = consts.get('GO_HOME_OFFSET');
 if (wrapper && hooked && wrapper.rva !== hooked.rva) failures.push('GO_HOME_WRAPPER_RVA differs from solo_rules GO_HOME_OFFSET');
+// combat_watch tells the hit function's caller by the return address (docs/plans/2026-12-07/01-combat-probes.md, PORT
+// item 137): each charted return address must follow the 3-byte virtual call of slot 7 (through the vtable at +0x38), inside a
+// function, with none of its bytes on a relocated address.
+const VCALL_SITES = [...consts.keys()].filter((n) => n.startsWith('HIT_SITE_RVAS['));
+if (VCALL_SITES.length === 0) failures.push('call site HIT_SITE_RVAS: missing constant');
+for (const name of VCALL_SITES) {
+  const ret = consts.get(name);
+  const at = ret.rva - 3;
+  const isCall = pe.image[at] === 0xff && pe.image[at + 1] === 0x50 && pe.image[at + 2] === 0x38;
+  const inside = !!pe.functionAt(at);
+  const slot = relocatedIn([0, 1, 2].map((i) => at + i));
+  const ok = isCall && inside && slot === -1;
+  out.callSites.push(`${name} at ${hex(BASE + ret.rva)}: ${ok ? 'matches' : 'DOES NOT MATCH'} (a virtual call of slot 7)`);
+  if (!isCall) failures.push(`${name}: the bytes before ${hex(BASE + ret.rva)} are not a virtual call of slot 7`);
+  if (!inside) failures.push(`${name}: ${hex(BASE + ret.rva)} is not inside a function`);
+  if (slot !== -1) failures.push(`${name}: the call before ${hex(BASE + ret.rva)} covers a relocated address at ${hex(BASE + slot)}`);
+}
+
+// ---- session-request landmarks (docs/plans/2026-12-07c/01, PORT item 126) ------------------------------
+// The standup manager's session-request callback (`manager+0x40`) is called by the request handler and the admit path;
+// the game's P2P dispatcher (register, walk, getter of its global) holds the manager's slot. Each landmark must be in the
+// sources as a byte guard (checked above like every guard), and the getter's rel32 must name the dispatcher global.
+const SESSION_REQUEST_GUARDS = [
+  'CONN_CREATOR_PROLOGUE',
+  'SESSION_REQUEST_PROLOGUE',
+  'SESSION_REQUEST_CALL_PROLOGUE',
+  'HOST_ADMIT_PROLOGUE',
+  'ADMIT_RESOLVE_CALL_PROLOGUE',
+  'P2P_REGISTER_PROLOGUE',
+  'P2P_DISPATCH_PROLOGUE',
+  'P2P_DISPATCHER_GET_PROLOGUE',
+];
+out.sessionRequest = [];
+for (const g of SESSION_REQUEST_GUARDS) {
+  const line = out.guards.find((l) => l.startsWith(g + ' at '));
+  if (!line) failures.push(`session request: ${g} is missing from the sources`);
+  else out.sessionRequest.push(line);
+}
+{
+  const getter = consts.get('P2P_DISPATCHER_GET_OFFSET');
+  const global = consts.get('P2P_DISPATCHER_GLOBAL_OFFSET');
+  if (!getter || !global) {
+    failures.push('session request: P2P_DISPATCHER_GET_OFFSET or P2P_DISPATCHER_GLOBAL_OFFSET is missing');
+  } else {
+    const at = getter.rva;
+    const isLoad = pe.image[at] === 0x48 && pe.image[at + 1] === 0x8b && pe.image[at + 2] === 0x05;
+    const target = at + 7 + pe.image.readInt32LE(at + 3);
+    const ok = isLoad && target === global.rva;
+    out.sessionRequest.push(`P2P_DISPATCHER_GET_OFFSET reads ${hex(BASE + target)}: ${ok ? 'the dispatcher global' : 'NOT the dispatcher global'}`);
+    if (!ok) failures.push(`session request: the getter at ${hex(BASE + at)} does not read P2P_DISPATCHER_GLOBAL_OFFSET (${hex(BASE + global.rva)})`);
+  }
+}
 
 // ---- retired landmarks (informational, never a failure) ------------------------------
 // A landmark that was removed from the sources because it never matched in a running game: this

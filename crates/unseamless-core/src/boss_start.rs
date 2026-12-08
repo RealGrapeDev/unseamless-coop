@@ -1,0 +1,874 @@
+//! Either player's body starts the host's boss: the pure decisions behind the cdylib's hook in `boss_start.rs`
+//! (docs/plans/2026-12-07c/03-boss-starts-for-either-player.md, PORT item 128, live switch `boss_start_any_player`).
+//!
+//! Static analysis of 2.7.2.0 (read-only; addresses and words only): every boss start waits on EMEVD 3[2]
+//! IfInoutsideArea(group, inside, entity 10000, the start region, 1), and entity 10000 is each game's own player, so on
+//! the host only the host's body could start the real boss; a guest walking in first only set the fog's "traversed"
+//! flag. The condition is `CS::EcTestRegionSide` (vtable `0x142A62818`): its test (`0x140582390`, vtable slot 1) asks
+//! `0x140582310`, which counts the entity's characters inside (`0x1405E2930`: a single entity goes through
+//! `0x1405F21B0` -> `0x1405F21E0(chr, &region)`, the game's own "is this character in this region") and compares the
+//! count with the float target. Mode 0 (the plain test) writes `count >= target` into bit 0 of `+0x18`.
+//!
+//! On the host in a session, for a recognised boss start's plain "entity 10000 inside, count 1" test that the host's own
+//! body fails, the hook asks the same helper for every living guest copy: one inside makes the verdict true, but only
+//! while the host is ready (loaded, no guest's join open, no cutscene for 1 s, alive, not held). Otherwise the game's own false stands and the
+//! start script re-asks next frame: the start waits, never refuses.
+
+use std::time::{Duration, Instant};
+
+/// EMEVD 2003[11] DisplayBossHealthBar.
+pub const BOSS_BAR: (u32, u32) = (2003, 11);
+/// EMEVD 2004[1] SetCharacterAI (the boss's AI on).
+pub const AI_ON: (u32, u32) = (2004, 1);
+/// EMEVD 3[2] IfInoutsideArea.
+pub const IN_OUT_AREA: (u32, u32) = (3, 2);
+/// The entity id every script uses for its own game's player.
+pub const LOCAL_PLAYER: u32 = 10000;
+/// How long no cutscene must have played on the host before a guest may start its boss.
+pub const CUTSCENE_QUIET: Duration = Duration::from_secs(1);
+/// "Peer copy outside" lines per load (the first events that asked).
+pub const OUTSIDE_LINES_PER_LOAD: u32 = 10;
+/// Decision lines (and, apart, wait lines) per load and per session.
+pub const LINES_PER_LOAD: u32 = 20;
+pub const LINES_PER_SESSION: u32 = 100;
+
+/// Whether an event's instruction list is a boss start (pure): it shows a boss bar (2003[11]), turns a character's AI
+/// on (2004[1]) and tests a region (3[2]). Every logged dump with these three is a boss start (31032810 the cave,
+/// 10002810 Godrick, 10002860 Margit, 10012810, 32012810); the fog gate 9005800 has no bar and no 2004[1], the common
+/// enemy wake-ups 90005250/90005260/90005261 no bar.
+pub fn is_boss_start(ids: &[(u32, u32)]) -> bool {
+    ids.contains(&BOSS_BAR) && ids.contains(&AI_ON) && ids.contains(&IN_OUT_AREA)
+}
+
+/// One `EcTestRegionSide` condition as the hook reads it after the game's own test ran.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegionTest {
+    /// `+0x28`: 0 the plain test (the verdict is the answer now); 1-3 the edge modes.
+    pub mode: u8,
+    /// `+0x29`: 1 "inside", 0 "outside".
+    pub inside: bool,
+    /// `+0x2C`: the entity (10000 = this game's player).
+    pub entity: u32,
+    /// `+0x34`: the count compared with (1.0 for "one character").
+    pub target: f32,
+    /// `+0x38`: the count is a ratio of the group.
+    pub ratio: bool,
+    /// Bit 0 of `+0x18` after the game's own test.
+    pub vanilla: bool,
+}
+
+impl RegionTest {
+    /// The shape a boss start asks: the plain test, inside, entity 10000, one character, not a ratio.
+    pub fn player_inside_shape(&self) -> bool {
+        self.mode == 0 && self.inside && self.entity == LOCAL_PLAYER && self.target == 1.0 && !self.ratio
+    }
+}
+
+/// Another player's copy in this game's player set, as the hook saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopySeen {
+    /// Loaded (entry status 2 or 4), not dead, HP above 0.
+    pub alive: bool,
+    /// The game's own region test for this copy; `None` when a read on the way was refused.
+    pub inside: Option<bool>,
+}
+
+/// What one ask of a region test is, for this rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Not a host in a session, not a boss start, another shape, the host's own body inside, or no living copy.
+    NotOurs,
+    /// Every living copy is outside the region.
+    NoCopyInside,
+    /// No living copy is inside, and this one (index in the list) could not be read: the game's answer stands.
+    CopyUnreadable(usize),
+    /// This living copy (index in the list) is inside the region.
+    CopyInside(usize),
+}
+
+/// Classify one ask (pure). A living copy inside wins over an unreadable one; dead copies never count.
+pub fn ask(host: bool, in_session: bool, boss_start: bool, test: RegionTest, copies: &[CopySeen]) -> Ask {
+    if !host || !in_session || !boss_start || !test.player_inside_shape() || test.vanilla {
+        return Ask::NotOurs;
+    }
+    let living: Vec<(usize, Option<bool>)> = copies.iter().enumerate().filter(|(_, c)| c.alive).map(|(i, c)| (i, c.inside)).collect();
+    if living.is_empty() {
+        return Ask::NotOurs;
+    }
+    if let Some((i, _)) = living.iter().find(|(_, inside)| *inside == Some(true)) {
+        return Ask::CopyInside(*i);
+    }
+    match living.iter().find(|(_, inside)| inside.is_none()) {
+        Some((i, _)) => Ask::CopyUnreadable(*i),
+        None => Ask::NoCopyInside,
+    }
+}
+
+/// The spec's summary of [`ask`] with the switch (pure): `Some(true)` = a guest's body would start the boss (the hook
+/// writes it when the host is ready), `Some(false)` = this rule's case with every living copy outside, `None` = the
+/// game's answer stands with no decision (not this rule's case, the switch off, or a copy unreadable).
+pub fn any_player_starts(host: bool, in_session: bool, switch: bool, boss_start: bool, test: RegionTest, copies: &[CopySeen]) -> Option<bool> {
+    if !switch {
+        return None;
+    }
+    match ask(host, in_session, boss_start, test, copies) {
+        Ask::CopyInside(_) => Some(true),
+        Ask::NoCopyInside => Some(false),
+        Ask::NotOurs | Ask::CopyUnreadable(_) => None,
+    }
+}
+
+/// Why a guest-started boss start waits on the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HostWait {
+    Loading,
+    /// A guest's join is still open on the host (review 2026-12-07: the in-place join's world reset, a rest that
+    /// re-creates every character, runs on the host up to 10 s after the joining copy appears; a boss started in that
+    /// window would be reset mid-fight or mid-intro, a state build 23 could never reach).
+    Joining,
+    Cutscene,
+    Dead,
+    Held,
+}
+
+impl HostWait {
+    pub fn text(self) -> &'static str {
+        match self {
+            HostWait::Loading => "loading",
+            HostWait::Joining => "finishing a guest's join",
+            HostWait::Cutscene => "in a cutscene",
+            HostWait::Dead => "dead",
+            HostWait::Held => "held",
+        }
+    }
+}
+
+/// Whether the host may have its boss started by a guest now (pure), in this order: loaded (no load running, its player
+/// at entry status 4), no guest's join open (`joining` false), no cutscene for [`CUTSCENE_QUIET`], alive, not held (no
+/// spectator hold, no death restart pending). An unreadable input (`None`) is "not ready" for its own reason.
+pub fn host_ready(loaded: Option<bool>, joining: Option<bool>, cutscene_quiet_1s: Option<bool>, alive: Option<bool>, held: Option<bool>) -> Result<(), HostWait> {
+    if loaded != Some(true) {
+        return Err(HostWait::Loading);
+    }
+    if joining != Some(false) {
+        return Err(HostWait::Joining);
+    }
+    if cutscene_quiet_1s != Some(true) {
+        return Err(HostWait::Cutscene);
+    }
+    if alive != Some(true) {
+        return Err(HostWait::Dead);
+    }
+    if held != Some(false) {
+        return Err(HostWait::Held);
+    }
+    Ok(())
+}
+
+/// Whether the cutscene input reads quiet (pure): nothing plays now and nothing played for [`CUTSCENE_QUIET`]. `None` for
+/// either input = unknown (review 2026-12-07: the game's "playing" read takes an unknown manager as not playing, so the
+/// hook passes the last frame's known state and None when the manager was not readable).
+pub fn cutscene_quiet(playing: Option<bool>, idle_for: Option<Duration>) -> Option<bool> {
+    let idle = idle_for?;
+    Some(!playing? && idle >= CUTSCENE_QUIET)
+}
+
+/// The player set entry +9 value of a character that is drawn and updated (2: held, its position not updated).
+pub const UPDATE_DRAWN: u8 = 4;
+/// The player set entry status of a character in the world.
+pub const STATUS_IN_WORLD: u8 = 4;
+
+/// One other player's copy as the player set and the character show it (the facts behind [`copy_alive`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyState {
+    /// The player set entry's load status (4: in the world).
+    pub status: u8,
+    /// The player set entry's update type (+9; 4 drawn and updated, 2 held).
+    pub update: u8,
+    /// `chr_flags1c8` active (its modules wired).
+    pub active: bool,
+    /// Its session entry is there (a Steam id other than 0): a member of the session now.
+    pub member: bool,
+    /// The death flag (ChrIns +0x1C5 bit 7).
+    pub death_flag: bool,
+    pub hp: i32,
+}
+
+/// Whether a copy counts as a living guest's body (pure): in the world (status 4), drawn and updated (update 4), its
+/// modules wired, still a session member, not dead, HP above 0. Review 2026-12-07: a dead guest's faded copy stays at
+/// status 2 / update 2 at its death spot with the death flag cleared (and HP above 0 once the guest respawned) until
+/// revive_players revives it, and a copy whose session entry is gone belongs to a player who left or lost the link;
+/// neither is a body in the region.
+pub fn copy_alive(c: CopyState) -> bool {
+    c.status == STATUS_IN_WORLD && c.update == UPDATE_DRAWN && c.active && c.member && !c.death_flag && c.hp > 0
+}
+
+/// Whether an event id's boss-start answer may be kept for the session (pure): event ids name the same script in every
+/// load, except the map start-up scripts 0 and 50 (a different script in every block), which are kept for the load only.
+pub fn kept_for_session(id: u32) -> bool {
+    id != 0 && id != 50
+}
+
+/// Answers kept for the session at most (more: the session's map starts over).
+pub const RECOGNISED_KEPT: usize = 4096;
+
+/// The recogniser's memory (pure apart from itself): an id's answer from its instruction list is kept for the session
+/// (ids are stable), a start-up script's or a list that could not be read only for the load (review 2026-12-07: one read
+/// per id and load cost several OS memory questions on the first in-world frame of every load with a guest present).
+#[derive(Clone, Debug, Default)]
+pub struct Recognised {
+    session: std::collections::HashMap<u32, bool>,
+    load: u32,
+    this_load: std::collections::HashMap<u32, bool>,
+}
+
+impl Recognised {
+    /// The kept answer for `id` in `load` (None: not asked yet).
+    pub fn get(&mut self, id: u32, load: u32) -> Option<bool> {
+        if self.load != load {
+            self.load = load;
+            self.this_load.clear();
+        }
+        self.session.get(&id).or_else(|| self.this_load.get(&id)).copied()
+    }
+
+    /// Keep `answer` (None: the list could not be read, kept as "no" for this load only).
+    pub fn put(&mut self, id: u32, load: u32, answer: Option<bool>) {
+        if self.load != load {
+            self.load = load;
+            self.this_load.clear();
+        }
+        match answer {
+            Some(yes) if kept_for_session(id) => {
+                if self.session.len() >= RECOGNISED_KEPT {
+                    self.session.clear();
+                }
+                self.session.insert(id, yes);
+            }
+            other => {
+                self.this_load.insert(id, other.unwrap_or(false));
+            }
+        }
+    }
+}
+
+/// A few pointers checked readable, with their answers for one load (pure apart from `ask`). Unlike door_watch's
+/// `Known`, an ask the OS check budget refused (`ask` gives None) is NOT kept: the caller tries again on a later frame
+/// (review 2026-12-07: the copies' links were checked outside the budget, several OS questions in one frame).
+#[derive(Clone, Copy, Debug)]
+pub struct LinkMemo<const N: usize> {
+    load: u32,
+    links: [(usize, bool); N],
+}
+
+impl<const N: usize> LinkMemo<N> {
+    pub const fn new() -> Self {
+        LinkMemo { load: u32::MAX, links: [(0, false); N] }
+    }
+
+    /// Whether link `i` (pointer `ptr`) can be read in `load`: the kept answer for the same pointer, else `ask` (kept
+    /// unless None). A null-like pointer is never readable; a link past `N` is asked every time.
+    pub fn check(&mut self, i: usize, ptr: usize, load: u32, ask: impl FnOnce() -> Option<bool>) -> Option<bool> {
+        if load != self.load {
+            self.load = load;
+            self.links = [(0, false); N];
+        }
+        if ptr < 0x10000 {
+            return Some(false);
+        }
+        let Some(link) = self.links.get_mut(i) else { return ask() };
+        if link.0 == ptr {
+            return Some(link.1);
+        }
+        let ok = ask()?;
+        *link = (ptr, ok);
+        Some(ok)
+    }
+}
+
+impl<const N: usize> Default for LinkMemo<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The boss fog script 9005800's main wait on its prompt (index 21, `0[0]` on the group holding the action button
+/// 3[24]); its region tests before it (index 5, waited on at 7) ask while the player approaches, the one after it (index
+/// 32, waited on at 39) after the walk through the fog (2.7.2.0 dumps; solo_feel checks the same script's shape).
+pub const FOG_PROMPT_WAIT: usize = 21;
+
+/// Where the host's own fog script stood when its region test read true after a guest's start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FogPhase {
+    /// At or before the prompt: the host's body is at the fog, it has not gone through.
+    BeforePrompt(usize),
+    /// Past the prompt: the host went through the fog.
+    PastPrompt(usize),
+    /// The script's place could not be read.
+    Unknown,
+}
+
+/// The phase from the running script's instruction index (pure).
+pub fn fog_phase(index: Option<usize>) -> FogPhase {
+    match index {
+        Some(i) if i > FOG_PROMPT_WAIT => FogPhase::PastPrompt(i),
+        Some(i) => FogPhase::BeforePrompt(i),
+        None => FogPhase::Unknown,
+    }
+}
+
+/// What the hook does for one ask (pure result of [`StartLog::step`]).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Outcome {
+    /// Write verdict true into the condition.
+    pub write: bool,
+    /// Write the "waits" line for this reason (once per reason per event per load).
+    pub wait_line: Option<HostWait>,
+    /// Write the "started" line: `Some(None)` started with no wait, `Some(Some((waited, reasons)))` after waiting.
+    pub start_line: Option<Option<(Duration, Vec<HostWait>)>>,
+    /// Write the "copy inside, switch off" line (once per event per load).
+    pub off_line: bool,
+    /// Write the "copy outside" line (once per event per load, the first [`OUTSIDE_LINES_PER_LOAD`] events a load).
+    pub outside_line: bool,
+    /// Write the "copy unreadable" line (once per event per load).
+    pub unreadable_line: bool,
+    /// A wait ended because every living copy is outside again (nothing started): how long it waited.
+    pub wait_ended: Option<Duration>,
+}
+
+/// One event's lines and wait in the current load.
+#[derive(Clone, Debug, Default)]
+struct EventLog {
+    event: u32,
+    recognised_said: bool,
+    /// The current wait (a copy inside, the host not ready): since when, and its reasons. Cleared when every living copy
+    /// is outside again (review 2026-12-07), so a later start reports only its own wait.
+    waiting_since: Option<Instant>,
+    reasons: Vec<HostWait>,
+    /// The reasons whose "waits" line was written in this load (once per reason per event per load, across waits).
+    wait_said: Vec<HostWait>,
+    started: bool,
+    off_said: bool,
+    outside_said: bool,
+    unreadable_said: bool,
+}
+
+/// The per-load memory of the rule (the cdylib keeps one behind a mutex): which events asked, which waits were said,
+/// which starts ran. A new load forgets everything (the start scripts begin again after a load).
+#[derive(Clone, Debug, Default)]
+pub struct StartLog {
+    load: u32,
+    events: Vec<EventLog>,
+    outside_lines: u32,
+    started_in_load: bool,
+    /// The host-follows lines said in this load: before the prompt, and past it (or with the script's place unknown).
+    approach_said: bool,
+    follow_said: bool,
+}
+
+/// Events kept per load (a load runs a handful of boss starts; more are forgotten oldest first).
+const EVENTS_KEPT: usize = 64;
+
+impl StartLog {
+    /// An empty log (for a `static`).
+    pub const fn new_const() -> Self {
+        StartLog { load: 0, events: Vec::new(), outside_lines: 0, started_in_load: false, approach_said: false, follow_said: false }
+    }
+
+    fn roll(&mut self, load: u32) {
+        if self.load != load {
+            *self = StartLog { load, ..StartLog::default() };
+        }
+    }
+
+    fn entry(&mut self, load: u32, event: u32) -> &mut EventLog {
+        self.roll(load);
+        if let Some(i) = self.events.iter().position(|e| e.event == event) {
+            return &mut self.events[i];
+        }
+        if self.events.len() >= EVENTS_KEPT {
+            self.events.remove(0);
+        }
+        self.events.push(EventLog { event, ..EventLog::default() });
+        self.events.last_mut().expect("just pushed")
+    }
+
+    /// Whether the "event is a boss start" line is due (once per event per load).
+    pub fn recognised(&mut self, load: u32, event: u32) -> bool {
+        let e = self.entry(load, event);
+        !std::mem::replace(&mut e.recognised_said, true)
+    }
+
+    /// What to do for one ask of `event` in `load` (pure apart from `self`).
+    pub fn step(&mut self, load: u32, event: u32, switch: bool, ask: Ask, ready: Result<(), HostWait>, now: Instant) -> Outcome {
+        self.roll(load);
+        let mut out = Outcome::default();
+        match ask {
+            Ask::NotOurs => {}
+            Ask::NoCopyInside => {
+                let e = self.entry(load, event);
+                if !e.started
+                    && let Some(since) = e.waiting_since.take()
+                {
+                    e.reasons.clear();
+                    out.wait_ended = Some(now.saturating_duration_since(since));
+                }
+                let first = !std::mem::replace(&mut e.outside_said, true);
+                if first && self.outside_lines < OUTSIDE_LINES_PER_LOAD {
+                    self.outside_lines += 1;
+                    out.outside_line = true;
+                }
+            }
+            Ask::CopyUnreadable(_) => {
+                out.unreadable_line = !std::mem::replace(&mut self.entry(load, event).unreadable_said, true);
+            }
+            Ask::CopyInside(_) if !switch => {
+                out.off_line = !std::mem::replace(&mut self.entry(load, event).off_said, true);
+            }
+            Ask::CopyInside(_) => match ready {
+                Err(why) => {
+                    let e = self.entry(load, event);
+                    e.waiting_since.get_or_insert(now);
+                    if !e.reasons.contains(&why) {
+                        e.reasons.push(why);
+                    }
+                    if !e.wait_said.contains(&why) {
+                        e.wait_said.push(why);
+                        out.wait_line = Some(why);
+                    }
+                }
+                Ok(()) => {
+                    out.write = true;
+                    let e = self.entry(load, event);
+                    if !std::mem::replace(&mut e.started, true) {
+                        out.start_line = Some(e.waiting_since.map(|t| (now.saturating_duration_since(t), e.reasons.clone())));
+                    }
+                    self.started_in_load = true;
+                }
+            },
+        }
+        out
+    }
+
+    /// Whether a host-follows line may still be due in `load` (a cheap gate before the script's place is read): a guest
+    /// started a boss in this load and the past-the-prompt line was not said yet.
+    pub fn follow_open(&mut self, load: u32) -> bool {
+        self.roll(load);
+        self.started_in_load && !self.follow_said
+    }
+
+    /// Whether the host-follows line for `phase` is due (pure apart from `self`): the host's own body is in a region of a
+    /// fog gate's script (9005800) after a guest started a boss in this load. Review 2026-12-07: the script's region
+    /// test before its prompt reads true while the host only stands at the fog, so that is its own line ("at the fog,
+    /// before its prompt"), once per load, and does not use up the line for going through (past the prompt, or the
+    /// place unknown), also once per load.
+    pub fn host_follows(&mut self, load: u32, phase: FogPhase) -> bool {
+        if !self.follow_open(load) {
+            return false;
+        }
+        match phase {
+            FogPhase::BeforePrompt(_) => !std::mem::replace(&mut self.approach_said, true),
+            FogPhase::PastPrompt(_) | FogPhase::Unknown => !std::mem::replace(&mut self.follow_said, true),
+        }
+    }
+
+    /// Whether any guest-started start ran in `load` (a cheap gate for the host-follows check).
+    pub fn started_in(&self, load: u32) -> bool {
+        self.load == load && self.started_in_load
+    }
+}
+
+/// One line of a kind capped per load and per session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Take {
+    Write,
+    /// The first line over the load's cap: say so instead.
+    LoadCap,
+    /// The first line over the session's cap: say so instead.
+    SessionCap,
+    Quiet,
+}
+
+/// Lines of one kind: [`LINES_PER_LOAD`] a load and [`LINES_PER_SESSION`] a session, each cap said once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LineBudget {
+    load: u32,
+    in_load: u32,
+    in_session: u32,
+}
+
+impl LineBudget {
+    pub const fn new() -> Self {
+        LineBudget { load: 0, in_load: 0, in_session: 0 }
+    }
+
+    /// The step for the next line of this kind in `load` (pure apart from `self`).
+    pub fn take(&mut self, load: u32) -> Take {
+        if self.load != load {
+            self.load = load;
+            self.in_load = 0;
+        }
+        if self.in_session > LINES_PER_SESSION {
+            return Take::Quiet;
+        }
+        if self.in_session == LINES_PER_SESSION {
+            self.in_session += 1;
+            return Take::SessionCap;
+        }
+        if self.in_load > LINES_PER_LOAD {
+            return Take::Quiet;
+        }
+        if self.in_load == LINES_PER_LOAD {
+            self.in_load += 1;
+            return Take::LoadCap;
+        }
+        self.in_load += 1;
+        self.in_session += 1;
+        Take::Write
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The instruction lists as dumped by door_watch in the 2026-12-08 logs (bank, index; at most the first 80).
+    // 31032810 the cave (3[26] own world and Inside(10000, 31032800), then 2003[69], 2004[1], 2003[11]); 10002810 Godrick
+    // (two Inside(10000, 10002800) waits: the first encounter with the intro 2002[11], the repeat); 10002860 Margit; 9005800
+    // the fog gate (two 3[2] on 10000, no bar, no 2004[1]).
+    const MARGIT_10002860: [(u32, u32); 49] = [
+        (1003, 101), (2004, 5), (2004, 39), (2004, 4), (1000, 4), (1014, 0), (2004, 1), (1003, 12), (2003, 66),
+        (4, 3), (4, 31), (4, 31), (4, 31), (4, 31), (1000, 2), (1003, 101), (1003, 101), (2004, 5), (2004, 73),
+        (3, 26), (3, 3), (0, 0), (3, 23), (0, 0), (3, 0), (0, 0), (2004, 73), (1003, 12), (2009, 8), (1003, 12),
+        (2002, 11), (1000, 3), (2002, 3), (1001, 6), (2004, 5), (2003, 18), (2003, 69), (1000, 103), (1014, 1),
+        (3, 0), (3, 2), (0, 0), (1003, 12), (2009, 8), (1014, 2), (2004, 1), (2004, 34), (2003, 11), (2003, 69),
+    ];
+    const GODRICK_10002810: [(u32, u32); 73] = [
+        (1003, 101), (2004, 5), (2004, 39), (2004, 4), (2005, 3), (2005, 3), (2005, 3), (1003, 101), (2005, 3),
+        (2005, 3), (1000, 4), (1014, 10), (2005, 3), (2005, 3), (1000, 4), (1014, 0), (2005, 6), (2004, 1), (4, 3),
+        (4, 3), (4, 3), (4, 3), (4, 3), (1000, 2), (1003, 101), (2003, 18), (2005, 3), (2005, 3), (2005, 3),
+        (2005, 3), (3, 0), (3, 2), (0, 0), (2006, 1), (2006, 1), (2006, 1), (2006, 1), (2006, 1), (1003, 12),
+        (2009, 8), (1003, 12), (2002, 11), (1000, 3), (2002, 3), (1001, 6), (1003, 12), (2008, 4), (2006, 2),
+        (2006, 2), (2006, 2), (2006, 2), (2006, 2), (2005, 3), (2005, 3), (2004, 41), (2005, 3), (2003, 18),
+        (2003, 69), (1000, 103), (1014, 1), (2005, 3), (2005, 3), (2005, 3), (2005, 3), (2005, 3), (2004, 41), (3, 0),
+        (3, 2), (0, 0), (1014, 2), (2004, 1), (2004, 34), (2003, 11),
+    ];
+    const FOG_9005800: [(u32, u32); 63] = [
+        (1003, 101), (1001, 1), (1000, 108), (1003, 101), (1000, 10), (3, 2), (3, 0), (0, 0), (3, 26), (0, 0), (3, 0),
+        (0, 0), (1003, 2), (1000, 103), (1014, 0), (1003, 13), (3, 26), (3, 0), (3, 24), (3, 0), (0, 0), (0, 0),
+        (1003, 13), (1003, 2), (2010, 11), (1004, 0), (2004, 14), (1000, 3), (2004, 14), (1014, 3), (1003, 101),
+        (1, 0), (3, 2), (0, 0), (0, 0), (3, 26), (3, 0), (0, 0), (3, 0), (0, 0), (1003, 2), (1000, 8), (1014, 1),
+        (1003, 13), (2009, 6), (2004, 28), (1014, 2), (2009, 4), (2003, 69), (1003, 14), (1000, 4), (1014, 10),
+        (1003, 14), (3, 26), (3, 0), (3, 6), (3, 6), (0, 0), (3, 24), (0, 0), (2004, 14), (2009, 8), (1000, 4),
+    ];
+    const CAVE_31032810: [(u32, u32); 23] = [
+        (1003, 101), (2004, 5), (2004, 39), (2004, 4), (1000, 4), (1014, 0), (2004, 1), (2004, 39), (2003, 18),
+        (3, 26), (3, 2), (0, 0), (0, 0), (2003, 69), (1000, 103), (1014, 1), (1014, 2), (2004, 1), (2004, 39),
+        (2004, 34), (2003, 11), (1001, 0), (2003, 18),
+    ];
+
+    /// The common enemy wake-up 90005250 as dumped: an AI on after a region test on 10000, no bar.
+    const WAKE_90005250: [(u32, u32); 53] = [
+        (1003, 2), (2004, 1), (4, 3), (4, 5), (0, 0), (4, 3), (4, 3), (4, 3), (3, 2), (4, 5), (4, 5), (4, 5), (4, 5),
+        (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5),
+        (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (0, 0), (3, 23), (4, 34), (4, 34), (4, 34), (4, 34), (4, 34),
+        (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (2003, 69), (1000, 107), (1001, 0), (1000, 5),
+        (2003, 18), (1014, 1), (2004, 1),
+    ];
+
+    fn test_shape(vanilla: bool) -> RegionTest {
+        RegionTest { mode: 0, inside: true, entity: LOCAL_PLAYER, target: 1.0, ratio: false, vanilla }
+    }
+
+    const IN: CopySeen = CopySeen { alive: true, inside: Some(true) };
+    const OUT: CopySeen = CopySeen { alive: true, inside: Some(false) };
+    const DEAD_IN: CopySeen = CopySeen { alive: false, inside: Some(true) };
+    const UNREAD: CopySeen = CopySeen { alive: true, inside: None };
+
+    #[test]
+    fn recognises_the_cave_and_godrick_starts() {
+        assert!(is_boss_start(&CAVE_31032810));
+        assert!(is_boss_start(&GODRICK_10002810));
+        assert!(is_boss_start(&MARGIT_10002860));
+    }
+
+    #[test]
+    fn not_9005800_nor_a_plain_region_event() {
+        assert!(!is_boss_start(&FOG_9005800));
+        assert!(!is_boss_start(&WAKE_90005250));
+        assert!(!is_boss_start(&[]));
+        // A bar and an AI on with no region test is not a start a body triggers.
+        assert!(!is_boss_start(&[(2003, 11), (2004, 1)]));
+    }
+
+    #[test]
+    fn only_the_plain_one_player_inside_shape_is_ours() {
+        assert!(test_shape(false).player_inside_shape());
+        for t in [
+            RegionTest { mode: 1, ..test_shape(false) },
+            RegionTest { inside: false, ..test_shape(false) },
+            RegionTest { entity: 10001, ..test_shape(false) },
+            RegionTest { target: 2.0, ..test_shape(false) },
+            RegionTest { ratio: true, ..test_shape(false) },
+        ] {
+            assert!(!t.player_inside_shape(), "{t:?}");
+            assert_eq!(ask(true, true, true, t, &[IN]), Ask::NotOurs);
+        }
+    }
+
+    #[test]
+    fn any_player_starts_table() {
+        // (host, boss start, copy, vanilla) -> with the switch on.
+        let rows: [(bool, bool, CopySeen, bool, Option<bool>); 12] = [
+            (true, true, IN, false, Some(true)),
+            (true, true, OUT, false, Some(false)),
+            (true, true, DEAD_IN, false, None),
+            (true, true, IN, true, None),
+            (true, false, IN, false, None),
+            (true, false, OUT, false, None),
+            (false, true, IN, false, None),
+            (false, true, OUT, false, None),
+            (false, false, IN, false, None),
+            (true, true, OUT, true, None),
+            (false, true, DEAD_IN, false, None),
+            (true, false, DEAD_IN, true, None),
+        ];
+        for (host, boss, copy, vanilla, want) in rows {
+            assert_eq!(any_player_starts(host, true, true, boss, test_shape(vanilla), &[copy]), want, "{host} {boss} {copy:?} {vanilla}");
+            // Out of a session, or with the switch off: never a decision.
+            assert_eq!(any_player_starts(host, false, true, boss, test_shape(vanilla), &[copy]), None);
+            assert_eq!(any_player_starts(host, true, false, boss, test_shape(vanilla), &[copy]), None);
+        }
+        // Two copies: one inside is enough; a dead one inside never is.
+        assert_eq!(ask(true, true, true, test_shape(false), &[OUT, IN]), Ask::CopyInside(1));
+        assert_eq!(ask(true, true, true, test_shape(false), &[DEAD_IN, OUT]), Ask::NoCopyInside);
+        // No copy at all: not a session with a live member.
+        assert_eq!(ask(true, true, true, test_shape(false), &[]), Ask::NotOurs);
+        assert_eq!(ask(true, true, true, test_shape(false), &[DEAD_IN]), Ask::NotOurs);
+    }
+
+    #[test]
+    fn unreadable_copy_keeps_vanilla() {
+        assert_eq!(ask(true, true, true, test_shape(false), &[UNREAD]), Ask::CopyUnreadable(0));
+        assert_eq!(any_player_starts(true, true, true, true, test_shape(false), &[UNREAD]), None);
+        // Another copy inside still starts it; an unreadable one beside copies outside keeps the game's answer.
+        assert_eq!(ask(true, true, true, test_shape(false), &[UNREAD, IN]), Ask::CopyInside(1));
+        assert_eq!(ask(true, true, true, test_shape(false), &[OUT, UNREAD]), Ask::CopyUnreadable(1));
+        let mut log = StartLog::default();
+        let out = log.step(1, 31032810, true, Ask::CopyUnreadable(0), Ok(()), Instant::now());
+        assert!(!out.write && out.unreadable_line);
+        assert!(!log.step(1, 31032810, true, Ask::CopyUnreadable(0), Ok(()), Instant::now()).unreadable_line);
+    }
+
+    #[test]
+    fn host_ready_table() {
+        let t = Some(true);
+        let f = Some(false);
+        // (loaded, joining, cutscene quiet, alive, held)
+        assert_eq!(host_ready(t, f, t, t, f), Ok(()));
+        assert_eq!(host_ready(f, f, t, t, f), Err(HostWait::Loading));
+        assert_eq!(host_ready(t, t, t, t, f), Err(HostWait::Joining));
+        assert_eq!(host_ready(t, f, f, t, f), Err(HostWait::Cutscene));
+        assert_eq!(host_ready(t, f, t, f, f), Err(HostWait::Dead));
+        assert_eq!(host_ready(t, f, t, t, t), Err(HostWait::Held));
+        // Unreadable inputs are not ready, each for its own reason.
+        assert_eq!(host_ready(None, f, t, t, f), Err(HostWait::Loading));
+        assert_eq!(host_ready(t, None, t, t, f), Err(HostWait::Joining));
+        assert_eq!(host_ready(t, f, None, t, f), Err(HostWait::Cutscene));
+        assert_eq!(host_ready(t, f, t, None, f), Err(HostWait::Dead));
+        assert_eq!(host_ready(t, f, t, t, None), Err(HostWait::Held));
+        // The first failing input names the wait.
+        assert_eq!(host_ready(f, t, f, f, t), Err(HostWait::Loading));
+        // The cutscene input: quiet only after a full second with nothing playing.
+        assert_eq!(cutscene_quiet(Some(false), Some(Duration::from_millis(1000))), Some(true));
+        assert_eq!(cutscene_quiet(Some(false), Some(Duration::from_millis(999))), Some(false));
+        assert_eq!(cutscene_quiet(Some(true), Some(Duration::MAX)), Some(false));
+        assert_eq!(cutscene_quiet(Some(false), None), None);
+        // Review 2026-12-07: an unknown cutscene manager is not quiet (the game's read takes it as "not playing").
+        assert_eq!(cutscene_quiet(None, Some(Duration::MAX)), None);
+        assert_eq!(host_ready(t, f, cutscene_quiet(None, Some(Duration::MAX)), t, f), Err(HostWait::Cutscene));
+        assert_eq!(HostWait::Cutscene.text(), "in a cutscene");
+        assert_eq!(HostWait::Joining.text(), "finishing a guest's join");
+    }
+
+    /// Review 2026-12-07: only a copy in the world, drawn and updated, wired, still a session member, not dead and with HP
+    /// counts. The dead guest's frozen faded copy (status 2, update 2, death flag cleared, HP back above 0 after the
+    /// guest's respawn) and a copy whose session entry is gone do not.
+    #[test]
+    fn only_a_living_member_in_the_world_counts() {
+        let live = CopyState { status: 4, update: 4, active: true, member: true, death_flag: false, hp: 414 };
+        assert!(copy_alive(live));
+        let faded = CopyState { status: 2, update: 2, ..live };
+        assert!(!copy_alive(faded), "the faded copy at its death spot");
+        assert!(!copy_alive(CopyState { update: 2, ..live }), "held, its position not updated");
+        assert!(!copy_alive(CopyState { status: 2, ..live }));
+        assert!(!copy_alive(CopyState { member: false, ..live }), "its session entry is gone (a leave, a lost link)");
+        assert!(!copy_alive(CopyState { active: false, ..live }));
+        assert!(!copy_alive(CopyState { death_flag: true, ..live }));
+        assert!(!copy_alive(CopyState { hp: 0, ..live }));
+    }
+
+    /// Review 2026-12-07: an id's answer is kept for the session (one instruction-list read per id, not per load); a
+    /// start-up script (0, 50) or an unreadable list only for the load.
+    #[test]
+    fn the_recogniser_keeps_ids_for_the_session() {
+        let mut r = Recognised::default();
+        assert_eq!(r.get(10002810, 1), None);
+        r.put(10002810, 1, Some(true));
+        r.put(90005250, 1, Some(false));
+        r.put(0, 1, Some(true));
+        r.put(31032810, 1, None);
+        assert_eq!(r.get(10002810, 1), Some(true));
+        assert_eq!(r.get(31032810, 1), Some(false), "unreadable: no for this load");
+        assert_eq!(r.get(0, 1), Some(true));
+        // The next load: the session's answers stay, the load's are asked again.
+        assert_eq!(r.get(10002810, 2), Some(true));
+        assert_eq!(r.get(90005250, 2), Some(false));
+        assert_eq!(r.get(31032810, 2), None);
+        assert_eq!(r.get(0, 2), None);
+        assert!(kept_for_session(9005800) && !kept_for_session(50));
+    }
+
+    /// Review 2026-12-07: a link check the OS budget deferred is not kept (asked again next frame); answers are kept per
+    /// pointer and load.
+    #[test]
+    fn a_deferred_link_check_is_asked_again() {
+        let mut m = LinkMemo::<2>::new();
+        assert_eq!(m.check(0, 0x5000_0000, 1, || None), None);
+        assert_eq!(m.check(0, 0x5000_0000, 1, || Some(true)), Some(true));
+        assert_eq!(m.check(0, 0x5000_0000, 1, || panic!("kept")), Some(true));
+        assert_eq!(m.check(0, 0x5000_1000, 1, || Some(false)), Some(false), "a changed pointer is asked");
+        assert_eq!(m.check(0, 0x5000_1000, 1, || panic!("kept")), Some(false));
+        assert_eq!(m.check(0, 0x5000_1000, 2, || Some(true)), Some(true), "a new load asks again");
+        assert_eq!(m.check(1, 0x100, 2, || panic!("null-like")), Some(false));
+        assert_eq!(m.check(5, 0x5000_0000, 2, || Some(true)), Some(true), "past N: asked every time");
+    }
+
+    #[test]
+    fn a_waiting_start_runs_once_the_host_is_ready() {
+        let mut log = StartLog::default();
+        let t0 = Instant::now();
+        let mut wait_lines = 0;
+        for frame in 0..30u64 {
+            let out = log.step(3, 10002810, true, Ask::CopyInside(0), Err(HostWait::Cutscene), t0 + Duration::from_millis(frame * 16));
+            assert!(!out.write, "a waiting start keeps the game's false");
+            assert!(out.start_line.is_none());
+            wait_lines += usize::from(out.wait_line.is_some());
+        }
+        assert_eq!(wait_lines, 1, "one wait line per reason per event per load");
+        // The cutscene ended a second ago: the next ask writes true, with one "started after waiting" line.
+        let ready_at = t0 + Duration::from_secs(2);
+        let out = log.step(3, 10002810, true, Ask::CopyInside(0), Ok(()), ready_at);
+        assert!(out.write);
+        assert_eq!(out.start_line, Some(Some((Duration::from_secs(2), vec![HostWait::Cutscene]))));
+        // Asked again (an AND group still waiting on another condition): true again, no second line.
+        let again = log.step(3, 10002810, true, Ask::CopyInside(0), Ok(()), ready_at + Duration::from_millis(16));
+        assert!(again.write && again.start_line.is_none());
+        // The host follows into the fog once per load.
+        assert!(log.host_follows(3, FogPhase::PastPrompt(39)));
+        assert!(!log.host_follows(3, FogPhase::PastPrompt(39)));
+        assert!(!log.follow_open(3));
+        // A new load starts over: a start with no wait says so.
+        let out = log.step(4, 10002810, true, Ask::CopyInside(0), Ok(()), ready_at);
+        assert_eq!(out.start_line, Some(None));
+        assert!(log.started_in(4) && !log.started_in(3));
+    }
+
+    #[test]
+    fn a_second_reason_gets_its_own_line_and_the_copy_walking_out_starts_nothing() {
+        let mut log = StartLog::default();
+        let now = Instant::now();
+        assert_eq!(log.step(1, 7, true, Ask::CopyInside(0), Err(HostWait::Loading), now).wait_line, Some(HostWait::Loading));
+        assert_eq!(log.step(1, 7, true, Ask::CopyInside(0), Err(HostWait::Dead), now).wait_line, Some(HostWait::Dead));
+        assert_eq!(log.step(1, 7, true, Ask::CopyInside(0), Err(HostWait::Loading), now).wait_line, None);
+        // The guest walked back out: nothing is written, nothing was queued.
+        let out = log.step(1, 7, true, Ask::NoCopyInside, Ok(()), now);
+        assert!(!out.write && out.start_line.is_none());
+        assert!(!log.host_follows(1, FogPhase::PastPrompt(39)));
+    }
+
+    /// Review 2026-12-07: a wait ends when every living copy is outside again (one "wait ended" note); a later entry
+    /// reports only its own wait and its own reasons, and the reasons' lines are not said twice in the load.
+    #[test]
+    fn a_wait_the_copy_walked_out_of_is_closed() {
+        let mut log = StartLog::default();
+        let t0 = Instant::now();
+        assert_eq!(log.step(1, 10002810, true, Ask::CopyInside(0), Err(HostWait::Cutscene), t0).wait_line, Some(HostWait::Cutscene));
+        let out = log.step(1, 10002810, true, Ask::NoCopyInside, Ok(()), t0 + Duration::from_secs(1));
+        assert_eq!(out.wait_ended, Some(Duration::from_secs(1)));
+        assert!(!out.write && out.start_line.is_none());
+        // Outside again: no second note.
+        assert_eq!(log.step(1, 10002810, true, Ask::NoCopyInside, Ok(()), t0 + Duration::from_secs(2)).wait_ended, None);
+        // Three minutes later the guest walks in again, the host busy for 1 s on the same reason (no second line).
+        let back = t0 + Duration::from_secs(180);
+        assert_eq!(log.step(1, 10002810, true, Ask::CopyInside(0), Err(HostWait::Cutscene), back).wait_line, None);
+        let out = log.step(1, 10002810, true, Ask::CopyInside(0), Ok(()), back + Duration::from_secs(1));
+        assert!(out.write);
+        assert_eq!(out.start_line, Some(Some((Duration::from_secs(1), vec![HostWait::Cutscene]))));
+        // Walking in again with the host ready from the start: "started" with no wait.
+        let mut log = StartLog::default();
+        log.step(1, 7, true, Ask::CopyInside(0), Err(HostWait::Dead), t0);
+        log.step(1, 7, true, Ask::NoCopyInside, Ok(()), t0);
+        assert_eq!(log.step(1, 7, true, Ask::CopyInside(0), Ok(()), t0).start_line, Some(None));
+        // After a start, the copy walking out is no wait ending.
+        assert_eq!(log.step(1, 7, true, Ask::NoCopyInside, Ok(()), t0).wait_ended, None);
+    }
+
+    /// Review 2026-12-07: the host's fog script read true before its prompt (the host only at the fog) is its own line,
+    /// and does not use up the line for going through.
+    #[test]
+    fn standing_at_the_fog_is_not_going_through() {
+        assert_eq!(fog_phase(Some(7)), FogPhase::BeforePrompt(7));
+        assert_eq!(fog_phase(Some(FOG_PROMPT_WAIT)), FogPhase::BeforePrompt(FOG_PROMPT_WAIT));
+        assert_eq!(fog_phase(Some(39)), FogPhase::PastPrompt(39));
+        assert_eq!(fog_phase(None), FogPhase::Unknown);
+        let mut log = StartLog::default();
+        // No guest start in this load: nothing.
+        assert!(!log.follow_open(1) && !log.host_follows(1, FogPhase::PastPrompt(39)));
+        assert!(log.step(1, 7, true, Ask::CopyInside(0), Ok(()), Instant::now()).write);
+        assert!(log.host_follows(1, FogPhase::BeforePrompt(7)));
+        assert!(!log.host_follows(1, FogPhase::BeforePrompt(7)));
+        assert!(log.follow_open(1), "standing at the fog leaves the follow line open");
+        assert!(log.host_follows(1, FogPhase::PastPrompt(39)));
+        assert!(!log.follow_open(1) && !log.host_follows(1, FogPhase::Unknown));
+    }
+
+    #[test]
+    fn the_switch_off_writes_nothing_and_names_the_copy_once() {
+        let mut log = StartLog::default();
+        let now = Instant::now();
+        let out = log.step(1, 7, false, Ask::CopyInside(0), Ok(()), now);
+        assert!(!out.write && out.off_line && out.start_line.is_none());
+        assert!(!log.step(1, 7, false, Ask::CopyInside(0), Ok(()), now).off_line);
+    }
+
+    #[test]
+    fn outside_lines_are_once_per_event_and_ten_a_load() {
+        let mut log = StartLog::default();
+        let now = Instant::now();
+        let said: usize = (0..15u32).map(|e| usize::from(log.step(1, e, true, Ask::NoCopyInside, Ok(()), now).outside_line)).sum();
+        assert_eq!(said, OUTSIDE_LINES_PER_LOAD as usize);
+        assert!(!log.step(1, 0, true, Ask::NoCopyInside, Ok(()), now).outside_line);
+        assert!(log.step(2, 0, true, Ask::NoCopyInside, Ok(()), now).outside_line);
+        assert!(log.recognised(2, 0));
+        assert!(!log.recognised(2, 0));
+        assert!(log.recognised(3, 0));
+    }
+
+    #[test]
+    fn the_line_budget_caps_a_load_and_a_session() {
+        let mut b = LineBudget::new();
+        let steps: Vec<Take> = (0..LINES_PER_LOAD + 3).map(|_| b.take(1)).collect();
+        assert!(steps[..LINES_PER_LOAD as usize].iter().all(|t| *t == Take::Write));
+        assert_eq!(steps[LINES_PER_LOAD as usize], Take::LoadCap);
+        assert_eq!(steps[LINES_PER_LOAD as usize + 1], Take::Quiet);
+        // Five loads of 20 reach the session's 100; then its cap line once, then nothing.
+        for load in 2..=5 {
+            for _ in 0..LINES_PER_LOAD {
+                assert_eq!(b.take(load), Take::Write);
+            }
+        }
+        assert_eq!(b.take(6), Take::SessionCap);
+        assert_eq!(b.take(7), Take::Quiet);
+    }
+}

@@ -74,10 +74,30 @@ const QUIET_SAMPLE_EVERY: u32 = 30;
 /// suppression is never silent.
 const MAX_EDGES_PER_INTERVAL: u32 = 8;
 
+/// docs/plans/2026-12-07c/11-logs-that-last-and-fewer-hitches.md decision 2 (live switch `log_budgets`): build 23 wrote
+/// the roster every second (1.16 MB of the host's 11.6 MB). With the switch the roster line is written when what it
+/// shows changed ([`RosterKey`]: the phantoms, their load status and update type and blocks, the self-exclusion, this
+/// player's block), when edge lines were suppressed, or this many seconds after the last one; the EDGE lines stay.
+const ROSTER_EVERY_SECS: f32 = 30.0;
+
+/// What the roster line shows that must be written at once when it changes (positions left out).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RosterKey {
+    phantoms: Vec<(usize, u8, u8, Option<String>)>,
+    exclusion_ok: bool,
+    own_block: Option<String>,
+}
+
+/// Whether a roster line is due (pure): the first, a changed [`RosterKey`], suppressed edge lines to report, or
+/// [`ROSTER_EVERY_SECS`] since the last line.
+fn roster_due(last: Option<&RosterKey>, key: &RosterKey, since_secs: f32, suppressed: u32) -> bool {
+    last != Some(key) || suppressed > 0 || since_secs >= ROSTER_EVERY_SECS
+}
+
 // Raw discriminants of the SDK enums we read as `u8` (see the module-level safety note). Values from
 // `eldenring::cs::{ChrLoadStatus, ChrUpdateType}` at the pinned rev `8c67a84`; re-derive by reading
 // those enums if a future SDK bump renumbers them.
-const STATUS_ACTIVE: u8 = 2; // ChrLoadStatus::Active
+pub(crate) const STATUS_ACTIVE: u8 = 2; // ChrLoadStatus::Active
 const UPDATE_REMOTE: u8 = 4; // ChrUpdateType::Remote
 
 /// One `player_chr_set` slot as the probe sees it. Entry-level fields are always readable; `detail`
@@ -217,6 +237,8 @@ pub struct PresenceProbe {
     announced: bool,
     /// The last [`chr_census`] line (logged only when it changes).
     census_last: String,
+    /// `log_budgets`: what the last roster line showed (None: none since the world came back).
+    roster_shown: Option<RosterKey>,
 }
 
 impl PresenceProbe {
@@ -232,6 +254,7 @@ impl PresenceProbe {
             waiting_announced: false,
             announced: false,
             census_last: String::new(),
+            roster_shown: None,
         }
     }
 }
@@ -275,6 +298,7 @@ impl Feature for PresenceProbe {
             // Invalidate the roster: holding it across a load would emit DESPAWNED lines stamped long
             // after the phantom actually went away, or misreport a reoccupied slot as REPLACED. Say so
             // in the log rather than leaving the gap to be inferred.
+            self.roster_shown = None;
             self.invalidate_roster();
             return;
         };
@@ -382,6 +406,25 @@ impl PresenceProbe {
     /// The periodic roster: counts, the local player's own position (so a two-machine capture can be
     /// correlated), and one line per phantom with its movement since the previous sample.
     fn log_roster(&mut self, sample: &Sample, tick: u64) {
+        // Spec 2026-12-07c/11 (`log_budgets`): on change or every 30 s; `elapsed` and the movement baseline then cover the
+        // time since the last written line.
+        if crate::solo_rules::live_log_budgets() {
+            let key = RosterKey {
+                phantoms: sample
+                    .phantoms
+                    .iter()
+                    .map(|s| (s.ptr, s.status, s.update_type, s.detail.map(|d| d.block.to_string())))
+                    .collect(),
+                exclusion_ok: sample.exclusion_ok,
+                own_block: sample.own.map(|d| d.block.to_string()),
+            };
+            if !roster_due(self.roster_shown.as_ref(), &key, self.elapsed, self.edges_suppressed) {
+                self.edges_emitted = 0;
+                return;
+            }
+            self.roster_shown = Some(key);
+            self.quiet_samples = 0;
+        }
         let dt = std::mem::replace(&mut self.elapsed, 0.0);
         let (emitted, suppressed) = (self.edges_emitted, self.edges_suppressed);
         self.edges_emitted = 0;
@@ -835,7 +878,7 @@ fn chr_census(wcm: &WorldChrMan) -> String {
     format!("{states} | held masks {masks} | players status/target/mask {}", players.join(" "))
 }
 
-fn walk_entries<T>(
+pub(crate) fn walk_entries<T>(
     set: &ChrSet<T>,
 ) -> impl Iterator<Item = (u32, u8, u8, NonNull<T>)> + '_
 where
@@ -868,4 +911,31 @@ where
         }
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spec 2026-12-07c/11 decision 2 (`log_budgets`): the roster is written the first time, when a phantom, its status,
+    /// update type or block, the self-exclusion or this player's block changes, when edge lines were suppressed, and
+    /// otherwise every 30 s (a phantom walking is no change).
+    #[test]
+    fn the_roster_is_written_on_change_or_every_30_s() {
+        let key = |status: u8, block: &str| RosterKey {
+            phantoms: vec![(0x7ff0_0000_1000, status, UPDATE_REMOTE, Some(block.to_string()))],
+            exclusion_ok: true,
+            own_block: Some("m10_00_00_00".to_string()),
+        };
+        let shown = key(STATUS_ACTIVE, "m10_00_00_00");
+        assert!(roster_due(None, &shown, 0.0, 0), "the first line");
+        assert!(!roster_due(Some(&shown), &key(STATUS_ACTIVE, "m10_00_00_00"), 1.0, 0), "same roster");
+        assert!(!roster_due(Some(&shown), &shown, 29.9, 0));
+        assert!(roster_due(Some(&shown), &shown, ROSTER_EVERY_SECS, 0), "30 s since the last line");
+        assert!(roster_due(Some(&shown), &key(4, "m10_00_00_00"), 1.0, 0), "a status change");
+        assert!(roster_due(Some(&shown), &key(STATUS_ACTIVE, "m60_42_36_00"), 1.0, 0), "another block");
+        assert!(roster_due(Some(&shown), &RosterKey { exclusion_ok: false, ..shown.clone() }, 1.0, 0));
+        assert!(roster_due(Some(&shown), &RosterKey { phantoms: Vec::new(), ..shown.clone() }, 1.0, 0), "the phantom left");
+        assert!(roster_due(Some(&shown), &shown, 1.0, 2), "suppressed edges are reported at once");
+    }
 }

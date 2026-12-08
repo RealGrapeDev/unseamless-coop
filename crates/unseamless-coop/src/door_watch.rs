@@ -41,7 +41,7 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
 
@@ -380,17 +380,73 @@ impl Regions {
     }
 }
 
-/// The run of committed, readable pages from `addr`'s page on, as the OS reports it now: `[base, end)`.
-fn readable_region(addr: usize) -> Option<(usize, usize)> {
-    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+/// What the OS said about the region of one address (`VirtualQuery`): its base and size, and the raw state, type and
+/// protection words (kept for the slowest-query line, spec 2026-12-07c/11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OsRegion {
+    base: usize,
+    size: usize,
+    state: u32,
+    kind: u32,
+    protect: u32,
+}
+
+/// The OS's words this module reads (the `windows` crate's MEM_* / PAGE_* values; a test pins them).
+const MEM_COMMIT_WORD: u32 = 0x1000;
+const MEM_RESERVE_WORD: u32 = 0x2000;
+const MEM_FREE_WORD: u32 = 0x1_0000;
+const MEM_PRIVATE_WORD: u32 = 0x2_0000;
+const MEM_MAPPED_WORD: u32 = 0x4_0000;
+const MEM_IMAGE_WORD: u32 = 0x100_0000;
+const PAGE_NOACCESS_WORD: u32 = 0x01;
+const PAGE_GUARD_WORD: u32 = 0x100;
+
+/// The OS's answer for `addr`'s page now, None when it gave none.
+fn query_region(addr: usize) -> Option<OsRegion> {
+    use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut info = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: VirtualQuery only fills our local struct.
     let n = unsafe { VirtualQuery(Some(addr as *const _), &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
-    if n == 0 || info.State != MEM_COMMIT || info.Protect.0 & (PAGE_NOACCESS.0 | PAGE_GUARD.0) != 0 {
+    if n == 0 {
         return None;
     }
-    let base = info.BaseAddress as usize;
-    Some((base, base.checked_add(info.RegionSize)?))
+    Some(OsRegion {
+        base: info.BaseAddress as usize,
+        size: info.RegionSize,
+        state: info.State.0,
+        kind: info.Type.0,
+        protect: info.Protect.0,
+    })
+}
+
+/// The run of committed, readable pages an answer gives (pure): `[base, end)`, None when the region is not committed or
+/// is no-access or a guard page (build 23's test, unchanged).
+fn readable_span(r: &OsRegion) -> Option<(usize, usize)> {
+    if r.state != MEM_COMMIT_WORD || r.protect & (PAGE_NOACCESS_WORD | PAGE_GUARD_WORD) != 0 {
+        return None;
+    }
+    Some((r.base, r.base.checked_add(r.size)?))
+}
+
+/// A region's state word as the slowest-query line names it (pure).
+fn state_text(state: u32) -> &'static str {
+    match state {
+        MEM_COMMIT_WORD => "committed",
+        MEM_RESERVE_WORD => "reserved",
+        MEM_FREE_WORD => "free",
+        _ => "state ?",
+    }
+}
+
+/// A region's type word as the slowest-query line names it (pure).
+fn kind_text(kind: u32) -> &'static str {
+    match kind {
+        MEM_PRIVATE_WORD => "private",
+        MEM_MAPPED_WORD => "mapped",
+        MEM_IMAGE_WORD => "image",
+        0 => "no type",
+        _ => "type ?",
+    }
 }
 
 /// Whether `len` bytes at `addr` are committed, readable memory. Answered from the regions the OS reported in the
@@ -399,7 +455,7 @@ fn readable_region(addr: usize) -> Option<(usize, usize)> {
 /// line).
 #[track_caller]
 pub(crate) fn readable(addr: usize, len: usize) -> bool {
-    let budgeted = crate::solo_rules::live_os_check_budget() && !OS_ASK_EXEMPT.with(std::cell::Cell::get);
+    let budgeted = !OS_ASK_EXEMPT.with(std::cell::Cell::get);
     readable_with(addr, len, budgeted, std::panic::Location::caller()).unwrap_or(false)
 }
 
@@ -407,7 +463,7 @@ pub(crate) fn readable(addr: usize, len: usize) -> bool {
 /// not be asked now (`os_check_budget`); the caller can try again on a later frame.
 #[track_caller]
 pub(crate) fn readable_now(addr: usize, len: usize) -> Option<bool> {
-    let budgeted = crate::solo_rules::live_os_check_budget() && !OS_ASK_EXEMPT.with(std::cell::Cell::get);
+    let budgeted = !OS_ASK_EXEMPT.with(std::cell::Cell::get);
     readable_with(addr, len, budgeted, std::panic::Location::caller())
 }
 
@@ -424,6 +480,8 @@ pub(crate) fn readable_always(addr: usize, len: usize) -> bool {
     readable_with(addr, len, false, std::panic::Location::caller()).unwrap_or(false)
 }
 
+/// `budgeted`: the caller is a budgeted one ([`readable`] / [`readable_now`] outside [`Known::check`]); which budgets
+/// apply follows the switches (`os_check_budget`: the 0.5 s count; `os_query_budget`: the frame's 2 ms).
 fn readable_with(addr: usize, len: usize, budgeted: bool, at: &'static std::panic::Location<'static>) -> Option<bool> {
     if addr < 0x10000 {
         return Some(false);
@@ -434,17 +492,32 @@ fn readable_with(addr: usize, len: usize, budgeted: bool, at: &'static std::pani
         REGION_HITS.fetch_add(1, Ordering::Relaxed);
         return Some(true);
     }
-    if budgeted && !claim_os_ask(now) {
-        REGION_SKIPPED.fetch_add(1, Ordering::Relaxed);
-        note_asker(at, None);
-        return None;
+    let count_on = budgeted && crate::solo_rules::live_os_check_budget();
+    let frame_on = budgeted && crate::solo_rules::live_os_query_budget();
+    let key = frame_key(FRAME_SEQ.load(Ordering::Relaxed), FRAME_TICK_MS.load(Ordering::Relaxed), epoch_ms(now));
+    match ask_step(count_on, frame_on, frame_spent(FRAME_SPENT.load(Ordering::Relaxed), key), || claim_os_ask(now)) {
+        AskStep::Ask => {}
+        step => {
+            REGION_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            if step == AskStep::SkipFrame {
+                FRAME_SKIPS.fetch_add(1, Ordering::Relaxed);
+                FRAME_SKIPS_ALL.fetch_add(1, Ordering::Relaxed);
+            }
+            note_asker(at, None);
+            return None;
+        }
     }
-    let answer = readable_region(addr);
+    let region = query_region(addr);
+    let answer = region.as_ref().and_then(readable_span);
     let micros = u32::try_from(now.elapsed().as_micros()).unwrap_or(u32::MAX);
+    // Spec 2026-12-07c/11 decision 3: every ask's time counts in its frame (decision callers' too: they are never refused,
+    // but a frame they made slow refuses the budgeted callers for its rest).
+    let _ = FRAME_SPENT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| Some(frame_add(p, key, micros)));
+    note_slowest(SlowAsk { us: micros, file: at.file(), line: at.line(), addr, region });
     // Spec 2026-12-07b/04 item 1 (`hook_timing`): the OS's time, already measured here (no extra clock read).
     crate::net_watch::hook_time_us(crate::net_watch::HookSlot::OsAsk, micros);
     note_asker(at, Some(micros));
-    if !budgeted {
+    if !count_on && !frame_on {
         REGION_UNBUDGETED.fetch_add(1, Ordering::Relaxed);
     }
     let total = REGION_ASK_MICROS.fetch_add(micros, Ordering::Relaxed).saturating_add(micros);
@@ -453,11 +526,12 @@ fn readable_with(addr: usize, len: usize, budgeted: bool, at: &'static std::pani
     if asked.is_multiple_of(64) && take_line(&REGION_NOTES, 40, "door_watch: memory checks") {
         let top = ASKERS.try_lock().map(|t| askers_text(&t.rows)).unwrap_or_default();
         log::info!(
-            "door_watch: memory checks so far: {asked} asked of the OS ({} ms in all; {} of them outside the budget), {} answered from the last second's answers, {} skipped over the budget; top askers: {top}",
+            "door_watch: memory checks so far: {asked} asked of the OS ({} ms in all; {} of them outside the budget), {} answered from the last second's answers, {} skipped over the budget ({} of them by the frame's 2 ms); top askers: {top}",
             total / 1000,
             REGION_UNBUDGETED.load(Ordering::Relaxed),
             REGION_HITS.load(Ordering::Relaxed),
-            REGION_SKIPPED.load(Ordering::Relaxed)
+            REGION_SKIPPED.load(Ordering::Relaxed),
+            FRAME_SKIPS_ALL.load(Ordering::Relaxed)
         );
     }
     let Some((base, end)) = answer else { return Some(false) };
@@ -489,6 +563,181 @@ thread_local! {
 /// Whether a budgeted ask may go to the OS now (pure): never asked, or the last ask [`OS_ASK_GAP`] or longer ago.
 fn os_ask_allowed(last_us: u64, now_us: u64) -> bool {
     last_us == 0 || now_us.saturating_sub(last_us) >= OS_ASK_GAP.as_micros() as u64
+}
+
+// ---- docs/plans/2026-12-07c/11-logs-that-last-and-fewer-hitches.md decision 3 (live switch `os_query_budget`) ---------
+//
+// Live (build 23): single OS asks took 10-35 ms on these PCs (host 01:53:41-42: two asks 32.6 ms of a 49 ms frame;
+// guest 02:00:08: three asks 43.4 ms of a 58 ms frame); the 0.5 s count budget cannot help, the cost is per call, and
+// most of the time is spent by the decision callers and `Known` (research R1, PORT item 136). Now every ask's time is
+// summed per frame (from one frame's start, [`frame_begin`], to the next; review of the spec: a long frame of 280-470 ms
+// at a death or a load keeps one budget, and the asks of the modules before door_watch count in their own frame; only
+// when no frame has started for [`FRAME_STALE_MS`], per [`FRAME_SLOT_MS`] slot), and
+// once a frame has spent [`FRAME_OS_BUDGET_US`] the budgeted callers read "not now" for its rest; the ask that crosses
+// the budget still costs its own time. A decision caller is never refused. The load-long region cache was NOT built:
+// research R3 found no complete static proof that the game never releases or decommits those regions within a load
+// ([`LOAD_CACHE_BUILT`]), so the 1 s answer life ([`REGION_TTL`]) stays and nothing weaker replaces it.
+
+/// The OS time a frame may spend before the budgeted callers wait for the next frame (µs).
+const FRAME_OS_BUDGET_US: u32 = 2_000;
+/// No frame start for this long: the game's frame loop is not running the feature's tick (a stall of a second or more,
+/// longer than any slow frame seen live), frames are counted by time slots so the budgeted callers are not refused for
+/// good.
+const FRAME_STALE_MS: u64 = 1_000;
+/// A frame's length when frames are counted by time (ms).
+const FRAME_SLOT_MS: u64 = 33;
+/// Whether the load-long region cache was built (research R3: no; PORT item 136).
+const LOAD_CACHE_BUILT: bool = false;
+/// The frames started ([`frame_begin`], one a frame on the game thread) and when the last one did (ms since
+/// [`OS_EPOCH`], plus one).
+static FRAME_SEQ: AtomicU32 = AtomicU32::new(0);
+static FRAME_TICK_MS: AtomicU64 = AtomicU64::new(0);
+/// The frame's OS time: (frame key << 32) | µs.
+static FRAME_SPENT: AtomicU64 = AtomicU64::new(0);
+/// Budgeted asks refused by the frame budget: since the last slowest-query line, and in all.
+static FRAME_SKIPS: AtomicU32 = AtomicU32::new(0);
+static FRAME_SKIPS_ALL: AtomicU32 = AtomicU32::new(0);
+
+/// Milliseconds from [`OS_EPOCH`] to `now`.
+fn epoch_ms(now: std::time::Instant) -> u64 {
+    let epoch = *OS_EPOCH.get_or_init(std::time::Instant::now);
+    u64::try_from(now.saturating_duration_since(epoch).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The frame an ask at `now_ms` belongs to (pure): the count of frames started while they start (`tick_ms` is the last
+/// start's time plus one, 0 never), else a [`FRAME_SLOT_MS`] slot of the clock (high bit set, so the two never meet).
+fn frame_key(seq: u32, tick_ms: u64, now_ms: u64) -> u32 {
+    if tick_ms != 0 && now_ms.saturating_sub(tick_ms.saturating_sub(1)) < FRAME_STALE_MS {
+        seq & 0x7FFF_FFFF
+    } else {
+        0x8000_0000 | ((now_ms / FRAME_SLOT_MS) as u32 & 0x7FFF_FFFF)
+    }
+}
+
+/// The OS time already spent in frame `key` (pure; another frame's sum counts as none).
+fn frame_spent(packed: u64, key: u32) -> u32 {
+    if (packed >> 32) as u32 == key { packed as u32 } else { 0 }
+}
+
+/// The frame sum after an ask of `us` in frame `key` (pure).
+fn frame_add(packed: u64, key: u32, us: u32) -> u64 {
+    (u64::from(key) << 32) | u64::from(frame_spent(packed, key).saturating_add(us))
+}
+
+/// Whether a budgeted ask may go to the OS (pure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AskStep {
+    Ask,
+    /// The frame spent its [`FRAME_OS_BUDGET_US`] (`os_query_budget`).
+    SkipFrame,
+    /// The 0.5 s count budget (`os_check_budget`).
+    SkipCount,
+}
+
+/// The step of an ask (pure apart from `claim`, the count budget's claim, asked only when it applies and the frame
+/// allows). `count_on` / `frame_on` are false for a decision caller: it always asks.
+fn ask_step(count_on: bool, frame_on: bool, frame_spent_us: u32, claim: impl FnOnce() -> bool) -> AskStep {
+    if frame_on && frame_spent_us >= FRAME_OS_BUDGET_US {
+        return AskStep::SkipFrame;
+    }
+    if count_on && !claim() {
+        return AskStep::SkipCount;
+    }
+    AskStep::Ask
+}
+
+/// The slowest OS ask since the last slowest-query line: its time (µs), its caller, the address and the OS's answer.
+#[derive(Clone, Copy, Debug)]
+struct SlowAsk {
+    us: u32,
+    file: &'static str,
+    line: u32,
+    addr: usize,
+    region: Option<OsRegion>,
+}
+
+static SLOWEST: Mutex<Option<SlowAsk>> = Mutex::new(None);
+/// The slowest-query line's period, its last time (ms since [`OS_EPOCH`], plus one) and its session cap.
+const SLOWEST_EVERY_MS: u64 = 10_000;
+static SLOWEST_AT: AtomicU64 = AtomicU64::new(0);
+const SLOWEST_LINES_MAX: u32 = 1500;
+static SLOWEST_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// Keeps `ask` when it is the slowest since the last line (try_lock: a busy note drops it).
+fn note_slowest(ask: SlowAsk) {
+    if let Ok(mut g) = SLOWEST.try_lock()
+        && g.is_none_or(|s| ask.us > s.us)
+    {
+        *g = Some(ask);
+    }
+}
+
+/// The slowest-query line (pure): None when nothing was asked or skipped.
+fn slowest_text(slowest: Option<&SlowAsk>, skipped: u32) -> Option<String> {
+    let region = |r: Option<OsRegion>| match r {
+        Some(r) => format!("region {:#x} +{:#x} {} {}", r.base, r.size, kind_text(r.kind), state_text(r.state)),
+        None => "region unknown: the OS gave no answer".to_string(),
+    };
+    match slowest {
+        Some(s) => {
+            let file = s.file.rsplit(['/', '\\']).next().unwrap_or(s.file);
+            Some(format!(
+                "door_watch: slowest OS query in the last 10 s: {:.1} ms at {file}:{} for {:#x} ({}); {skipped} asks skipped by the frame budget",
+                f64::from(s.us) / 1000.0,
+                s.line,
+                s.addr,
+                region(s.region)
+            ))
+        }
+        None if skipped > 0 => {
+            Some(format!("door_watch: slowest OS query in the last 10 s: none asked; {skipped} asks skipped by the frame budget"))
+        }
+        None => None,
+    }
+}
+
+/// A frame starts (the session-actions feature's frame, before any module tick, whatever the switches): the frame
+/// budget's count (no OS call here).
+pub(crate) fn frame_begin() {
+    let now_ms = epoch_ms(std::time::Instant::now());
+    FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    FRAME_TICK_MS.store(now_ms + 1, Ordering::Relaxed);
+}
+
+/// Once a frame on the game thread (door_watch's module tick, whatever the switches): every [`SLOWEST_EVERY_MS`] the
+/// slowest-query line (no OS call here).
+fn os_frame_tick() {
+    let now_ms = epoch_ms(std::time::Instant::now());
+    let last = SLOWEST_AT.load(Ordering::Relaxed);
+    if last == 0 {
+        SLOWEST_AT.store(now_ms + 1, Ordering::Relaxed);
+        return;
+    }
+    if now_ms + 1 < last + SLOWEST_EVERY_MS {
+        return;
+    }
+    let Ok(mut slowest) = SLOWEST.try_lock() else { return };
+    SLOWEST_AT.store(now_ms + 1, Ordering::Relaxed);
+    let slow = slowest.take();
+    drop(slowest);
+    let skipped = FRAME_SKIPS.swap(0, Ordering::Relaxed);
+    if let Some(line) = slowest_text(slow.as_ref(), skipped)
+        && take_line(&SLOWEST_LINES, SLOWEST_LINES_MAX, "door_watch: slowest OS query lines")
+    {
+        log::info!("{line}");
+    }
+}
+
+/// The install line of the load-long region cache (pure).
+fn load_cache_text(built: bool) -> String {
+    if built {
+        "door_watch: load-long region cache built".to_string()
+    } else {
+        format!(
+            "door_watch: load-long region cache not built (research R3 found no complete static proof that the game never releases those regions within a load; PORT item 136): OS answers live {} ms",
+            REGION_TTL.as_millis()
+        )
+    }
 }
 
 /// Takes the budget's next ask (lock-free; of two threads at once only one wins).
@@ -624,6 +873,41 @@ pub(crate) fn cap_open(counter: &AtomicU32, max: u32) -> bool {
     counter.load(Ordering::Relaxed) <= max
 }
 
+/// docs/plans/2026-12-07c/11-logs-that-last-and-fewer-hitches.md decision 1 (`log_budgets`): a cap per load. `packed`
+/// holds (load << 32) | the lines of that load; a line in another load starts at 0 (pure). Returns the new word and the
+/// step ([`cap_step`]'s: the first line over `max` writes the cap line).
+pub(crate) fn load_cap_step(packed: u64, load: u32, max: u32) -> (u64, CapStep) {
+    let lines = if (packed >> 32) as u32 == load { packed as u32 } else { 0 };
+    let step = cap_step(lines, max);
+    let next = if step == CapStep::Quiet { lines } else { lines.saturating_add(1) };
+    ((u64::from(load) << 32) | u64::from(next), step)
+}
+
+/// Whether a per-load capped kind may still write in load `load` (one load: a hook's cheap gate).
+pub(crate) fn load_cap_open(counter: &AtomicU64, load: u32, max: u32) -> bool {
+    let p = counter.load(Ordering::Relaxed);
+    (p >> 32) as u32 != load || (p as u32) <= max
+}
+
+/// One line of a kind capped at `max` per load: true to write it. The first line over the cap writes `{what}: {max}
+/// lines in load L{load}; nothing more of this kind until the next load` once instead.
+pub(crate) fn take_load_line(counter: &AtomicU64, load: u32, max: u32, what: &str) -> bool {
+    let mut step = CapStep::Quiet;
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+        let (next, s) = load_cap_step(p, load, max);
+        step = s;
+        Some(next)
+    });
+    match step {
+        CapStep::Write => true,
+        CapStep::Cap => {
+            log::info!("{what}: {max} lines in load L{load}; nothing more of this kind until the next load");
+            false
+        }
+        CapStep::Quiet => false,
+    }
+}
+
 /// One line of a capped kind (at most `max` per session): true to write it. The first line over the cap writes
 /// `{what}: line cap reached ({max} lines); nothing more of this kind is logged this session` once instead, so a missing
 /// line is never read as a missing event; after that a call costs one load.
@@ -678,6 +962,7 @@ pub(crate) fn install_probe_retn(probe: &str, name: &str, site: usize, prologue:
 /// later, its lines say `unhooked` for the region until a restart).
 pub fn install(base: usize, door_watch_on: bool) {
     BASE.store(base, Ordering::Relaxed);
+    log::info!("{}", load_cache_text(LOAD_CACHE_BUILT));
     install_region(base, door_watch_on);
     install_probe_retn("door_watch", "the action-button condition", base + TEST_OFFSET, &TEST_PROLOGUE, test_hook);
 }
@@ -899,6 +1184,7 @@ fn roll_epoch(seen: &mut Seen, epoch: u64) -> Option<(u64, String)> {
 /// Every frame on the game thread (session_actions): an epoch that ended (a load, a spectate edge) is summarised at
 /// once, not at the next door test, and a spectate on/off between two tests still starts a new epoch.
 pub fn tick() {
+    os_frame_tick();
     if !crate::solo_rules::live_door_watch() {
         return;
     }
@@ -1450,5 +1736,139 @@ mod tests {
         assert!(!readable(0x1000, 8));
         assert!(!readable(usize::MAX - 4, 16));
         assert!(!readable(0x7fff_ffff_0000, 8));
+    }
+
+    /// Spec 2026-12-07c/11 decision 3: a frame's asks are summed; once 2 ms are spent the budgeted callers read "not now"
+    /// for the rest of that frame (the ask that crossed it was already made); the next frame starts at 0.
+    #[test]
+    fn frame_time_budget_reads_none_after_2_ms() {
+        let mut p = 0u64;
+        p = frame_add(p, 7, 1_200);
+        assert_eq!(frame_spent(p, 7), 1_200);
+        assert_eq!(ask_step(false, true, frame_spent(p, 7), || true), AskStep::Ask, "under 2 ms: asked");
+        // One slow ask crosses the budget: it was made; the next budgeted ask of the frame is refused.
+        p = frame_add(p, 7, 16_000);
+        assert_eq!(frame_spent(p, 7), 17_200);
+        assert_eq!(ask_step(false, true, frame_spent(p, 7), || true), AskStep::SkipFrame);
+        assert_eq!(ask_step(true, true, 2_000, || true), AskStep::SkipFrame, "exactly 2 ms is spent");
+        assert_eq!(ask_step(true, true, 1_999, || true), AskStep::Ask);
+        // The next frame starts over.
+        assert_eq!(frame_spent(p, 8), 0);
+        assert_eq!(frame_add(p, 8, 300), (8u64 << 32) | 300);
+        // The frame refusal comes first and takes no count claim; the count budget still applies under it.
+        let mut claimed = false;
+        assert_eq!(
+            ask_step(true, true, 5_000, || {
+                claimed = true;
+                true
+            }),
+            AskStep::SkipFrame
+        );
+        assert!(!claimed);
+        assert_eq!(ask_step(true, true, 0, || false), AskStep::SkipCount);
+        // The switch off: build 23 (only the count budget).
+        assert_eq!(ask_step(true, false, 50_000, || true), AskStep::Ask);
+        // A frame runs from one frame start to the next; a long frame (470 ms at a death) keeps its one budget (review:
+        // a 100 ms limit gave such a frame a new 2 ms every 33 ms); only after 1 s with no frame start a 33 ms slot.
+        assert_eq!(frame_key(41, 1_001, 1_050), 41);
+        assert_eq!(frame_key(41, 1_001, 1_470), 41, "one long frame, one budget");
+        assert_eq!(frame_key(41, 1_001, 1_999), 41);
+        let slot = frame_key(41, 1_001, 2_100);
+        assert_eq!(slot, 0x8000_0000 | (2_100 / 33));
+        assert_ne!(slot, frame_key(41, 1_001, 2_140), "the next slot");
+        assert_eq!(frame_key(0, 0, 10), 0x8000_0000, "no tick yet");
+        assert_eq!(FRAME_OS_BUDGET_US, 2_000);
+    }
+
+    /// Spec 2026-12-07c/11 decision 3: a decision caller (`readable_always`, `Known`) is never refused, whatever the
+    /// frame spent or the count budget says.
+    #[test]
+    fn decision_callers_are_never_budgeted() {
+        let mut claimed = false;
+        assert_eq!(
+            ask_step(false, false, u32::MAX, || {
+                claimed = true;
+                false
+            }),
+            AskStep::Ask
+        );
+        assert!(!claimed, "no count claim for a decision caller");
+        // In the process: a frame that spent its budget still answers a decision caller.
+        let key = frame_key(FRAME_SEQ.load(Ordering::Relaxed), FRAME_TICK_MS.load(Ordering::Relaxed), epoch_ms(Instant::now()));
+        FRAME_SPENT.store((u64::from(key) << 32) | 1_000_000, Ordering::Relaxed);
+        let block = [3u8; 64];
+        assert!(readable_always(block.as_ptr() as usize + 8, 8));
+    }
+
+    /// Spec 2026-12-07c/11 decision 3 and R3: without the static proof no load-long cache exists; an OS answer lives 1 s
+    /// as in build 23.
+    #[test]
+    fn without_the_proof_the_ttl_stays_1_s() {
+        const { assert!(!LOAD_CACHE_BUILT) };
+        assert_eq!(REGION_TTL, Duration::from_millis(1000));
+        let now = Instant::now();
+        let mut regions = empty();
+        regions.put(0x10_0000, 0x20_0000, now);
+        assert!(regions.holds(0x10_0000, 0x10_0020, now + Duration::from_millis(999)));
+        assert!(!regions.holds(0x10_0000, 0x10_0020, now + Duration::from_millis(1000)));
+        assert!(load_cache_text(false).contains("not built") && load_cache_text(false).contains("1000 ms"));
+    }
+
+    /// The OS answer's words: the readable test is build 23's; the slowest-query line names the region.
+    #[test]
+    fn the_slowest_query_line_names_the_region() {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS};
+        assert_eq!(
+            (MEM_COMMIT.0, MEM_RESERVE.0, MEM_FREE.0, MEM_PRIVATE.0, MEM_MAPPED.0, MEM_IMAGE.0, PAGE_NOACCESS.0, PAGE_GUARD.0),
+            (
+                MEM_COMMIT_WORD,
+                MEM_RESERVE_WORD,
+                MEM_FREE_WORD,
+                MEM_PRIVATE_WORD,
+                MEM_MAPPED_WORD,
+                MEM_IMAGE_WORD,
+                PAGE_NOACCESS_WORD,
+                PAGE_GUARD_WORD
+            )
+        );
+        let heap = OsRegion { base: 0x2_0000_0000, size: 0x40_0000, state: MEM_COMMIT_WORD, kind: MEM_PRIVATE_WORD, protect: 0x04 };
+        assert_eq!(readable_span(&heap), Some((0x2_0000_0000, 0x2_0040_0000)));
+        assert_eq!(readable_span(&OsRegion { state: MEM_RESERVE_WORD, ..heap }), None);
+        assert_eq!(readable_span(&OsRegion { protect: PAGE_NOACCESS_WORD, ..heap }), None);
+        assert_eq!(readable_span(&OsRegion { protect: 0x04 | PAGE_GUARD_WORD, ..heap }), None);
+        let slow = SlowAsk { us: 16_500, file: "src\\door_watch.rs", line: 959, addr: 0x2_0001_0000, region: Some(heap) };
+        assert_eq!(
+            slowest_text(Some(&slow), 3).as_deref(),
+            Some(
+                "door_watch: slowest OS query in the last 10 s: 16.5 ms at door_watch.rs:959 for 0x200010000 (region 0x200000000 +0x400000 private committed); 3 asks skipped by the frame budget"
+            )
+        );
+        let lost = SlowAsk { region: None, ..slow };
+        assert!(slowest_text(Some(&lost), 0).unwrap().contains("region unknown"));
+        assert!(slowest_text(None, 2).unwrap().contains("none asked; 2 asks skipped"));
+        assert_eq!(slowest_text(None, 0), None, "nothing asked, nothing skipped: no line");
+    }
+
+    /// Spec 2026-12-07c/11 decision 1: a per-load cap writes `max` lines, one cap line, then nothing until the next load.
+    #[test]
+    fn a_load_cap_starts_over_at_each_load() {
+        let mut p = 0u64;
+        for _ in 0..3 {
+            let (next, step) = load_cap_step(p, 5, 3);
+            assert_eq!(step, CapStep::Write);
+            p = next;
+        }
+        let (next, step) = load_cap_step(p, 5, 3);
+        assert_eq!(step, CapStep::Cap);
+        p = next;
+        let (next, step) = load_cap_step(p, 5, 3);
+        assert_eq!(step, CapStep::Quiet);
+        assert_eq!(next, p, "a quiet line does not count");
+        assert_eq!(load_cap_step(p, 6, 3).1, CapStep::Write, "the next load");
+        let counter = AtomicU64::new(p);
+        assert!(!load_cap_open(&counter, 5, 3));
+        assert!(load_cap_open(&counter, 6, 3));
+        assert!(take_load_line(&counter, 6, 3, "test"));
+        assert_eq!(counter.load(Ordering::Relaxed), (6u64 << 32) | 1);
     }
 }

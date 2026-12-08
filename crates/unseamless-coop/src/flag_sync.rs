@@ -42,6 +42,7 @@ use eldenring::cs::{
 };
 use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_retn};
 use unseamless_core::protocol::progress_kind;
+use unseamless_core::roundtable;
 
 use crate::solo_rules::Live;
 
@@ -187,7 +188,8 @@ const WORLD_SETTLE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Flags the run logs (runs 32-33) saw an event script turn on more than once in one session: state
 /// that is set again on every load or fight, not progress. More are learned live (see [`note_on`]) and
-/// kept in `unseamless-coop/transient-flags.txt`.
+/// kept in `unseamless-coop/transient-flags-2.txt` (build 24; build 23's `transient-flags.txt` is copied in once without
+/// the NPC quest and spot groups, where re-asserts taught it manager flags such as 10009514 and 3269, [`carry_old`]).
 const TRANSIENT_SEED: [u32; 58] = [
     3626, 4160, 4320, 10009614, 16009464, 1041353702, 1041372340, 1041383731, 1041383750, 1041383760, 1041383761,
     1041383762, 1041383763, 1042363740, 1042363741, 1042363742, 1042363743, 1042363744, 1042363745, 1042363746,
@@ -206,8 +208,14 @@ struct Learned {
     ons: HashMap<u32, u32>,
     /// Map block flags waiting to settle: id -> when it turned on.
     settling: HashMap<u32, std::time::Instant>,
+    /// Flags the event scripts' batch setter turned off (its return site `RET_EMEVD_NET[1]`): id -> the frame.
+    batch_offs: HashMap<u32, u32>,
 }
 static LEARNED: Mutex<Option<Learned>> = Mutex::new(None);
+/// Batch offs kept at most (older frames are dropped first). "The same frame" is npc_steps' frame count.
+const BATCH_OFFS_MAX: usize = 1024;
+static REASSERT_LINES: AtomicU32 = AtomicU32::new(0);
+const REASSERT_LINES_MAX: u32 = 50;
 
 /// Event scripts set a burst of flags from this game's own save as an area loads; those are setup,
 /// not progress (and a save that is behind would push old quest states onto the other player). Event
@@ -216,17 +224,34 @@ const LOAD_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 /// When this game's player last became active (None while not active).
 static ACTIVE_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
+/// When this game's last load (its player no longer active) or world reset began: the world mirror's "since the last
+/// load" ([`own_script_set_since_load`]).
+static LOAD_MARK: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn mark_load() {
+    if let Ok(mut mark) = LOAD_MARK.lock() {
+        *mark = Some(std::time::Instant::now());
+    }
+}
+
 fn track_load() {
     let active = crate::sdk::with_instance::<eldenring::cs::WorldChrMan, _>(|w| {
         w.main_player.as_ref().is_some_and(|p| fromsoftware_shared::Subclass::superclass(&**p).chr_flags1c8.is_active())
     })
     .unwrap_or(false);
+    let mut left = false;
     if let Ok(mut since) = ACTIVE_SINCE.lock() {
         match (active, since.is_some()) {
             (true, false) => *since = Some(std::time::Instant::now()),
-            (false, true) => *since = None,
+            (false, true) => {
+                *since = None;
+                left = true;
+            }
             _ => {}
         }
+    }
+    if left {
+        mark_load();
     }
 }
 
@@ -235,6 +260,7 @@ fn track_load() {
 /// two-PC runs: after each instant join the guest reported 151 story / quest flags and 65 map flags from that burst,
 /// the host applied them, and the guest wrote them into its own world back home).
 pub fn world_reset_now() {
+    mark_load();
     if let Ok(mut since) = ACTIVE_SINCE.lock()
         && since.is_some()
     {
@@ -260,6 +286,9 @@ struct LocalChanges {
     /// Last state change made by this game's own code (every caller that is not the game's network receive: event and
     /// talk scripts, ObjActs, the game's own code), by flag id.
     by_script: HashMap<u32, std::time::Instant>,
+    /// Last state change made by this game's own event scripts (tag kind 2, not the game's network receive), by flag id
+    /// (world_mirror.rs: [`own_script_set_since_load`]; talk and ObjAct changes are left to its 5 s "recent" rule).
+    by_event: HashMap<u32, std::time::Instant>,
 }
 
 static LOCAL_CHANGES: Mutex<Option<LocalChanges>> = Mutex::new(None);
@@ -288,6 +317,71 @@ fn own_scripts_lately(id: u32) -> Option<std::time::Duration> {
         .filter(|d| *d < LOCAL_HOLD)
 }
 
+/// Whether this game's own event scripts (not its talk scripts or ObjActs, not the game's network receive) changed a
+/// flag since its last load or world reset began (world_mirror.rs: a guest's own local signals, such as Stormveil's
+/// 10009350, are never mirrored over; a guest's own talk flags are held by the mirror's 5 s "recent" rule only, decision
+/// 3, so the host's later step of the same quest still reaches this view). Build 23's `own_scripts_lately` answers only
+/// within [`LOCAL_HOLD`] and counts talk changes too.
+pub(crate) fn own_script_set_since_load(id: u32) -> bool {
+    let mark = LOAD_MARK.lock().ok().and_then(|m| *m);
+    let at = LOCAL_CHANGES.lock().ok().and_then(|g| g.as_ref().and_then(|l| l.by_event.get(&id).copied()));
+    set_since(at, mark)
+}
+
+/// This game's own event script changed a flag (gate_set_flag, outside after_set).
+fn note_event_change(id: u32) {
+    if let Ok(mut guard) = LOCAL_CHANGES.lock() {
+        guard.get_or_insert_with(LocalChanges::default).by_event.insert(id, std::time::Instant::now());
+    }
+}
+
+/// What the learner and the world mirror note of one set (gate_set_flag, after the original; docs/plans/2026-12-07c/
+/// 08-world-mirror-npcs.md; outside after_set, which spec 07 changes): a change by the event scripts' batch setter to
+/// off (its return site `RET_EMEVD_NET[1]`; an on of the same id later in the frame is a re-assert, [`note_on`]), and
+/// any change by this game's own event scripts (tag kind 2, not the network receive). In a session only, as after_set.
+fn learn_note(id: u32, old: bool, on: bool, caller: usize, tag_kind: u8) {
+    if id == 0 || on == old || !in_session() {
+        return;
+    }
+    if batch_off(on, caller) {
+        let frame = npc_steps::frame();
+        let _ = with_learned(|l| note_batch_off(l, id, frame));
+    }
+    if own_event_set(tag_kind, caller) {
+        note_event_change(id);
+    }
+}
+
+/// The event scripts' batch setter turning a flag off (pure).
+fn batch_off(on: bool, caller: usize) -> bool {
+    !on && caller == RET_EMEVD_NET[1]
+}
+
+/// A set by this game's own event scripts (pure): an event script's tag (kind 2), not the game's network receive. Talk
+/// scripts (kind 3) and ObjActs (kind 6) are not.
+fn own_event_set(tag_kind: u8, caller: usize) -> bool {
+    tag_kind == 2 && !RET_NET_RECEIVED.contains(&caller)
+}
+
+/// Whether a change at `at` came at or after `mark` (pure; no mark yet: any change counts).
+fn set_since(at: Option<std::time::Instant>, mark: Option<std::time::Instant>) -> bool {
+    match (at, mark) {
+        (Some(at), Some(mark)) => at >= mark,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// Whether this game changed a flag (its own code or the game's network sync) in the last `within` (world_mirror.rs:
+/// [`unseamless_core::world_mirror::RECENT`], a guest's own talk flags on their way to the host).
+pub(crate) fn changed_here_within(id: u32, within: std::time::Duration) -> bool {
+    LOCAL_CHANGES
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|l| l.at.get(&id).map(|t| t.elapsed() < within)))
+        .unwrap_or(false)
+}
+
 fn changed_here_lately(id: u32) -> bool {
     LOCAL_CHANGES
         .lock()
@@ -307,13 +401,52 @@ fn game_syncs(id: u32) -> bool {
     LOCAL_CHANGES.lock().ok().and_then(|g| g.as_ref().map(|l| l.net_synced.contains(&id))).unwrap_or(false)
 }
 
+/// How long this game's player has been in the world since its last load or world reset (None while it is not).
+pub(crate) fn in_world_for() -> Option<std::time::Duration> {
+    ACTIVE_SINCE.lock().ok().and_then(|s| *s).map(|t| t.elapsed())
+}
+
 /// Whether this game's player has been in the world for [`LOAD_SETTLE`].
 fn settled_in_world() -> bool {
     ACTIVE_SINCE.lock().ok().and_then(|s| *s).is_some_and(|t| t.elapsed() >= LOAD_SETTLE)
 }
 
+/// The learned temporary flags (build 24 on).
+const TRANSIENT_FILE: &str = "transient-flags-2.txt";
+/// Build 23's file: copied into [`TRANSIENT_FILE`] once, without the NPC quest and spot groups ([`carry_old`]), and left
+/// in place (a rollback to build 23 still finds it).
+const OLD_TRANSIENT_FILE: &str = "transient-flags.txt";
+
 fn transient_file() -> Option<std::path::PathBuf> {
-    Some(crate::logger::active_log_dir()?.parent()?.join("transient-flags.txt"))
+    Some(crate::logger::active_log_dir()?.parent()?.join(TRANSIENT_FILE))
+}
+
+/// Whether an entry of build 23's learned list is carried into build 24's (pure): every one but the NPC quest blocks
+/// (3000-4999, global groups 3 and 4) and the map blocks' spot groups (thousands digit 9 of an 8- or 10-digit id). There
+/// build 23 learned NPC managers' re-asserts as temporary (10009514, 3269: decision 5), and the world mirror carries
+/// those families to a guest; the rest (doors, arrivals, fights: runs 32-33) were learned rightly and stay learned.
+fn carried(id: u32) -> bool {
+    let quest = (3_000..5_000).contains(&id);
+    let spot = id >= 10_000_000 && (id / 1000) % 10 == 9;
+    !quest && !spot
+}
+
+/// Build 24's first start in `dir`: build 23's learned list (`transient-flags.txt`, left in place) copied into
+/// `transient-flags-2.txt` without the entries [`carried`] leaves out. (kept, left out); None when the new file is
+/// already there or there is no old one (or the new one cannot be written).
+fn carry_old(dir: &std::path::Path) -> Option<(usize, usize)> {
+    let (old, new) = (dir.join(OLD_TRANSIENT_FILE), dir.join(TRANSIENT_FILE));
+    if new.exists() || !old.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&old).ok()?;
+    let ids: Vec<u32> = text.lines().filter_map(|l| l.trim().parse::<u32>().ok()).collect();
+    let kept: Vec<u32> = ids.iter().copied().filter(|id| carried(*id)).collect();
+    let body: String = kept.iter().map(|id| format!("{id}\n")).collect();
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&new).ok()?;
+    f.write_all(body.as_bytes()).ok()?;
+    Some((kept.len(), ids.len() - kept.len()))
 }
 
 fn with_learned<R>(f: impl FnOnce(&mut Learned) -> R) -> Option<R> {
@@ -324,6 +457,13 @@ fn with_learned<R>(f: impl FnOnce(&mut Learned) -> R) -> Option<R> {
         l.transient.extend(TRANSIENT_SEED);
         // The grace conversation's flags (live switch `melina_share`, chosen here once a run): never shared.
         l.transient.extend(melina_share::seed_extra());
+        // docs/plans/2026-12-07c/08-world-mirror-npcs.md decision 5: build 23's file learned re-asserted manager flags
+        // (10009514, 3269) for good; its entries outside the NPC quest and spot groups are carried over once.
+        if let Some((kept, left)) = crate::logger::active_log_dir().and_then(|d| d.parent().and_then(carry_old)) {
+            log::info!(
+                "flag_sync: the old transient file was read once: {kept} entries carried into {TRANSIENT_FILE}, {left} left out (NPC quest blocks and spot groups); the old file stays for build 23"
+            );
+        }
         if let Some(text) = transient_file().and_then(|p| std::fs::read_to_string(p).ok()) {
             l.transient.extend(text.lines().filter_map(|v| v.trim().parse::<u32>().ok()));
         }
@@ -331,21 +471,67 @@ fn with_learned<R>(f: impl FnOnce(&mut Learned) -> R) -> Option<R> {
     Some(f(l))
 }
 
+/// What one "on" did to the learner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LearnOn {
+    /// The batch setter's off of the same id in the same frame came first: the flag never changed; not counted.
+    Reasserted,
+    Counted,
+    /// The second on of the run: temporary from now on.
+    NowTransient,
+}
+
+/// The batch setter turned `id` off in frame `frame` (pure apart from `l`).
+fn note_batch_off(l: &mut Learned, id: u32, frame: u32) {
+    if l.batch_offs.len() >= BATCH_OFFS_MAX {
+        l.batch_offs.retain(|_, f| *f == frame);
+    }
+    l.batch_offs.insert(id, frame);
+}
+
+/// Count an "on" of `id` in frame `frame` (pure apart from `l`): after the batch setter's off of the same id in the same
+/// frame it is a re-assert (an NPC manager's "range off, then one on": H 02:12:43, 10009514), not a second on; else the
+/// second on of the run makes the flag transient.
+fn learn_on(l: &mut Learned, id: u32, frame: u32) -> LearnOn {
+    let off = l.batch_offs.remove(&id);
+    if unseamless_core::world_mirror::reasserted(off.is_some(), off == Some(frame)) {
+        return LearnOn::Reasserted;
+    }
+    let n = l.ons.entry(id).or_insert(0);
+    *n += 1;
+    if *n >= 2 && l.transient.insert(id) {
+        l.settling.remove(&id);
+        LearnOn::NowTransient
+    } else {
+        LearnOn::Counted
+    }
+}
+
 /// A flag turned on in this game: counts it; the second time in a run it becomes transient (kept in the
-/// file). Returns whether the flag is transient.
+/// file). Returns whether the on is not shared: the flag is transient, or the on only re-asserted it (the batch setter's
+/// off of the same id in this frame: nothing changed, so neither the on nor that off is shared; the off npc_steps holds
+/// is dropped).
 fn note_on(id: u32) -> bool {
+    let frame = npc_steps::frame();
     with_learned(|l| {
-        let n = l.ons.entry(id).or_insert(0);
-        *n += 1;
-        if *n >= 2 && l.transient.insert(id) {
-            log::info!("flag_sync: flag {id} turned on again this run — treated as temporary state from now on");
-            if let Some(path) = transient_file() {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = writeln!(f, "{id}");
+        match learn_on(l, id, frame) {
+            LearnOn::Reasserted => {
+                npc_steps::drop_off(id);
+                if crate::door_watch::take_line(&REASSERT_LINES, REASSERT_LINES_MAX, "flag_sync: re-asserted flags") {
+                    log::info!("flag_sync: flag {id} re-asserted (batch off + on in one frame) - not counted, not shared");
+                }
+                return true;
+            }
+            LearnOn::NowTransient => {
+                log::info!("flag_sync: flag {id} turned on again this run — treated as temporary state from now on");
+                if let Some(path) = transient_file() {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                        let _ = writeln!(f, "{id}");
+                    }
                 }
             }
-            l.settling.remove(&id);
+            LearnOn::Counted => {}
         }
         l.transient.contains(&id)
     })
@@ -436,6 +622,11 @@ fn lobby() -> Option<LobbyState> {
 
 fn in_session() -> bool {
     matches!(lobby(), Some(LobbyState::Host | LobbyState::Client))
+}
+
+/// This game's world type for other modules (melina_mirror's probe, travel's arrival).
+pub(crate) fn world_type_now() -> u8 {
+    world_type()
 }
 
 /// This game's world type (`GameMan+0xBCA`; 0 = its own world).
@@ -695,8 +886,6 @@ pub(crate) fn melina_flags_line(why: &str) {
     if !crate::solo_rules::live_melina_watch() {
         return;
     }
-    // Melina is near (either game's event 950 message): the grace talk probe looks for a minute (talk_sync.rs).
-    crate::talk_sync::melina_news();
     if !crate::door_watch::cap_open(&MELINA_FLAG_LOGS, MELINA_FLAG_LOG_MAX) {
         return;
     }
@@ -895,6 +1084,10 @@ fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
     let applying = APPLYING.load(Ordering::Relaxed);
     let home = HOME_WRITING.load(Ordering::Relaxed);
     let _ = catch_unwind(|| temp_note(set_id, set_on, caller, applying, home));
+    if let Some((id, Some(old))) = before {
+        let tag_kind = peek::<u8>(r.r9 as usize);
+        let _ = catch_unwind(|| learn_note(id, old, set_on, caller, tag_kind));
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| resend_line(r, before, set_on, caller)));
     if let Some((id, old)) = sign_before
         && !home
@@ -1077,6 +1270,11 @@ fn note_item_flag_outside(r: &Registers, id: u32, state: bool) {
 
 fn after_set(r: &Registers, id: u32, old: bool) {
     let state = r.r8 as u8 != 0;
+    // Spec 2026-12-07c/07 decision 8 (live switch `roundtable_trip`): a guest's yes to Melina's Roundtable offer (its talk
+    // sets 104 or 11109786), counted even when 104 already reads on; the trip is made from travel's tick, never here.
+    if state && (id == roundtable::ACCEPTED || id == roundtable::CAME_WITH_MELINA) {
+        roundtable_yes(r, id);
+    }
     if id == 0 || state == old || !in_session() || !crate::solo_rules::live_flag_sync() {
         return;
     }
@@ -1109,6 +1307,18 @@ fn after_set(r: &Registers, id: u32, old: bool) {
     }
     // An ending / next-journey request (20-24, 30): never shared as a flag; ending.rs holds it and tells the others.
     if crate::ending::is_request(id) {
+        return;
+    }
+    // Spec 2026-12-07c/07 (probe): a Talk flag set while the mirrored Melina's own talk script updates here.
+    if class == Class::Talk {
+        crate::melina_mirror::note_her_flag(id, state);
+    }
+    // The trip flag of one world (11109786) is never shared, on or off, and not written home (spec 2026-12-07c/07
+    // decision 10; live switch `roundtable_trip`).
+    if roundtable::never_shared(id) && crate::solo_rules::live_roundtable_trip() {
+        if capped(&TRIP_FLAG_LOGS, 20) {
+            log::info!("flag_sync: trip flag {id} {} stays this game's own - never shared", if state { "on" } else { "off" });
+        }
         return;
     }
     if guest_story_choice(id) {
@@ -1153,6 +1363,28 @@ fn after_set(r: &Registers, id: u32, old: bool) {
             }
         }
         return;
+    }
+    // The host's Roundtable arrival flag (105, set by m11_10's event about 1 s after the load) passes the load settle,
+    // so a following guest gets it too (spec 2026-12-07c/07 decision 9; live switch `roundtable_trip`).
+    if class == Class::Emevd
+        && world_type() == 0
+        && crate::solo_rules::live_roundtable_trip()
+        && roundtable::arrival_story(id, true, !settled_in_world() && just_loaded_into_roundtable(), !old)
+    {
+        log::info!("flag_sync: arrival flag {id} shared past load settle");
+        crate::progress::report(KIND_STORY, id, own_name());
+        return;
+    }
+    // The other flags under 8 digits an event script turns on within the settle after a load are held (not shared): one
+    // line each, at most 200 (spec 2026-12-07c/07).
+    if class == Class::Emevd
+        && id < 10_000_000
+        && !settled_in_world()
+        && crate::solo_rules::live_roundtable_trip()
+        && let Some(since) = since_active()
+        && capped(&SETTLE_HELD_LOGS, 200)
+    {
+        log::info!("flag_sync: Emevd flag {id} on {:.1} s after a load - held by load settle, not shared", since.as_secs_f32());
     }
     // A remembrance (its reward lot's flag, set when the lot is given): the other player gets their own.
     // docs/plans/2026-12-06/13-session-side-fixes.md item 5 (live switch `net_watch`, log only): a map-block flag an event
@@ -1246,10 +1478,45 @@ fn guest_story_choice(id: u32) -> bool {
     id < 1_000 && world_type() != 0 && crate::solo_rules::live_story_choices()
 }
 
-/// A host never takes a main-story flag from a guest (an older guest build may still send one).
+/// A host never takes a main-story flag from a guest (an older guest build may still send one), nor the trip flag of one
+/// world (11109786, spec 2026-12-07c/07 decision 10: build 23 guests send it).
 fn host_refuses_story(kind: u8, id: u32, lobby: Option<LobbyState>) -> bool {
-    matches!(kind, KIND_STORY | KIND_STORY_OFF) && id < 1_000 && lobby == Some(LobbyState::Host) && crate::solo_rules::live_story_choices()
+    let story = matches!(kind, KIND_STORY | KIND_STORY_OFF);
+    (story && id < 1_000 && lobby == Some(LobbyState::Host) && crate::solo_rules::live_story_choices())
+        || (story && lobby == Some(LobbyState::Host) && roundtable::never_shared(id) && crate::solo_rules::live_roundtable_trip())
 }
+
+/// The trip flag of one world arrives (any game): refused, one line each (spec 2026-12-07c/07 decision 10).
+fn trip_flag_refused(kind: u8, id: u32) -> bool {
+    matches!(kind, KIND_STORY | KIND_STORY_OFF) && roundtable::never_shared(id) && crate::solo_rules::live_roundtable_trip()
+}
+
+/// A guest's yes to Melina's Roundtable offer (from the flag setter, before its early returns): queued for travel's
+/// tick when this talk set it, in another's world, in a session, `roundtable_trip` on.
+fn roundtable_yes(r: &Registers, id: u32) {
+    let kind = peek::<u8>(r.r9 as usize);
+    if !roundtable::trip_flag(id, true, kind == 3) || !crate::solo_rules::live_roundtable_trip() {
+        return;
+    }
+    let world = world_type();
+    if world == 0 || !in_session() {
+        return;
+    }
+    crate::travel::queue_roundtable_trip(id, world);
+}
+
+/// This game's own load into the Roundtable Hold is the one it is settling from (the player's block now).
+fn just_loaded_into_roundtable() -> bool {
+    crate::boss_rules::own_block() == Some(roundtable::ROUNDTABLE_BLOCK)
+}
+
+/// How long this game's player has been in the world since its last load or world reset (None: not in it).
+fn since_active() -> Option<std::time::Duration> {
+    ACTIVE_SINCE.lock().ok().and_then(|s| *s).map(|t| t.elapsed())
+}
+
+static TRIP_FLAG_LOGS: AtomicU32 = AtomicU32::new(0);
+static SETTLE_HELD_LOGS: AtomicU32 = AtomicU32::new(0);
 
 static CHOICES_KEPT: AtomicU32 = AtomicU32::new(0);
 
@@ -1318,10 +1585,18 @@ fn gate_award_lot(regs: *mut Registers, ori: usize) -> usize {
         return 0;
     }
     let bypass = catch_unwind(ghost_bypass).unwrap_or(None);
+    // The item dialog before and after this award (live switch `item_dialog_watch`, log only; PORT item 131).
+    let probe = catch_unwind(crate::item_popup::award_start).unwrap_or(None);
     let ret = call_original(r, ori);
     if let Some((type_at, own)) = bypass {
         // SAFETY: the same live PlayerGameData field read and cleared just before the call (game thread).
         unsafe { (type_at as *mut i32).write_volatile(own) };
+    }
+    if let Some(probe) = probe {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
+            probe.end(lot, r.r8 as u32, r.r9 as u32, caller);
+        }));
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if APPLYING.load(Ordering::Relaxed) || !in_session() || !crate::solo_rules::live_flag_sync() {
@@ -1472,6 +1747,30 @@ pub(crate) fn show_notice(text: String) {
 /// This game's world type (`GameMan+0xBCA`; 0 = its own world), for other modules.
 pub(crate) fn this_world_type() -> u8 {
     world_type()
+}
+
+/// The flag manager (world_mirror.rs), or 0.
+pub(crate) fn flag_manager() -> usize {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 { 0 } else { peek::<usize>(base + FLAG_MAN_OFFSET) }
+}
+
+/// The world mirror's write (world_mirror.rs): [`set_flag_quiet`] (no after_set, no home write, no packet), only in flag
+/// world mode 1 and only when the flag's group node is one of the flag manager's per-world buffers (never the own save,
+/// never grace_map's overlay). Returns whether it wrote.
+pub(crate) fn set_flag_quiet_view(id: u32, on: bool) -> bool {
+    crate::world_mirror::writable_here(id / 1000) && set_flag_quiet(id, on)
+}
+
+/// An item-lot pickup or shop flag (each player's own; unknown tables: treated as one).
+pub(crate) fn loot_or_shop(id: u32) -> bool {
+    with_tables(|t| t.loot.contains(&id) || t.per_player.contains(&id)).unwrap_or(true)
+}
+
+/// A flag this guest keeps its own (world_mirror.rs never mirrors it): Melina's acceptance and grace talk flags
+/// (melina_share), the main story's choices ([`guest_story_choice`]) and ending requests.
+pub(crate) fn mirror_kept(id: u32) -> bool {
+    melina_share::mirror_keeps(id) || crate::ending::is_request(id) || guest_story_choice(id)
 }
 
 /// Write a flag into this game (the game's own setter, tagged as ours).
@@ -1650,6 +1949,10 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
     if melina_share::on_event(e, lobby) {
         return;
     }
+    if trip_flag_refused(e.kind, e.id) {
+        log::info!("flag_sync: trip flag {} from {} refused", e.id, e.who);
+        return;
+    }
     if host_refuses_story(e.kind, e.id, lobby) {
         log::info!("flag_sync: story flag {} from {} not applied — the main story goes host -> guest only", e.id, e.who);
         return;
@@ -1772,6 +2075,10 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
             }
         }
         crate::talk_sync::KIND_LINE | crate::talk_sync::KIND_END => crate::talk_sync::on_progress(e.kind, e.id, &e.who),
+        // Melina at a grace on both screens (spec 2026-12-07c/07): build 23 logs these as unknown and ignores them.
+        crate::melina_mirror::KIND_MELINA_SHOW | crate::melina_mirror::KIND_MELINA_HIDE => {
+            crate::melina_mirror::on_progress(e.kind, e.from, &e.who)
+        }
         npc_steps::KIND_STEP => npc_steps::apply(e, lobby),
         handins::KIND_HANDIN_COUNT => handins::on_count(e),
         handins::KIND_HANDIN => handins::on_handin(e),
@@ -1830,9 +2137,40 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         KIND_FLAG_IS => held_answered(e),
         KIND_TEMP_ASK => temp_asked(e, lobby),
         KIND_TEMP_IS => temp_answered(e, lobby),
-        other => log::warn!("flag_sync: unknown progress kind {other} from {}", e.who),
+        // docs/plans/2026-12-07c/05-boss-wipe-and-grace.md (append-only): the host's "death reset pending" after a wipe.
+        crate::boss_rules::KIND_DEATH_RESET => crate::boss_rules::on_death_reset_pending(&e.who),
+        crate::world_mirror::KIND_MIRROR_ASK | crate::world_mirror::KIND_MIRROR_IS | crate::world_mirror::KIND_PRESENCE => {
+            crate::world_mirror::on_progress(e, lobby)
+        }
+        // Gold summon signs for the guest (docs/plans/2026-12-07c/10-gold-signs-for-the-guest.md, kinds 57-61): the
+        // host's verdicts and a guest's ask, a guest's touch, the host's answer, a field sign placed or deleted.
+        crate::sign_watch::KIND_SIGN_SHOWN
+        | crate::sign_watch::KIND_SIGN_SUMMON
+        | crate::sign_watch::KIND_SIGN_RESULT
+        | crate::sign_watch::KIND_SIGN_PLACED
+        | crate::sign_watch::KIND_SIGN_GONE => crate::sign_watch::on_progress(e, lobby),
+        // Another game's combat hello (docs/plans/2026-12-07/02-combat-capabilities.md): what it can do.
+        crate::combat_caps::KIND_COMBAT_HELLO => crate::combat_caps::on_hello(e.from, &e.who),
+        // A parry claim word (or a riposte word) and an owner's answer word, log only
+        // (docs/plans/2026-12-07/04-parry-claims-dry-run.md).
+        crate::claim_watch::KIND_PARRY_CLAIM => crate::claim_watch::on_claim_word(e.from, &e.who),
+        crate::claim_watch::KIND_PARRY_ANSWER => crate::claim_watch::on_answer_word(e.from, &e.who),
+        // A kind this build does not know (a newer build's): ignored, a few lines per kind and session (review of build
+        // 24: a newer host's keepalives arrive every second).
+        other => {
+            let lines = &UNKNOWN_KIND_LINES[usize::from(other)];
+            if crate::door_watch::cap_open(lines, UNKNOWN_KIND_MAX)
+                && crate::door_watch::take_line(lines, UNKNOWN_KIND_MAX, &format!("flag_sync: unknown progress kind {other}"))
+            {
+                log::warn!("flag_sync: unknown progress kind {other} from {}", e.who);
+            }
+        }
     }
 }
+
+/// Lines a session per unknown progress kind (the first few name it; the cap line says the rest are not logged).
+const UNKNOWN_KIND_MAX: u32 = 3;
+static UNKNOWN_KIND_LINES: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 
 fn kind_name(kind: u8) -> &'static str {
     match kind {
@@ -1928,7 +2266,7 @@ pub(crate) fn home_value(id: u32) -> Option<bool> {
 /// the game's own home-world setter: the own save data holds it at once, so a crash or a quit in the session loses
 /// nothing (owner, 2026-12-03: "It should apply them to the guest world when it happens like the host"). Returns
 /// whether the own world reads that state afterwards.
-fn home_write(id: u32, on: bool) -> bool {
+pub(crate) fn home_write(id: u32, on: bool) -> bool {
     if world_type() == 0 || !home_writable(id) || !crate::solo_rules::live_world_changes() {
         return false;
     }
@@ -2923,31 +3261,39 @@ pub(crate) fn after_world_reset(followed: bool) {
 /// The guest's half of a followed reset: every seen temp flag that is on is read first; the newest [`TEMP_ASK_MAX`] are
 /// cleared quietly unless the other game set them on within [`RESET_LAG`] (the host's own scripts set theirs again
 /// before the guest follows), and the host is asked about all of them, cleared or kept. The rest are left as they are.
+/// docs/plans/2026-12-07c/05 (decision 4, `wipe_reset_first`): every on flag of the fight's blocks
+/// (`boss_rules::reset_fight_blocks`: only a wipe owed and confirmed by the host's notice, never an old fight's) is taken
+/// too, past the newest 56 (the same keep rule); the 56 stays the ask limit.
 fn follow_reset() {
-    let on_now: Vec<(u32, Option<std::time::Instant>)> =
-        seen_temp().into_iter().filter(|(id, _)| flag_value(*id) == Some(true)).collect();
-    let more = on_now.len().saturating_sub(TEMP_ASK_MAX);
+    let on_now: Vec<(u32, Option<std::time::Duration>)> = seen_temp()
+        .into_iter()
+        .filter(|(id, _)| flag_value(*id) == Some(true))
+        .map(|(id, other)| (id, other.map(|t| t.elapsed())))
+        .collect();
+    let blocks = if crate::solo_rules::live_wipe_reset_first() { crate::boss_rules::reset_fight_blocks() } else { Vec::new() };
+    let plan = follow_plan(&on_now, &blocks);
+    let more = plan.left.len();
     if more > 0 {
         // Spec 2026-12-05b/06 item 5 (log only): the first resets of a session name the ids left as they are.
         if LEFT_OVER_LINES.fetch_add(1, Ordering::Relaxed) < LEFT_OVER_LINES_MAX {
-            let left: Vec<u32> = on_now.iter().skip(TEMP_ASK_MAX).map(|(id, _)| *id).collect();
-            log::info!("{}", left_over_text(&left));
+            log::info!("{}", left_over_text(&plan.left));
         } else {
             log::info!(
                 "flag_sync: following a world reset — {more} more temp map flag(s) are on here and left as they are (over the limit of {TEMP_ASK_MAX})"
             );
         }
     }
-    let (mut kept, mut cleared, mut asked) = (Vec::new(), Vec::new(), Vec::new());
-    for (id, other_on) in on_now.into_iter().take(TEMP_ASK_MAX) {
-        asked.push(id);
-        if reset_keeps(other_on.map(|t| t.elapsed())) { kept.push(id) } else { cleared.push(id) }
-    }
+    let FollowPlan { cleared, kept, asked, fight_extra, .. } = plan;
     for id in &cleared {
         set_flag_quiet(*id, false);
     }
+    let fight = if blocks.is_empty() {
+        String::new()
+    } else {
+        format!("; {fight_extra} of the remaining in the fight's block [{}]", wipe_blocks_text(&blocks))
+    };
     log::info!(
-        "flag_sync: following a world reset — cleared {cleared:?}, kept (set again by the host in the last {} s) {kept:?}; asking the host about {}",
+        "flag_sync: following a world reset — cleared {cleared:?}, kept (set again by the host in the last {} s) {kept:?}; asking the host about {}{fight}",
         RESET_LAG.as_secs(),
         asked.len()
     );
@@ -2976,6 +3322,124 @@ fn left_over_text(left: &[u32]) -> String {
         shown.join(", "),
         if rest > 0 { format!(" and {rest} more") } else { String::new() }
     )
+}
+
+/// A followed reset's plan (pure, decision 4 of docs/plans/2026-12-07c/05): `on_now` (id, since the other game last set
+/// it on), newest first; `blocks` the fight's (empty: build 23's newest-56 rule alone). Cleared or kept by
+/// [`reset_keeps`]; asked about at most [`TEMP_ASK_MAX`]; the rest left.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FollowPlan {
+    cleared: Vec<u32>,
+    kept: Vec<u32>,
+    asked: Vec<u32>,
+    left: Vec<u32>,
+    fight_extra: usize,
+}
+
+fn follow_plan(on_now: &[(u32, Option<std::time::Duration>)], blocks: &[u32]) -> FollowPlan {
+    let ids: Vec<u32> = on_now.iter().map(|(id, _)| *id).collect();
+    let plan = unseamless_core::wipe::reset_plan(&ids, blocks, TEMP_ASK_MAX);
+    let since = |id: u32| on_now.iter().find(|(i, _)| *i == id).and_then(|(_, d)| *d);
+    let (kept, cleared): (Vec<u32>, Vec<u32>) = plan.taken.iter().copied().partition(|id| reset_keeps(since(*id)));
+    FollowPlan { cleared, kept, asked: plan.asked, left: plan.left, fight_extra: plan.fight_extra }
+}
+
+/// `0xa000000, 0x3c2a2400` (the wipe lines).
+fn wipe_blocks_text(blocks: &[u32]) -> String {
+    blocks.iter().map(|b| format!("{b:#x}")).collect::<Vec<_>>().join(", ")
+}
+
+/// The ids a wipe's reset clears (pure): every seen temp id that reads on and belongs to one of `blocks`, no cap.
+fn wipe_reset_ids(on_now: &[u32], blocks: &[u32]) -> Vec<u32> {
+    unseamless_core::wipe::ids_in_blocks(on_now, blocks)
+}
+
+/// The ids cleared by the last [`wipe_reset`] and when, for its load-end check.
+static WIPE_CLEARED: Mutex<Option<(Vec<u32>, std::time::Instant)>> = Mutex::new(None);
+/// A reset before the reload belongs to a wipe set at most this long after it (the reset follows the wipe by seconds).
+const WIPE_CLEARED_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+static WIPE_RESET_LINES: AtomicU32 = AtomicU32::new(0);
+const WIPE_RESET_LINES_MAX: u32 = 40;
+
+/// Review of spec 05 (finding 7): the wipe reset's line count is per session (boss_rules starts it again at a
+/// session's start).
+pub(crate) fn wipe_lines_new_session() {
+    WIPE_RESET_LINES.store(0, Ordering::Relaxed);
+}
+
+/// docs/plans/2026-12-07c/05 (decision 2, `wipe_reset_first`): a guest that owes a wipe clears, before its reload call,
+/// every temp map flag of `blocks` in the seen-temp set that reads on (quietly, no cap, no ask: the host's own reset
+/// clears them; its scripts' later sets reach this game as usual). Returns the count.
+pub(crate) fn wipe_reset(blocks: &[u32]) -> usize {
+    let on_now: Vec<u32> = seen_temp().into_iter().map(|(id, _)| id).filter(|id| flag_value(*id) == Some(true)).collect();
+    let ids = wipe_reset_ids(&on_now, blocks);
+    for id in &ids {
+        temp_write(*id, false);
+    }
+    if let Ok(mut c) = WIPE_CLEARED.lock() {
+        *c = Some((ids.clone(), std::time::Instant::now()));
+    }
+    if crate::door_watch::take_line(&WIPE_RESET_LINES, WIPE_RESET_LINES_MAX, "flag_sync: wipe reset lines") {
+        log::info!(
+            "flag_sync: wipe reset before the reload - {} flags of blocks [{}] cleared (no cap){}",
+            ids.len(),
+            wipe_blocks_text(blocks),
+            if ids.is_empty() { String::new() } else { format!(": {:?}", &ids[..ids.len().min(16)]) }
+        );
+    }
+    ids.len()
+}
+
+/// Same spec, the load-end check (research 1's fallback; boss_rules at the first load end after the wipe): the ids the
+/// reset cleared that read on again (and that the other game did not set since) are cleared again with a "not stuck"
+/// line; when no reset ran before the reload (the notice came during the load), `blocks` are reset here, keeping what
+/// the other game set since the wipe (`owed_at`).
+pub(crate) fn wipe_load_end(blocks: &[u32], owed_at: std::time::Instant) {
+    let set_by_other_since = |id: u32, t: std::time::Instant| {
+        TEMP.lock().ok().is_some_and(|m| m.as_ref().is_some_and(|m| m.get(&id).is_some_and(|f| f.other_on_at.is_some_and(|o| o > t))))
+    };
+    // A reset of an earlier wipe (no load end followed it, say the session ended) is not this one's.
+    let before = WIPE_CLEARED.lock().ok().and_then(|mut c| c.take()).filter(|(_, at)| *at + WIPE_CLEARED_FOR >= owed_at);
+    let line = |text: String| {
+        if crate::door_watch::take_line(&WIPE_RESET_LINES, WIPE_RESET_LINES_MAX, "flag_sync: wipe reset lines") {
+            log::info!("{text}");
+        }
+    };
+    match before {
+        Some((ids, at)) => {
+            let again: Vec<u32> =
+                ids.iter().copied().filter(|id| flag_value(*id) == Some(true) && !set_by_other_since(*id, at)).collect();
+            if again.is_empty() {
+                line(format!(
+                    "flag_sync: wipe reset before the reload - held through the load ({} cleared, none read on again at the load end)",
+                    ids.len()
+                ));
+                return;
+            }
+            for id in &again {
+                temp_write(*id, false);
+            }
+            line(format!(
+                "flag_sync: wipe reset before the reload - not stuck ({} of {} read on again at the load end: {:?}; cleared again)",
+                again.len(),
+                ids.len(),
+                &again[..again.len().min(8)]
+            ));
+        }
+        None => {
+            let on_now: Vec<u32> = seen_temp().into_iter().map(|(id, _)| id).filter(|id| flag_value(*id) == Some(true)).collect();
+            let ids: Vec<u32> =
+                wipe_reset_ids(&on_now, blocks).into_iter().filter(|id| !set_by_other_since(*id, owed_at)).collect();
+            for id in &ids {
+                temp_write(*id, false);
+            }
+            line(format!(
+                "flag_sync: wipe reset at the load end - {} flags of blocks [{}] cleared (no cap; no reset ran before the reload)",
+                ids.len(),
+                wipe_blocks_text(blocks)
+            ));
+        }
+    }
 }
 
 fn send_temp_ask(ids: &[u32]) {
@@ -3974,5 +4438,120 @@ mod sign_flag_tests {
             sign_flag_line(5, true, true, false),
             "flag_sync: sign flag 5 on (from the other game; its value before could not be read)"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// docs/plans/2026-12-07c/05 (decision 2): the wipe's reset clears every on flag of the fight's blocks (G 02:00:58:
+    /// the 56 cap left 118 others on), and nothing of another block.
+    #[test]
+    fn wipe_reset_has_no_cap() {
+        let mut on: Vec<u32> = (0..174).map(|i| 10_002_000 + i * 3).collect();
+        on.extend([11_052_800, 1_042_362_800, 71_800]);
+        let ids = wipe_reset_ids(&on, &[0x0A00_0000]);
+        assert_eq!(ids.len(), 174);
+        assert!(ids.len() > TEMP_ASK_MAX);
+        assert!(!ids.contains(&11_052_800) && !ids.contains(&1_042_362_800) && !ids.contains(&71_800));
+        assert_eq!(wipe_reset_ids(&on, &[]), Vec::<u32>::new());
+    }
+
+    /// Same spec (decision 4): a followed reset clears every on flag of the fight's block, past the newest 56; the
+    /// other blocks keep the newest-56 rule and the asks stay at 56; a flag the host set again within 3 s is kept.
+    #[test]
+    fn follow_reset_clears_the_whole_fight_block() {
+        // Newest first: 70 flags of another block, then 120 of the fight's (Margit, m10_00).
+        let mut on: Vec<(u32, Option<Duration>)> = (0..70).map(|i| (11_052_000 + i, None)).collect();
+        on.extend((0..120).map(|i| (10_002_000 + i, None)));
+        on.push((10_002_860, Some(Duration::from_millis(800))));
+        let plan = follow_plan(&on, &[0x0A00_0000]);
+        assert_eq!(plan.cleared.len(), 56 + 120);
+        assert_eq!(plan.kept, vec![10_002_860], "set again by the host within the lag");
+        assert_eq!(plan.left.len(), 70 - 56);
+        assert_eq!(plan.asked.len(), TEMP_ASK_MAX);
+        assert_eq!(plan.fight_extra, 121);
+        assert!((0..120).all(|i| plan.cleared.contains(&(10_002_000 + i))));
+        // The switch off (no blocks): build 23's newest-56 rule exactly.
+        let old = follow_plan(&on, &[]);
+        assert_eq!(old.cleared.len() + old.kept.len(), TEMP_ASK_MAX);
+        assert_eq!(old.left.len(), on.len() - TEMP_ASK_MAX);
+        assert_eq!(old.fight_extra, 0);
+    }
+
+    /// docs/plans/2026-12-07c/08-world-mirror-npcs.md decision 5 (review fix): build 23's learned list is carried into
+    /// the new file once, without the NPC quest blocks and spot groups (10009514, 3269 and their families); the old file
+    /// stays for a rollback; nothing happens again once the new file exists, or without an old one.
+    #[test]
+    fn the_old_transient_file_is_carried_without_the_npc_groups() {
+        assert!(!carried(10_009_514) && !carried(3269) && !carried(10_009_614) && !carried(4160) && !carried(1_042_369_100));
+        assert!(carried(553) && carried(9801) && carried(4318 + 1000) && carried(1_042_363_740) && carried(18_002_100));
+        assert!(carried(2999) && !carried(3000) && !carried(4999) && carried(5000) && carried(9_514));
+        let dir = std::env::temp_dir().join(format!("unseamless-carry-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        assert_eq!(carry_old(&dir), None);
+        let old = "10009514\n3269\n\n553\n1042363740\n10009614\n9801\n";
+        std::fs::write(dir.join(OLD_TRANSIENT_FILE), old).expect("old file");
+        assert_eq!(carry_old(&dir), Some((3, 3)));
+        assert_eq!(std::fs::read_to_string(dir.join(TRANSIENT_FILE)).expect("new file"), "553\n1042363740\n9801\n");
+        assert_eq!(std::fs::read_to_string(dir.join(OLD_TRANSIENT_FILE)).expect("old file kept"), old);
+        assert_eq!(carry_old(&dir), None, "once only");
+        assert_ne!(TRANSIENT_FILE, OLD_TRANSIENT_FILE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H 02:12:43: Gostoc's manager turned 10009514 off through the batch setter and on again in one frame; that is not
+    /// a second on. An on in a later frame, or with no batch off, still counts, and the second counted on makes the flag
+    /// transient.
+    #[test]
+    fn note_on_skips_a_same_frame_reassert() {
+        let mut l = Learned { loaded: true, ..Learned::default() };
+        assert_eq!(learn_on(&mut l, 10_009_514, 1), LearnOn::Counted);
+        note_batch_off(&mut l, 10_009_514, 7);
+        assert_eq!(learn_on(&mut l, 10_009_514, 7), LearnOn::Reasserted);
+        assert!(!l.transient.contains(&10_009_514));
+        assert!(l.batch_offs.is_empty());
+        // An off in one frame and the on in the next: a real second on.
+        note_batch_off(&mut l, 10_009_514, 8);
+        assert_eq!(learn_on(&mut l, 10_009_514, 9), LearnOn::NowTransient);
+        assert!(l.transient.contains(&10_009_514));
+        assert_eq!(learn_on(&mut l, 3269, 9), LearnOn::Counted);
+        assert_eq!(learn_on(&mut l, 3269, 10), LearnOn::NowTransient);
+        // The batch offs stay bounded.
+        for id in 0..BATCH_OFFS_MAX as u32 {
+            note_batch_off(&mut l, id, 11);
+        }
+        note_batch_off(&mut l, 99_999, 12);
+        assert_eq!(l.batch_offs.len(), 1);
+    }
+
+    /// Review fix (decision 3): the world mirror's "own script" is this game's event scripts only; a talk script's or an
+    /// ObjAct's change is left to the 5 s "recent" rule, and the network receive is never this game's own. The batch
+    /// setter's off is told by its return site.
+    #[test]
+    fn only_event_scripts_count_as_own_script() {
+        assert!(own_event_set(2, RET_EMEVD_NET[0]) && own_event_set(2, RET_EMEVD_NET[1]) && own_event_set(2, 0));
+        assert!(!own_event_set(3, 0) && !own_event_set(6, 0) && !own_event_set(1, 0));
+        assert!(RET_NET_RECEIVED.iter().all(|r| !own_event_set(2, *r)));
+        assert!(batch_off(false, RET_EMEVD_NET[1]));
+        assert!(!batch_off(true, RET_EMEVD_NET[1]) && !batch_off(false, RET_EMEVD_NET[0]));
+    }
+
+    /// The world mirror's own-script test: a change by this game's code at or after the last load mark.
+    #[test]
+    fn an_own_script_set_counts_only_since_the_load() {
+        let mark = std::time::Instant::now();
+        let later = mark + std::time::Duration::from_secs(2);
+        let earlier = mark.checked_sub(std::time::Duration::from_secs(2));
+        assert!(set_since(Some(later), Some(mark)));
+        assert!(set_since(Some(mark), Some(mark)));
+        if let Some(earlier) = earlier {
+            assert!(!set_since(Some(earlier), Some(mark)));
+        }
+        assert!(set_since(Some(mark), None));
+        assert!(!set_since(None, Some(mark)));
     }
 }

@@ -42,7 +42,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use eldenring::cs::WorldChrMan;
+use eldenring::cs::{BonfireWarpParam, GameDataMan, SoloParamRepository, WorldChrMan, WorldChrManDbg};
 
 use crate::solo_rules::{Live, live};
 
@@ -124,8 +124,15 @@ pub(crate) struct Grace {
 pub(crate) enum Arm {
     /// instant_leave's switch home in place.
     Leave,
-    /// The end of an own-world load (the control).
+    /// The end of an own-world load (the control); in a session (docs/plans/2026-12-07c/05, `grace_gate_watch`) a load
+    /// that was neither of the two below.
     Load,
+    /// Docs/plans/2026-12-07c/05: in a session, the end of the load of this game's own death restart.
+    DeathLoad,
+    /// Same spec: in a session, the end of a living player's travel load.
+    TravelLoad,
+    /// Same spec: the session's end.
+    SessionEnd,
 }
 
 impl Arm {
@@ -133,6 +140,9 @@ impl Arm {
         match self {
             Arm::Leave => "leave",
             Arm::Load => "load",
+            Arm::DeathLoad => "death restart",
+            Arm::TravelLoad => "travel",
+            Arm::SessionEnd => "session end",
         }
     }
 }
@@ -403,7 +413,15 @@ pub fn install(base: usize) {
     };
     check(BUTTON_GATE_OFFSET, &BUTTON_GATE_PROLOGUE, &GATE_CODE, "the button gate");
     check(GRACE_WALK_OFFSET, &GRACE_WALK_PROLOGUE, &WALK_CODE, "the grace list walk");
+    // docs/plans/2026-12-07c/05 (`grace_gate_watch`): the global disables' landmarks.
+    check(BUTTON_DISABLES_OFFSET, &BUTTON_DISABLES_PROLOGUE, &DISABLES_CODE, "the action button's global disables");
+    check(DIST_VIEW_GETTER_OFFSET, &DIST_VIEW_GETTER_PROLOGUE, &VIEW_CODE, "the dist view's disable getter");
+    check(EVENT_MAN_GETTER_OFFSET, &EVENT_MAN_GETTER_PROLOGUE, &EVENT_CODE, "EventMan's disable getter");
     log::info!("leave_watch: ready (live switch leave_watch, log only)");
+    log::info!(
+        "grace_gate_clear: reserved, not built (research named no single input that a death restart in a session leaves closed and a travel load or the session's end resets, nor its clearer; docs/PORT-2.7.2.0.md item 130) - the switch reads {} and changes nothing",
+        if crate::solo_rules::live_grace_gate_clear() { "on" } else { "off" }
+    );
 }
 
 /// Whether an arm runs (one load).
@@ -418,7 +436,15 @@ pub(crate) fn arm(why: Arm) {
 }
 
 fn arm_now(why: Arm) {
-    if BASE.load(Ordering::Relaxed) == 0 || !should_arm(live(Live::LeaveWatch), crate::solo_rules::in_session()) {
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // docs/plans/2026-12-07c/05 (`grace_gate_watch`): an own load end in a session arms the gate probe instead.
+    if why == Arm::Load && crate::solo_rules::in_session() {
+        gate_arm(why);
+        return;
+    }
+    if !should_arm(live(Live::LeaveWatch), crate::solo_rules::in_session()) {
         return;
     }
     let now = Instant::now();
@@ -515,6 +541,9 @@ pub(crate) fn on_grace_check(this: usize) {
 
 /// From solo_rules' env 37 / env 38 hooks (inside the talk question's own call): the entity asked about.
 pub(crate) fn on_grace_query(entity: u32) {
+    if gate_armed() {
+        GATE_QUERY_ENTITY.store(entity, Ordering::Relaxed);
+    }
     if !live(Live::LeaveWatch) {
         return;
     }
@@ -558,12 +587,14 @@ pub(crate) fn talk_line(script: usize, id: u32, entity: u32, answer: i32, env21:
 }
 
 /// Every frame on the game thread (solo_rules' tick): ends a run-out arm; once a second, outside a load, the report.
+/// docs/plans/2026-12-07c/05: first the gate probe (the session-end arm, its press and its report).
 pub(crate) fn tick() {
+    let now = Instant::now();
+    let in_session = crate::solo_rules::in_session();
+    let _ = catch_unwind(|| gate_tick(now, in_session));
     if !armed() {
         return;
     }
-    let now = Instant::now();
-    let in_session = crate::solo_rules::in_session();
     let switch_on = live(Live::LeaveWatch);
     let at = match WATCH.try_lock() {
         Ok(g) => match g.as_ref() {
@@ -716,9 +747,634 @@ fn gate_read() -> Result<GateRead, String> {
     })
 }
 
+// ---- docs/plans/2026-12-07c/05-boss-wipe-and-grace.md: the grace prompt's gate in a session (live switch
+// `grace_gate_watch`, log only) ----
+//
+// Research (read-only, docs/PORT-2.7.2.0.md item 130): the talk dispatcher's env 56 (`0x140EA5816`) asks the button
+// player (`0x140509040`: the camera override's character, else this game's player), the talk's character, the button
+// gate `0x1403F2D30` on it, and `0x140A67620` (the region system's per-category nearest candidate must be this talker).
+// The prompt itself is the action-button manager's frame (`0x140A65F70`), whose global disables are `0x140A656D0`
+// (ActionButtonMan +0x85, then the dist-view getter's +0xF9, then EventMan's getter's +0xC5). No single input that a
+// death restart in a session leaves set and a travel load or the session's end resets was named, so the clear
+// (`grace_gate_clear`) is not built (stop rule 12); these lines name the input in normal play.
+
+/// Gate arms: each own load end in a session (kind by [`crate::solo_rules::last_load_kind`]) and the session's end.
+const GATE_FOR: Duration = ARM_FOR;
+/// Gate lines an arm (one own load end, or the session's end), then one cap line; the arm's end line is outside it.
+/// Cross review of build 24: the budget is per arm (spec 11's per-load rule), so the late wipes of a long session (the
+/// ones this probe is for) still get their lines; build 24 as merged had one budget of 300 a session.
+pub(crate) const GATE_ARM_LINES: u32 = 80;
+/// Gate lines a session (a safety cap over the arms; outside the arm budget and the talk caps), then one cap line.
+pub(crate) const GATE_SESSION_LINES: u32 = 2_000;
+/// Gate lines a run, through `door_watch::take_line`.
+const GATE_RUN_LINES: u32 = 3000;
+static GATE_RUN_COUNT: AtomicU32 = AtomicU32::new(0);
+/// The gate line covers graces this near; the press line those this near.
+const GATE_NEAR: f32 = 10.0;
+const PRESS_NEAR: f32 = 3.0;
+/// The gate report's period, and how long a press waits for env 56 = 1.
+const GATE_EVERY: Duration = Duration::from_millis(500);
+const PRESS_WAIT: Duration = Duration::from_millis(500);
+/// The talk questions of the gate line, in its order.
+const GATE_ENVS: [u32; 5] = [19, 26, 37, 38, 56];
+
+/// Landmarks (not called): the action-button manager's global disables `0x140A656D0` (its first 25 bytes up to the
+/// +0x85 test), the dist-view getter `0x140552BA0` (+0xF9) and EventMan's getter `0x1406017C0` (+0xC5), each read
+/// directly by [`disables_text`].
+const BUTTON_DISABLES_OFFSET: usize = 0x1_40a6_56d0 - 0x1_4000_0000;
+const BUTTON_DISABLES_PROLOGUE: [u8; 25] = [
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x56, 0x48, 0x83, 0xEC, 0x30, 0x33, 0xDB, 0x40, 0x32, 0xF6, 0x89, 0x5C, 0x24, 0x20, 0x38,
+    0x99, 0x85, 0x00, 0x00, 0x00,
+];
+const DIST_VIEW_GETTER_OFFSET: usize = 0x1_4055_2ba0 - 0x1_4000_0000;
+const DIST_VIEW_GETTER_PROLOGUE: [u8; 8] = [0x0F, 0xB6, 0x81, 0xF9, 0x00, 0x00, 0x00, 0xC3];
+const EVENT_MAN_GETTER_OFFSET: usize = 0x1_4060_17c0 - 0x1_4000_0000;
+const EVENT_MAN_GETTER_PROLOGUE: [u8; 8] = [0x0F, 0xB6, 0x81, 0xC5, 0x00, 0x00, 0x00, 0xC3];
+/// The globals those read: ActionButtonMan `[0x143D75498]`, the dist view `[0x143D6E650]`, EventMan `[0x143D6F788]`
+/// (its getter's object at +0xC8).
+const ACTION_BUTTON_MAN_OFFSET: usize = 0x1_43d7_5498 - 0x1_4000_0000;
+const DIST_VIEW_OFFSET: usize = 0x1_43d6_e650 - 0x1_4000_0000;
+const EVENT_MAN_OFFSET: usize = 0x1_43d6_f788 - 0x1_4000_0000;
+/// The landmarks at install (1 = as expected, 2 = differ).
+static DISABLES_CODE: AtomicU8 = AtomicU8::new(0);
+static VIEW_CODE: AtomicU8 = AtomicU8::new(0);
+static EVENT_CODE: AtomicU8 = AtomicU8::new(0);
+
+/// A gate arm runs.
+static GATE_ARMED: AtomicBool = AtomicBool::new(false);
+static GATE: Mutex<Option<GateWatch>> = Mutex::new(None);
+/// The session's gate line budget; a session's end makes the next arm start a new one.
+static GATE_BUDGET: Mutex<GateBudget> = Mutex::new(GateBudget::new());
+static GATE_SESSION_OVER: AtomicBool = AtomicBool::new(false);
+/// In a session on the last tick (the session-end arm's edge).
+static WAS_IN_SESSION: AtomicBool = AtomicBool::new(false);
+/// The talk query's entity for the gate's scripts (set by [`on_grace_query`] while a gate arm runs).
+static GATE_QUERY_ENTITY: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// What a gate line does (pure, [`GateBudget::admit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GateAdmit {
+    Log,
+    /// The arm's first line over [`GATE_ARM_LINES`]: its one cap line instead.
+    ArmCap,
+    /// The session's first line over [`GATE_SESSION_LINES`]: its one cap line instead.
+    SessionCap,
+    Skip,
+}
+
+/// The gate line budget (pure): [`GATE_ARM_LINES`] an arm and [`GATE_SESSION_LINES`] a session, each then one cap line,
+/// then none. A line outside the arm's count (its end line) still counts for the session.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GateBudget {
+    lines: u32,
+    cap_said: bool,
+    arm_lines: u32,
+    arm_cap_said: bool,
+}
+
+impl GateBudget {
+    pub(crate) const fn new() -> Self {
+        GateBudget { lines: 0, cap_said: false, arm_lines: 0, arm_cap_said: false }
+    }
+
+    /// A new arm: its own lines start over (the session's do not).
+    pub(crate) fn new_arm(&mut self) {
+        self.arm_lines = 0;
+        self.arm_cap_said = false;
+    }
+
+    pub(crate) fn admit(&mut self, in_arm: bool) -> GateAdmit {
+        if self.lines >= GATE_SESSION_LINES {
+            if self.cap_said {
+                return GateAdmit::Skip;
+            }
+            self.cap_said = true;
+            return GateAdmit::SessionCap;
+        }
+        if in_arm {
+            if self.arm_lines >= GATE_ARM_LINES {
+                if self.arm_cap_said {
+                    return GateAdmit::Skip;
+                }
+                self.arm_cap_said = true;
+                return GateAdmit::ArmCap;
+            }
+            self.arm_lines += 1;
+        }
+        self.lines += 1;
+        GateAdmit::Log
+    }
+}
+
+/// Which gate arm an arm request makes (pure): an own load end in a session -> the load's kind (`load_kind`: death
+/// restart, travel or another load); the session's end -> [`Arm::SessionEnd`]; nothing else, nor with the switch off.
+pub(crate) fn gate_arm_kind(switch_on: bool, in_session: bool, why: Arm, load_kind: Arm) -> Option<Arm> {
+    if !switch_on {
+        return None;
+    }
+    match why {
+        Arm::Load if in_session => Some(load_kind),
+        Arm::SessionEnd => Some(Arm::SessionEnd),
+        _ => None,
+    }
+}
+
+/// One talk script's answers in a gate arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GateScript {
+    script: usize,
+    /// The grace entity its env 37 / 38 asked about (`u32::MAX`: none yet).
+    entity: u32,
+    /// Env 19, 26, 37, 38, 56 ([`GATE_ENVS`]); `i32::MIN` for env 56 refused by talk_sync.
+    env: [Option<i32>; 5],
+    env21: u8,
+    env22: u8,
+}
+
+struct GateWatch {
+    kind: Arm,
+    at: Instant,
+    load: u32,
+    scripts: Vec<GateScript>,
+    reported: HashMap<u32, String>,
+    last_report: Option<Instant>,
+    /// The nearest grace within [`PRESS_NEAR`] at the last report: (entity, distance).
+    press_grace: Option<(u32, f32)>,
+    /// The interact input on the last frame, a press waiting for env 56 = 1, and the last env 56 = 1.
+    pressed: bool,
+    press: Option<(Instant, u32, f32)>,
+    env56_one: Option<Instant>,
+}
+
+impl GateWatch {
+    fn new(kind: Arm, at: Instant, load: u32) -> Self {
+        Self {
+            kind,
+            at,
+            load,
+            scripts: Vec::new(),
+            reported: HashMap::new(),
+            last_report: None,
+            press_grace: None,
+            pressed: false,
+            press: None,
+            env56_one: None,
+        }
+    }
+
+    /// Note one talk answer (pure): env 37 / 38 name the script's grace (`entity`).
+    fn note(&mut self, script: usize, id: u32, entity: u32, answer: i32, (env21, env22): (u8, u8), now: Instant) {
+        let Some(slot) = GATE_ENVS.iter().position(|e| *e == id) else { return };
+        if id == BUTTON && answer == 1 {
+            self.env56_one = Some(now);
+        }
+        let i = match self.scripts.iter().position(|s| s.script == script) {
+            Some(i) => i,
+            None => {
+                if self.scripts.len() >= SCRIPTS_KEPT {
+                    self.scripts.remove(0);
+                }
+                self.scripts.push(GateScript { script, entity: u32::MAX, env: [None; 5], env21, env22 });
+                self.scripts.len() - 1
+            }
+        };
+        let s = &mut self.scripts[i];
+        s.env[slot] = Some(answer);
+        s.env21 = env21;
+        s.env22 = env22;
+        if matches!(id, 37 | 38) && entity != u32::MAX {
+            s.entity = entity;
+        }
+    }
+}
+
+/// The gate kind's text in the lines.
+fn gate_kind_text(kind: Arm) -> &'static str {
+    match kind {
+        Arm::DeathLoad => "death restart",
+        Arm::TravelLoad => "travel",
+        Arm::SessionEnd => "session end",
+        Arm::Load | Arm::Leave => "other",
+    }
+}
+
+/// The gate line's talk part for one script (pure): `script {ptr}: env19 {} env26 {} env37 {} env38 {} env56 {}; env+0x21
+/// {} +0x22 {}` (`-` not asked; `blocked` refused by talk_sync).
+pub(crate) fn gate_talk_text(script: Option<(usize, [Option<i32>; 5], u8, u8)>) -> String {
+    let Some((ptr, env, env21, env22)) = script else {
+        return "script none: no talk answers from this grace's script in this arm".to_string();
+    };
+    let v = |x: Option<i32>| match x {
+        None => "-".to_string(),
+        Some(i32::MIN) => "blocked".to_string(),
+        Some(v) => v.to_string(),
+    };
+    format!(
+        "script {ptr:#x}: env19 {} env26 {} env37 {} env38 {} env56 {}; env+0x21 {env21} +0x22 {env22}",
+        v(env[0]),
+        v(env[1]),
+        v(env[2]),
+        v(env[3]),
+        v(env[4])
+    )
+}
+
+/// Whether a gate arm runs.
+pub(crate) fn gate_armed() -> bool {
+    GATE_ARMED.load(Ordering::Relaxed)
+}
+
+/// A gate arm (`why` [`Arm::Load`] in a session, or [`Arm::SessionEnd`]): replaces a running one.
+fn gate_arm(why: Arm) {
+    let switch = crate::solo_rules::live_grace_gate_watch();
+    let in_session = crate::solo_rules::in_session();
+    let load_kind = if why == Arm::Load { crate::solo_rules::last_load_kind() } else { why };
+    let Some(kind) = gate_arm_kind(switch, in_session, why, load_kind) else { return };
+    if kind == Arm::SessionEnd {
+        GATE_SESSION_OVER.store(true, Ordering::Relaxed);
+    } else if GATE_SESSION_OVER.swap(false, Ordering::Relaxed)
+        && let Ok(mut b) = GATE_BUDGET.lock()
+    {
+        *b = GateBudget::new();
+    }
+    if let Ok(mut b) = GATE_BUDGET.lock() {
+        b.new_arm();
+    }
+    let now = Instant::now();
+    let load = crate::world_load::seq();
+    let Ok(mut g) = GATE.lock() else { return };
+    *g = Some(GateWatch::new(kind, now, load));
+    GATE_QUERY_ENTITY.store(u32::MAX, Ordering::Relaxed);
+    GATE_ARMED.store(true, Ordering::Relaxed);
+    drop(g);
+    gate_emit(|| format!("grace_gate: L{load} ({}) armed for {} s", gate_kind_text(kind), GATE_FOR.as_secs()));
+}
+
+/// Write one gate line inside the arm's, the session's and the run's budgets.
+fn gate_emit(line: impl FnOnce() -> String) -> bool {
+    gate_emit_in(true, line)
+}
+
+/// Write one gate line inside the session's and the run's budgets, and with `in_arm` the arm's.
+fn gate_emit_in(in_arm: bool, line: impl FnOnce() -> String) -> bool {
+    let admit = match GATE_BUDGET.lock() {
+        Ok(mut b) => b.admit(in_arm),
+        Err(_) => return false,
+    };
+    match admit {
+        GateAdmit::Skip => false,
+        GateAdmit::ArmCap => {
+            if crate::door_watch::take_line(&GATE_RUN_COUNT, GATE_RUN_LINES, "grace_gate") {
+                log::info!("grace_gate: {GATE_ARM_LINES} lines in this arm; no more until the next arm (its end line still comes)");
+            }
+            false
+        }
+        GateAdmit::SessionCap => {
+            if crate::door_watch::take_line(&GATE_RUN_COUNT, GATE_RUN_LINES, "grace_gate") {
+                log::info!("grace_gate: {GATE_SESSION_LINES} lines in this session; no more until the next session");
+            }
+            false
+        }
+        GateAdmit::Log => {
+            if !crate::door_watch::take_line(&GATE_RUN_COUNT, GATE_RUN_LINES, "grace_gate") {
+                return false;
+            }
+            log::info!("{}", line());
+            true
+        }
+    }
+}
+
+/// From solo_rules' talk dispatcher hook while a gate arm runs (in a session; and out of one during the session-end
+/// arm): env 19, 26, 37, 38, 56 and the script's env +0x21 / +0x22. `answer` `i32::MIN`: env 56 refused by talk_sync.
+pub(crate) fn on_gate_talk(script: usize, id: u32, answer: i32, env21: u8, env22: u8) {
+    if !GATE_ENVS.contains(&id) {
+        return;
+    }
+    let entity = if matches!(id, 37 | 38) { GATE_QUERY_ENTITY.swap(u32::MAX, Ordering::Relaxed) } else { u32::MAX };
+    let Ok(mut g) = GATE.try_lock() else { return };
+    if let Some(w) = g.as_mut() {
+        w.note(script, id, entity, answer, (env21, env22), Instant::now());
+    }
+}
+
+/// Graces within `near` m of this game's player (BonfireWarpParam rows of its map block, as grace_watch reads them):
+/// (entity, distance), nearest first.
+fn graces_near(near: f32) -> Vec<(u32, f32)> {
+    let Some((block, x, y, z)) = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        wcm.main_player.as_ref().map(|p| {
+            let player = &**p;
+            let bp = &player.block_position;
+            (i32::from(player.current_block_id) as u32, bp.x, bp.y, bp.z)
+        })
+    })
+    .flatten() else {
+        return Vec::new();
+    };
+    let (area, gx, gz) = ((block >> 24) as u8, (block >> 16) as u8, (block >> 8) as u8);
+    let mut list = crate::sdk::with_instance::<SoloParamRepository, _>(|repo| {
+        repo.rows::<BonfireWarpParam>()
+            .filter(|(_, r)| r.area_no() == area && r.grid_x_no() == gx && r.grid_z_no() == gz && r.bonfire_entity_id() != 0)
+            .filter_map(|(_, r)| {
+                let d = ((r.pos_x() - x).powi(2) + (r.pos_y() - y).powi(2) + (r.pos_z() - z).powi(2)).sqrt();
+                (d <= near).then_some((r.bonfire_entity_id(), d))
+            })
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    list.sort_by(|a, b| a.1.total_cmp(&b.1));
+    list
+}
+
+/// The global disables (`0x140A656D0`'s three reads), each `?` when its landmark differs or its object is missing.
+fn disables_text() -> String {
+    let base = BASE.load(Ordering::Relaxed);
+    let byte = |ok: &AtomicU8, obj: usize, at: usize| {
+        if ok.load(Ordering::Relaxed) != 1 || obj < 0x10000 { "?".to_string() } else { peek::<u8>(obj + at).to_string() }
+    };
+    let abm = peek::<usize>(base + ACTION_BUTTON_MAN_OFFSET);
+    let view = peek::<usize>(base + DIST_VIEW_OFFSET);
+    let event_man = peek::<usize>(base + EVENT_MAN_OFFSET);
+    let event = if event_man >= 0x10000 { peek::<usize>(event_man + 0xC8) } else { 0 };
+    format!(
+        "ABM+0x85 {} view+0xF9 {} EventMan+0xC5 {}",
+        byte(&DISABLES_CODE, abm, 0x85),
+        byte(&VIEW_CODE, view, 0xF9),
+        byte(&EVENT_CODE, event, 0xC5)
+    )
+}
+
+/// Review of spec 05 (finding 4): the env 56 button player (`0x140509040`, research 8): the camera override's character
+/// (`WorldChrManDbg` +0xB8, a held death's spectate target) when one is set, else this game's player. Read only.
+fn button_player_text() -> String {
+    let player = crate::sdk::with_instance::<WorldChrMan, _>(|w| w.main_player.as_ref().map(|p| p.as_ptr() as usize)).flatten();
+    let over = crate::sdk::with_instance::<WorldChrManDbg, _>(|d| d.cam_override_chr_ins.map(|p| p.as_ptr() as usize)).flatten();
+    button_player_words(player, over)
+}
+
+/// [`button_player_text`]'s words (pure): "this player" with no override, else the override and whether it is this
+/// player.
+fn button_player_words(player: Option<usize>, over: Option<usize>) -> String {
+    match over {
+        None => "this player (no camera override)".to_string(),
+        Some(o) if Some(o) == player => format!("camera override {o:#x} (this player)"),
+        Some(o) => format!("camera override {o:#x} (another character, not this player)"),
+    }
+}
+
+/// The gate's per-0.5 s report (outside a load): one line per grace within [`GATE_NEAR`], on change.
+fn gate_report(now: Instant) {
+    let near = graces_near(GATE_NEAR);
+    let press_grace = near.first().copied().filter(|(_, d)| *d <= PRESS_NEAR);
+    let gate = match gate_read() {
+        Ok(g) => match button_gate(g) {
+            Ok(()) => "open".to_string(),
+            Err(why) => format!("closed ({why})"),
+        },
+        Err(why) => format!("unknown ({why})"),
+    };
+    let fight = crate::sdk::with_instance::<GameDataMan, _>(|g| g.boss_fight_active).map_or_else(|| "?".to_string(), |b| b.to_string());
+    let bars = crate::boss_rules::boss_view().bars;
+    let shared = format!(
+        "button player {}; button gate {gate}; disables {}; boss_fight_active {fight}; bars {:#x} {:#x} {:#x}; death mark {}; nearest-candidate check not read; named gate not named",
+        button_player_text(),
+        disables_text(),
+        bars[0],
+        bars[1],
+        bars[2],
+        crate::boss_rules::own_death_mark_text()
+    );
+    let lines: Vec<(u32, String)> = {
+        let Ok(mut g) = GATE.try_lock() else { return };
+        let Some(w) = g.as_mut() else { return };
+        w.last_report = Some(now);
+        w.press_grace = press_grace;
+        near.iter()
+            .filter_map(|&(entity, _)| {
+                let script = w.scripts.iter().find(|s| s.entity == entity).map(|s| (s.script, s.env, s.env21, s.env22));
+                let text = format!(
+                    "grace_gate: L{} ({}) grace {entity} {}; {shared}",
+                    w.load,
+                    gate_kind_text(w.kind),
+                    gate_talk_text(script)
+                );
+                (w.reported.get(&entity) != Some(&text)).then_some((entity, text))
+            })
+            .collect()
+    };
+    for (entity, text) in lines {
+        let shown = text.clone();
+        if gate_emit(|| shown)
+            && let Ok(mut g) = GATE.try_lock()
+            && let Some(w) = g.as_mut()
+        {
+            w.reported.insert(entity, text);
+        }
+    }
+}
+
+/// The interact press, every frame while a gate arm runs and a grace is within [`PRESS_NEAR`]: a press with no env 56 =
+/// 1 within [`PRESS_WAIT`] is one line.
+fn gate_press(now: Instant) {
+    let Ok(mut g) = GATE.try_lock() else { return };
+    let Some(w) = g.as_mut() else { return };
+    if let Some((at, entity, d)) = w.press
+        && now.saturating_duration_since(at) >= PRESS_WAIT
+    {
+        w.press = None;
+        if !w.env56_one.is_some_and(|t| t >= at) {
+            drop(g);
+            gate_emit(|| format!("grace_gate: interact pressed {d:.1} m from grace {entity}; no env 56 = 1 within 0.5 s"));
+            return;
+        }
+    }
+    let Some((entity, d)) = w.press_grace else {
+        w.pressed = false;
+        return;
+    };
+    // Review of spec 05 (finding 2): the game's own "Event Action" input through the player's key assignment (keyboard
+    // and controller; default E / pad Y), as travel's follow prompt reads it; pad A is jump.
+    let down = crate::travel::use_button_down();
+    if down && !w.pressed && w.press.is_none() {
+        w.press = Some((now, entity, d));
+    }
+    w.pressed = down;
+}
+
+/// The gate arm's tick: the session-end edge, the arm's end, the press and the report.
+fn gate_tick(now: Instant, in_session: bool) {
+    if WAS_IN_SESSION.swap(in_session, Ordering::Relaxed) && !in_session {
+        gate_arm(Arm::SessionEnd);
+    }
+    if !gate_armed() {
+        return;
+    }
+    let (at, kind) = match GATE.try_lock() {
+        Ok(g) => match g.as_ref() {
+            Some(w) => (w.at, w.kind),
+            None => {
+                GATE_ARMED.store(false, Ordering::Relaxed);
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    let switch = crate::solo_rules::live_grace_gate_watch();
+    let out = now.saturating_duration_since(at) >= GATE_FOR || !switch || (kind != Arm::SessionEnd && !in_session);
+    if out {
+        GATE_ARMED.store(false, Ordering::Relaxed);
+        GATE_QUERY_ENTITY.store(u32::MAX, Ordering::Relaxed);
+        if let Ok(mut g) = GATE.lock() {
+            *g = None;
+        }
+        let why = if !switch { "switch off" } else if now.saturating_duration_since(at) >= GATE_FOR { "its time ran out" } else { "the session ended" };
+        gate_emit_in(false, || format!("grace_gate: the {} arm is over ({why})", gate_kind_text(kind)));
+        return;
+    }
+    if crate::join_speed::loading() || crate::join_speed::in_load() {
+        return;
+    }
+    gate_press(now);
+    let due = GATE.try_lock().ok().and_then(|g| g.as_ref().map(|w| w.last_report.is_none_or(|t| now.saturating_duration_since(t) >= GATE_EVERY)));
+    if due == Some(true) {
+        gate_report(now);
+    }
+}
+
+/// The grace list as the repair's lines name it (docs/plans/2026-12-07c/05, decision 10): `{count}: {first 8 entities}`,
+/// read by the same walk as the report (never the game's lookup, which reorders the list).
+pub(crate) fn grace_list_text(database: Option<usize>) -> String {
+    match grace_list(database) {
+        Ok((count, first)) => {
+            let shown: Vec<String> = first.iter().map(u32::to_string).collect();
+            format!("{count}: {}", if shown.is_empty() { "empty".to_string() } else { shown.join(" ") })
+        }
+        Err(why) => format!("? ({why})"),
+    }
+}
+
+/// The grace list's count only (the read-back line).
+pub(crate) fn grace_list_count_text(database: Option<usize>) -> String {
+    match grace_list(database) {
+        Ok((count, _)) => count.to_string(),
+        Err(why) => format!("? ({why})"),
+    }
+}
+
+/// This save's grace list (database +0x08): its node count and its first 8 entities.
+fn grace_list(database: Option<usize>) -> Result<(usize, Vec<u32>), String> {
+    if WALK_CODE.load(Ordering::Relaxed) != 1 {
+        return Err("the list walk does not read as expected".into());
+    }
+    let Some(db) = database else { return Err("no grace list in this game right now".into()) };
+    let head = peek::<usize>(db + 0x08 + 0x08);
+    if head < 0x10000 {
+        return Err(format!("unreadable list head {head:#x}"));
+    }
+    let mut node = peek::<usize>(head);
+    let (mut count, mut first) = (0usize, Vec::new());
+    for _ in 0..WALK_MAX {
+        if node == head {
+            return Ok((count, first));
+        }
+        if node < 0x10000 {
+            return Err(format!("unreadable list node {node:#x} after {count}"));
+        }
+        let item = peek::<usize>(node + 0x10);
+        if first.len() < 8 && item >= 0x10000 {
+            first.push(peek::<u32>(item + 0x08));
+        }
+        count += 1;
+        node = peek::<usize>(node);
+    }
+    Err(format!("no end after {WALK_MAX} nodes"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/plans/2026-12-07c/05: in a session every own load end arms the gate probe with the load's kind, and the
+    /// session's end arms it once; nothing with the switch off; out of a session the build 23 arm is unchanged.
+    #[test]
+    fn arms_at_each_load_end_in_a_session() {
+        for kind in [Arm::DeathLoad, Arm::TravelLoad, Arm::Load] {
+            assert_eq!(gate_arm_kind(true, true, Arm::Load, kind), Some(kind));
+            assert_eq!(gate_arm_kind(false, true, Arm::Load, kind), None, "switch off");
+            assert_eq!(gate_arm_kind(true, false, Arm::Load, kind), None, "out of a session: leave_watch's own arm");
+        }
+        assert_eq!(gate_arm_kind(true, false, Arm::SessionEnd, Arm::SessionEnd), Some(Arm::SessionEnd));
+        assert_eq!(gate_arm_kind(true, true, Arm::Leave, Arm::Load), None);
+        assert!(should_arm(true, false) && !should_arm(true, true), "build 23's arm stays out of sessions");
+        assert_eq!(gate_kind_text(Arm::DeathLoad), "death restart");
+        assert_eq!(gate_kind_text(Arm::TravelLoad), "travel");
+        assert_eq!(gate_kind_text(Arm::Load), "other");
+        assert_eq!(gate_kind_text(Arm::SessionEnd), "session end");
+        assert_eq!(GATE_FOR, Duration::from_secs(90));
+        // A gate watch keeps each script's answers and the grace its env 37 / 38 asked about.
+        let t = Instant::now();
+        let mut w = GateWatch::new(Arm::DeathLoad, t, 6);
+        w.note(0x7ff0_1000, 37, 10_001_952, 1, (0, 0), t);
+        w.note(0x7ff0_1000, 56, u32::MAX, 0, (0, 0), t);
+        w.note(0x7ff0_1000, 99, u32::MAX, 5, (0, 0), t);
+        let s = w.scripts[0];
+        assert_eq!((s.entity, s.env[2], s.env[4]), (10_001_952, Some(1), Some(0)));
+        assert_eq!(w.env56_one, None);
+        w.note(0x7ff0_1000, 56, u32::MAX, 1, (0, 0), t);
+        assert_eq!(w.env56_one, Some(t));
+        let text = gate_talk_text(Some((s.script, s.env, s.env21, s.env22)));
+        assert!(text.contains("env19 - env26 - env37 1 env38 - env56 0; env+0x21 0 +0x22 0"), "{text}");
+        assert!(gate_talk_text(None).starts_with("script none"));
+    }
+
+    /// Review of spec 05 (finding 4): the gate line names the env 56 button player.
+    #[test]
+    fn the_gate_line_names_the_button_player() {
+        assert_eq!(button_player_words(Some(0x7ff0_1000), None), "this player (no camera override)");
+        assert_eq!(button_player_words(Some(0x7ff0_1000), Some(0x7ff0_1000)), "camera override 0x7ff01000 (this player)");
+        assert!(button_player_words(Some(0x7ff0_1000), Some(0x7ff0_2000)).ends_with("(another character, not this player)"));
+    }
+
+    /// Same spec: the gate lines have their own budget, not the leave arm's and not its talk cap. Cross review of build
+    /// 24: per gate arm (80, then one cap line; the arm's end line outside it), with a session safety cap of 2000 (build
+    /// 24 as merged: 300 a session, so a long session's late wipes had none).
+    #[test]
+    fn own_budget_outside_the_talk_cap() {
+        let mut talk = Budget::default();
+        for _ in 0..ARM_TALK_LINES {
+            talk.admit(true);
+        }
+        assert_eq!(talk.admit(true), Admit::Cap { talk: true });
+        let mut gate = GateBudget::new();
+        for _ in 0..GATE_ARM_LINES {
+            assert_eq!(gate.admit(true), GateAdmit::Log);
+        }
+        assert_eq!(gate.admit(true), GateAdmit::ArmCap);
+        assert_eq!(gate.admit(true), GateAdmit::Skip);
+        assert_eq!(gate.admit(false), GateAdmit::Log, "the arm's end line is outside the arm's count");
+        // A new arm (the next load) has its lines again: the 22nd full arm of a session is logged like the first.
+        for _ in 0..20 {
+            gate.new_arm();
+            for _ in 0..GATE_ARM_LINES {
+                assert_eq!(gate.admit(true), GateAdmit::Log);
+            }
+            assert_eq!(gate.admit(false), GateAdmit::Log);
+        }
+        gate.new_arm();
+        assert_eq!(gate.admit(true), GateAdmit::Log, "21 full arms ({} lines) leave room in the session", 21 * (GATE_ARM_LINES + 1));
+        // The session's safety cap still holds over the arms.
+        let mut gate = GateBudget::new();
+        for i in 0..GATE_SESSION_LINES {
+            if i % GATE_ARM_LINES == 0 {
+                gate.new_arm();
+            }
+            assert_eq!(gate.admit(true), GateAdmit::Log);
+        }
+        gate.new_arm();
+        assert_eq!(gate.admit(true), GateAdmit::SessionCap);
+        assert_eq!(gate.admit(false), GateAdmit::Skip);
+        assert_eq!((GATE_ARM_LINES, GATE_SESSION_LINES), (80, 2_000));
+    }
 
     #[test]
     fn arms_after_a_leave_and_a_load_never_in_a_session() {

@@ -16,6 +16,16 @@
 //! No position is written. Probes under `net_watch`: applies and the time base at each apply, floors, snaps (a log-only
 //! hook at `0x1403D6A02` reads the snap flag +0x120 the apply just set), and B3's event lines (HP drops and animation
 //! changes on the shared clock, [`crate::net_watch::shared_clock_ms`]).
+//!
+//! 2026-12-07 (docs/plans/2026-12-07/03-fast-enemy-sync.md, live switch `smooth_enemy`; research 4, PORT item 139): an
+//! enemy copy (a character this game does not run) is not moved by the player chase but by its NetAIManipulator
+//! (`0x1403D3B10`): each update takes the latest 0x04 record and applies it (`0x1403D4730`, called once from
+//! `0x1403D3D4D`, return `0x1403D3D52`, where the time is zeroed), with velocity = error / (1.1 x the time since the last
+//! record, +0x104) and a jump to the target (flag +0x100) when that time is 0 or less, over 2 s, or the implied speed over
+//! the character's own cap (+0xA0). The same rule as the player chase, so at 60 records a second (fast enemy sync) the
+//! same two-frame floor is written on entry to the apply, for a copy updated every frame (update mode 0 or 1; a mode N of
+//! 2 or more already gives N frames). A log-only hook at the move's snap test (`0x1403D4056`, rdi = the manipulator)
+//! counts the jumps.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -150,6 +160,35 @@ const MANIP_SNAP: usize = 0x120;
 /// keeps every remote player there).
 const CHR_OMISSION: usize = 0xB4;
 
+/// Live switch `smooth_enemy` (research 4): the enemy copy's record apply. mov rax,rsp; mov [rax+18h],rbx; mov
+/// [rax+20h],rdi; push rbp; lea rbp,[rax-5Fh]: the 16 bytes the hook moves, no relative operand; no jump of the image
+/// lands inside them. rcx = the NetAIManipulator.
+const ENEMY_APPLY_OFFSET: usize = 0x1_403d_4730 - 0x1_4000_0000;
+const ENEMY_APPLY_PROLOGUE: [u8; 16] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x48, 0x89, 0x78, 0x20, 0x55, 0x48, 0x8D, 0x68, 0xA1];
+/// The apply's only call returns here (inside the manipulator's update, [`ENEMY_UPDATE_OFFSET`]); the port script
+/// checks the call.
+const ENEMY_APPLY_RETURN_OFFSET: usize = 0x1_403d_3d52 - 0x1_4000_0000;
+#[cfg_attr(not(test), allow(dead_code))]
+const ENEMY_UPDATE_OFFSET: usize = 0x1_403d_3b10 - 0x1_4000_0000;
+/// The move's snap test (log only): cmp byte [rdi+100h],0; je (short); lea rdx,[rdi+0E0h]: the 16 bytes the hook moves
+/// (ilhook re-encodes the short jump); no jump of the image lands inside them. rdi = the manipulator. The apply's
+/// return site cannot be hooked: a jump lands inside its first 14 bytes.
+const ENEMY_SNAP_OFFSET: usize = 0x1_403d_4056 - 0x1_4000_0000;
+const ENEMY_SNAP_PROLOGUE: [u8; 16] = [0x80, 0xBF, 0x00, 0x01, 0x00, 0x00, 0x00, 0x74, 0x25, 0x48, 0x8D, 0x97, 0xE0, 0x00, 0x00, 0x00];
+/// The NetAIManipulator's time since its last record and its jump-to-target flag (its owner is at +0xA8 too).
+const ENEMY_TIME: usize = 0x104;
+const ENEMY_SNAP: usize = 0x100;
+static ENEMY_FLOOR_HOOKED: AtomicBool = AtomicBool::new(false);
+/// The enemy chase's window counters (every enemy copy; enemy_sync's 5 s line takes them): applies, the time base at each
+/// apply in frames (1, 2, 3+, before the floor) at update mode 0 or 1 and, apart (review 2026-12-07: research 4's
+/// inference that a mode N >= 2 gives N frames is checked by them), at a slower update mode (not floored), floors
+/// written, snaps.
+static ENEMY_APPLIES: AtomicU32 = AtomicU32::new(0);
+static ENEMY_AT_FRAMES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static ENEMY_SLOW_AT_FRAMES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static ENEMY_FLOORS: AtomicU32 = AtomicU32::new(0);
+static ENEMY_SNAPS: AtomicU32 = AtomicU32::new(0);
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// This game's frame-time average (f32 bits; 0 = none yet, read as 1/60 s).
 static DT_EWMA: AtomicU32 = AtomicU32::new(0);
@@ -184,6 +223,23 @@ fn is_remote(chr: usize) -> bool {
     chr >= 0x10000 && REMOTES.iter().any(|r| r.load(Ordering::Relaxed) == chr)
 }
 
+/// Whether an enemy copy at update mode `mode` (ChrIns +0xB4) gets the floor (pure): 0 (every frame) and 1 (every
+/// frame, the omission level's own value) do; a mode N of 2 or more updates every Nth frame with N frames as its time,
+/// so its time base is already N frames (research 4); -2 (no update) and anything else are left alone.
+fn enemy_floored_at(mode: i32) -> bool {
+    mode == 0 || mode == 1
+}
+
+/// Whether the enemy floor's hooks are in (spec 02's `enemy_floor`, with `smooth_enemy` on).
+pub(crate) fn enemy_floor_hooked() -> bool {
+    ENEMY_FLOOR_HOOKED.load(Ordering::Relaxed)
+}
+
+/// (In a session as Host or Client, and in the world at protocol 6) as of the last tick.
+pub(crate) fn session_flags() -> (bool, bool) {
+    (IN_LOBBY.load(Ordering::Relaxed), SESSION_OK.load(Ordering::Relaxed))
+}
+
 /// Whether an apply of `owner` counts in the window line, which follows the first other player `first` (pure).
 fn counted(owner: usize, first: usize) -> bool {
     owner >= 0x10000 && owner == first
@@ -205,6 +261,11 @@ fn in_session() -> bool {
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     install_chase(base);
+    if crate::solo_rules::smooth_enemy_off_at_start() {
+        log::info!("partner_motion: smooth_enemy is off in the switch file - the enemy chase is not hooked (enemy copies as the game does it)");
+    } else {
+        install_enemy_chase(base);
+    }
     type Body = fn();
     let hooks: [(&str, usize, &[u8], Body); 2] = [
         ("update-rate decision", base + OMISSION_OFFSET, &OMISSION_PROLOGUE, before_omission),
@@ -292,6 +353,147 @@ fn install_chase(base: usize) {
         }
         Err(e) => log::warn!("partner_motion: the chase's return site hook failed: {e:?} — snaps not counted"),
     }
+}
+
+/// The enemy copy's record apply (its time base floor) and the move's snap test (the snap count), byte-checked. The
+/// switch is read at every apply.
+fn install_enemy_chase(base: usize) {
+    let site = base + ENEMY_APPLY_OFFSET;
+    if !code_reads(site, &ENEMY_APPLY_PROLOGUE) {
+        log::warn!("partner_motion: the enemy chase reads differently at {site:#x} - not hooked (enemy copies as the game does it)");
+        return;
+    }
+    // SAFETY: a byte-checked function entry with no relative instruction in the 16 moved bytes; the callback reads the
+    // entry registers and the return address, and writes only the game's own time field of an enemy copy's manipulator,
+    // before the function reads it.
+    let hook = unsafe {
+        ilhook::x64::hook_closure_jmp_back(
+            site,
+            |regs: *mut ilhook::x64::Registers| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_enemy_apply(regs)));
+            },
+            ilhook::x64::CallbackOption::None,
+            ilhook::x64::HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            ENEMY_FLOOR_HOOKED.store(true, Ordering::Relaxed);
+            let on = if crate::solo_rules::live_smooth_enemy() { "on" } else { "off" };
+            log::info!("partner_motion: the enemy chase hooked at {site:#x} (two-frame time base: {on})");
+        }
+        Err(e) => {
+            log::warn!("partner_motion: the enemy chase reads differently at {site:#x} - not hooked (enemy copies as the game does it): {e:?}");
+            return;
+        }
+    }
+    let snap = base + ENEMY_SNAP_OFFSET;
+    if !code_reads(snap, &ENEMY_SNAP_PROLOGUE) {
+        log::warn!("partner_motion: the enemy chase's snap test reads differently at {snap:#x} - enemy snaps not counted");
+        return;
+    }
+    // SAFETY: a byte-checked compare, short jump and lea that no jump lands inside (ilhook re-encodes the jump); the
+    // callback only reads rdi's fields and counts.
+    let hook = unsafe {
+        ilhook::x64::hook_closure_jmp_back(
+            snap,
+            |regs: *mut ilhook::x64::Registers| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_enemy_snap(regs)));
+            },
+            ilhook::x64::CallbackOption::None,
+            ilhook::x64::HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            log::info!("partner_motion: the enemy chase's snap test hooked at {snap:#x} (enemy snap count)");
+        }
+        Err(e) => log::warn!("partner_motion: the enemy chase's snap test hook failed: {e:?} - enemy snaps not counted"),
+    }
+}
+
+/// On entry to the enemy copy's record apply (from the manipulator's update only), in a session: the time base is
+/// floored for a copy updated every frame ([`enemy_floored_at`]), and the window counters move. Cheap: atomics and four
+/// reads; one write at most.
+fn on_enemy_apply(regs: *mut ilhook::x64::Registers) {
+    // SAFETY: ilhook's saved registers of this call (read only).
+    let r = unsafe { &*regs };
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0
+        || r.rsp == 0
+        || !SESSION_OK.load(Ordering::Relaxed)
+        || peek::<usize>(r.rsp as usize) != base + ENEMY_APPLY_RETURN_OFFSET
+    {
+        return;
+    }
+    let manip = r.rcx as usize;
+    let owner = peek::<usize>(manip + MANIP_OWNER);
+    if owner < 0x10000 || is_remote(owner) {
+        return;
+    }
+    let field = manip + ENEMY_TIME;
+    let t = peek::<f32>(field);
+    let ewma = f32::from_bits(DT_EWMA.load(Ordering::Relaxed));
+    ENEMY_APPLIES.fetch_add(1, Ordering::Relaxed);
+    let bucket = motion::frames_bucket(t, ewma) - 1;
+    if !enemy_floored_at(peek::<i32>(owner + CHR_OMISSION)) {
+        ENEMY_SLOW_AT_FRAMES[bucket].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    ENEMY_AT_FRAMES[bucket].fetch_add(1, Ordering::Relaxed);
+    let frames = motion::floor_frames(crate::solo_rules::live_smooth_enemy(), crate::solo_rules::live_smooth_partner_more());
+    let floored = motion::chase_time(t, ewma, frames);
+    if floored.to_bits() != t.to_bits() {
+        // SAFETY: the time field of the manipulator the game passed in, read just above; the function reads it next.
+        unsafe { (field as *mut f32).write_volatile(floored) };
+        ENEMY_FLOORS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// At the move's snap test: the apply chose to jump an enemy copy to its target (flag +0x100; only the apply sets it).
+fn on_enemy_snap(regs: *mut ilhook::x64::Registers) {
+    if !SESSION_OK.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: ilhook's saved registers of this call (read only): rdi = the manipulator (the update's own register).
+    let manip = unsafe { (*regs).rdi } as usize;
+    if manip >= 0x10000 && peek::<u8>(manip + ENEMY_SNAP) != 0 {
+        ENEMY_SNAPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// enemy_sync's 5 s line, the enemy chase part: applies a second, the time base at the applies at mode 0/1 and at a
+/// slower update mode, floors, snaps; the counters start again. Also the window's applies (the line is written while
+/// fast sync is off too when enemy copies moved).
+pub(crate) fn enemy_chase_text(secs: f32) -> (String, u32) {
+    let applies = ENEMY_APPLIES.swap(0, Ordering::Relaxed);
+    let take = |a: &[AtomicU32; 3]| [a[0].swap(0, Ordering::Relaxed), a[1].swap(0, Ordering::Relaxed), a[2].swap(0, Ordering::Relaxed)];
+    let at = take(&ENEMY_AT_FRAMES);
+    let slow = take(&ENEMY_SLOW_AT_FRAMES);
+    let floors = ENEMY_FLOORS.swap(0, Ordering::Relaxed);
+    let snaps = ENEMY_SNAPS.swap(0, Ordering::Relaxed);
+    if !enemy_floor_hooked() {
+        return ("; enemy chase not hooked".to_string(), 0);
+    }
+    (enemy_chase_words(secs, applies, at, slow, floors, snaps), applies)
+}
+
+/// The enemy chase part of the 5 s line (pure): a slower mode's applies get their own 1/2/3+ frame buckets, so a mode
+/// N >= 2 apply at one frame (research 4's inference wrong) shows.
+fn enemy_chase_words(secs: f32, applies: u32, at: [u32; 3], slow: [u32; 3], floors: u32, snaps: u32) -> String {
+    format!(
+        "; enemy chase applies {:.0}/s, at 1/2/3+ frames {}/{}/{}, at a slower update mode {} (at 1/2/3+ frames {}/{}/{}), floors {floors}, snaps {snaps}",
+        applies as f32 / secs.max(0.001),
+        at[0],
+        at[1],
+        at[2],
+        slow.iter().sum::<u32>(),
+        slow[0],
+        slow[1],
+        slow[2]
+    )
 }
 
 /// On entry to the chase's apply: for the per-frame apply of another player's character in a session, the time base is
@@ -426,12 +628,19 @@ fn chase_text(secs: f32) -> String {
 /// kept, the values read again after it (build 22 review).
 struct Events {
     budget: EventBudget,
+    /// Spec 2026-12-07/01 P6, review: the fight bosses' and combat-set enemies' HP lines have an allowance of their own
+    /// (a second budget: `EventKind::FightHp` in a boss fight, reset with the players' at each fight's start, and
+    /// `EventKind::Hp` outside one), so they never use up the players' HP lines.
+    enemy_budget: EventBudget,
     own_hp: i32,
     own_anim: i32,
     partner: usize,
     partner_hp: i32,
     partner_anim: i32,
     bosses: [(u64, i32); 3],
+    /// Spec 2026-12-07/01 P6 (`combat_watch`): the fight bosses' HP per boss bar slot, and the combat set's enemies'.
+    boss_hp: [i32; 3],
+    enemy_hp: Vec<(u64, i32)>,
     fight: bool,
     /// The last HP drop of this player or the other player (monotonic ms): the combat window of the animation lines
     /// outside boss fights.
@@ -444,12 +653,15 @@ impl Events {
     const fn new() -> Self {
         Self {
             budget: EventBudget::new(),
+            enemy_budget: EventBudget::new(),
             own_hp: -1,
             own_anim: -1,
             partner: 0,
             partner_hp: -1,
             partner_anim: -1,
             bosses: [(u64::MAX, -1); 3],
+            boss_hp: [-1; 3],
+            enemy_hp: Vec::new(),
             fight: false,
             last_hit: None,
             live: false,
@@ -469,7 +681,8 @@ impl Events {
         if !live {
             if self.live {
                 let budget = std::mem::take(&mut self.budget);
-                *self = Self { budget, fight: self.fight, live: true, ..Self::new() };
+                let enemy_budget = std::mem::take(&mut self.enemy_budget);
+                *self = Self { budget, enemy_budget, fight: self.fight, live: true, ..Self::new() };
             }
             return false;
         }
@@ -491,36 +704,77 @@ fn chr_state(chr: &ChrIns) -> (i32, (i32, u32)) {
     (hp, (anim.anim_id, elapsed))
 }
 
+/// The kind of this player's and the other player's HP lines (pure): with `combat_watch` on their own allowance
+/// ([`motion::hp_kind`], spec 2026-12-07/01 P6); off, a boss fight's still use the fight's own cap ([`EventKind::FightHp`],
+/// docs/plans/2026-12-07c/04-boss-targets-probe.md) and outside a fight build 23's plain kind (the animation lines' shared
+/// allowance).
+fn player_hp_kind(combat: bool, fight: bool) -> EventKind {
+    if combat || fight { motion::hp_kind(fight) } else { EventKind::Plain }
+}
+
+/// A fight boss's or a combat-set enemy's HP line (spec 2026-12-07/01 P6): its own budget and cap line.
+fn enemy_hp_line(budget: &mut EventBudget, kind: EventKind, what: impl FnOnce() -> String) {
+    let (t, shared) = crate::net_watch::shared_clock_ms();
+    match budget.take(crate::net_watch::mono_ms(), kind) {
+        EventStep::Write => {
+            log::info!("net: event {t} ms ({}) — {}", if shared { "shared clock" } else { "own clock" }, what());
+        }
+        EventStep::Cap => log::info!(
+            "net: event boss and enemy HP lines: line cap reached ({} lines); nothing more of this kind is logged this session",
+            motion::HP_MAX
+        ),
+        EventStep::FightCap { what, lines } => {
+            log::info!("net: event boss and enemy HP lines: {what} cap reached for this fight ({lines} lines)")
+        }
+        EventStep::Quiet => {}
+    }
+}
+
 fn event_line(budget: &mut EventBudget, kind: EventKind, what: impl FnOnce() -> String) {
     let (t, shared) = crate::net_watch::shared_clock_ms();
     match budget.take(crate::net_watch::mono_ms(), kind) {
         EventStep::Write => {
             log::info!("net: event {t} ms ({}) — {}", if shared { "shared clock" } else { "own clock" }, what());
         }
+        EventStep::Cap if kind == EventKind::Hp => {
+            log::info!("net: event HP lines: line cap reached ({} lines); nothing more of this kind is logged this session", motion::HP_MAX)
+        }
         EventStep::Cap => {
             log::info!("net: event lines: line cap reached ({} lines); nothing more of this kind is logged this session", motion::EVENTS_MAX)
         }
+        EventStep::FightCap { what, lines } => log::info!("net: event lines: {what} cap reached for this fight ({lines} lines)"),
         EventStep::Quiet => {}
     }
 }
 
 /// One frame of B3: this game's player and the first other player as read here (HP drops; animation changes in a boss
 /// fight, and outside one within [`motion::COMBAT_WINDOW_MS`] after an HP drop of either), and the fight's bosses
-/// (animation changes with their elapsed time).
+/// (animation changes with their elapsed time). In a boss fight (this player's death in it included,
+/// `boss_watch::fight_bosses`) the HP lines use the fight's own cap ([`EventKind::FightHp`],
+/// docs/plans/2026-12-07c/04-boss-targets-probe.md), never the session's.
+///
+/// Spec 2026-12-07/01 P6: HP lines have their own allowance ([`motion::hp_kind`]) and are written with `net_watch` or
+/// `combat_watch` on; with `combat_watch` on also each fight boss's and each combat-set enemy's HP drop (on both games:
+/// the owner's real value, the copy's predicted one), and a player's HP drop opens combat_watch's combat window. The
+/// animation lines stay `net_watch`'s.
 fn events_tick() {
     let Ok(mut ev) = EVENTS.try_lock() else { return };
     let ev = &mut *ev;
     let (ok, others) = (SESSION_OK.load(Ordering::Relaxed), ROSTER_OTHERS.load(Ordering::Relaxed));
     // The roster is trusted only in the world (protocol 6): a load neither logs nor ends the session.
     let ended = !IN_LOBBY.load(Ordering::Relaxed) || (ok && !others);
-    if !ev.session(ended, ok && others) || !crate::solo_rules::live_net_watch() {
+    let (net, combat) = (crate::solo_rules::live_net_watch(), crate::solo_rules::live_combat_watch());
+    if !ev.session(ended, ok && others) || !(net || combat) {
         return;
     }
     let now = crate::net_watch::mono_ms();
-    let bosses = crate::boss_rules::fight_boss_handles();
+    // The fight kept through this player's own death in it (boss_rules drops its fight at 0 HP): a dead or held host's
+    // fight lines keep the fight's caps and its bosses' lines (docs/plans/2026-12-07c/04-boss-targets-probe.md).
+    let bosses = crate::boss_watch::fight_bosses();
     let fight = bosses.is_some();
     if fight && !ev.fight {
         ev.budget.fight_started();
+        ev.enemy_budget.fight_started();
     }
     ev.fight = fight;
     let own = crate::sdk::with_active_main_player(|p| chr_state(p.superclass()));
@@ -533,19 +787,37 @@ fn events_tick() {
     // SAFETY: this frame's other player at the normal active status (refreshed this tick on the game thread).
     let other = (partner >= 0x10000).then(|| chr_state(unsafe { &*(partner as *const ChrIns) }));
     // The HP drops first: a hit opens the combat window for this frame's animation changes too.
+    let hp_kind = player_hp_kind(combat, fight);
     if let Some((hp, _)) = own {
         if let Some(n) = motion::hp_drop(ev.own_hp, hp) {
             ev.last_hit = Some(now);
-            event_line(&mut ev.budget, EventKind::Plain, || format!("own hp -{n}"));
+            if combat {
+                crate::combat_watch::note_player_hit();
+            }
+            event_line(&mut ev.budget, hp_kind, || format!("own hp -{n}"));
         }
         ev.own_hp = hp;
     }
     if let Some((hp, _)) = other {
         if let Some(n) = motion::hp_drop(ev.partner_hp, hp) {
             ev.last_hit = Some(now);
-            event_line(&mut ev.budget, EventKind::Plain, || format!("partner hp -{n}"));
+            if combat {
+                crate::combat_watch::note_player_hit();
+            }
+            event_line(&mut ev.budget, hp_kind, || format!("partner hp -{n}"));
         }
         ev.partner_hp = hp;
+    }
+    let enemy_kind = motion::hp_kind(fight);
+    if combat {
+        enemy_hp_lines(ev, enemy_kind);
+    }
+    if !net {
+        // Without `net_watch`: the bosses' HP lines only (their animation lines are B3's).
+        if combat {
+            boss_lines(ev, bosses, false, enemy_kind);
+        }
+        return;
     }
     let anim = motion::anim_kind(fight, now, ev.last_hit);
     if let Some((_, (id, elapsed))) = own
@@ -564,20 +836,58 @@ fn events_tick() {
             event_line(&mut ev.budget, kind, || format!("partner anim {id} (elapsed {elapsed} ms)"));
         }
     }
+    boss_lines(ev, bosses, true, enemy_kind);
+}
+
+/// The fight's bosses: animation changes with their elapsed time (B3, `anims`), and with `combat_watch` their HP drops
+/// (spec 2026-12-07/01 P6).
+fn boss_lines(ev: &mut Events, bosses: Option<[u64; 3]>, anims: bool, hp_kind: EventKind) {
+    let combat = crate::solo_rules::live_combat_watch();
     let handles = bosses.unwrap_or([u64::MAX; 3]);
     for (slot, handle) in handles.into_iter().enumerate() {
         if ev.bosses[slot].0 != handle {
             ev.bosses[slot] = (handle, -1);
+            ev.boss_hp[slot] = -1;
         }
         if handle as u32 == u32::MAX {
             continue;
         }
         let Some(addr) = crate::horse_watch::chr_by_handle(handle) else { continue };
         // SAFETY: a character the game's own lookup found this frame, on the game thread.
-        let (_, (id, elapsed)) = chr_state(unsafe { &*(addr as *const ChrIns) });
-        if id != ev.bosses[slot].1 {
+        let (hp, (id, elapsed)) = chr_state(unsafe { &*(addr as *const ChrIns) });
+        if combat {
+            if let Some(n) = motion::hp_drop(ev.boss_hp[slot], hp) {
+                enemy_hp_line(&mut ev.enemy_budget, hp_kind, || format!("boss hp -{n}"));
+            }
+            ev.boss_hp[slot] = hp;
+        }
+        if anims && id != ev.bosses[slot].1 {
             ev.bosses[slot].1 = id;
             event_line(&mut ev.budget, EventKind::FightAnim, || format!("boss anim {id} (elapsed {elapsed} ms)"));
+        }
+    }
+}
+
+/// Spec 2026-12-07/01 P6: each combat-set enemy's HP drop (combat_watch's set; the fight's bosses have their own lines).
+fn enemy_hp_lines(ev: &mut Events, hp_kind: EventKind) {
+    let watched = crate::combat_watch::watched_enemies();
+    ev.enemy_hp.retain(|(h, _)| watched.contains(h));
+    for handle in watched {
+        if ev.bosses.iter().any(|b| b.0 == handle) {
+            continue;
+        }
+        let Some(addr) = crate::horse_watch::chr_by_handle(handle) else { continue };
+        // SAFETY: a character the game's own lookup found this frame, on the game thread.
+        let (hp, _) = chr_state(unsafe { &*(addr as *const ChrIns) });
+        let before = match ev.enemy_hp.iter_mut().find(|(h, _)| *h == handle) {
+            Some(e) => std::mem::replace(&mut e.1, hp),
+            None => {
+                ev.enemy_hp.push((handle, hp));
+                -1
+            }
+        };
+        if let Some(n) = motion::hp_drop(before, hp) {
+            enemy_hp_line(&mut ev.enemy_budget, hp_kind, || format!("enemy {handle:#x} hp -{n}"));
         }
     }
 }
@@ -700,6 +1010,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_enemy_copy_is_floored_only_when_it_updates_every_frame() {
+        assert!(enemy_floored_at(0));
+        assert!(enemy_floored_at(1));
+        for mode in [2, 5, 20, 30, -2, -1] {
+            assert!(!enemy_floored_at(mode), "mode {mode}");
+        }
+    }
+
+    /// Review 2026-12-07: the slower modes' applies are bucketed apart from mode 0/1's.
+    #[test]
+    fn the_enemy_chase_words_keep_the_slower_modes_apart() {
+        assert_eq!(
+            enemy_chase_words(5.0, 360, [10, 290, 0], [0, 0, 60], 10, 0),
+            "; enemy chase applies 72/s, at 1/2/3+ frames 10/290/0, at a slower update mode 60 (at 1/2/3+ frames 0/0/60), floors 10, snaps 0"
+        );
+        // A slow mode at one frame is visible on its own.
+        assert!(enemy_chase_words(5.0, 60, [0, 0, 0], [60, 0, 0], 0, 0).contains("at a slower update mode 60 (at 1/2/3+ frames 60/0/0)"));
+        assert!(enemy_chase_words(0.0, 0, [0; 3], [0; 3], 0, 0).starts_with("; enemy chase applies 0/s"));
+    }
+
+    #[test]
+    fn the_enemy_hook_sites_are_the_charted_ones() {
+        assert_eq!(ENEMY_APPLY_OFFSET, 0x3D_4730);
+        assert_eq!(ENEMY_APPLY_RETURN_OFFSET, 0x3D_3D52);
+        const { assert!(ENEMY_UPDATE_OFFSET < ENEMY_APPLY_RETURN_OFFSET && ENEMY_APPLY_RETURN_OFFSET < ENEMY_SNAP_OFFSET) };
+        assert_eq!((ENEMY_TIME, ENEMY_SNAP), (0x104, 0x100));
+    }
+
+    #[test]
     fn the_window_line_counts_only_the_partner_it_follows() {
         assert!(counted(0x7000_0000, 0x7000_0000));
         assert!(!counted(0x7100_0000, 0x7000_0000), "a second other player's applies and snaps are not this line's");
@@ -724,6 +1063,30 @@ mod tests {
         assert!(ev.session(false, true));
         assert_eq!(ev.last_hit, None);
         assert_eq!(ev.budget.take(901_000, EventKind::Plain), EventStep::Write);
+    }
+
+    /// Spec 2026-12-07/01 review: with `combat_watch` off the players' HP lines are build 23's plain kind outside a boss
+    /// fight (in one the fight's own `FightHp`, spec 2026-12-07c/04); the bosses' and enemies' HP lines never use up the
+    /// players' allowance.
+    #[test]
+    fn hp_lines_use_build_23s_kind_with_combat_watch_off_and_enemy_lines_have_their_own_budget() {
+        assert_eq!(player_hp_kind(false, false), EventKind::Plain);
+        assert_eq!(player_hp_kind(false, true), EventKind::FightHp, "a boss fight's cap (spec 2026-12-07c/04)");
+        assert_eq!(player_hp_kind(true, false), motion::hp_kind(false));
+        assert_eq!(player_hp_kind(true, true), motion::hp_kind(true));
+        let mut ev = Events::new();
+        assert!(ev.session(false, true));
+        for s in 0..300u64 {
+            for _ in 0..motion::HP_PER_SECOND {
+                ev.enemy_budget.take(s * 1000, motion::hp_kind(true));
+            }
+        }
+        assert_eq!(ev.enemy_budget.take(400_000, motion::hp_kind(true)), EventStep::Quiet, "the enemies' allowance is used up");
+        assert_eq!(ev.budget.take(400_000, player_hp_kind(true, true)), EventStep::Write, "the players' is untouched");
+        // A load inside the session keeps both.
+        assert!(!ev.session(false, false));
+        assert!(ev.session(false, true));
+        assert_eq!(ev.enemy_budget.take(401_000, motion::hp_kind(true)), EventStep::Quiet);
     }
 
     /// Build 22 review: a load inside the session (lobby kept, protocol not 6) logs nothing and keeps the used budget;

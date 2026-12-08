@@ -19,6 +19,10 @@ pub const SNAP_TIME: f32 = 2.0;
 pub const CHASE_SLACK: f32 = 1.05;
 /// The game's own snap rule: an implied speed above this (m/s) jumps straight to the target.
 pub const SNAP_SPEED: f32 = 20.0;
+/// An enemy copy's chase (the NetAIManipulator's record apply `0x1403D4730`, docs/plans/2026-12-07/03-fast-enemy-sync.md
+/// research 4) divides the error by this times its time base (`0x142A2FA88`, 1.1); its speed cap is the character's
+/// own (the manipulator's +0xA0, read from a param at its creation), its other snap rules are the player chase's.
+pub const ENEMY_CHASE_SLACK: f32 = 1.1;
 /// The nominal frame time is clamped to this range (seconds): 60 to 30 frames a second.
 pub const FRAME_MIN: f32 = 1.0 / 60.0;
 pub const FRAME_MAX: f32 = 1.0 / 30.0;
@@ -184,6 +188,9 @@ pub enum EventStep {
     Write,
     Cap,
     Quiet,
+    /// One of a boss fight's own caps was reached by this line (once per fight per cap): `what` names the cap, `lines`
+    /// its size (docs/plans/2026-12-07c/04-boss-targets-probe.md).
+    FightCap { what: &'static str, lines: u32 },
 }
 
 /// Event lines per second, per session, animation lines per boss fight, and animation lines outside boss fights per
@@ -192,19 +199,46 @@ pub const EVENTS_PER_SECOND: u32 = 4;
 pub const EVENTS_MAX: u32 = 600;
 pub const FIGHT_ANIMS_MAX: u32 = 200;
 pub const FIELD_ANIMS_MAX: u32 = 200;
+/// HP-drop lines (this player's and the other player's) per boss fight, and all lines of a boss fight together
+/// (docs/plans/2026-12-07c/04-boss-targets-probe.md: build 23's fight lines ran out on the session's cap mid-fight).
+pub const FIGHT_HP_MAX: u32 = 300;
+pub const FIGHT_LINES_MAX: u32 = 800;
 /// Outside a boss fight, animation changes are logged this long after an HP drop of this player or the other player
 /// (ms): a fight with a field enemy, not every step of a walk.
 pub const COMBAT_WINDOW_MS: u64 = 10_000;
+/// HP lines' own allowance (docs/plans/2026-12-07/01 P6): a second and a session, apart from [`EVENTS_PER_SECOND`] and
+/// [`EVENTS_MAX`], so an HP line is never dropped behind animation lines.
+pub const HP_PER_SECOND: u32 = 8;
+pub const HP_MAX: u32 = 1000;
 
 /// Which budget an event line uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
-    /// An HP drop.
+    /// Any other plain line (build 22's HP drops before spec 2026-12-07/01).
     Plain,
     /// An animation change in a boss fight ([`FIGHT_ANIMS_MAX`] per fight).
     FightAnim,
     /// An animation change outside a boss fight, in a combat window ([`FIELD_ANIMS_MAX`] per session).
     FieldAnim,
+    /// An HP drop in a boss fight ([`FIGHT_HP_MAX`] per fight, within the fight's [`FIGHT_LINES_MAX`]); its second's
+    /// allowance is the HP lines' own [`HP_PER_SECOND`] (spec 2026-12-07/01 P6: never dropped behind animation lines).
+    FightHp,
+    /// An HP drop outside a boss fight (players, combat-set enemies): [`HP_PER_SECOND`] a second and [`HP_MAX`] a session of
+    /// its own (then one cap line), never counted against the other kinds' allowance.
+    Hp,
+}
+
+impl EventKind {
+    /// A boss fight's kind: its own caps per fight, never the session's [`EVENTS_MAX`].
+    pub fn in_fight(self) -> bool {
+        matches!(self, EventKind::FightAnim | EventKind::FightHp)
+    }
+}
+
+/// The kind of an HP line (pure; the merge rule of docs/plans/2026-12-07c/README.md): [`EventKind::FightHp`] in a boss
+/// fight, [`EventKind::Hp`] outside one. One kind per line, no second fight cap.
+pub fn hp_kind(fight: bool) -> EventKind {
+    if fight { EventKind::FightHp } else { EventKind::Hp }
 }
 
 /// Whether, and under which budget, an animation change is logged (pure): in a boss fight always; else only within
@@ -219,9 +253,13 @@ pub fn anim_kind(fight: bool, now_ms: u64, last_hit_ms: Option<u64>) -> Option<E
     }
 }
 
-/// The delay probe's line budget: at most [`EVENTS_PER_SECOND`] a second and [`EVENTS_MAX`] a session (then one cap
-/// line), at most [`FIGHT_ANIMS_MAX`] animation lines per boss fight, so one long fight does not use the session's, and
-/// [`FIELD_ANIMS_MAX`] outside boss fights. A new session starts with a new budget (the caller makes one).
+/// The delay probe's line budget: at most [`EVENTS_PER_SECOND`] a second; outside boss fights [`EVENTS_MAX`] a
+/// session (then one cap line) and [`FIELD_ANIMS_MAX`] animation lines. A boss fight's lines ([`EventKind::in_fight`])
+/// have their own caps instead, reset by [`EventBudget::fight_started`]: [`FIGHT_ANIMS_MAX`] animation lines,
+/// [`FIGHT_HP_MAX`] HP lines and [`FIGHT_LINES_MAX`] lines in all, each cap with one cap line per fight; they neither
+/// use nor stop at the session's cap (build 23's fight lines ran out on it mid-fight). HP lines ([`EventKind::FightHp`]
+/// and [`EventKind::Hp`]) share their own [`HP_PER_SECOND`] instead of [`EVENTS_PER_SECOND`]; outside a fight they
+/// stop at [`HP_MAX`] a session (then one cap line). A new session starts with a new budget (the caller makes one).
 #[derive(Debug, Clone, Default)]
 pub struct EventBudget {
     second: u64,
@@ -229,20 +267,48 @@ pub struct EventBudget {
     total: u32,
     fight_anims: u32,
     field_anims: u32,
+    fight_hp: u32,
+    fight_lines: u32,
+    /// The fight's cap lines written: animations, HP, all.
+    fight_capped: [bool; 3],
+    hp_second: u64,
+    hp_in_second: u32,
+    hp_total: u32,
 }
 
 impl EventBudget {
     pub const fn new() -> Self {
-        Self { second: 0, in_second: 0, total: 0, fight_anims: 0, field_anims: 0 }
+        Self {
+            second: 0,
+            in_second: 0,
+            total: 0,
+            fight_anims: 0,
+            field_anims: 0,
+            fight_hp: 0,
+            fight_lines: 0,
+            fight_capped: [false; 3],
+            hp_second: 0,
+            hp_in_second: 0,
+            hp_total: 0,
+        }
     }
 
-    /// A boss fight began: its animation lines count from 0.
+    /// A boss fight began: its lines count from 0 under each of its caps.
     pub fn fight_started(&mut self) {
         self.fight_anims = 0;
+        self.fight_hp = 0;
+        self.fight_lines = 0;
+        self.fight_capped = [false; 3];
     }
 
     /// One line of `kind` at `now_ms` (any monotonic ms).
     pub fn take(&mut self, now_ms: u64, kind: EventKind) -> EventStep {
+        if kind.in_fight() {
+            return self.take_in_fight(now_ms, kind);
+        }
+        if kind == EventKind::Hp {
+            return self.take_hp(now_ms);
+        }
         if self.total > EVENTS_MAX {
             return EventStep::Quiet;
         }
@@ -250,26 +316,94 @@ impl EventBudget {
             self.total += 1;
             return EventStep::Cap;
         }
+        let kind_full = kind == EventKind::FieldAnim && self.field_anims >= FIELD_ANIMS_MAX;
+        if !self.per_second(now_ms) || kind_full {
+            return EventStep::Quiet;
+        }
+        self.in_second += 1;
+        self.total += 1;
+        if kind == EventKind::FieldAnim {
+            self.field_anims += 1;
+        }
+        EventStep::Write
+    }
+
+    /// Whether the line fits this second's [`EVENTS_PER_SECOND`] (the counter moves on to `now_ms`'s second).
+    fn per_second(&mut self, now_ms: u64) -> bool {
         let second = now_ms / 1000;
         if second != self.second {
             self.second = second;
             self.in_second = 0;
         }
-        let kind_full = match kind {
-            EventKind::Plain => false,
-            EventKind::FightAnim => self.fight_anims >= FIGHT_ANIMS_MAX,
-            EventKind::FieldAnim => self.field_anims >= FIELD_ANIMS_MAX,
+        self.in_second < EVENTS_PER_SECOND
+    }
+
+    /// Whether an HP line fits this second's [`HP_PER_SECOND`] (its own counter, moved on to `now_ms`'s second).
+    fn hp_per_second(&mut self, now_ms: u64) -> bool {
+        let second = now_ms / 1000;
+        if second != self.hp_second {
+            self.hp_second = second;
+            self.hp_in_second = 0;
+        }
+        self.hp_in_second < HP_PER_SECOND
+    }
+
+    /// A boss fight's line: its kind's cap and the fight's total, each with one cap line per fight. An HP line takes its
+    /// second from the HP lines' own allowance, an animation line from [`EVENTS_PER_SECOND`].
+    fn take_in_fight(&mut self, now_ms: u64, kind: EventKind) -> EventStep {
+        let hp = kind == EventKind::FightHp;
+        let (slot, used, max, what) = if hp {
+            (1, self.fight_hp, FIGHT_HP_MAX, "boss fight HP")
+        } else {
+            (0, self.fight_anims, FIGHT_ANIMS_MAX, "boss fight animation")
         };
-        if self.in_second >= EVENTS_PER_SECOND || kind_full {
+        if self.fight_lines >= FIGHT_LINES_MAX {
+            return self.fight_cap(2, "boss fight", FIGHT_LINES_MAX);
+        }
+        if used >= max {
+            return self.fight_cap(slot, what, max);
+        }
+        if hp {
+            if !self.hp_per_second(now_ms) {
+                return EventStep::Quiet;
+            }
+            self.hp_in_second += 1;
+            self.fight_hp += 1;
+        } else {
+            if !self.per_second(now_ms) {
+                return EventStep::Quiet;
+            }
+            self.in_second += 1;
+            self.fight_anims += 1;
+        }
+        self.fight_lines += 1;
+        EventStep::Write
+    }
+
+    /// The fight cap `slot`'s one line this fight, then quiet.
+    fn fight_cap(&mut self, slot: usize, what: &'static str, lines: u32) -> EventStep {
+        if std::mem::replace(&mut self.fight_capped[slot], true) {
+            EventStep::Quiet
+        } else {
+            EventStep::FightCap { what, lines }
+        }
+    }
+
+    /// An HP line outside a boss fight: its own [`HP_PER_SECOND`] and [`HP_MAX`] (then one cap line), nothing taken from
+    /// the other kinds.
+    fn take_hp(&mut self, now_ms: u64) -> EventStep {
+        if self.hp_total > HP_MAX {
             return EventStep::Quiet;
         }
-        self.in_second += 1;
-        self.total += 1;
-        match kind {
-            EventKind::Plain => {}
-            EventKind::FightAnim => self.fight_anims += 1,
-            EventKind::FieldAnim => self.field_anims += 1,
+        if self.hp_total == HP_MAX {
+            self.hp_total += 1;
+            return EventStep::Cap;
         }
+        if !self.hp_per_second(now_ms) {
+            return EventStep::Quiet;
+        }
+        self.hp_in_second += 1;
+        self.hp_total += 1;
         EventStep::Write
     }
 }
@@ -280,7 +414,7 @@ impl EventBudget {
 /// the newest sample once per frame (velocity = error / (1.05 x time base), the 0 / 2 s / 20 m/s snap rules, a distance
 /// under 1 mm is no movement), then chases with the frame time and stops at the target.
 pub mod model {
-    use super::{CHASE_SLACK, SNAP_SPEED, SNAP_TIME, chase_time};
+    use super::{CHASE_SLACK, ENEMY_CHASE_SLACK, SNAP_SPEED, SNAP_TIME, chase_time};
 
     const FRAME: f64 = 1.0 / 60.0;
     const NET_TICK: f64 = 0.008;
@@ -345,12 +479,39 @@ pub mod model {
         ((t - phase) / NET_TICK).ceil() * NET_TICK + phase
     }
 
+    /// The receiving chase's own numbers and the sender's rate (spec 03: an enemy copy's chase differs from the
+    /// player's only in its slack and its speed cap; the game sends 0x04 every 5th frame, fast enemy sync every frame).
+    #[derive(Debug, Clone, Copy)]
+    pub struct Chase {
+        /// The error is divided by this times the time base.
+        pub slack: f32,
+        /// An implied speed above this (m/s) jumps to the target.
+        pub snap_speed: f32,
+        /// The sender sends every this many frames (1 = every frame).
+        pub send_every: u32,
+    }
+
+    impl Chase {
+        /// The other player's chase at our `fast_sync` (build 22's model).
+        pub const PLAYER: Chase = Chase { slack: CHASE_SLACK, snap_speed: SNAP_SPEED, send_every: 1 };
+
+        /// An enemy copy's chase with the speed cap `snap_speed`, the sender every `send_every` frames.
+        pub fn enemy(snap_speed: f32, send_every: u32) -> Chase {
+            Chase { slack: ENEMY_CHASE_SLACK, snap_speed, send_every }
+        }
+    }
+
+    /// [`run_with`] the other player's chase.
     pub fn run(s: &Setup) -> Outcome {
+        run_with(s, Chase::PLAYER)
+    }
+
+    pub fn run_with(s: &Setup, chase: Chase) -> Outcome {
         let mut rng = Rng(s.seed.max(1));
         // Every packet: (read on the receiver's network tick, sequence, position).
         let mut packets: Vec<(f64, u32, f64)> = Vec::new();
         let sends = (s.seconds / FRAME) as u32;
-        for k in 0..sends {
+        for k in (0..sends).step_by(chase.send_every.max(1) as usize) {
             let at = f64::from(k) * FRAME + SEND_PHASE;
             if rng.next() < s.send_drop || rng.next() < s.loss {
                 continue;
@@ -388,10 +549,10 @@ pub mod model {
                 let err = x - pos;
                 if err.abs() < 0.001 {
                     vel = 0.0;
-                } else if t <= 0.0 || t > SNAP_TIME || err.abs() / f64::from(t) > f64::from(SNAP_SPEED) {
+                } else if t <= 0.0 || t > SNAP_TIME || err.abs() / f64::from(t) > f64::from(chase.snap_speed) {
                     snap = true;
                 } else {
-                    vel = err / (f64::from(CHASE_SLACK) * f64::from(t));
+                    vel = err / (f64::from(chase.slack) * f64::from(t));
                 }
                 target = x;
                 time = 0.0;
@@ -633,6 +794,142 @@ mod tests {
     }
 
     #[test]
+    fn fight_lines_have_their_own_caps() {
+        // The session's cap used up outside a fight: a fight's HP and animation lines still flow.
+        let mut b = EventBudget::new();
+        for s in 0..301u64 {
+            for _ in 0..2 {
+                b.take(s * 1000, EventKind::Plain);
+            }
+        }
+        assert_eq!(b.take(400_000, EventKind::Plain), EventStep::Quiet, "the session's cap is used up");
+        b.fight_started();
+        assert_eq!(b.take(401_000, EventKind::FightHp), EventStep::Write);
+        assert_eq!(b.take(401_000, EventKind::FightAnim), EventStep::Write);
+        // HP lines stop at FIGHT_HP_MAX per fight; a new fight starts again.
+        let mut b = EventBudget::new();
+        b.fight_started();
+        let mut written = 0;
+        for s in 0..200u64 {
+            for _ in 0..4 {
+                if b.take(s * 1000, EventKind::FightHp) == EventStep::Write {
+                    written += 1;
+                }
+            }
+        }
+        assert_eq!(written, FIGHT_HP_MAX);
+        assert_eq!(b.take(900_000, EventKind::FightHp), EventStep::Quiet);
+        assert_eq!(b.take(900_000, EventKind::FightAnim), EventStep::Write, "animations have their own cap");
+        b.fight_started();
+        assert_eq!(b.take(901_000, EventKind::FightHp), EventStep::Write);
+        // The fight's total: FIGHT_LINES_MAX lines of every fight kind together, then its cap line.
+        let mut b = EventBudget::new();
+        let mut steps = Vec::new();
+        for s in 0..2_000u64 {
+            b.fight_anims = 0;
+            b.fight_hp = 0;
+            steps.push(b.take(s * 1000, EventKind::FightHp));
+        }
+        assert_eq!(steps.iter().filter(|s| **s == EventStep::Write).count(), FIGHT_LINES_MAX as usize);
+        assert_eq!(steps[FIGHT_LINES_MAX as usize], EventStep::FightCap { what: "boss fight", lines: FIGHT_LINES_MAX });
+        // A fight's lines do not count toward the session's cap.
+        assert_eq!(b.take(3_000_000, EventKind::Plain), EventStep::Write);
+        assert_eq!(hp_kind(true), EventKind::FightHp);
+        assert_eq!(hp_kind(false), EventKind::Hp);
+    }
+
+    #[test]
+    fn the_session_cap_still_holds_outside_fights() {
+        let mut b = EventBudget::new();
+        b.fight_started();
+        let mut steps = Vec::new();
+        for s in 0..400u64 {
+            for _ in 0..2 {
+                steps.push(b.take(s * 1000, EventKind::Plain));
+            }
+            // Fight lines in between neither use nor stop at it.
+            b.take(s * 1000, EventKind::FightAnim);
+        }
+        assert_eq!(steps.iter().filter(|s| **s == EventStep::Write).count(), EVENTS_MAX as usize);
+        assert_eq!(steps.iter().filter(|s| **s == EventStep::Cap).count(), 1);
+        b.fight_started();
+        assert_eq!(b.take(900_000, EventKind::Plain), EventStep::Quiet, "a new fight never refills the session's cap");
+        assert_eq!(b.take(900_000, EventKind::FieldAnim), EventStep::Quiet);
+    }
+
+    #[test]
+    fn one_cap_line_per_kind_per_fight() {
+        let mut b = EventBudget::new();
+        let mut caps = Vec::new();
+        for fight in 0..2u64 {
+            b.fight_started();
+            for s in 0..400u64 {
+                for kind in [EventKind::FightAnim, EventKind::FightHp] {
+                    if let EventStep::FightCap { what, lines } = b.take(fight * 1_000_000 + s * 1000, kind) {
+                        caps.push((fight, what, lines));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            caps,
+            vec![
+                (0, "boss fight animation", FIGHT_ANIMS_MAX),
+                (0, "boss fight HP", FIGHT_HP_MAX),
+                (1, "boss fight animation", FIGHT_ANIMS_MAX),
+                (1, "boss fight HP", FIGHT_HP_MAX),
+            ]
+        );
+    }
+
+    #[test]
+    fn hp_lines_have_their_own_allowance() {
+        // Four animation lines in a second never stop an HP line, and HP lines take nothing from them.
+        let mut b = EventBudget::new();
+        for _ in 0..4 {
+            assert_eq!(b.take(1_000, EventKind::FieldAnim), EventStep::Write);
+        }
+        assert_eq!(b.take(1_000, EventKind::FieldAnim), EventStep::Quiet);
+        let hp: Vec<EventStep> = (0..10).map(|_| b.take(1_000, hp_kind(false))).collect();
+        assert_eq!(hp.iter().filter(|s| **s == EventStep::Write).count(), HP_PER_SECOND as usize);
+        assert_eq!(b.take(2_000, EventKind::Plain), EventStep::Write);
+        // After the other kinds' session cap, HP lines go on.
+        let mut b = EventBudget::new();
+        for s in 0..300u64 {
+            for _ in 0..3 {
+                b.take(s * 1000, EventKind::Plain);
+            }
+        }
+        assert_eq!(b.take(400_000, EventKind::Plain), EventStep::Quiet);
+        assert_eq!(b.take(400_000, EventKind::Hp), EventStep::Write);
+        // HP_MAX caps them: one cap line, then nothing.
+        let mut b = EventBudget::new();
+        let mut steps = Vec::new();
+        for s in 0..200u64 {
+            for _ in 0..HP_PER_SECOND {
+                steps.push(b.take(s * 1000, EventKind::Hp));
+            }
+        }
+        assert_eq!(steps.iter().filter(|s| **s == EventStep::Write).count(), HP_MAX as usize);
+        assert_eq!(steps.iter().filter(|s| **s == EventStep::Cap).count(), 1);
+        assert_eq!(steps[HP_MAX as usize], EventStep::Cap);
+    }
+
+    #[test]
+    fn an_hp_line_in_a_fight_has_its_own_allowance() {
+        // In a boss fight the animation lines use their 4 a second up; the HP line (FightHp) still goes on the HP lines' own
+        // second's allowance.
+        let mut b = EventBudget::new();
+        b.fight_started();
+        for _ in 0..4 {
+            assert_eq!(b.take(7_000, EventKind::FightAnim), EventStep::Write);
+        }
+        assert_eq!(hp_kind(true), EventKind::FightHp);
+        assert_eq!(b.take(7_000, hp_kind(true)), EventStep::Write);
+        assert_eq!(b.take(7_000, EventKind::FightAnim), EventStep::Quiet);
+    }
+
+    #[test]
     fn animations_outside_boss_fights_are_logged_only_near_a_hit() {
         assert_eq!(anim_kind(true, 50_000, None), Some(EventKind::FightAnim));
         assert_eq!(anim_kind(false, 50_000, None), None);
@@ -698,6 +995,61 @@ mod tests {
                 let off13 = model::run(&setup(13.0, jitter, 0, seed));
                 let three13 = model::run(&setup(13.0, jitter, 3, seed));
                 assert!(three13.snaps_measured <= 3 && off13.snaps_measured > 100, "13 m/s {jitter} ms seed {seed}: {off13:?} {three13:?}");
+            }
+        }
+    }
+
+    /// Spec 03 (docs/plans/2026-12-07/03-fast-enemy-sync.md, research 4): an enemy copy's chase (the NetAIManipulator's
+    /// record apply) has the player chase's rule with a slack of 1.1 and the character's own speed cap. At 60 records a
+    /// second (fast enemy sync) its own time base (one frame) makes it jerk (a spread of 0.5-0.7, a fifth of the frames
+    /// short); with the two-frame floor it is smoother than at the game's own 12 a second, with no snap at 2-6 m/s under
+    /// the player's 20 m/s cap and less lag.
+    #[test]
+    fn an_enemy_copy_at_sixty_a_second_is_smooth_with_the_floor() {
+        for speed in [2.0, 4.0, 6.0] {
+            for jitter in [0.0, 10.0, 20.0] {
+                for seed in [1, 7, 42] {
+                    let game = model::run_with(&setup(speed, jitter, 0, seed), model::Chase::enemy(SNAP_SPEED, 5));
+                    let off = model::run_with(&setup(speed, jitter, 0, seed), model::Chase::enemy(SNAP_SPEED, 1));
+                    let on = model::run_with(&setup(speed, jitter, 2, seed), model::Chase::enemy(SNAP_SPEED, 1));
+                    let tag = format!("{speed} m/s, {jitter} ms, seed {seed}: game {game:?}, off {off:?}, on {on:?}");
+                    assert!(on.frames > 3000, "{tag}");
+                    assert!(off.cv > 0.45, "{tag}");
+                    assert!(on.cv <= 0.3 && on.cv < off.cv / 2.0 && on.cv < game.cv, "{tag}");
+                    assert!(f64::from(on.short) <= f64::from(on.frames) * 0.02, "{tag}");
+                    assert_eq!(on.snaps_measured, 0, "{tag}");
+                    assert!(on.lag_ms + 40.0 < game.lag_ms, "{tag}");
+                }
+            }
+        }
+    }
+
+    /// The character's own speed cap is not charted per enemy (a param read at the manipulator's creation): with a cap
+    /// near the enemy's speed both rates snap, and the floored 60 a second is still smoother than the game's own 12.
+    #[test]
+    fn an_enemy_copy_with_a_low_speed_cap_is_still_smoother_than_at_twelve_a_second() {
+        for cap in [6.0, 8.0, 12.0] {
+            for speed in [2.0, 4.0, 6.0] {
+                for jitter in [0.0, 20.0] {
+                    let game = model::run_with(&setup(speed, jitter, 0, 7), model::Chase::enemy(cap, 5));
+                    let on = model::run_with(&setup(speed, jitter, 2, 7), model::Chase::enemy(cap, 1));
+                    assert!(on.cv < game.cv, "cap {cap}, {speed} m/s, {jitter} ms: game {game:?}, on {on:?}");
+                }
+            }
+        }
+    }
+
+    /// At the game's own rate (a record every 5th frame, 83 ms) the floor never acts: the model gives the same numbers
+    /// with and without it, and the time base of 83 ms is left alone.
+    #[test]
+    fn the_floor_never_acts_at_twelve_a_second() {
+        assert_eq!(chase_time(0.083, 1.0 / 60.0, 2), 0.083);
+        assert_eq!(chase_time(0.083, 1.0 / 30.0, 2), 0.083);
+        for jitter in [0.0, 10.0, 20.0] {
+            for seed in [1, 7, 42] {
+                let game = model::run_with(&setup(4.0, jitter, 0, seed), model::Chase::enemy(SNAP_SPEED, 5));
+                let floored = model::run_with(&setup(4.0, jitter, 2, seed), model::Chase::enemy(SNAP_SPEED, 5));
+                assert_eq!(format!("{game:?}"), format!("{floored:?}"), "{jitter} ms, seed {seed}");
             }
         }
     }

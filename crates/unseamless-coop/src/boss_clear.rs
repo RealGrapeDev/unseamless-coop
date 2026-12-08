@@ -23,8 +23,11 @@
 //!
 //! Probe (`boss_clear_watch`): for 30 s after each boss defeat (`boss_rules::BOSS_DEFEATS`), at most 3 windows a session,
 //! one line a second: on the host each copy's draw bit, alphas, fade speed and fade bit, ChrCtrl+0xE8 bit 5, set entry
-//! state, warp fade entry and the last reads of its 0x01 and 0x18 (net_trace); on a guest PIM+0x1A1/+0x1A2, GameMan+0xB28,
-//! GameDataMan+0x8C, the popup menu's dialog and whether a confirm press was seen (the pad through input.rs's XInput
+//! state, warp fade entry and the last reads of its 0x01 and 0x18 (net_trace); on a guest PIM+0x1A1/+0x1A2, GameMan+0xB28
+//! +0xB29 +0xB59, GameDataMan+0x8C +0x8D, the guest's own fade marks that LeaveAction1's local copy writes (alpha +0x240,
+//! fade speed +0x244, +0x1C7 bit 7, ChrCtrl+0xE8 bit 5; the +0x308 slot is not read: its layout is not charted), the item
+//! dialog (item_popup.rs: current, the popup job, the replaced list, the item list, the item-get queue with its busy flag
+//! and hold bit), the popup menu's yes/no dialog and whether a confirm press was seen (the pad through input.rs's XInput
 //! capture, installed for this on a guest's first window when the overlay has not; the keyboard's E, Enter, Space and the
 //! left mouse button while this game is in front) and whether the dialog closed after it. A kill counts once: the
 //! partner's message for the same kill (it lands a few frames later) keeps the open window.
@@ -294,7 +297,9 @@ fn opens_window(before: Option<u32>, now: u32, watch_on: bool, windows: u32, ope
 /// capture); `key`: a confirm key held. Returns (a confirm was seen, its text).
 fn confirm_text(pad: Option<u16>, key: bool) -> (bool, String) {
     let pad_a = pad.is_some_and(|b| b & PAD_A != 0);
-    let pad_text = pad.map_or("pad unknown (no input hook)".to_string(), |b| format!("pad buttons {b:#06x}"));
+    let pad_text = pad.map_or("pad unknown (no input hook)".to_string(), |b| {
+        format!("pad buttons {b:#06x} ({})", crate::item_popup::pad_names(b))
+    });
     (pad_a || key, format!("{pad_text}, keys {}", yes(key)))
 }
 
@@ -310,21 +315,22 @@ fn confirm_now() -> (Option<u16>, bool) {
     (pad, key)
 }
 
-/// The pad capture for a guest's samples, once (input.rs's XInput IAT capture; with the overlay off nothing installs it,
-/// and without the overlay it never blanks the pad). On its own short thread, as the overlay's install does.
-fn start_pad_capture() {
+/// The pad capture, once a process (input.rs's XInput IAT capture; with the overlay off nothing installs it, and without
+/// the overlay it never blanks the pad): for a guest's samples here, and for item_popup's dialog watch on any game in a
+/// session. On its own short thread, as the overlay's install does; `why` names the first asker in its line.
+pub(crate) fn start_pad_capture(why: &'static str) {
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if crate::input::pad_capture_on() || ASKED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let spawned = std::thread::Builder::new().name("unseamless-pad-capture".into()).spawn(|| {
-        let _ = catch_unwind(|| match crate::input::install_xinput_once() {
-            Ok(()) => log::info!("boss_clear: the pad capture is on for the guest's confirm samples (XInput import; never blanks the pad)"),
-            Err(e) => log::warn!("boss_clear: no pad capture for the confirm samples ({e}); the pad reads as unknown"),
+    let spawned = std::thread::Builder::new().name("unseamless-pad-capture".into()).spawn(move || {
+        let _ = catch_unwind(move || match crate::input::install_xinput_once() {
+            Ok(()) => log::info!("boss_clear: the pad capture is on for {why} (XInput import; never blanks the pad)"),
+            Err(e) => log::warn!("boss_clear: no pad capture for {why} ({e}); the pad reads as unknown"),
         });
     });
     if let Err(e) = spawned {
-        log::warn!("boss_clear: no pad capture for the confirm samples (thread: {e})");
+        log::warn!("boss_clear: no pad capture for {why} (thread: {e})");
     }
 }
 
@@ -389,28 +395,71 @@ fn host_sample(secs: f32) {
     }
 }
 
+/// The marks LeaveAction1's local copy writes on this game's own player (PORT items 121 and 131): alpha +0x240, fade
+/// speed +0x244, +0x1C7 bit 7, and ChrCtrl+0xE8 bit 5 (None: no ChrCtrl). The same reads as the host's samples of a copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OwnFade {
+    alpha: f32,
+    speed: f32,
+    fade_bit: bool,
+    ctrl_bit: Option<bool>,
+}
+
+fn own_fade() -> Option<OwnFade> {
+    let chr = crate::sdk::with_active_main_player(|p| std::ptr::from_mut(p) as usize)?;
+    let ctrl = field::<usize>(chr, 0x58);
+    Some(OwnFade {
+        alpha: field::<f32>(chr, 0x240),
+        speed: field::<f32>(chr, 0x244),
+        fade_bit: field::<u8>(chr, 0x1C7) & 0x80 != 0,
+        ctrl_bit: (ctrl >= 0x10000).then(|| field::<u32>(ctrl, 0xE8) & 0x20 != 0),
+    })
+}
+
+/// The guest sample's own-fade part (pure).
+fn own_fade_text(f: Option<OwnFade>) -> String {
+    match f {
+        None => "own fade unread (no active player)".to_string(),
+        Some(f) => format!(
+            "own alpha {:.2} fade speed {:.2} fade bit {} ChrCtrl+0xE8 bit 5 {}",
+            f.alpha,
+            f.speed,
+            u8::from(f.fade_bit),
+            f.ctrl_bit.map_or("?".to_string(), |b| u8::from(b).to_string())
+        ),
+    }
+}
+
 /// The guest's sample line.
 fn guest_sample(secs: f32, w: &mut Watch) {
     let gm = game_man();
     let pim = field::<usize>(gm, 0xD90);
     let base = BASE.load(Ordering::Relaxed);
     let gdm = if base == 0 { 0 } else { field::<usize>(base + BOSS_GAME_DATA_MAN_OFFSET, 0) };
-    let popup = crate::travel::popup_up();
+    // The item dialog (PORT item 131): `reached` follows it, the popup menu's top job and the item-get queue going away;
+    // the yes/no dialog (travel's read, build 23's field) stays beside it.
+    let view = crate::item_popup::read_with_player();
+    let popup = view.map(|v| v.current() || v.job_up() || v.get_up());
+    let fade = own_fade_text(own_fade());
+    let item_dialog = crate::item_popup::sample_text(view);
     let (seen, confirm) = confirm_text(w.pad_seen, w.key_seen);
     w.press_seen = seen;
     let reached = confirm_reached(w.press_seen, w.last_popup, popup);
-    let dialog = match popup {
+    let dialog = match crate::travel::popup_up() {
         Some(true) => "up",
         Some(false) => "down",
         None => "no popup menu",
     };
     if crate::door_watch::take_line(&SAMPLE_LINES, SAMPLE_LINES_MAX, "boss_clear: samples") {
         log::info!(
-            "boss_clear: {secs:.0} s after the boss flag — PIM+0x1A1 {} +0x1A2 {}, B28 {}, GDM+0x8C {}, item dialog {dialog}, confirm seen {} ({confirm}) reached {reached}",
+            "boss_clear: {secs:.0} s after the boss flag — PIM+0x1A1 {} +0x1A2 {}, B28 {} B29 {} B59 {}, GDM+0x8C {} +0x8D {}, {fade}, {item_dialog}, yes/no dialog {dialog}, confirm seen {} ({confirm}) reached {reached}",
             field::<u8>(pim, 0x1A1),
             field::<u8>(pim, 0x1A2),
             field::<u8>(gm, 0xB28),
+            field::<u8>(gm, 0xB29),
+            field::<u8>(gm, 0xB59),
             field::<u8>(gdm, 0x8C),
+            field::<u8>(gdm, 0x8D),
             yes(w.press_seen),
         );
     }
@@ -445,7 +494,7 @@ fn frame() {
             w.last_popup = None;
             w.last_done_mark = done_mark();
             if lobby == Lobby::Client {
-                start_pad_capture();
+                start_pad_capture("the guest's confirm samples");
             }
             log::info!("boss_clear: a boss defeat (count {defeats}); sampling for {} s (window {} of {WINDOWS_MAX})", WATCH_FOR.as_secs(), w.windows);
         }
@@ -530,11 +579,26 @@ mod tests {
     /// Review: the confirm is read without the overlay (pad through the capture, keys), and says when the pad is unknown.
     #[test]
     fn a_confirm_is_seen_from_the_pad_or_a_key() {
-        assert_eq!(confirm_text(Some(PAD_A), false), (true, "pad buttons 0x1000, keys no".to_string()));
-        assert_eq!(confirm_text(Some(0x2000), false), (false, "pad buttons 0x2000, keys no".to_string()), "B is not a confirm");
+        assert_eq!(confirm_text(Some(PAD_A), false), (true, "pad buttons 0x1000 (A), keys no".to_string()));
+        assert_eq!(confirm_text(Some(0x2000), false), (false, "pad buttons 0x2000 (B), keys no".to_string()), "B is not a confirm");
+        assert_eq!(
+            confirm_text(Some(0x8010), false),
+            (false, "pad buttons 0x8010 (Y+START), keys no".to_string()),
+            "Y and START are named apart from A"
+        );
         assert_eq!(confirm_text(None, true), (true, "pad unknown (no input hook), keys yes".to_string()));
         assert!(!confirm_text(None, false).0);
         assert_eq!(CONFIRM_KEYS, [0x45, 0x0D, 0x20, 0x01]);
+    }
+
+    /// The guest's own fade marks (LeaveAction1's local copy): every field, an unread ChrCtrl, no player.
+    #[test]
+    fn the_guest_sample_names_its_own_fade_marks() {
+        assert_eq!(own_fade_text(None), "own fade unread (no active player)");
+        let f = OwnFade { alpha: 1.0, speed: 0.0, fade_bit: false, ctrl_bit: Some(true) };
+        assert_eq!(own_fade_text(Some(f)), "own alpha 1.00 fade speed 0.00 fade bit 0 ChrCtrl+0xE8 bit 5 1");
+        let f = OwnFade { alpha: 0.25, speed: 0.5, fade_bit: true, ctrl_bit: None };
+        assert_eq!(own_fade_text(Some(f)), "own alpha 0.25 fade speed 0.50 fade bit 1 ChrCtrl+0xE8 bit 5 ?");
     }
 
     #[test]

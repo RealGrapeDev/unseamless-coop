@@ -21,11 +21,20 @@
 //!   kept (research step of the spec).
 //!
 //! What this module does, once a second in a session (lobby Host or Client): for every other player's copy in this
-//! game's player set (entry status 2 or 4), it reads the target, the mask, the alphas, the fade bit and the death flag;
-//! the pure rules in `unseamless_core::revive` decide; on a revive it writes, on the game thread and in the game's own
-//! order, the alphas, the slot stop, the fade bit and the death flag, then lets show_players handle the copy again
+//! game's player set (entry status 2 or 4), it reads the target, the mask, the alphas, the death-done latch and the death
+//! flag; the pure rules in `unseamless_core::revive` decide; on a revive it writes, on the game thread and in the game's
+//! own order, the alphas, the slot stop, the latch and the death flag, then lets show_players handle the copy again
 //! ([`crate::show_players::forget`]). The copy's player is untouched (its own game is never written). Live switch
 //! `revive_players` (on); off writes nothing and logs "would revive".
+//!
+//! Spec docs/plans/2026-12-07c/09-revived-copy-slides.md (PORT item 134): the "fade bit" is the death-done latch (the
+//! death handler `0x1403FCE20` is its only setter). Probes, live switch `revive_watch` (on): the faded-out line names
+//! the animation the copy froze in; the after lines come at +1, +3 and +10 s with the animation, the ragdoll, the latch,
+//! the death and state bits, the fall and action words and the path; for 3 s after a revive the latch is read every
+//! frame (one warning when the death handler ran again), and for 10 s every animation change is logged. The spec's fix
+//! (`revive_full`, the game's own in-place revive) is reserved, not built: its research stopped it (the wrapper
+//! `0x1403EDA10` acts only on a character its check calls dead, and the revive's map-item step deletes the items kept
+//! under the copy's handle), so build 23's revive (`path partial`) runs.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -33,9 +42,12 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use eldenring::cs::{CSChrPhysicsModule, CSSessionManager, ChrIns, ChrInsModuleContainer, PlayerGameData, PlayerIns, WorldChrMan};
+use eldenring::cs::{
+    CSChrPhysicsModule, CSChrTimeActModule, CSChrTimeActModuleAnim, CSSessionManager, ChrIns, ChrInsModuleContainer, PlayerGameData,
+    PlayerIns, WorldChrMan,
+};
 use fromsoftware_shared::Subclass;
-use unseamless_core::revive::{self, CopyRead, Seen, Signs, Step};
+use unseamless_core::revive::{self, CopyRead, Seen, Signs, Step, Watch};
 
 /// The fade-out slot stop `0x14049AAA0(chr+0x308)` (16 bytes, no relative operand; called, not hooked).
 const REVIVE_SLOT_OFFSET: usize = 0x1_4049_aaa0 - 0x1_4000_0000;
@@ -47,10 +59,10 @@ const REVIVE_ALPHAS_PROLOGUE: [u8; 38] = [
     0xC7, 0x86, 0x40, 0x02, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x48, 0xC7, 0x86, 0x38, 0x02, 0x00, 0x00, 0x00, 0x00, 0x80,
     0x3F, 0xC7, 0x86, 0x48, 0x02, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x48, 0x8D, 0x8E, 0x08, 0x03, 0x00, 0x00,
 ];
-/// Landmark: the restore's fade bit clear `[[rsi+0x58]+0xC8]+0x24 &= ~1` (`0x1403F58B8`..`0x1403F58C7`).
-const REVIVE_FADE_BIT_OFFSET: usize = 0x1_403f_58b8 - 0x1_4000_0000;
-const REVIVE_FADE_BIT_PROLOGUE: [u8; 15] = [0x48, 0x8B, 0x46, 0x58, 0x48, 0x8B, 0x88, 0xC8, 0x00, 0x00, 0x00, 0x83, 0x61, 0x24, 0xFE];
-/// Landmark: the target decision's transparency test (fade bit, then the three alphas' product against 0;
+/// Landmark: the restore's death-done latch clear `[[rsi+0x58]+0xC8]+0x24 &= ~1` (`0x1403F58B8`..`0x1403F58C7`).
+const REVIVE_LATCH_CLEAR_OFFSET: usize = 0x1_403f_58b8 - 0x1_4000_0000;
+const REVIVE_LATCH_CLEAR_PROLOGUE: [u8; 15] = [0x48, 0x8B, 0x46, 0x58, 0x48, 0x8B, 0x88, 0xC8, 0x00, 0x00, 0x00, 0x83, 0x61, 0x24, 0xFE];
+/// Landmark: the target decision's transparency test (death-done latch, then the three alphas' product against 0;
 /// `0x1404013E3`).
 const REVIVE_GATE_OFFSET: usize = 0x1_4040_13e3 - 0x1_4000_0000;
 const REVIVE_GATE_PROLOGUE: [u8; 47] = [
@@ -69,9 +81,9 @@ const REVIVE_MASK_PROLOGUE: [u8; 23] = [
 const FIELD_ALPHA_A: usize = 0x240;
 const FIELD_ALPHA_B: usize = 0x238;
 const FIELD_ALPHA_C: usize = 0x248;
-const FIELD_FADE_HOLDER: usize = 0x58;
-const FIELD_FADE_BLOCK: usize = 0xC8;
-const FIELD_FADE_WORD: usize = 0x24;
+const FIELD_LATCH_HOLDER: usize = 0x58;
+const FIELD_LATCH_BLOCK: usize = 0xC8;
+const FIELD_LATCH_WORD: usize = 0x24;
 const FIELD_FLAGS_1C5: usize = 0x1C5;
 const DEATH_FLAG_BIT: u8 = 0x80;
 const DRAW_FLAG_BIT: u8 = 0x08;
@@ -80,17 +92,36 @@ const FIELD_MASK_LATCHED: usize = 0x1B4;
 const FIELD_SLOT_LIST: usize = 0x308;
 /// The data module's HP (`[[chr+0x190]]+0x138`, as spectate_hud reads it).
 const FIELD_HP: usize = 0x138;
+/// Spec 09 probe fields (the game's in-place revive `0x1403FCC60` resets each of them; static, read-only):
+/// ChrIns +0x10 (the player set entry) +0xA (its bit 0 skips the revive's re-enable steps).
+const FIELD_ENTRY: usize = 0x10;
+const FIELD_ENTRY_FLAGS: usize = 0xA;
+/// ChrIns +0x1C8 (bits 2, 3, 4 and 6 probed) and +0x1C9 (bit 7: the revive's "wanted" mark).
+const FIELD_FLAGS_1C8: usize = 0x1C8;
+const FIELD_FLAGS_1C9: usize = 0x1C9;
+/// ChrCtrl (ChrIns +0x58) +0x128: the ragdoll state (u8), +0x12C its revive time (f32).
+const FIELD_RAGDOLL_STATE: usize = 0x128;
+const FIELD_RAGDOLL_TIME: usize = 0x12C;
+/// The action flag module's word +0x34 (the revive sets 99999) and the fall module's byte +0x1D (the revive clears it).
+const FIELD_ACTION_WORD: usize = 0x34;
+const FIELD_FALL_BYTE: usize = 0x1D;
 
 /// A full pass at most this often.
 const PASS_EVERY: Duration = Duration::from_secs(1);
 /// A record whose copy is missing from the set (or read at another status) is kept this long: one missed pass must not
 /// lose the death mark taken from the player's watching words (review of spec 02).
 const KEEP_UNSEEN: Duration = Duration::from_secs(5);
-/// The "after" lines, this long after a try.
-const AFTER: [u64; 2] = [1, 3];
-/// Line caps: per player in a session, and in all for the game's run.
-const LINES_PER_PLAYER: u32 = 40;
-const LINES_MAX: u32 = 200;
+/// Line caps of the revive's own lines (build 23's lines, the +1 s and +3 s after lines, the warnings): per player in a
+/// session, and in all for the game's run (spec 09 raised build 23's 40 / 200).
+const LINES_PER_PLAYER: u32 = 60;
+const LINES_MAX: u32 = 300;
+/// Spec 09 review: the probe's own lines (the +10 s after line, the re-death warning, the revived window's animation
+/// lines) have their own budget, so a busy revived window never uses up the revive lines of a later death: per player in
+/// a session room for three revives with a full window each (most use far fewer), and in all per session.
+const PROBE_LINES_PER_PLAYER: u32 = 3 * (revive::REVIVED_LINES + 2);
+const PROBE_LINES_MAX: u32 = 400;
+/// The path every revive of this build takes (spec 09's fix is reserved, not built; PORT item 134).
+const PATH_PARTIAL: &str = "partial (the game's revive is not built: PORT item 134)";
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The restore and the target decision read as described (else nothing is read or written).
@@ -100,6 +131,8 @@ static SLOT_OK: AtomicBool = AtomicBool::new(false);
 /// A panic stopped this feature for the session (it starts again, with fresh records, after the session ends).
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static LINES: AtomicU32 = AtomicU32::new(0);
+/// The probe's lines in this session (cleared when the session ends).
+static PROBE_LINES: AtomicU32 = AtomicU32::new(0);
 
 /// One other player's copy as read this pass.
 struct Now {
@@ -108,7 +141,7 @@ struct Now {
     read: CopyRead,
     alphas: [f32; 3],
     mask_latched: u32,
-    fade_bit: Option<bool>,
+    latch: Option<bool>,
     death_flag: bool,
     draw: bool,
     hp: i32,
@@ -135,6 +168,10 @@ struct Record {
     last_seen: Instant,
     /// The "slot list has no allocator" line was written for this copy.
     no_allocator_logged: bool,
+    /// The last try's after lines carry the spec 09 probe (`revive_watch` was on at the try).
+    probe_after: bool,
+    /// Spec 09's frame watch of the last revive: its time and what it has seen.
+    watch: Option<(Instant, Watch)>,
 }
 
 #[derive(Default)]
@@ -142,6 +179,8 @@ struct State {
     records: HashMap<usize, Record>,
     next_pass: Option<Instant>,
     lines_by_player: HashMap<u64, u32>,
+    /// The probe's lines per player this session (spec 09 review: their own budget).
+    probe_lines_by_player: HashMap<u64, u32>,
     /// The "slot restart differs" line was written this session.
     slot_left_out_logged: bool,
 }
@@ -152,7 +191,7 @@ pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     let landmarks: [(&str, usize, &[u8]); 4] = [
         ("the restore's alpha writes", REVIVE_ALPHAS_OFFSET, &REVIVE_ALPHAS_PROLOGUE),
-        ("the restore's fade bit clear", REVIVE_FADE_BIT_OFFSET, &REVIVE_FADE_BIT_PROLOGUE),
+        ("the restore's death-done latch clear", REVIVE_LATCH_CLEAR_OFFSET, &REVIVE_LATCH_CLEAR_PROLOGUE),
         ("the target decision's transparency test", REVIVE_GATE_OFFSET, &REVIVE_GATE_PROLOGUE),
         ("the target decision's mask store", REVIVE_MASK_OFFSET, &REVIVE_MASK_PROLOGUE),
     ];
@@ -166,6 +205,10 @@ pub fn install(base: usize) {
     SLOT_OK.store(slot, Ordering::Relaxed);
     READY.store(true, Ordering::Relaxed);
     log::info!("revive_players: ready (the fade-out slot stop {})", if slot { "checked" } else { "differs: left out" });
+    // Spec 09 review: written only once build 23's revive is known to run (a landmark that differs turns it off above).
+    log::info!(
+        "revive_players: revive_full is reserved, not built (PORT item 134): the game's revive wrapper 0x1403EDA10 acts only on a character its check 0x140437B10 calls dead (HP 0 or below), never on a copy whose synced HP is above 0, and the revive's step 0x1403FF100 deletes the map items MapItemMan keeps under the copy's handle; build 23's revive runs (path partial)"
+    );
 }
 
 /// Every frame on the game thread: a pass once a second (or when an "after" line is due), in a session only.
@@ -211,17 +254,22 @@ fn step() {
     if !crate::boss_rules::in_session_now() {
         state.records.clear();
         state.lines_by_player.clear();
+        state.probe_lines_by_player.clear();
+        PROBE_LINES.store(0, Ordering::Relaxed);
         state.next_pass = None;
         state.slot_left_out_logged = false;
         return;
     }
     let now = Instant::now();
     let after_due = state.records.values().any(|r| r.after.iter().any(|(t, _)| *t <= now));
-    if !after_due && state.next_pass.is_some_and(|t| now < t) {
-        return;
+    if after_due || !state.next_pass.is_some_and(|t| now < t) {
+        state.next_pass = Some(now + PASS_EVERY);
+        pass(state, now);
     }
-    state.next_pass = Some(now + PASS_EVERY);
-    pass(state, now);
+    // Spec 09: every frame, only while a revive's watch is due (3 s of latch reads, 10 s of animation reads).
+    if crate::solo_rules::live_revive_watch() {
+        watch_frame(state, now);
+    }
 }
 
 /// Whether this game's own main player is active (in the world, not loading).
@@ -262,6 +310,8 @@ fn pass(state: &mut State, now: Instant) {
             tried_dry: false,
             last_seen: now,
             no_allocator_logged: false,
+            probe_after: false,
+            watch: None,
         });
         rec.last_seen = now;
         let candidate = revive::gate_failed(&c.read);
@@ -277,18 +327,26 @@ fn pass(state: &mut State, now: Instant) {
         let due: Vec<u64> = rec.after.iter().filter(|(t, _)| *t <= now).map(|(_, s)| *s).collect();
         rec.after.retain(|(t, _)| *t > now);
         for secs in due {
-            if take_line(&mut state.lines_by_player, c.steam_id) {
+            // Spec 09 review: the probe's +10 s line comes out of the probe's own budget.
+            let line = if revive::after_is_probe(secs) {
+                take_probe_line(&mut state.probe_lines_by_player, c.steam_id)
+            } else {
+                take_line(&mut state.lines_by_player, c.steam_id)
+            };
+            if line {
                 let dx = (c.pos.0 - rec.tried_pos.0, c.pos.1 - rec.tried_pos.1, c.pos.2 - rec.tried_pos.2);
                 let moved = (dx.0 * dx.0 + dx.1 * dx.1 + dx.2 * dx.2).sqrt();
+                // Spec 09: what the copy carries after the revive (its animation, ragdoll and death state).
+                let extra = if rec.probe_after { probe_text(&probe(c.chr)) } else { String::new() };
                 log::info!(
-                    "revive_players: {}'s copy {secs} s after{}: target {}, mask {:#x} (latched {:#x}), alphas {}, fade bit {}, death flag {}, draw {}, HP {}, moved {moved:.2} m",
+                    "revive_players: {}'s copy {secs} s after{}: target {}, mask {:#x} (latched {:#x}), alphas {}, death-done latch {}, death flag {}, draw {}, HP {}, moved {moved:.2} m{extra}",
                     rec.name,
                     if rec.tried_dry { " (nothing written: revive_players off)" } else { "" },
                     c.read.target,
                     c.read.mask,
                     c.mask_latched,
                     alphas_text(c.alphas),
-                    bit_text(c.fade_bit),
+                    bit_text(c.latch),
                     u8::from(c.death_flag),
                     u8::from(c.draw),
                     c.hp,
@@ -298,8 +356,15 @@ fn pass(state: &mut State, now: Instant) {
         if candidate && rec.seen.death_seen_at.is_some() && rec.faded_logged_for != rec.seen.death_seen_at {
             rec.faded_logged_for = rec.seen.death_seen_at;
             if take_line(&mut state.lines_by_player, c.steam_id) {
+                // Spec 09: the animation the copy froze in (target 2: neither drawn nor updated).
+                let frozen = if crate::solo_rules::live_revive_watch() {
+                    let p = probe(c.chr);
+                    format!(" — frozen at anim {} t {:.2} s", p.anim, p.play_time)
+                } else {
+                    String::new()
+                };
                 log::info!(
-                    "revive_players: {}'s copy {:#x} is faded out here (target {}, mask {:#x}, alphas {}, fade bit 1, death flag {}) — waiting for its load",
+                    "revive_players: {}'s copy {:#x} is faded out here (target {}, mask {:#x}, alphas {}, death-done latch 1, death flag {}) — waiting for its load{frozen}",
                     rec.name,
                     c.chr,
                     c.read.target,
@@ -315,12 +380,12 @@ fn pass(state: &mut State, now: Instant) {
                 rec.seen.tries = rec.seen.tries.saturating_add(1);
                 if take_line(&mut state.lines_by_player, c.steam_id) {
                     log::warn!(
-                        "revive_players: {}'s copy still faded 3 s after the revive (target {}, mask {:#x}, alphas {}, fade bit {}) — giving up for this load (the viewer's reload still cures it){}",
+                        "revive_players: {}'s copy still faded 3 s after the revive (target {}, mask {:#x}, alphas {}, death-done latch {}) — giving up for this load (the viewer's reload still cures it){}",
                         rec.name,
                         c.read.target,
                         c.read.mask,
                         alphas_text(c.alphas),
-                        bit_text(c.fade_bit),
+                        bit_text(c.latch),
                         dry_text(rec.tried_dry),
                     );
                 }
@@ -337,23 +402,25 @@ fn pass(state: &mut State, now: Instant) {
                 }
                 if rec.seen.tries > 0 && take_line(&mut state.lines_by_player, c.steam_id) {
                     log::warn!(
-                        "revive_players: {}'s copy still faded 3 s after the revive (target {}, mask {:#x}, alphas {}, fade bit {}) — trying once more{}",
+                        "revive_players: {}'s copy still faded 3 s after the revive (target {}, mask {:#x}, alphas {}, death-done latch {}) — trying once more{}",
                         rec.name,
                         c.read.target,
                         c.read.mask,
                         alphas_text(c.alphas),
-                        bit_text(c.fade_bit),
+                        bit_text(c.latch),
                         dry_text(rec.tried_dry),
                     );
                 }
+                let watch = crate::solo_rules::live_revive_watch();
                 rec.seen.tries = rec.seen.tries.saturating_add(1);
                 rec.seen.tried_at = Some(now);
                 rec.tried_pos = c.pos;
                 rec.tried_dry = !on;
-                rec.after = AFTER.iter().map(|s| (now + Duration::from_secs(*s), *s)).collect();
+                rec.probe_after = watch;
+                rec.after = revive::after_secs(watch).iter().map(|s| (now + Duration::from_secs(*s), *s)).collect();
                 if take_line(&mut state.lines_by_player, c.steam_id) {
                     log::info!(
-                        "revive_players: {} loaded ({}) after its death — {} its copy {:#x} here (alphas {}, HP {}, block {:#x}, at ({:.1}, {:.1}, {:.1})){}",
+                        "revive_players: {} loaded ({}) after its death — {} its copy {:#x} here (alphas {}, HP {}, block {:#x}, at ({:.1}, {:.1}, {:.1})){}{}",
                         rec.name,
                         load_text(load),
                         if on { "reviving" } else { "would revive" },
@@ -365,11 +432,17 @@ fn pass(state: &mut State, now: Instant) {
                         c.pos.1,
                         c.pos.2,
                         if on { "" } else { " (revive_players off)" },
+                        if watch { format!(", path {PATH_PARTIAL}") } else { String::new() },
                     );
                 }
+                // Spec 09: the frame watch starts with the try (with the switch off it only watches).
+                rec.watch = None;
                 if on {
-                    let slot = revive_copy(c.chr);
+                    let (slot, cleared) = revive_copy(c.chr);
                     rec.revived_at = Some(now);
+                    if watch {
+                        rec.watch = Some((now, Watch::new(cleared)));
+                    }
                     let line = match slot {
                         SlotStop::Done => None,
                         SlotStop::Differs if !state.slot_left_out_logged => {
@@ -387,6 +460,8 @@ fn pass(state: &mut State, now: Instant) {
                     {
                         log::info!("{line}");
                     }
+                } else if watch {
+                    rec.watch = Some((now, Watch::new(false)));
                 }
             }
         }
@@ -430,15 +505,31 @@ fn bit_text(b: Option<bool>) -> &'static str {
     }
 }
 
-/// One line of this module for `steam_id`'s copy: at most [`LINES_PER_PLAYER`] per player in a session and
-/// [`LINES_MAX`] in all (one cap line).
+/// One of the revive's own lines for `steam_id`'s copy: at most [`LINES_PER_PLAYER`] per player in a session and
+/// [`LINES_MAX`] in all (one cap line each).
 fn take_line(by_player: &mut HashMap<u64, u32>, steam_id: u64) -> bool {
+    take_in(by_player, steam_id, LINES_PER_PLAYER, &LINES, LINES_MAX, "revive_players")
+}
+
+/// One of spec 09's probe lines (the +10 s after line, the re-death warning, the revived window): at most
+/// [`PROBE_LINES_PER_PLAYER`] per player and [`PROBE_LINES_MAX`] in all in a session, apart from [`take_line`]'s budget.
+fn take_probe_line(by_player: &mut HashMap<u64, u32>, steam_id: u64) -> bool {
+    take_in(by_player, steam_id, PROBE_LINES_PER_PLAYER, &PROBE_LINES, PROBE_LINES_MAX, "revive_players probe")
+}
+
+/// One line of a budget: at most `per_player` for `steam_id` (the first refused line writes one cap line instead, so a
+/// missing line is never read as a missing event) and `max` in all through `counter` (door_watch's cap line).
+fn take_in(by_player: &mut HashMap<u64, u32>, steam_id: u64, per_player: u32, counter: &AtomicU32, max: u32, what: &str) -> bool {
     let n = by_player.entry(steam_id).or_insert(0);
-    if *n >= LINES_PER_PLAYER {
+    if *n >= per_player {
+        if *n == per_player {
+            *n += 1;
+            log::info!("{what}: one player's share of these lines ({per_player}) is used up; nothing more of it is logged for that player this session");
+        }
         return false;
     }
     *n += 1;
-    crate::door_watch::take_line(&LINES, LINES_MAX, "revive_players")
+    crate::door_watch::take_line(counter, max, what)
 }
 
 /// Steam ids in the session's in-area warp fade list (their own fade hides and shows them).
@@ -507,17 +598,17 @@ fn copies() -> Vec<Now> {
     .unwrap_or_default()
 }
 
-/// The fade word's address `[[chr+0x58]+0xC8]+0x24`, if both pointers are there.
-fn fade_word(chr: usize) -> Option<usize> {
-    let holder = crate::patch::field::<usize>(chr, FIELD_FADE_HOLDER);
-    let block = crate::patch::field::<usize>(holder, FIELD_FADE_BLOCK);
-    (block >= 0x10000).then_some(block + FIELD_FADE_WORD)
+/// The death-done latch's word `[[chr+0x58]+0xC8]+0x24` (ChrCtrlModifier +0x24), if both pointers are there.
+fn latch_word(chr: usize) -> Option<usize> {
+    let holder = crate::patch::field::<usize>(chr, FIELD_LATCH_HOLDER);
+    let block = crate::patch::field::<usize>(holder, FIELD_LATCH_BLOCK);
+    (block >= 0x10000).then_some(block + FIELD_LATCH_WORD)
 }
 
 fn read_copy(chr: usize, steam_id: u64, target: u8) -> Now {
     use crate::patch::field;
     let alphas = [field::<f32>(chr, FIELD_ALPHA_A), field::<f32>(chr, FIELD_ALPHA_B), field::<f32>(chr, FIELD_ALPHA_C)];
-    let fade_bit = fade_word(chr).map(|w| field::<u32>(w, 0) & 1 != 0);
+    let latch = latch_word(chr).map(|w| field::<u32>(w, 0) & 1 != 0);
     let flags = field::<u8>(chr, FIELD_FLAGS_1C5);
     let mask = field::<u32>(chr, FIELD_MASK);
     let modules = field::<usize>(chr, std::mem::offset_of!(ChrIns, modules));
@@ -528,10 +619,10 @@ fn read_copy(chr: usize, steam_id: u64, target: u8) -> Now {
     Now {
         chr,
         steam_id,
-        read: CopyRead { target, mask, fade_bit: fade_bit.unwrap_or(false), alpha_product: alphas[0] * alphas[1] * alphas[2] },
+        read: CopyRead { target, mask, latch: latch.unwrap_or(false), alpha_product: alphas[0] * alphas[1] * alphas[2] },
         alphas,
         mask_latched: field::<u32>(chr, FIELD_MASK_LATCHED),
-        fade_bit,
+        latch,
         death_flag: flags & DEATH_FLAG_BIT != 0,
         draw: flags & DRAW_FLAG_BIT != 0,
         hp,
@@ -541,9 +632,10 @@ fn read_copy(chr: usize, steam_id: u64, target: u8) -> Now {
 }
 
 /// Undo the copy's death fade, in the game's own restore order (`0x1403F5790`): the alphas, the fade-out slot stop, the
-/// fade bit, the death flag; then show_players handles the copy again. Game thread; `chr` is a copy found in this game's
-/// player set this pass. Returns what became of the slot stop (the caller writes its capped line).
-fn revive_copy(chr: usize) -> SlotStop {
+/// death-done latch, the death flag; then show_players handles the copy again. Game thread; `chr` is a copy found in this
+/// game's player set this pass. Returns what became of the slot stop (the caller writes its capped line) and whether the
+/// latch was cleared (its word was there).
+fn revive_copy(chr: usize) -> (SlotStop, bool) {
     // SAFETY: the copy's own tint alpha fields (f32 at +0x240 and +0x248; +0x238 written as 8 bytes so +0x23C = 0, as the
     // game's restore does), on the game thread.
     unsafe {
@@ -567,8 +659,10 @@ fn revive_copy(chr: usize) -> SlotStop {
         unsafe { stop(list) };
         SlotStop::Done
     };
-    if let Some(word) = fade_word(chr) {
-        // SAFETY: the copy's fade word (both pointers checked), bit 0 cleared as the restore does at `0x1403F58C3`.
+    let latch = latch_word(chr);
+    if let Some(word) = latch {
+        // SAFETY: the copy's death-done latch word (both pointers checked), bit 0 cleared as the restore does at
+        // `0x1403F58C3`.
         unsafe {
             let w = word as *mut u32;
             w.write_volatile(w.read_volatile() & !1);
@@ -580,7 +674,154 @@ fn revive_copy(chr: usize) -> SlotStop {
         f.write_volatile(f.read_volatile() & !DEATH_FLAG_BIT);
     }
     crate::show_players::forget(chr);
-    slot
+    (slot, latch.is_some())
+}
+
+/// Spec 09: what the probe reads of a copy (each read null-checked by [`crate::patch::field`]; nothing written).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Probe {
+    anim: i32,
+    play_time: f32,
+    ragdoll_state: u8,
+    ragdoll_time: f32,
+    latch: Option<bool>,
+    death_flag: bool,
+    wanted_1c9: bool,
+    flags_1c8: u8,
+    fall_1d: u8,
+    action_34: i32,
+    entry_0a: u8,
+    hp: i32,
+}
+
+/// The probe's read of `chr` (a copy found in this game's player set this frame).
+fn probe(chr: usize) -> Probe {
+    use crate::patch::field;
+    let modules = field::<usize>(chr, std::mem::offset_of!(ChrIns, modules));
+    let time_act = field::<usize>(modules, std::mem::offset_of!(ChrInsModuleContainer, time_act));
+    let (anim, play_time) = if time_act < 0x10000 {
+        (0, 0.0)
+    } else {
+        let queue = time_act + std::mem::offset_of!(CSChrTimeActModule, anim_queue);
+        let len = std::mem::size_of::<[CSChrTimeActModuleAnim; 10]>() / std::mem::size_of::<CSChrTimeActModuleAnim>();
+        let idx = field::<u32>(time_act, std::mem::offset_of!(CSChrTimeActModule, read_idx)) as usize % len;
+        let slot = queue + idx * std::mem::size_of::<CSChrTimeActModuleAnim>();
+        (
+            field::<i32>(slot, std::mem::offset_of!(CSChrTimeActModuleAnim, anim_id)),
+            field::<f32>(slot, std::mem::offset_of!(CSChrTimeActModuleAnim, play_time)),
+        )
+    };
+    let ctrl = field::<usize>(chr, FIELD_LATCH_HOLDER);
+    let action = field::<usize>(modules, std::mem::offset_of!(ChrInsModuleContainer, action_flag));
+    let fall = field::<usize>(modules, std::mem::offset_of!(ChrInsModuleContainer, fall));
+    let entry = field::<usize>(chr, FIELD_ENTRY);
+    Probe {
+        anim,
+        play_time,
+        ragdoll_state: field::<u8>(ctrl, FIELD_RAGDOLL_STATE),
+        ragdoll_time: field::<f32>(ctrl, FIELD_RAGDOLL_TIME),
+        latch: latch_word(chr).map(|w| field::<u32>(w, 0) & 1 != 0),
+        death_flag: field::<u8>(chr, FIELD_FLAGS_1C5) & DEATH_FLAG_BIT != 0,
+        wanted_1c9: field::<u8>(chr, FIELD_FLAGS_1C9) & 0x80 != 0,
+        flags_1c8: field::<u8>(chr, FIELD_FLAGS_1C8),
+        fall_1d: field::<u8>(fall, FIELD_FALL_BYTE),
+        action_34: field::<i32>(action, FIELD_ACTION_WORD),
+        entry_0a: field::<u8>(entry, FIELD_ENTRY_FLAGS),
+        hp: field::<i32>(field::<usize>(modules, 0), FIELD_HP),
+    }
+}
+
+/// +0x1C8's probed bits (2, 3, 4 and 6) as the lines print them.
+fn bits_1c8_text(b: u8) -> String {
+    [2u8, 3, 4, 6].iter().map(|bit| format!("{bit}:{}", (b >> bit) & 1)).collect::<Vec<_>>().join(" ")
+}
+
+/// The after lines' probe part (spec 09).
+fn probe_text(p: &Probe) -> String {
+    format!(
+        ", anim {} t {:.2} s, ragdoll {}/{:.2}, 1C9.7 {}, 1C8 {}, fall {}, action {}, entry 0A {:#04x}, path {PATH_PARTIAL}",
+        p.anim,
+        p.play_time,
+        p.ragdoll_state,
+        p.ragdoll_time,
+        u8::from(p.wanted_1c9),
+        bits_1c8_text(p.flags_1c8),
+        p.fall_1d,
+        p.action_34,
+        p.entry_0a,
+    )
+}
+
+/// Every other player's copy in this game's player set at entry status 2 or 4 (address and Steam id only; the frame
+/// watch's cheap lookup, so no pointer is kept across frames).
+fn set_members() -> Vec<(usize, u64)> {
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize);
+        let set = &wcm.player_chr_set;
+        let mut out = Vec::new();
+        for i in 0..set.capacity as usize {
+            // SAFETY: an index inside the set's entry array.
+            let entry = unsafe { set.entries.as_ptr().add(i) };
+            // SAFETY: plain reads of the entry's pointer and status (raw bytes, no enum materialised).
+            let (chr, status) = unsafe {
+                (std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)), std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status).cast::<u8>()))
+            };
+            let Some(chr) = chr else { continue };
+            let addr = chr.as_ptr() as usize;
+            if Some(addr) == main || !matches!(status, 2 | 4) {
+                continue;
+            }
+            // SAFETY: a PlayerIns of the set; its session entry pointer is null-checked.
+            let steam_id = unsafe {
+                let p: &PlayerIns = chr.as_ref();
+                let entry = p.session_manager_player_entry.as_ptr();
+                if entry.is_null() { 0 } else { (*entry).steam_id }
+            };
+            if steam_id != 0 {
+                out.push((addr, steam_id));
+            }
+        }
+        out
+    })
+    .unwrap_or_default()
+}
+
+/// Spec 09, every frame while a revive's watch is due: the copy is looked up in the player set again (same address and
+/// Steam id), its death-done latch read for [`revive::RE_DEATH_WINDOW`] (one warning when it is set again: the death
+/// handler ran again) and its animation for [`revive::REVIVED_WINDOW`] (each change one line). Nothing while this game
+/// loads; a copy gone from the set ends its watch.
+fn watch_frame(state: &mut State, now: Instant) {
+    if !state.records.values().any(|r| r.watch.is_some_and(|(at, _)| revive::watch_due(now.saturating_duration_since(at)))) {
+        return;
+    }
+    if crate::join_speed::in_load() || !main_active() {
+        return;
+    }
+    let members = set_members();
+    for (chr, rec) in state.records.iter_mut() {
+        let Some((at, mut w)) = rec.watch else { continue };
+        let since = now.saturating_duration_since(at);
+        if !revive::watch_due(since) || !members.contains(&(*chr, rec.steam_id)) {
+            rec.watch = None;
+            continue;
+        }
+        let p = probe(*chr);
+        if revive::re_death_seen(&mut w, p.latch, since) && take_probe_line(&mut state.probe_lines_by_player, rec.steam_id) {
+            log::warn!(
+                "revive_players: {}'s copy died again {} ms after the revive (death-done latch set; anim {} t {:.2} s, HP {}, death flag {}) — no guard in this build (path {PATH_PARTIAL}); the viewer's next load cures it",
+                rec.name,
+                since.as_millis(),
+                p.anim,
+                p.play_time,
+                p.hp,
+                u8::from(p.death_flag),
+            );
+        }
+        if revive::revived_anim(&mut w, p.anim, since) && take_probe_line(&mut state.probe_lines_by_player, rec.steam_id) {
+            log::info!("revive_players: {}'s copy, revived {:.2} s ago: anim {} t {:.2} s", rec.name, since.as_secs_f32(), p.anim, p.play_time);
+        }
+        rec.watch = Some((at, w));
+    }
 }
 
 #[cfg(test)]
@@ -594,7 +835,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unread_fade_bit_prints_as_unknown() {
+    fn an_unread_latch_prints_as_unknown() {
         assert_eq!(bit_text(Some(true)), "1");
         assert_eq!(bit_text(Some(false)), "0");
         assert_eq!(bit_text(None), "?");
@@ -614,5 +855,66 @@ mod tests {
         assert_eq!(written as u32, LINES_PER_PLAYER);
         // Another player still has its own lines.
         assert!(take_line(&mut by_player, 2));
+    }
+
+    /// Spec 09: the probe's bit text and the after lines' probe part (the path is always partial in this build).
+    #[test]
+    fn the_probe_text_names_the_bits_and_the_path() {
+        assert_eq!(bits_1c8_text(0), "2:0 3:0 4:0 6:0");
+        assert_eq!(bits_1c8_text(0b0101_1100), "2:1 3:1 4:1 6:1");
+        assert_eq!(bits_1c8_text(0x10), "2:0 3:0 4:1 6:0");
+        let p = Probe { anim: 18060, play_time: 0.0, ragdoll_state: 3, ragdoll_time: 1.5, action_34: 99999, entry_0a: 1, ..Probe::default() };
+        let text = probe_text(&p);
+        assert!(text.contains("anim 18060 t 0.00 s"));
+        assert!(text.contains("ragdoll 3/1.50"));
+        assert!(text.contains("action 99999"));
+        assert!(text.contains("entry 0A 0x01"));
+        assert!(text.ends_with("path partial (the game's revive is not built: PORT item 134)"));
+    }
+
+    /// The probe's ChrCtrl offsets are the SDK's ragdoll fields; the time-act ring has the ten slots the read wraps on.
+    #[test]
+    fn the_probe_offsets_match_the_sdk() {
+        assert_eq!(std::mem::offset_of!(eldenring::cs::ChrCtrl, chr_ragdoll_state), FIELD_RAGDOLL_STATE);
+        assert_eq!(std::mem::offset_of!(eldenring::cs::ChrCtrl, ragdoll_revive_time), FIELD_RAGDOLL_TIME);
+        assert_eq!(std::mem::offset_of!(ChrInsModuleContainer, action_flag), 0x8);
+        assert_eq!(std::mem::offset_of!(ChrInsModuleContainer, fall), 0x70);
+        assert_eq!(std::mem::size_of::<[CSChrTimeActModuleAnim; 10]>() / std::mem::size_of::<CSChrTimeActModuleAnim>(), 10);
+    }
+
+    /// Spec 09: the revive's own caps were raised; the probe has its own budget, room for three full revived windows.
+    #[test]
+    fn the_caps_leave_room_for_the_probe() {
+        assert_eq!(LINES_PER_PLAYER, 60);
+        assert_eq!(LINES_MAX, 300);
+        assert_eq!(PROBE_LINES_PER_PLAYER, 126);
+        assert_eq!(PROBE_LINES_MAX, 400);
+        // A revive's probe lines: the +10 s after line, one re-death warning and a full revived window.
+        const { assert!(3 * (2 + revive::REVIVED_LINES) <= PROBE_LINES_PER_PLAYER) };
+    }
+
+    /// Spec 09 review: several revives in one session, each with a full revived window, never use up the revive's own
+    /// lines (faded, reviving, +1 s, +3 s, a warning); the probe stops at its own share and another player keeps its own.
+    #[test]
+    fn busy_revived_windows_leave_the_revive_lines_alone() {
+        let lines = AtomicU32::new(0);
+        let probe = AtomicU32::new(0);
+        let mut by_player = HashMap::new();
+        let mut probe_by_player = HashMap::new();
+        let (mut revive_lines, mut probe_lines) = (0u32, 0u32);
+        for _ in 0..8 {
+            for _ in 0..5 {
+                revive_lines += u32::from(take_in(&mut by_player, 1, LINES_PER_PLAYER, &lines, LINES_MAX, "t"));
+            }
+            for _ in 0..2 + revive::REVIVED_LINES {
+                probe_lines += u32::from(take_in(&mut probe_by_player, 1, PROBE_LINES_PER_PLAYER, &probe, PROBE_LINES_MAX, "t"));
+            }
+        }
+        assert_eq!(revive_lines, 8 * 5, "every revive line of eight revives is written");
+        assert_eq!(probe_lines, PROBE_LINES_PER_PLAYER, "the probe stops at its own share");
+        assert!(take_in(&mut probe_by_player, 2, PROBE_LINES_PER_PLAYER, &probe, PROBE_LINES_MAX, "t"), "another player has its own");
+        // The +10 s after line is the probe's; +1 s and +3 s are build 23's.
+        assert!(revive::after_is_probe(10));
+        assert!(!revive::after_is_probe(1) && !revive::after_is_probe(3));
     }
 }

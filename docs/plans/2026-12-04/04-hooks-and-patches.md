@@ -906,6 +906,9 @@ Not doing
   below 600 and a line when the real failure is let through.
 - No patch that makes the Furlcalling Finger Remedy usable in a session. That would be the call
   at `0x14068F4B4`, not the getter; the item only reveals online signs, which this mod never has.
+  Correction (2026-12-07, PORT item 135): the remedy gates player signs only; an NPC (gold) sign passes the
+  rule's last term on ctx+0x33 ("an NPC sign", stored by both callers right after building the context), so the
+  remedy is not a factor for gold signs.
 - No walk of the other two network singletons.
 - No read of the chain while a leave runs, and no write into a manager outside the game image
   after its session.

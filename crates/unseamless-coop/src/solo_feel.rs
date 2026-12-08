@@ -15,13 +15,14 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState, WorldAreaTime};
 use ilhook::x64::{CallbackOption, HookFlags, Registers, hook_closure_jmp_back};
 
 use crate::solo_rules::{Live, live, live_patch};
+use unseamless_core::fog_rules;
 
 const GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
 const PGD_HOLDER_OFFSET: usize = 0x1_43d6_4fb8 - 0x1_4000_0000;
@@ -406,20 +407,56 @@ fn save_written(r: &Registers) {
 
 /// Instructions that make an event script something the player does with their own hands: an action button in an area
 /// (3[24]: doors, levers, fog walls, pickups), an ObjAct use (5[2]: doors, lifts, chests) and the ObjAct's own state
-/// (2005[5] / [6] / [14]: the script that offers or withdraws "Open").
-const INTERACTION_INSTRUCTIONS: [(u32, u32); 5] = [(3, 24), (5, 2), (2005, 5), (2005, 6), (2005, 14)];
-/// Instructions that hand a boss to the game that runs the script (2009[6] boss room entry, 2004[28] network update
-/// authority): a script with one of these keeps the base game's answers, so the host's game stays the boss's authority
-/// (the boss fog gate 9005800 is one).
-const OWNER_ONLY_INSTRUCTIONS: [(u32, u32); 2] = [(2009, 6), (2004, 28)];
-
-/// Whether a script with these instructions is the player's own interaction (see [`interactive_event`]).
+/// (2005[5] / [6] / [14]: the script that offers or withdraws "Open"). A script that also hands something to the world's
+/// owner keeps the base game's answers, so the host's game stays the boss's authority (the boss fog gate 9005800 is one):
+/// build 23's list (2009[6] boss room entry, 2004[28] network update authority) and, with live switch
+/// `intro_keeps_world` (docs/plans/2026-12-07c/02-guest-fog-and-boss-intro.md decision 1), the boss, banner,
+/// multiplayer-event and warp-cutscene instructions of `unseamless_core::fog_rules::owner_only` (Godrick's intro
+/// 10002810 held 2009[8], 2002[11] and 2003[11] and was classed a hand interaction: the guest ran the owner's
+/// cutscene-and-warp branch). The per-id cache ([`script_class`]) keeps both rules' answers.
+#[cfg(test)]
 fn is_interaction(ids: &[(u32, u32)]) -> bool {
-    ids.iter().any(|i| INTERACTION_INSTRUCTIONS.contains(i)) && !ids.iter().any(|i| OWNER_ONLY_INSTRUCTIONS.contains(i))
+    if live(Live::IntroKeepsWorld) { fog_rules::is_interaction(ids) } else { fog_rules::is_interaction_build23(ids) }
 }
 
-/// Event id -> whether its script is the player's own interaction (read once per id).
-static INTERACTIVE: Mutex<Option<std::collections::HashMap<u32, bool>>> = Mutex::new(None);
+/// What a script is, read once per id: a hand interaction by build 23's rule and by the current one, and whether it
+/// plays a cutscene anywhere (any bank-2002 instruction; spec 02 decision 2).
+#[derive(Clone, Copy)]
+struct ScriptClass {
+    build23: bool,
+    now: bool,
+    scene: bool,
+}
+
+/// Event id -> its class (read once per id).
+static INTERACTIVE: Mutex<Option<std::collections::HashMap<u32, ScriptClass>>> = Mutex::new(None);
+
+fn script_class(id: u32, event: usize) -> Option<ScriptClass> {
+    if let Ok(cache) = INTERACTIVE.lock()
+        && let Some(known) = cache.as_ref().and_then(|m| m.get(&id))
+    {
+        return Some(*known);
+    }
+    let ids = crate::door_watch::instruction_ids(event)?;
+    let class = ScriptClass {
+        build23: fog_rules::is_interaction_build23(&ids),
+        now: fog_rules::is_interaction(&ids),
+        scene: ids.iter().any(|i| i.0 == 2002),
+    };
+    if class.build23 != class.now {
+        // The line says which rule is in force when the id is first read (a patch may switch `intro_keeps_world` off).
+        let held = fog_rules::ids_text(&fog_rules::owner_only_held(&ids));
+        if live(Live::IntroKeepsWorld) {
+            note(|| format!("event {id} keeps the game's world answers on the guest (holds {held})"));
+        } else {
+            note(|| format!("event {id} holds {held}: build 23's rule in use (intro_keeps_world off), its class is unchanged"));
+        }
+    }
+    if let Ok(mut cache) = INTERACTIVE.lock() {
+        cache.get_or_insert_with(Default::default).insert(id, class);
+    }
+    Some(class)
+}
 
 /// Test 3 (2026-12-04, live switch `guest_interactions`; owner: "I do not want to run into this issue in future areas of
 /// the game"): the base game lets only the world's owner (the host) work doors, levers, lifts and the like: their scripts
@@ -428,19 +465,70 @@ static INTERACTIVE: Mutex<Option<std::collections::HashMap<u32, bool>>> = Mutex:
 /// would miss every later area, so the rule is by what the script does: one that waits for this player's action button
 /// or ObjAct use, or sets an ObjAct's state, gets the single-player answers on a guest, in every area.
 fn interactive_event(id: u32, event: usize) -> bool {
-    if let Ok(cache) = INTERACTIVE.lock()
-        && let Some(known) = cache.as_ref().and_then(|m| m.get(&id))
+    script_class(id, event).is_some_and(|c| if live(Live::IntroKeepsWorld) { c.now } else { c.build23 })
+}
+
+/// (event id, instruction index) -> whether that immediate world test keeps its true answer (spec 02 decision 2).
+static KEPT_TRUE: Mutex<Option<std::collections::HashMap<(u32, usize), bool>>> = Mutex::new(None);
+/// Event ids whose world-test index could not be read (one line each).
+static KEPT_UNREAD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Spec 02 decision 2 (live switch `intro_keeps_world`): in a script that stays a hand interaction on the guest (a lever
+/// with a scene), an immediate world test (1003[12] skip / [13] goto / [14] end) whose covered range plays a cutscene
+/// keeps its true answer, so the guest takes the other world's branch (a guest's bank-2002 instruction only waits for
+/// the host's scene: cutscene_watch.rs module notes). Only for scripts that get "own world" by their class: the listed events
+/// (OWN_WORLD_EVENTS, MORE_OWN_WORLD_EVENTS, GUEST_ITEM_EVENTS: the lift medallions 930 among them) keep build 23's
+/// answers. An unreadable index or test in a script with a scene keeps the true answer. An end test (1003[14]) that
+/// would cost the guest commands run before the scene keeps build 23's answer (`fog_rules::end_runs_commands_first`,
+/// one line per test). Called by solo_rules'
+/// immediate test only when [`own_world_event`] said yes (a guest).
+pub fn keeps_true_answer(id: u32, event: usize) -> bool {
+    if !live(Live::IntroKeepsWorld) || listed_event(id) {
+        return false;
+    }
+    let Some(class) = script_class(id, event) else { return false };
+    if !class.scene || !class.now {
+        return false;
+    }
+    let Some(index) = crate::door_watch::current_index(event) else {
+        let first = KEPT_UNREAD.lock().is_ok_and(|mut seen| {
+            let new = !seen.contains(&id) && seen.len() < 200;
+            if new {
+                seen.push(id);
+            }
+            new
+        });
+        if first {
+            note(|| format!("event {id}: world test index unreadable - kept true (the script plays a cutscene)"));
+        }
+        return true;
+    };
+    if let Ok(cache) = KEPT_TRUE.lock()
+        && let Some(known) = cache.as_ref().and_then(|m| m.get(&(id, index)))
     {
         return *known;
     }
-    let Some(ids) = crate::door_watch::instruction_ids(event) else {
-        return false;
-    };
-    let yes = is_interaction(&ids);
-    if let Ok(mut cache) = INTERACTIVE.lock() {
-        cache.get_or_insert_with(Default::default).insert(id, yes);
+    let Some(ids) = crate::door_watch::instruction_ids(event) else { return true };
+    // The running instruction's first argument byte (the skip's line count, the goto's label), only when the reader
+    // names the same instruction as the script list.
+    let first_arg = crate::draw_watch::script_args(event, 1)
+        .filter(|(bank, op, _)| ids.get(index) == Some(&(*bank, *op)))
+        .and_then(|(_, _, words)| words.first().map(|w| *w as u8));
+    let kept = fog_rules::keeps_true(&ids, Some(index), first_arg);
+    if let Ok(mut cache) = KEPT_TRUE.lock() {
+        cache.get_or_insert_with(Default::default).insert((id, index), kept);
     }
-    yes
+    if kept {
+        note(|| {
+            format!("event {id} index {index}: world test kept true (its branch plays a cutscene; this test only, not own world)")
+        });
+    } else if let Some(command) = fog_rules::end_runs_commands_first(&ids, index) {
+        let command = fog_rules::ids_text(&[command]);
+        note(|| {
+            format!("event {id} index {index}: end test before a cutscene answered own world (the guest runs {command} first)")
+        });
+    }
+    kept
 }
 
 /// Instructions that only read the world: condition groups, time / flag / area / world / character / asset tests
@@ -484,15 +572,20 @@ fn drawing_event(id: u32, event: usize) -> bool {
     yes
 }
 
+/// Whether an event id is on one of the own-world lists (doors and fogs, more doors, item events) with its switch on.
+fn listed_event(id: u32) -> bool {
+    (OWN_WORLD_EVENTS.contains(&id) && live(Live::DoorFogOwnWorld))
+        || (MORE_OWN_WORLD_EVENTS.contains(&id) && live(Live::MoreDoorsOwnWorld))
+        || (GUEST_ITEM_EVENTS.contains(&id) && live(Live::GuestItemEvents))
+}
+
 /// Whether a door / fog / interaction script's "is this my world" and "may this game update this map" get the solo
 /// answer on this game (solo_rules.rs log_my_world, log_my_world_now, log_map_owner).
 pub fn own_world_event(id: u32, event: usize) -> bool {
     if !is_guest() {
         return false;
     }
-    let listed = (OWN_WORLD_EVENTS.contains(&id) && live(Live::DoorFogOwnWorld))
-        || (MORE_OWN_WORLD_EVENTS.contains(&id) && live(Live::MoreDoorsOwnWorld))
-        || (GUEST_ITEM_EVENTS.contains(&id) && live(Live::GuestItemEvents))
+    let listed = listed_event(id)
         || (live(Live::GuestInteractions) && interactive_event(id, event))
         || (live(Live::GuestWorldDrawing) && drawing_event(id, event));
     if !listed {
@@ -565,18 +658,266 @@ fn boss_fog_shape_ok(event: usize) -> bool {
 /// "Traverse" and walks through as the host would. After the walk the script asks again at 43 with the true answer
 /// ("other world"), so it skips the boss room entry and the network authority (the host's game stays the boss's
 /// authority) and, like a vanilla summon after the host, applies the multiplayer buffs and sets the networked
-/// "traversed" flag X12, which starts the boss and reaches the host at once by the game's own flag packet (0x1A, sent
-/// by any game's networked event-script set; flag_sync's map-flag message follows 20 s later). The
-/// host's own 9005800 is still waiting at its prompt: the host follows the normal way and its entry takes the
-/// authority then. `immediate` = a 1003 test (answered by instruction index); false = a 3[26] condition (all of them).
+/// "traversed" flag X12, which reaches the host at once by the game's own flag packet (0x1A, sent by any game's
+/// networked event-script set; flag_sync's map-flag message follows 20 s later). X12 does NOT start the boss (2026-12-08
+/// session, reports 10 and 11): every boss start waits for "entity 10000 inside the start region" (some also for X12;
+/// the cave's 31032810 does not read it), and 10000 is each game's own player, so on the host only the host's body
+/// started it; boss_start.rs makes a living guest's body count too (live switch `boss_start_any_player`,
+/// docs/plans/2026-12-07c/03-boss-starts-for-either-player.md). The host's own 9005800 is still waiting at its prompt:
+/// the host follows the normal way and its entry takes the authority then. `immediate` = a 1003 test (answered by
+/// instruction index); false = a 3[26] condition (all of them).
+///
+/// Spec 02 decision 4 (live switch `guest_fog_follow`): the answers are forced only while this fog's X12 reads off.
+/// Once the host is through (X12 on), the guest's 9005800 takes the vanilla phantom path (L3: the buffs and the flag
+/// when it is inside) and the cooperator fog 9005801 offers the guest the walk in ([`guest_fog_follow`]). X12 is read
+/// from the event's own parameters (the flag 2003[69] at index 48 sets); unread -> build 23's forced answers.
 pub fn boss_fog_own_world(id: u32, event: usize, immediate: bool) -> bool {
     if id != BOSS_FOG_EVENT || !is_guest() || !live(Live::GuestBossFogFirst) || !boss_fog_shape_ok(event) {
         return false;
     }
-    if !immediate {
-        return true;
+    if immediate && !crate::door_watch::current_index(event).is_some_and(|i| BOSS_FOG_OWN_GOTOS.contains(&i)) {
+        return false;
     }
-    crate::door_watch::current_index(event).is_some_and(|i| BOSS_FOG_OWN_GOTOS.contains(&i))
+    let follow = live(Live::GuestFogFollow);
+    let x12 = if follow { boss_fog_x12_on(event) } else { None };
+    fog_rules::fog_forced(true, true, true, x12, follow)
+}
+
+/// A fog event in the per-load cache: its address, event id, map block (`+0x7c`) and slot (`+0x34`). Map blocks stream
+/// in and out with no loading screen, so a freed event's address can hold another fog's event in the same load: the
+/// id, block and slot make it another key (and a fresh parameter read).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FogKey {
+    event: usize,
+    id: u32,
+    block: u32,
+    slot: u16,
+}
+
+/// Per load: each fog event's X12 flag (None = not readable), the once-per-load lines said (the X12-on line by flag,
+/// the follow line by fog), and 9005801's shape check.
+#[derive(Default)]
+struct FogState {
+    load: u32,
+    x12: std::collections::HashMap<FogKey, Option<u32>>,
+    on_said: std::collections::HashSet<u32>,
+    follow_said: std::collections::HashSet<FogKey>,
+    coop_shape: Option<bool>,
+}
+
+impl FogState {
+    /// The fog's X12 as read this load: Some(None) = read and not readable, None = not read yet.
+    fn known_x12(&self, key: &FogKey) -> Option<Option<u32>> {
+        self.x12.get(key).copied()
+    }
+
+    /// Keeps a fog's X12 (false: the table is full this load).
+    fn keep_x12(&mut self, key: FogKey, x12: Option<u32>) -> bool {
+        if self.x12.len() >= FOG_EVENTS_MAX && !self.x12.contains_key(&key) {
+            return false;
+        }
+        self.x12.insert(key, x12);
+        true
+    }
+}
+
+static FOG: Mutex<Option<FogState>> = Mutex::new(None);
+/// At most this many events' parameters are kept a load (a load holds a few dozen fogs).
+const FOG_EVENTS_MAX: usize = 256;
+/// The fog lines' own budget (parameters, X12 on, follow, shape), so they never use up [`note`]'s: every loaded fog
+/// event asks on every load. Cross review of build 24: [`FOG_LOAD_MAX`] a load (spec 11's per-load rule) under a session
+/// safety cap, each with one cap line (`door_watch`'s take_line convention), so a missing fog line is never read as a
+/// missing event; build 24 as merged stopped silently at 400 a session.
+static FOG_LOGS: AtomicU32 = AtomicU32::new(0);
+const FOG_LOG_MAX: u32 = 4_000;
+static FOG_LOAD_LOGS: AtomicU64 = AtomicU64::new(0);
+const FOG_LOAD_MAX: u32 = 200;
+/// (event id, X12 flag or, unread, the block and slot): the parameter lines written this session (one each).
+type ParamsSaid = (u32, Option<u32>, u32, u16);
+static PARAMS_SAID: Mutex<Vec<ParamsSaid>> = Mutex::new(Vec::new());
+
+/// One fog line inside the load's and the session's budgets (each writes its one cap line).
+fn fog_take() -> bool {
+    crate::door_watch::take_load_line(&FOG_LOAD_LOGS, crate::world_load::seq(), FOG_LOAD_MAX, "solo_feel: fog")
+        && crate::door_watch::take_line(&FOG_LOGS, FOG_LOG_MAX, "solo_feel: fog")
+}
+
+fn fog_note(text: impl FnOnce() -> String) {
+    if fog_take() {
+        log::info!("solo_feel: {}", text());
+    }
+}
+
+fn with_fog<R>(f: impl FnOnce(&mut FogState) -> R) -> Option<R> {
+    let load = crate::world_load::seq();
+    let mut guard = FOG.lock().ok()?;
+    let state = guard.get_or_insert_with(FogState::default);
+    if state.load != load {
+        *state = FogState { load, ..FogState::default() };
+    }
+    Some(f(state))
+}
+
+/// The fog event's identity (`event` is a checked `CSEmkEventIns`).
+fn fog_key(id: u32, event: usize) -> FogKey {
+    FogKey { event, id, block: peek::<u32>(event + 0x7c), slot: peek::<u16>(event + 0x34) }
+}
+
+/// The event's map block and slot (the fog's name in the lines).
+fn fog_label(key: &FogKey) -> String {
+    format!("block {:#x} slot {}", key.block, key.slot)
+}
+
+/// A running event's parameters as the game substitutes them (static, 2.7.2.0, PORT item 127): the event's script
+/// state at `+0xA0` (`[+0xA0]` the script holder, its `+8` the script data; `[+0xA8]` the event header), the parameter
+/// bytes' length at `+0xB0` and their copy at `[+0xB8]` (made when the event starts, `0x140585ED0`); the header's `+0x18`
+/// entry count and `+0x20` offset into the data's parameter table (`[data+0x58]`, 0x20 bytes an entry,
+/// `0x140CE3A50`); the substitution `0x1405861F0` copies each entry's bytes into the instruction's argument copy
+/// (`[+0xD8]`). None when any part is unreadable or out of range.
+fn event_params(event: usize) -> Option<(Vec<fog_rules::ParamEntry>, Vec<u8>)> {
+    use crate::door_watch::readable_always;
+    if !readable_always(event + 0xa0, 0x20) {
+        return None;
+    }
+    let (holder, header) = (peek::<usize>(event + 0xa0), peek::<usize>(event + 0xa8));
+    let (len, bytes_at) = (peek::<u32>(event + 0xb0) as usize, peek::<usize>(event + 0xb8));
+    if !readable_always(holder + 8, 8) || !readable_always(header, 0x28) {
+        return None;
+    }
+    let data = peek::<usize>(holder + 8);
+    if !readable_always(data, 0x80) {
+        return None;
+    }
+    let count = peek::<u32>(header + 0x18) as usize;
+    if count == 0 || count > 256 || len == 0 || len > 256 {
+        return None;
+    }
+    let table = data.wrapping_add(peek::<u64>(data + 0x58) as usize).wrapping_add(peek::<u64>(header + 0x20) as usize);
+    if !readable_always(table, count * 0x20) || !readable_always(bytes_at, len) {
+        return None;
+    }
+    let entries = (0..count)
+        .map(|k| {
+            let at = table + k * 0x20;
+            fog_rules::ParamEntry {
+                instruction: peek::<u32>(at),
+                target: peek::<u64>(at + 8),
+                source: peek::<u64>(at + 0x10),
+                count: peek::<u32>(at + 0x18),
+            }
+        })
+        .collect();
+    let bytes = (0..len).map(|k| peek::<u8>(bytes_at + k)).collect();
+    Some((entries, bytes))
+}
+
+/// A fog event's X12 flag (`at`: the instruction and argument byte it is substituted into), read once per event and
+/// load (keyed by the event's identity, [`FogKey`]); the parameter line is written once per event id and X12 flag a
+/// session (research 5).
+fn fog_x12(id: u32, event: usize, at: (u32, u64)) -> Option<u32> {
+    let key = fog_key(id, event);
+    if let Some(known) = with_fog(|s| s.known_x12(&key)).flatten() {
+        return known;
+    }
+    let read = event_params(event);
+    let x12 = read.as_ref().and_then(|(entries, bytes)| fog_rules::param_word(entries, bytes, at.0, at.1));
+    if with_fog(|s| s.keep_x12(key, x12)) != Some(true) {
+        return x12;
+    }
+    let said = if x12.is_some() { (id, x12, 0, 0) } else { (id, None, key.block, key.slot) };
+    let first = PARAMS_SAID.lock().is_ok_and(|mut seen| {
+        let new = !seen.contains(&said) && seen.len() < 512;
+        if new {
+            seen.push(said);
+        }
+        new
+    });
+    if first {
+        let label = fog_label(&key);
+        match &read {
+            Some((entries, bytes)) => {
+                let words = fog_rules::param_words(bytes);
+                let source = entries.iter().find(|e| e.instruction == at.0 && e.target == at.1).map(|e| e.source);
+                fog_note(|| {
+                    format!(
+                        "{id} params {words:?} for fog {label} ({} entries; X12 {x12:?} from instruction {} byte {}, source byte {source:?})",
+                        entries.len(),
+                        at.0,
+                        at.1
+                    )
+                });
+            }
+            None => fog_note(|| format!("{id} params for fog {label}: not readable (X12 unknown; build 23's answers)")),
+        }
+    }
+    x12
+}
+
+/// Whether this fog's X12 is on (None: not readable). The first "on" of an X12 flag in a load is logged.
+fn boss_fog_x12_on(event: usize) -> Option<bool> {
+    let flag = fog_x12(BOSS_FOG_EVENT, event, fog_rules::BOSS_FOG_X12_AT)?;
+    let on = crate::flag_sync::read_flag(flag)?;
+    if on && with_fog(|s| s.on_said.insert(flag)) == Some(true) {
+        let label = fog_label(&fog_key(BOSS_FOG_EVENT, event));
+        fog_note(|| format!("boss fog {label}: X12 {flag} is on - the guest's 9005800 keeps the game's answers (the host is through)"));
+    }
+    Some(on)
+}
+
+/// Whether the running 9005801 has its pinned shape (checked once per load; an unreadable script reads "no" for the
+/// load, a different one writes one warning).
+fn coop_fog_shape_ok(event: usize) -> bool {
+    if let Some(Some(known)) = with_fog(|s| s.coop_shape) {
+        return known;
+    }
+    let ids = crate::door_watch::instruction_ids(event);
+    let ok = ids.as_deref().is_some_and(fog_rules::coop_fog_shape);
+    with_fog(|s| s.coop_shape = Some(ok));
+    match ids {
+        Some(ids) if !ok && fog_take() => {
+            log::warn!("solo_feel: 9005801 does not have its pinned shape ({}) - left as build 23", fog_rules::ids_text(&ids));
+        }
+        None => fog_note(|| "9005801's instructions could not be read - left as build 23 for this load".to_string()),
+        _ => {}
+    }
+    ok
+}
+
+/// Spec 02 decision 3 (live switch `guest_fog_follow`; solo_rules' `gate_chr_type`): on a guest in a session, the
+/// cooperator fog 9005801 (pinned shape) asking "is entity 10000 a co-op phantom (type 1, == 1.0)" is answered yes,
+/// whatever `no_coop_phantoms` and the real chr type say (it read 0 after every in-session death reload), so the guest
+/// gets the vanilla summon's "Traverse" once the host is through (9005801 also needs X12 on and the defeat flag off).
+/// True: the caller writes the verdict 1. Every other script keeps `no_coop_phantoms`. The game asks every frame
+/// whatever X12 says (the test sits in the same condition group), so the follow line is written only when this fog's
+/// X12 reads on: a real offer, once per fog a load.
+pub(crate) fn guest_fog_follow(event: usize, entity: u32, chr_type: i8, op: u32, target: f32, vanilla: u8) -> bool {
+    if !live(Live::GuestFogFollow) {
+        return false;
+    }
+    let Some((id, _)) = crate::door_watch::event_of(event) else { return false };
+    if id != fog_rules::COOP_FOG_EVENT || !is_guest() {
+        return false;
+    }
+    let shape_ok = coop_fog_shape_ok(event);
+    if !fog_rules::phantom_yes(true, crate::solo_rules::in_session(), id, shape_ok, entity, chr_type, op, target) {
+        return false;
+    }
+    let x12 = fog_x12(id, event, fog_rules::COOP_FOG_X12_AT);
+    let key = fog_key(id, event);
+    if let Some(flag) = x12
+        && with_fog(|s| !s.follow_said.contains(&key)) == Some(true)
+        && crate::flag_sync::read_flag(flag) == Some(true)
+        && with_fog(|s| s.follow_said.insert(key)) == Some(true)
+    {
+        let label = fog_label(&key);
+        let own = crate::door_watch::own_chr_type();
+        fog_note(|| {
+            format!(
+                "guest fog follow: 9005801 (fog {label}, X12 {flag} on) asks \"is 10000 a co-op phantom\" - yes on the guest (vanilla {vanilla}, own chr type {own:?})"
+            )
+        });
+    }
+    true
 }
 
 /// Whether a flag lives in a personal group (never shared between games while personal_flags is on).
@@ -821,6 +1162,17 @@ fn quiet_session_messages() {
 mod tests {
     use super::*;
 
+    /// Cross review of build 24: the fog lines have a budget per load (a new load writes again) under a session cap,
+    /// both with one cap line (`take_load_line` / `take_line`), not a silent stop at 400 a session.
+    #[test]
+    fn fog_lines_are_budgeted_per_load_with_a_cap_line() {
+        let counter = AtomicU64::new(0);
+        let written = (0..FOG_LOAD_MAX + 5).filter(|_| crate::door_watch::take_load_line(&counter, 7, FOG_LOAD_MAX, "test fog")).count();
+        assert_eq!(written, FOG_LOAD_MAX as usize);
+        assert!(crate::door_watch::take_load_line(&counter, 8, FOG_LOAD_MAX, "test fog"), "the next load writes again");
+        assert_eq!((FOG_LOAD_MAX, FOG_LOG_MAX), (200, 4_000), "the session cap is a safety cap over many loads");
+    }
+
     /// 03-white-walls.md: our short jump at 0x1406D85DA lands on the Colosseum match test, skipping both player tests;
     /// the game's `jne` lands on "mode 1". The site is 3 bytes into the landmark, on the byte live_patch expects.
     #[test]
@@ -884,5 +1236,38 @@ mod tests {
         assert!(BOSS_FOG_OWN_GOTOS.iter().all(|i| ids[*i] == (1003, 13) && *i < 24));
         assert_eq!(ids[24], (2010, 11)); // the fog sound, right before the walk
         assert!(!BOSS_FOG_OWN_GOTOS.contains(&43));
+    }
+
+    /// Spec 2026-12-07c/02 review: a fog's X12 is kept by the event's identity, not its address alone. A block that
+    /// streams out and another that streams in within one load can put another fog's 9005800 (or a 9005801) at a freed
+    /// address: that is another key, so its parameters are read again and its own X12 decides.
+    #[test]
+    fn a_reused_event_address_is_another_fog() {
+        let margit = FogKey { event: 0x1000, id: 9005800, block: 0x0a00_0000, slot: 3 };
+        let mut state = FogState::default();
+        assert_eq!(state.known_x12(&margit), None);
+        assert!(state.keep_x12(margit, Some(10_000_805)));
+        assert_eq!(state.known_x12(&margit), Some(Some(10_000_805)));
+        // The same address, another block or slot or event: not known yet.
+        let godrick = FogKey { block: 0x0a00_0001, ..margit };
+        let other_slot = FogKey { slot: 4, ..margit };
+        let coop = FogKey { id: 9005801, ..margit };
+        for key in [godrick, other_slot, coop] {
+            assert_eq!(state.known_x12(&key), None, "{key:?}");
+        }
+        assert!(state.keep_x12(godrick, Some(10_002_805)));
+        assert_eq!(state.known_x12(&godrick), Some(Some(10_002_805)));
+        assert_eq!(state.known_x12(&margit), Some(Some(10_000_805)));
+        // An unreadable fog is kept as read (None), so it is not read every frame.
+        assert!(state.keep_x12(coop, None));
+        assert_eq!(state.known_x12(&coop), Some(None));
+        // A full table keeps what it has and refuses new fogs (they are read each time, no line).
+        let mut full = FogState::default();
+        for k in 0..FOG_EVENTS_MAX {
+            assert!(full.keep_x12(FogKey { event: k, ..margit }, Some(1)));
+        }
+        assert!(!full.keep_x12(godrick, Some(2)));
+        assert!(full.keep_x12(FogKey { event: 0, ..margit }, Some(3)));
+        assert_eq!(full.known_x12(&FogKey { event: 0, ..margit }), Some(Some(3)));
     }
 }

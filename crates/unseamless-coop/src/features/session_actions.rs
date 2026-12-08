@@ -98,10 +98,30 @@ impl SessionActionsTick {
         timed("wall_watch", crate::wall_watch::tick);
         timed("objact_watch", crate::objact_watch::tick);
         timed("door_watch", crate::door_watch::tick);
-        // Melina's grace talk object while she is near (log only, live switch `melina_watch`).
-        timed("talk_sync", crate::talk_sync::tick);
         // The character names this game knows, masked in what leaves the PC (spec 2026-12-07b/04 item 4).
         timed("privacy", crate::privacy::tick);
+        // Who each boss fights (probe), the dead host's boss turned back to the living (docs/plans/2026-12-07c/04).
+        timed("boss_watch", crate::boss_watch::tick);
+        // The item dialog and the popup menu after an award (log only, live switch `item_dialog_watch`).
+        timed("item_popup", crate::item_popup::tick);
+        // Melina at a grace on both screens: received SHOW / HIDE, relays, heartbeats (spec 2026-12-07c/07).
+        timed("melina_mirror", crate::melina_mirror::tick);
+        // The host's NPC spot flags and quest blocks in a guest's view of its world (spec 2026-12-07c/08).
+        timed("world_mirror", crate::world_mirror::tick);
+        // Gold summon signs: the host's verdicts and answers, the guest's asks, requests and field-sign copies (spec
+        // 2026-12-07c/10).
+        timed("sign_watch", crate::sign_watch::tick);
+        // Spec 2026-12-07/01: the combat probes (log only; live switch `combat_watch`).
+        timed("combat_watch", crate::combat_watch::tick);
+        // Each game's combat hello: what it can do, and whether fast enemy sync and parry claims run (log only by
+        // itself; docs/plans/2026-12-07/02-combat-capabilities.md).
+        timed("combat_caps", crate::combat_caps::tick);
+        // Fast enemy sync: whether this game's 0x04 sender is answered "due" every frame, and its 5 s line
+        // (docs/plans/2026-12-07/03-fast-enemy-sync.md).
+        timed("enemy_sync", crate::enemy_sync::tick);
+        // Parry claim logging: every claim sent, received, answered, and the owner's record for the lead (log only;
+        // docs/plans/2026-12-07/04-parry-claims-dry-run.md).
+        timed("claim_watch", crate::claim_watch::tick);
     }
 }
 
@@ -366,6 +386,8 @@ impl Feature for SessionActionsTick {
 
     fn on_frame(&mut self, tick: Tick) {
         FRAME.store(tick.frame, Ordering::Relaxed);
+        // The OS query budget's frame starts here, before any module asks (spec 2026-12-07c/11 decision 3).
+        crate::door_watch::frame_begin();
         // A leave that waited for a create or join in flight.
         held_leave_tick();
         // The moment this game finished loading (read by the modules below).

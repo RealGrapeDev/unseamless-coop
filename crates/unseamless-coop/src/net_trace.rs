@@ -24,6 +24,11 @@
 //!   count per id each window (with `boss_clear_watch` or `net_watch` on);
 //! - a session member's departure event (boss_clear::drop_read) is answered as nothing: the game's read has taken it
 //!   off the queue, so no handler runs it and its chunk is free.
+//!
+//! 2026-12-07 (docs/plans/2026-12-07/01-combat-probes.md, PORT item 137, live switch `combat_watch`, log only): in combat
+//! every message of a combat type gets its own line ([`combat_message`], outside the `net_watch` gate); each send's
+//! type goes to the hit open on its thread (combat_watch::on_send); each 0x04 read is walked for the watched enemies'
+//! records (combat_watch::on_sync_read).
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -37,6 +42,14 @@ use unseamless_core::diagnostics::peer_tag;
 
 const WINDOW: Duration = Duration::from_secs(2);
 const DETAIL_MAX: u32 = 40_000;
+/// docs/plans/2026-12-07c/11-logs-that-last-and-fewer-hitches.md decision 1 (live switch `log_budgets`): the host used
+/// 39,701 of build 23's [`DETAIL_MAX`] in 46 minutes (one more trip and the trace would have stopped for the session).
+/// With the switch each trace window has its own [`WINDOW_LINES_MAX`] lines and the session total is a safety cap.
+const DETAIL_SAFETY_MAX: u32 = 60_000;
+const WINDOW_LINES_MAX: u32 = 3_000;
+/// The game's unnamed 8-byte message 0x26 (3 a frame per member during loads and deaths: 1.19 MB of the host's trace):
+/// with `log_budgets` counted per window and member, never traced one by one.
+const COUNTED_PER_WINDOW: u8 = 0x26;
 /// Message types never traced one by one (per-frame player sync 0x01, 0x02 bursts, 0x04, 0x1a, 0x24, 0x31).
 const NOISY: [u8; 6] = [0x01, 0x02, 0x04, 0x1a, 0x24, 0x31];
 
@@ -110,8 +123,123 @@ fn is_wanted_list(len: u32, kind: u32) -> bool {
 struct Detail {
     until: Instant,
     since: Instant,
+    /// The window's number in this process, its own counts (`log_budgets`) and whether its summary was written.
+    n: u32,
+    trace: TraceWindow,
+    summarized: bool,
 }
 static DETAIL: Mutex<Option<Detail>> = Mutex::new(None);
+/// Trace windows opened so far.
+static WINDOWS: AtomicU32 = AtomicU32::new(0);
+
+/// The session cap of the trace lines: build 23's, or the safety cap with `log_budgets`.
+fn detail_max() -> u32 {
+    if crate::solo_rules::live_log_budgets() { DETAIL_SAFETY_MAX } else { DETAIL_MAX }
+}
+
+/// What a trace line does in its window (pure, [`TraceWindow::admit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceAdmit {
+    Write,
+    /// The window's first line over [`WINDOW_LINES_MAX`]: its one cap line instead.
+    Cap,
+    Skip,
+}
+
+/// Why a message is counted instead of traced with `log_budgets` (pure, [`untraced`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Untraced {
+    /// Addressed to (or read from) this game's own Steam id: the game's send loop includes the local member (one Steam
+    /// P2P session throughout, so probably no network traffic): 1.45 MB of the host's trace.
+    Own,
+    /// Message [`COUNTED_PER_WINDOW`].
+    PerWindow,
+}
+
+/// Whether a message is counted, not traced (pure): only with `log_budgets`.
+fn untraced(budgets: bool, peer: u64, own: Option<u64>, kind: u8) -> Option<Untraced> {
+    if !budgets {
+        return None;
+    }
+    if own == Some(peer) {
+        Some(Untraced::Own)
+    } else if kind == COUNTED_PER_WINDOW {
+        Some(Untraced::PerWindow)
+    } else {
+        None
+    }
+}
+
+/// One trace window's own counts (pure): its lines against [`WINDOW_LINES_MAX`], the lines over it, the messages to
+/// this game itself and message 0x26 per member.
+#[derive(Default)]
+struct TraceWindow {
+    lines: u32,
+    over: u32,
+    cap_said: bool,
+    own: u32,
+    own_bytes: u64,
+    per_member: std::collections::BTreeMap<u64, (u32, u64)>,
+}
+
+impl TraceWindow {
+    fn admit(&mut self) -> TraceAdmit {
+        if self.lines < WINDOW_LINES_MAX {
+            self.lines += 1;
+            return TraceAdmit::Write;
+        }
+        self.over += 1;
+        if self.cap_said {
+            return TraceAdmit::Skip;
+        }
+        self.cap_said = true;
+        TraceAdmit::Cap
+    }
+
+    fn count(&mut self, why: Untraced, peer: u64, len: u32) {
+        match why {
+            Untraced::Own => {
+                self.own += 1;
+                self.own_bytes += u64::from(len);
+            }
+            Untraced::PerWindow => {
+                // A window's members are few; past 16 a new one is not counted apart.
+                if self.per_member.len() < 16 || self.per_member.contains_key(&peer) {
+                    let e = self.per_member.entry(peer).or_default();
+                    e.0 += 1;
+                    e.1 += u64::from(len);
+                }
+            }
+        }
+    }
+
+    /// The window's summary line (pure; `tag` names a member): None when nothing was counted or cut.
+    fn summary(&self, n: u32, tag: impl Fn(u64) -> String) -> Option<String> {
+        if self.own == 0 && self.per_member.is_empty() && self.over == 0 {
+            return None;
+        }
+        let members: Vec<String> = self.per_member.iter().map(|(p, (c, b))| format!("{} x{c} {b} B", tag(*p))).collect();
+        let (count, bytes) = self.per_member.values().fold((0u32, 0u64), |a, v| (a.0 + v.0, a.1 + v.1));
+        Some(format!(
+            "net_trace: window {n}: {} messages to this game itself (not traced, {} B); 0x26 x{count} ({bytes} bytes) per member [{}]; {} lines over the window's {WINDOW_LINES_MAX}",
+            self.own,
+            self.own_bytes,
+            members.join(", "),
+            self.over
+        ))
+    }
+}
+
+/// Writes a finished window's summary once (`log_budgets`).
+fn write_summary(d: &mut Detail) {
+    if d.summarized {
+        return;
+    }
+    d.summarized = true;
+    if let Some(line) = d.trace.summary(d.n, peer_tag) {
+        log::info!("{line}");
+    }
+}
 
 /// (peer, inbound, type) -> (messages, bytes) this window.
 type Counts = HashMap<(u64, bool, u16), (u32, u64)>;
@@ -143,20 +271,53 @@ pub fn detail_for(secs: u64, why: &str) {
     match g.as_mut() {
         Some(d) if d.until > now => d.until = d.until.max(now + Duration::from_secs(secs)),
         _ => {
-            if DETAIL_LINES.load(Ordering::Relaxed) < DETAIL_MAX {
-                log::info!("net: every message logged for {secs} s ({why})");
+            // Spec 2026-12-07c/11: the window that ended gets its summary before the next one opens.
+            if let Some(old) = g.as_mut() {
+                write_summary(old);
             }
-            *g = Some(Detail { until: now + Duration::from_secs(secs), since: now });
+            let n = WINDOWS.fetch_add(1, Ordering::Relaxed) + 1;
+            if DETAIL_LINES.load(Ordering::Relaxed) < detail_max() {
+                if crate::solo_rules::live_log_budgets() {
+                    log::info!("net: every message logged for {secs} s ({why}) — trace window {n}");
+                } else {
+                    log::info!("net: every message logged for {secs} s ({why})");
+                }
+            }
+            *g = Some(Detail { until: now + Duration::from_secs(secs), since: now, n, trace: TraceWindow::default(), summarized: false });
         }
+    }
+}
+
+/// Every frame (`log_budgets`): a window that ended gets its summary line.
+fn close_window() {
+    let Ok(mut g) = DETAIL.try_lock() else { return };
+    if let Some(d) = g.as_mut()
+        && Instant::now() >= d.until
+    {
+        write_summary(d);
     }
 }
 
 /// Milliseconds since the open detail window began, if one is open and lines are left.
 fn detail_ms() -> Option<f32> {
-    let g = DETAIL.try_lock().ok()?;
-    let d = g.as_ref()?;
+    let mut g = DETAIL.try_lock().ok()?;
+    let d = g.as_mut()?;
     let now = Instant::now();
-    if now >= d.until || DETAIL_LINES.fetch_add(1, Ordering::Relaxed) >= DETAIL_MAX {
+    if now >= d.until {
+        return None;
+    }
+    // Spec 2026-12-07c/11 (`log_budgets`): the window's own budget, one cap line.
+    if crate::solo_rules::live_log_budgets() {
+        match d.trace.admit() {
+            TraceAdmit::Write => {}
+            TraceAdmit::Cap => {
+                log::info!("net_trace: window {}: {WINDOW_LINES_MAX} lines written; the rest of this window is counted, not traced", d.n);
+                return None;
+            }
+            TraceAdmit::Skip => return None,
+        }
+    }
+    if DETAIL_LINES.fetch_add(1, Ordering::Relaxed) >= detail_max() {
         return None;
     }
     Some((now - d.since).as_secs_f32() * 1000.0)
@@ -196,11 +357,63 @@ fn head_len(len: u32, readable: u32) -> usize {
 
 /// How many bytes of a message a trace line shows.
 const HEAD_SHOWN: usize = 8;
+/// How many bytes of a combat message its line shows (spec 2026-12-07/01 P3).
+const COMBAT_HEAD_SHOWN: usize = 16;
+/// The enemies' position message (per frame, one record per character; walked for combat_watch).
+const SYNC_RECORDS: u8 = 0x04;
+
+/// How many bytes [`combat_head`] reads (pure): the shown 16 and the look-ahead, bounded by the message and the buffer.
+fn combat_head_len(len: u32, readable: u32) -> usize {
+    (len.min(readable) as usize).min(COMBAT_HEAD_SHOWN + 7)
+}
+
+/// The first 16 bytes of a combat message as hex (a Steam ID in them masked, as [`head`]).
+fn combat_head(data: usize, len: u32, readable: u32) -> String {
+    let bytes: Vec<u8> = (0..combat_head_len(len, readable)).map(|i| peek::<u8>(data + i)).collect();
+    unseamless_core::scrub::hex_head(&bytes, COMBAT_HEAD_SHOWN)
+}
+
+/// Whether the load detail window is open with lines left (it then logs every message itself); nothing consumed.
+/// Cross review of build 24: the same limits as [`detail_ms`] (the session cap [`detail_max`], and with `log_budgets`
+/// the window's own [`WINDOW_LINES_MAX`]), so a combat message is never traced and combat-lined twice, nor neither.
+fn detail_open() -> bool {
+    let window = DETAIL.try_lock().ok().and_then(|g| g.as_ref().map(|d| (Instant::now() < d.until, d.trace.lines)));
+    let Some((open, window_lines)) = window else { return false };
+    trace_takes(open, DETAIL_LINES.load(Ordering::Relaxed), detail_max(), crate::solo_rules::live_log_budgets(), window_lines)
+}
+
+/// Whether the open trace window would write a message's line (pure; [`detail_ms`]'s limits): open, under the session
+/// cap, and with `log_budgets` its own lines under [`WINDOW_LINES_MAX`].
+fn trace_takes(open: bool, session_lines: u32, session_max: u32, budgets: bool, window_lines: u32) -> bool {
+    open && session_lines < session_max && (!budgets || window_lines < WINDOW_LINES_MAX)
+}
+
+/// Spec 2026-12-07/01 P3 (live switch `combat_watch`, outside the `net_watch` gate): in combat, a message of a combat type
+/// gets one line (combat_watch's budget), unless it is addressed to this game itself or the load detail window logs it.
+/// A hit record (0x0F, 0x15) opens the combat window itself (review of spec 01).
+fn combat_message(inbound: bool, member: usize, kind: u8, data: usize, len: u32, readable: u32) {
+    if !unseamless_core::combat::TRACE_TYPES.contains(&kind) || !crate::solo_rules::live_combat_watch() {
+        return;
+    }
+    // A hit record sent or read opens the combat window first, so the first hit of a field fight is traced on both games.
+    if unseamless_core::combat::HIT_RECORD_TYPES.contains(&kind) {
+        crate::combat_watch::note_hit_record();
+    }
+    if !crate::combat_watch::in_combat() {
+        return;
+    }
+    let peer = peek::<u64>(member + MEMBER_STEAM_ID);
+    if crate::steam::self_steam_id() == Some(peer) || (crate::solo_rules::live_net_watch() && detail_open()) {
+        return;
+    }
+    crate::combat_watch::message_line(inbound, kind, len, &peer_tag(peer), || combat_head(data, len, readable));
+}
 
 /// One message to or from a member. `len` is the message's length (counted and printed); `readable` is how
 /// many bytes at `data` may be read for the line's head (a send: the same; a read: no more than the
 /// handler's buffer).
 fn on_message(inbound: bool, member: usize, kind: u32, data: usize, len: u32, readable: u32) {
+    combat_message(inbound, member, (kind & 0xff) as u8, data, len, readable);
     if !crate::solo_rules::live_net_watch() {
         return;
     }
@@ -211,6 +424,16 @@ fn on_message(inbound: bool, member: usize, kind: u32, data: usize, len: u32, re
     // 2026-12-02 two-PC run their lines (~70 a frame, ~90 us each on the game thread) made the host's frames
     // 21-22 ms during every burst of the guest's 0x02.
     if NOISY.contains(&kind) {
+        return;
+    }
+    // Spec 2026-12-07c/11 (`log_budgets`): messages to this game itself and message 0x26 are counted in the open window.
+    if let Some(why) = untraced(crate::solo_rules::live_log_budgets(), peer, crate::steam::self_steam_id(), kind) {
+        if let Ok(mut g) = DETAIL.try_lock()
+            && let Some(d) = g.as_mut()
+            && Instant::now() < d.until
+        {
+            d.trace.count(why, peer, len);
+        }
         return;
     }
     if let Some(ms) = detail_ms() {
@@ -461,6 +684,18 @@ fn gate_read(regs: *mut Registers, ori: usize) -> usize {
     if is_wanted_list(len, kind) {
         let _ = catch_unwind(|| crate::join_speed::wanted_list_read(member));
     }
+    // Spec 2026-12-07/01 (`combat_watch`): this read's thread, and a 0x04 read's records for the watched enemies.
+    let _ = catch_unwind(|| {
+        if len != 0 && (kind & 0xff) as u8 == SYNC_RECORDS {
+            crate::combat_watch::on_sync_read(buf, len, len.min(size));
+        } else {
+            crate::combat_watch::note_read_thread();
+        }
+    });
+    if len != 0 {
+        // A throw start (0x12) read after a parry claim from that member (claim_watch.rs; only while a claim is open).
+        let _ = catch_unwind(AssertUnwindSafe(|| crate::claim_watch::on_game_message(true, peek::<u64>(member + MEMBER_STEAM_ID), kind)));
+    }
     if len != 0 {
         // The head is read from the handler's buffer: no further than that buffer goes.
         let _ = catch_unwind(AssertUnwindSafe(|| on_message(true, member, kind, buf, len, len.min(size))));
@@ -482,8 +717,18 @@ pub fn install(base: usize) {
                     let _timer = crate::net_watch::HookTimer::start(crate::net_watch::HookSlot::TraceSend);
                     let r = &*regs;
                     let (member, kind, data, len) = (r.rdx as usize, r.r8 as u32, r.r9 as usize, r.get_stack(5) as u32);
+                    // Spec 2026-12-07/01 (`combat_watch`): the send's type to the hit open on this thread, if any.
+                    let rsp = r.rsp;
+                    let _ = catch_unwind(|| crate::combat_watch::on_send(rsp, (kind & 0xff) as u8));
                     // A send's length is the caller's own data length.
                     let _ = catch_unwind(AssertUnwindSafe(|| on_message(false, member, kind, data, len, len)));
+                    // The 0x04 messages one receiver gets, for enemy_sync's 5 s line (atomics only).
+                    let _ = catch_unwind(AssertUnwindSafe(|| crate::enemy_sync::on_send(member, kind, data, len)));
+                    // A riposte's throw start (0x12) after a parry claim (claim_watch.rs; a try_lock and a push, only
+                    // while a claim is open).
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        crate::claim_watch::on_game_message(false, peek::<u64>(member + MEMBER_STEAM_ID), kind)
+                    }));
                     // A Lua event sent to a member: its line (docs/plans/2026-12-07b/02-boss-clear-keeps-session.md).
                     let _ = catch_unwind(AssertUnwindSafe(|| {
                         if let Some((family, id)) = lua_event_at(kind, data, len, len) {
@@ -576,6 +821,10 @@ fn frame() {
     if changed {
         detail_for(30, &format!("the session is now {text}"));
     }
+    let budgets = crate::solo_rules::live_log_budgets();
+    if budgets {
+        close_window();
+    }
     let now = Instant::now();
     let Ok(mut start) = WINDOW_START.lock() else { return };
     let began = *start.get_or_insert(now);
@@ -595,6 +844,8 @@ fn frame() {
     let own = crate::steam::self_steam_id();
     let mut keys: Vec<(u64, bool)> = by_peer.keys().copied().filter(|(peer, _)| listed_peer(*peer, own)).collect();
     keys.sort();
+    // Review of spec 2026-12-07c/11: these 2 s per-member counts stay as build 23 wrote them (the spec's volume cuts do
+    // not name them, and the combat plan 2026-12-07/01 reads its per-2 s rates from them).
     for key in keys {
         let mut list = by_peer.remove(&key).unwrap_or_default();
         list.sort();
@@ -722,6 +973,83 @@ mod tests {
         assert_eq!(lines.take_window(), vec![((0x36, 0xFFFF), 1)]);
     }
 
+    /// Spec 2026-12-07c/11 decision 2 (`log_budgets`): a message to or from this game's own Steam id is counted in the
+    /// window, never traced; the switch off traces it as build 23 did; another member's message is traced.
+    #[test]
+    fn self_messages_are_counted_not_traced() {
+        assert_eq!(untraced(true, 7, Some(7), 0x36), Some(Untraced::Own));
+        assert_eq!(untraced(true, 7, Some(7), 0x26), Some(Untraced::Own), "own first");
+        assert_eq!(untraced(true, 8, Some(7), 0x36), None, "another member: traced");
+        assert_eq!(untraced(true, 8, None, 0x36), None, "own id not known yet: traced");
+        assert_eq!(untraced(false, 7, Some(7), 0x36), None, "switch off: build 23");
+        let mut w = TraceWindow::default();
+        w.count(Untraced::Own, 7, 96);
+        w.count(Untraced::Own, 7, 4);
+        let line = w.summary(3, |p| format!("peer-{p}")).unwrap();
+        assert!(line.starts_with("net_trace: window 3: 2 messages to this game itself (not traced, 100 B); 0x26 x0 (0 bytes)"), "{line}");
+    }
+
+    /// Spec 2026-12-07c/11 decision 2: message 0x26 is counted per window and member (count, bytes), one summary line.
+    #[test]
+    fn message_0x26_counted_per_window() {
+        assert_eq!(untraced(true, 8, Some(7), 0x26), Some(Untraced::PerWindow));
+        assert_eq!(untraced(false, 8, Some(7), 0x26), None);
+        let mut w = TraceWindow::default();
+        assert_eq!(w.summary(1, |p| format!("peer-{p}")), None, "nothing counted: no line");
+        for _ in 0..3 {
+            w.count(Untraced::PerWindow, 8, 8);
+        }
+        w.count(Untraced::PerWindow, 9, 8);
+        assert_eq!(
+            w.summary(1, |p| format!("peer-{p}")).as_deref(),
+            Some(
+                "net_trace: window 1: 0 messages to this game itself (not traced, 0 B); 0x26 x4 (32 bytes) per member [peer-8 x3 24 B, peer-9 x1 8 B]; 0 lines over the window's 3000"
+            )
+        );
+        // The members stay bounded.
+        let mut w = TraceWindow::default();
+        for p in 0..40u64 {
+            w.count(Untraced::PerWindow, p, 8);
+        }
+        assert_eq!(w.per_member.len(), 16);
+    }
+
+    /// Spec 2026-12-07c/11 decision 1: a trace window writes 3000 lines, one cap line, then counts the rest; the session
+    /// safety cap is 60,000 (build 23: 40,000).
+    #[test]
+    fn window_budget() {
+        let mut w = TraceWindow::default();
+        for _ in 0..WINDOW_LINES_MAX {
+            assert_eq!(w.admit(), TraceAdmit::Write);
+        }
+        assert_eq!(w.admit(), TraceAdmit::Cap);
+        assert_eq!(w.admit(), TraceAdmit::Skip);
+        assert_eq!(w.over, 2);
+        assert!(w.summary(5, |p| format!("{p}")).unwrap().ends_with("2 lines over the window's 3000"));
+        assert_eq!(TraceWindow::default().admit(), TraceAdmit::Write, "a new window starts over");
+        assert_eq!((DETAIL_MAX, DETAIL_SAFETY_MAX), (40_000, 60_000));
+    }
+
+    /// Cross review of build 24: combat_message leaves a message to the trace only when the trace takes it: past build
+    /// 23's 40,000 the trace goes on to 60,000 with `log_budgets` (no second line), and a window past its 3000 lines no
+    /// longer traces (combat_watch writes the line).
+    #[test]
+    fn the_trace_takes_a_combat_message_only_under_the_same_limits_as_its_lines() {
+        assert!(trace_takes(true, 45_000, DETAIL_SAFETY_MAX, true, 10), "past build 23's cap the budgeted trace still writes it");
+        assert!(!trace_takes(true, DETAIL_SAFETY_MAX, DETAIL_SAFETY_MAX, true, 10));
+        assert!(!trace_takes(true, 10, DETAIL_SAFETY_MAX, true, WINDOW_LINES_MAX), "a full window: combat_watch's line");
+        assert!(trace_takes(true, 10, DETAIL_SAFETY_MAX, true, WINDOW_LINES_MAX - 1));
+        assert!(trace_takes(true, 10, DETAIL_MAX, false, WINDOW_LINES_MAX + 5), "no window budget without log_budgets (build 23)");
+        assert!(!trace_takes(true, DETAIL_MAX, DETAIL_MAX, false, 0));
+        assert!(!trace_takes(false, 0, DETAIL_MAX, true, 0));
+        // The window's lines are the ones its admit counts.
+        let mut w = TraceWindow::default();
+        for _ in 0..WINDOW_LINES_MAX {
+            w.admit();
+        }
+        assert!(!trace_takes(true, 0, DETAIL_SAFETY_MAX, true, w.lines));
+    }
+
     #[test]
     fn this_games_own_slot_is_left_out_of_the_summary() {
         assert!(!listed_peer(7, Some(7)));
@@ -766,5 +1094,43 @@ mod tests {
         // A buffer larger than the message: the message bounds it.
         assert_eq!(head_len(3, 256), 3);
         assert_eq!(head_len(u32::MAX, u32::MAX), HEAD_SHOWN + 7);
+        // Spec 2026-12-07/01 P3: a combat message's 16 bytes, under the same bounds.
+        assert_eq!(combat_head_len(320, 320), COMBAT_HEAD_SHOWN + 7);
+        assert_eq!(combat_head_len(16, 16), 16);
+        assert_eq!(combat_head_len(320, 10), 10);
+    }
+
+    /// Spec 2026-12-07/01 P3: the combat types are traced one by one; never one of the per-frame or burst types.
+    #[test]
+    fn trace_types_are_not_noisy_types() {
+        for t in unseamless_core::combat::TRACE_TYPES {
+            assert!(!NOISY.contains(&t), "{t:#04x}");
+        }
+        assert!(NOISY.contains(&SYNC_RECORDS), "0x04 is walked, never traced line by line");
+    }
+
+    /// Spec 2026-12-07/01 P4 (research 8): the 0x04 walk on made-up buffers, both record lengths; a walk that does not
+    /// end exactly at the message's length is dropped.
+    #[test]
+    fn a_walk_that_does_not_end_at_the_length_is_dropped() {
+        // One record of each length: a negative short (19 bytes) and a non-negative one (35 bytes).
+        let mut msg = vec![2u8];
+        msg.extend_from_slice(&0x0000_1234u32.to_le_bytes());
+        msg.extend_from_slice(&0x0002u16.to_le_bytes());
+        msg.push(1);
+        msg.extend_from_slice(&[0; 8]);
+        msg.extend_from_slice(&0xffffu32.to_le_bytes());
+        msg.extend_from_slice(&0x0000_5678u32.to_le_bytes());
+        msg.extend_from_slice(&0x0003u16.to_le_bytes());
+        msg.push(2);
+        msg.extend_from_slice(&[0; 8]);
+        msg.extend_from_slice(&0x0010u32.to_le_bytes());
+        msg.extend_from_slice(&[0; 16]);
+        let walk = unseamless_core::combat::walk_sync_records(&msg).expect("both lengths walk to the end");
+        assert_eq!(walk, vec![0x1234 | ((0x2u64 << 3 | 1) << 32), 0x5678 | ((0x3u64 << 3 | 2) << 32)]);
+        let mut long = msg.clone();
+        long.push(0);
+        assert_eq!(unseamless_core::combat::walk_sync_records(&long), None);
+        assert_eq!(unseamless_core::combat::walk_sync_records(&msg[..msg.len() - 16]), None);
     }
 }

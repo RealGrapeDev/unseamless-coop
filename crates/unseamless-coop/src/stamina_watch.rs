@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::time::Instant;
 
 use eldenring::cs::{CSTaskGroupIndex, SoloParam, SoloParamRepository, SpEffectParam};
@@ -50,6 +50,15 @@ pub(crate) const EFFECT_STOP_AFTER: f64 = 10.0;
 const EFFECT_FLUSH_EVERY: f64 = 1.0;
 static EFFECT_LINES: AtomicU32 = AtomicU32::new(0);
 static EFFECT_LOG: Mutex<Option<(Instant, EffectCounts)>> = Mutex::new(None);
+/// docs/plans/2026-12-07c/11-logs-that-last-and-fewer-hitches.md decision 1 (live switch `log_budgets`): build 23's
+/// session cap ([`EFFECT_LOG_MAX`]) ran out on the host at 01:56:32, before Margit. With the switch the log has
+/// [`EFFECT_LOAD_MAX`] lines per load (one cap line), and each load starts its pairs over (their entities are the load's)
+/// after writing the count line of every pair with applies not yet in a line. Review of the spec: its 200 a load would
+/// last about 3 minutes at build 23's rate (1000 lines in 16 minutes), less than build 23 wrote, so a load keeps build
+/// 23's whole-session number; the session total is only a safety cap ([`EFFECT_SAFETY_MAX`], on [`EFFECT_LINES`]).
+const EFFECT_LOAD_MAX: u32 = 1000;
+const EFFECT_SAFETY_MAX: u32 = 10_000;
+static EFFECT_LOAD_LINES: AtomicU64 = AtomicU64::new(0);
 
 /// A regen window: stamina rising this long with no drop and no stall gives a rate.
 pub(crate) const REGEN_WINDOW: f64 = 1.0;
@@ -102,6 +111,8 @@ pub(crate) struct Stopped {
 #[derive(Default)]
 pub(crate) struct EffectCounts {
     pairs: HashMap<(i32, u32), Pair>,
+    /// The load the pairs belong to (`log_budgets`; [`EffectCounts::start_load`]).
+    load: u32,
 }
 
 impl EffectCounts {
@@ -128,6 +139,26 @@ impl EffectCounts {
         EffectStep::First
     }
 
+    /// `log_budgets` (spec 2026-12-07c/11): a new load starts the pairs over, so each load's first applies are written
+    /// again within its own budget. None in the same load; else the pairs of the old load with applies not yet in a line
+    /// (review: their count line is written before they are dropped, as [`EffectCounts::stopped`] would have; `quiet`
+    /// from the last apply to `now`).
+    pub(crate) fn start_load(&mut self, load: u32, now: f64) -> Option<Vec<Stopped>> {
+        if load == self.load {
+            return None;
+        }
+        self.load = load;
+        let mut pending: Vec<Stopped> = self
+            .pairs
+            .iter()
+            .filter(|(_, p)| p.applies > 0)
+            .map(|(&(id, entity), p)| Stopped { id, entity, applies: p.applies, secs: p.last - p.line_at, quiet: now - p.last })
+            .collect();
+        pending.sort_by_key(|s| (s.id, s.entity));
+        self.pairs.clear();
+        Some(pending)
+    }
+
     /// The pairs that stopped by `now` (spec 05 review): applies not yet in a line, none for [`EFFECT_STOP_AFTER`]
     /// seconds and [`EFFECT_COUNT_EVERY`] since the pair's last line (still one line per pair per minute). Each is
     /// counted as written (a later apply starts the pair's next minute).
@@ -146,7 +177,47 @@ impl EffectCounts {
 
 /// Whether the event SpEffect log may still write (one load: the hook's gate before any work).
 pub(crate) fn effect_log_open() -> bool {
+    if crate::solo_rules::live_log_budgets() {
+        return crate::door_watch::load_cap_open(&EFFECT_LOAD_LINES, crate::world_load::seq(), EFFECT_LOAD_MAX)
+            && crate::door_watch::cap_open(&EFFECT_LINES, EFFECT_SAFETY_MAX);
+    }
     crate::door_watch::cap_open(&EFFECT_LINES, EFFECT_LOG_MAX)
+}
+
+/// One line of the event SpEffect log: the session cap, or with `log_budgets` the load's and the safety cap.
+fn effect_take_line() -> bool {
+    if crate::solo_rules::live_log_budgets() {
+        return crate::door_watch::take_load_line(
+            &EFFECT_LOAD_LINES,
+            crate::world_load::seq(),
+            EFFECT_LOAD_MAX,
+            "solo_rules: event SpEffect log",
+        ) && crate::door_watch::take_line(&EFFECT_LINES, EFFECT_SAFETY_MAX, "solo_rules: event SpEffect log (whole session)");
+    }
+    crate::door_watch::take_line(&EFFECT_LINES, EFFECT_LOG_MAX, "solo_rules: event SpEffect log")
+}
+
+/// With `log_budgets`, the pairs of an older load are dropped, each with applies not yet in a line getting its count line
+/// first.
+fn effect_load(counts: &mut EffectCounts, now: f64) {
+    if !crate::solo_rules::live_log_budgets() {
+        return;
+    }
+    let Some(pending) = counts.start_load(crate::world_load::seq(), now) else { return };
+    for s in pending {
+        if !effect_take_line() {
+            break;
+        }
+        log::info!("{}", pending_text(&s));
+    }
+}
+
+/// The count line of a pair dropped at a new load (pure).
+fn pending_text(s: &Stopped) -> String {
+    format!(
+        "solo_rules: SpEffect {} on entity {}: {} more applies in {:.0} s, then a new load ({:.0} s after the last)",
+        s.id, s.entity, s.applies, s.secs, s.quiet
+    )
 }
 
 /// One event/talk-script SpEffect apply in a session (solo_rules' hook, game thread): the first line of its pair with
@@ -155,9 +226,10 @@ pub(crate) fn log_effect_apply(id: i32, entity: u32, source: &str, caller: usize
     let Ok(mut guard) = EFFECT_LOG.try_lock() else { return };
     let (start, counts) = guard.get_or_insert_with(|| (Instant::now(), EffectCounts::default()));
     let now = start.elapsed().as_secs_f64();
+    effect_load(counts, now);
     match counts.step(id, entity, now) {
         EffectStep::First => {
-            if crate::door_watch::take_line(&EFFECT_LINES, EFFECT_LOG_MAX, "solo_rules: event SpEffect log") {
+            if effect_take_line() {
                 log::info!(
                     "solo_rules: SpEffect {id} applied to entity {entity} by {source} (caller rva {caller:#x}) (row stamina: {})",
                     row_text(row_stamina(id))
@@ -165,7 +237,7 @@ pub(crate) fn log_effect_apply(id: i32, entity: u32, source: &str, caller: usize
             }
         }
         EffectStep::Count { applies, secs } => {
-            if crate::door_watch::take_line(&EFFECT_LINES, EFFECT_LOG_MAX, "solo_rules: event SpEffect log") {
+            if effect_take_line() {
                 log::info!("solo_rules: SpEffect {id} on entity {entity}: {applies} more applies in {secs:.0} s");
             }
         }
@@ -182,8 +254,9 @@ fn flush_effect_log() {
     let Ok(mut guard) = EFFECT_LOG.try_lock() else { return };
     let Some((start, counts)) = guard.as_mut() else { return };
     let now = start.elapsed().as_secs_f64();
+    effect_load(counts, now);
     for s in counts.stopped(now) {
-        if !crate::door_watch::take_line(&EFFECT_LINES, EFFECT_LOG_MAX, "solo_rules: event SpEffect log") {
+        if !effect_take_line() {
             break;
         }
         log::info!(
@@ -492,6 +565,39 @@ mod tests {
         assert_eq!(c.step(11826, 20000, 61.5), EffectStep::First, "another entity");
         assert_eq!(c.step(4211, 20000, 62.0), EffectStep::First, "another effect");
         assert_eq!(c.step(4211, 20000, 200.0), EffectStep::Count { applies: 1, secs: 138.0 });
+    }
+
+    /// Spec 2026-12-07c/11 decision 1 (`log_budgets`): a new load starts the pairs over, so the same effect on the same
+    /// entity writes its first line again; the same load keeps them. Review: a pair still repeating at the load gets its
+    /// count line first (4211 every second for 40 s, then a rest's load: "39 more applies in 39 s, then a new load").
+    #[test]
+    fn a_new_load_starts_the_effect_pairs_over() {
+        let mut c = EffectCounts::default();
+        assert_eq!(c.start_load(4, 0.0), Some(Vec::new()));
+        assert_eq!(c.step(4271, 10000, 0.0), EffectStep::First);
+        assert_eq!(c.step(4271, 10000, 1.0), EffectStep::Quiet);
+        assert_eq!(c.start_load(4, 1.5), None, "the same load");
+        assert_eq!(c.step(4271, 10000, 2.0), EffectStep::Quiet);
+        for s in 0..40 {
+            c.step(4211, 20000, 10.0 + f64::from(s));
+        }
+        c.step(11826, 30000, 12.0);
+        let pending = c.start_load(5, 50.0).expect("a new load");
+        assert_eq!(
+            pending,
+            vec![
+                Stopped { id: 4211, entity: 20000, applies: 39, secs: 39.0, quiet: 1.0 },
+                Stopped { id: 4271, entity: 10000, applies: 2, secs: 2.0, quiet: 48.0 },
+            ],
+            "the applies not yet in a line; a pair seen once has none"
+        );
+        assert_eq!(
+            pending_text(&pending[0]),
+            "solo_rules: SpEffect 4211 on entity 20000: 39 more applies in 39 s, then a new load (1 s after the last)"
+        );
+        assert_eq!(c.step(4271, 10000, 51.0), EffectStep::First, "a new load writes it again");
+        // A load keeps at least build 23's whole session; the session total is a safety cap.
+        const { assert!(EFFECT_LOAD_MAX >= EFFECT_LOG_MAX && EFFECT_SAFETY_MAX > EFFECT_LOAD_MAX) };
     }
 
     /// Spec 05 review: a pair that stops mid-minute still gets its line, with when it stopped: 4211 every second for

@@ -574,6 +574,9 @@ fn boot_check() {
     let establish_ok = prologue_ok("establish handler", image + ESTABLISH_HANDLER_OFFSET, &ESTABLISH_HANDLER_PROLOGUE);
     REPAIR_OK.store(cleanup_ok && establish_ok, Ordering::Relaxed);
     HOLDER_DELETE_OK.store(prologue_ok("holder delete", image + HOLDER_DELETE_OFFSET, &HOLDER_DELETE_PROLOGUE), Ordering::Relaxed);
+    // Spec 2026-12-07c/01: the session-request landmarks (logged only; the admit path's entry before host-admit hooks
+    // it), the game's code sections and this DLL's image for the dispatcher dump.
+    check_request_landmarks(image);
     crate::stay_connected::check_leave_entry(image);
 }
 
@@ -2715,10 +2718,17 @@ fn log_host_send_phase(_name: &'static str, regs: *mut Registers) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: ilhook entry registers; rcx logged as an opaque value.
         let r = unsafe { &*regs };
+        // Spec 2026-12-07c/01 (`session_drop_watch`): the session's state, the member it looks up, its reset, the last
+        // suppressed leave and the caller.
+        let extra = if crate::solo_rules::live_session_drop_watch() {
+            send_phase_context(r.rcx as usize, caller_of(r).0)
+        } else {
+            String::new()
+        };
         log::info!(
             "session-probe: ★ HOST-SEND-PHASE #{n} — 0x142403290(rcx={:#x}) — the host session's type-6 \
              init-data send step RAN (it searches the pending-conn queue for the joiner member and \
-             sends); if this fires but no SendP2PPacket follows, the member lookup/endpoint is the gate",
+             sends); if this fires but no SendP2PPacket follows, the member lookup/endpoint is the gate{extra}",
             r.rcx,
         );
     }));
@@ -3233,6 +3243,18 @@ const MEMBER_RESET_OFFSET: usize = 0x1_4240_4a30 - 0x1_4000_0000;
 static MEMBER_RESET_LOGS: AtomicU32 = AtomicU32::new(0);
 
 fn log_member_reset(_name: &'static str, regs: *mut Registers) {
+    // Spec 2026-12-07c/01 (`session_drop_watch`): every reset is kept (the HOST-SEND-PHASE line names it).
+    if crate::solo_rules::live_session_drop_watch() {
+        // SAFETY: ilhook entry registers (read only): rcx = the member.
+        let member = unsafe { (*regs).rcx } as usize;
+        if let Ok(mut resets) = MEMBER_RESETS.try_lock() {
+            resets.retain(|(p, _)| *p != member);
+            if resets.len() >= RESETS_KEPT {
+                resets.remove(0);
+            }
+            resets.push((member, crate::net_watch::mono_ms()));
+        }
+    }
     if MEMBER_RESET_LOGS.fetch_add(1, Ordering::Relaxed) >= 40 {
         return;
     }
@@ -3257,6 +3279,13 @@ static LEAVE_REQUEST_LOGS: AtomicU32 = AtomicU32::new(0);
 
 /// [`LEAVE_REQUEST_OFFSET`] / [`LEAVE_REQUEST_NOW_OFFSET`] trace: the reason code and who asked.
 fn log_leave_request(name: &'static str, regs: *mut Registers) {
+    // Spec 2026-12-07c/01: the ping ring writes around it (next frame), and the guest's drop probe reads the host member.
+    PING_EVENTS_PENDING.fetch_or(PENDING_LEAVE, Ordering::Relaxed);
+    if crate::solo_rules::live_session_drop_watch() {
+        // SAFETY: ilhook entry registers (read only): rcx = the session, rdx = the code.
+        let (session, code) = unsafe { ((*regs).rcx as usize, (*regs).rdx) };
+        let _ = std::panic::catch_unwind(|| guest_leave_probe(session, code));
+    }
     if LEAVE_REQUEST_LOGS.fetch_add(1, Ordering::Relaxed) >= 40 {
         return;
     }
@@ -7537,10 +7566,8 @@ const MANAGER_SIZE: usize = 0x1b8;
 const CONN_CREATOR_OFFSET: usize = 0x2644510;
 /// Offset on the manager of the pointer to its `SteamConnection` array (`slot i = [manager+0x78] + i*0x140`).
 const CONN_ARRAY_PTR_OFF: usize = 0x78;
-/// Params bytes copied to `[manager+0x40..0x70]`: only `[params]!=0` and `[params+0x18]=count!=0` are
-/// guarded; `[params+0x1c]=ring size` (0 → default `0x4b0`). We pass `{ [0]=1, count=1 }`, rest 0.
-const CONN_PARAMS_WORDS: usize = 0x30 / 4;
-const CONN_PARAMS_COUNT_WORD: usize = 0x18 / 4;
+// The params bytes copied to `[manager+0x40..0x70]` are [`ConnParams`] (spec 2026-12-07c/01; build 23 passed `[0]=1`,
+// which made `manager+0x40`, the session-request callback, the address 1).
 
 // --- Socket-manager wrapper (the object [container+0x708]'s holder actually holds) ---------------
 //
@@ -7643,6 +7670,8 @@ pub struct TransportStandupDriver {
     /// Spec 2026-12-07b/06 (`link_lifecycle`, C2): the peer the probe ping last went to (0 = none, or its channel was
     /// closed since).
     last_target: u64,
+    /// Spec 2026-12-07c/01: the session-end probe (the refusal line, the ping ring's events, the drop probes).
+    end: SessionEnd,
 }
 
 impl TransportStandupDriver {
@@ -7683,6 +7712,7 @@ impl TransportStandupDriver {
             type5_ticket: None,
             type5_send_throttle: FrameThrottle::every(60),
             last_target: 0,
+            end: SessionEnd::new(),
         }
     }
 
@@ -7750,7 +7780,10 @@ fn log_p2p_state(iface: usize, peer: u64) {
         let vtable = (iface as *const usize).read_volatile();
         let f: extern "win64" fn(usize, u64, *mut u8) -> bool =
             std::mem::transmute(((vtable + ISTEAM_STATE_SLOT) as *const usize).read_volatile());
-        f(iface, peer, st.as_mut_ptr())
+        crate::crashdump::call_begin(crate::crashdump::call::STEAM_STATE);
+        let got = f(iface, peer, st.as_mut_ptr());
+        crate::crashdump::call_end();
+        got
     }))
     .unwrap_or(false);
     let now = if got { [st[0], st[1], st[2], st[3]] } else { [0xfe; 4] };
@@ -7780,6 +7813,840 @@ const P2P_PROBE_CHANNEL: i32 = 0;
 /// from the `host-worker-drain` log line (`instrument_host_accept`).
 const GAME_WORKER_CHANNEL: i32 = 30;
 
+// --- docs/plans/2026-12-07c/01-session-end-never-crashes.md: the session-request callback and the session end --------
+//
+// Build 23's four guest crashes: the standup manager's `+0x40` (the session-request callback, copied from the
+// connection creator's params +0) held 1, so the first Steam P2P session request after a session ended (callback 1202,
+// raised by a ping into a closed legacy session) made the game's request handler call address 1. The manager now holds
+// a real callback that refuses every request (PORT item 126; no switch). Also here: the refusal line, the P2P
+// dispatcher dump, the ping ring around session ends (no switch) and the drop probes (live switch `session_drop_watch`).
+
+/// The connection creator's params: `0x142644510(manager, params)` copies all 0x30 bytes to `manager+0x40..+0x70` and
+/// checks only `resolve != 0` and `count != 0` (PORT item 126, research 1).
+#[repr(C)]
+struct ConnParams {
+    /// +0 -> `manager+0x40`: the session-request callback `fn(remote, out, ctx) -> u32` (nonzero = refused). Its only
+    /// callers are the request handler `0x142644860` (the call at `0x14264493B`) and the admit path `0x142644DE0` (the
+    /// call at `0x142644E7A`); both leave on a nonzero answer before they read `out` (research 2).
+    resolve: usize,
+    /// +8 -> `+0x48`: the callback's third argument (0, as build 23 passed it).
+    ctx: usize,
+    _10: u64,
+    /// +0x18 -> `+0x58`: the connection count (1).
+    count: u32,
+    /// +0x1C -> `+0x5C`: the ring size (0 -> the creator's default 0x4B0).
+    ring: u32,
+    _20: [u64; 2],
+}
+const _: () = assert!(size_of::<ConnParams>() == 0x30);
+
+/// Session requests the standup manager's callback refused, and the last requester (its first argument).
+static STANDUP_REFUSED: AtomicU32 = AtomicU32::new(0);
+static STANDUP_REFUSED_LAST: AtomicU64 = AtomicU64::new(0);
+/// The standup manager (0 until step 4 built it): the dispatcher dump names its slot.
+static STANDUP_MANAGER: AtomicUsize = AtomicUsize::new(0);
+/// The connection creator was called this process (decision 2: once; the dispatcher has 4 slots, the game's own
+/// managers need them, and the manager is never unsubscribed).
+static CREATOR_RAN: AtomicBool = AtomicBool::new(false);
+
+/// The standup manager's session-request callback: refuses (nonzero) and counts. It runs on the game's main thread
+/// inside `SteamAPI_RunCallbacks` with the dispatcher's lock held: two atomics only (no panic path, no allocation, no
+/// lock, no logging); the frame task writes the line ([`TransportStandupDriver::session_end_tick`]).
+extern "win64" fn standup_refuse_session(remote: u64, _out: *mut u8, _ctx: usize) -> u32 {
+    STANDUP_REFUSED.fetch_add(1, Ordering::Relaxed);
+    STANDUP_REFUSED_LAST.store(remote, Ordering::Relaxed);
+    1
+}
+
+/// Whether the connection creator may be called now (once a process): takes the flag.
+fn creator_may_run(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::SeqCst)
+}
+
+/// What the read-back of `manager+0x40` after the connection creator found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallbackCheck {
+    /// Our callback, as the creator copied it.
+    Ours,
+    /// Another value (kept here), replaced by ours and read back as ours.
+    Rewritten(usize),
+    /// Another value (kept here) that still does not read as ours after the write.
+    Failed(usize),
+}
+
+/// The read-back's verdict (pure): `before` was read after the creator, `after_write` after writing ours (None: nothing
+/// was written).
+fn callback_verdict(before: usize, after_write: Option<usize>, ours: usize) -> CallbackCheck {
+    if before == ours {
+        CallbackCheck::Ours
+    } else if after_write == Some(ours) {
+        CallbackCheck::Rewritten(before)
+    } else {
+        CallbackCheck::Failed(before)
+    }
+}
+
+/// The refusal lines: at most one a second, [`REFUSAL_LINES_MAX`] a process.
+static REFUSAL_LINES: AtomicU32 = AtomicU32::new(0);
+const REFUSAL_LINES_MAX: u32 = 20;
+const REFUSAL_LINE_GAP: Duration = Duration::from_secs(1);
+
+/// Whether the refusal line is written now (pure): refusals since the last line, and no line in the last second.
+fn refusal_line_due(total: u32, seen: u32, since_last: Option<Duration>) -> bool {
+    total != seen && since_last.is_none_or(|d| d >= REFUSAL_LINE_GAP)
+}
+
+/// `{s} s ago` or `never` (pure).
+fn ago_text(ago: Option<Duration>) -> String {
+    ago.map_or_else(|| "never".to_string(), |d| format!("{:.1} s ago", d.as_secs_f64()))
+}
+
+/// `{ms} ms ago` or `never` (pure).
+fn ms_ago_text(ago: Option<Duration>) -> String {
+    ago.map_or_else(|| "never".to_string(), |d| format!("{} ms ago", d.as_millis()))
+}
+
+/// The refusal line's last probe ping read by our own drain (pure): `not read (our drain is off)` when
+/// `suppress_drain` keeps the drain off (no probe ping is ever read then), else [`ago_text`].
+fn partner_ping_text(drain_off: bool, ago: Option<Duration>) -> String {
+    match ago {
+        None if drain_off => "not read (our drain is off)".to_string(),
+        _ => ago_text(ago),
+    }
+}
+
+/// The refusal line's link part (pure): `live`, `ended {s} s ago` or `none`.
+fn link_text(live: bool, ended: Option<Duration>) -> String {
+    if live {
+        return "live".to_string();
+    }
+    ended.map_or_else(|| "none".to_string(), |d| format!("ended {:.1} s ago", d.as_secs_f64()))
+}
+
+// The game's P2P callback dispatcher (PORT item 126, research 5): the global `0x144863950` holds it once made (its
+// getter `0x142647F70` reads the global RIP-relative); its lock is at +0, four slots from +0x30, 0x18 bytes each (the
+// first function, the second, the context). The register function `0x142647F90` fills the first slot whose two
+// functions are 0; the walk `0x142648220` calls every filled slot's first function on each Steam P2P callback, with no
+// early exit. The connection creator registers the manager with the shims `0x142643CB0` / `0x142643CA0` and the
+// manager as context. All of it is read here, never written. Landmarks: checked at boot (logged only) and by
+// scripts/port/check-source.cjs.
+const CONN_CREATOR_PROLOGUE: [u8; 19] = [0x48, 0x89, 0x4C, 0x24, 0x08, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40];
+/// The session-request handler (the manager's P2P session-request callback through the dispatcher).
+const SESSION_REQUEST_OFFSET: usize = 0x1_4264_4860 - 0x1_4000_0000;
+const SESSION_REQUEST_PROLOGUE: [u8; 12] = [0x48, 0x8B, 0xC4, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA8];
+/// The handler's call through `manager+0x40` and the nonzero test after it.
+const SESSION_REQUEST_CALL_OFFSET: usize = 0x1_4264_493b - 0x1_4000_0000;
+const SESSION_REQUEST_CALL_PROLOGUE: [u8; 11] = [0xFF, 0x57, 0x40, 0x85, 0xC0, 0x0F, 0x85, 0xC3, 0x00, 0x00, 0x00];
+/// The admit path's entry (host-admit hooks it: checked at boot, before the hooks).
+const HOST_ADMIT_PROLOGUE: [u8; 13] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00];
+/// The admit path's call through `manager+0x40` (three bytes: the gate-c hook owns the bytes after it).
+const ADMIT_RESOLVE_CALL_OFFSET: usize = 0x1_4264_4e7a - 0x1_4000_0000;
+const ADMIT_RESOLVE_CALL_PROLOGUE: [u8; 3] = [0xFF, 0x53, 0x40];
+/// The dispatcher's register function and its walk.
+const P2P_REGISTER_OFFSET: usize = 0x1_4264_7f90 - 0x1_4000_0000;
+const P2P_REGISTER_PROLOGUE: [u8; 15] = [0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
+const P2P_DISPATCH_OFFSET: usize = 0x1_4264_8220 - 0x1_4000_0000;
+const P2P_DISPATCH_PROLOGUE: [u8; 15] = [0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
+/// The dispatcher's getter: `mov rax, [global]` (its rel32 names [`P2P_DISPATCHER_GLOBAL_OFFSET`]), `test rax, rax`.
+const P2P_DISPATCHER_GET_OFFSET: usize = 0x1_4264_7f70 - 0x1_4000_0000;
+const P2P_DISPATCHER_GET_PROLOGUE: [u8; 10] = [0x48, 0x8B, 0x05, 0xD9, 0xB9, 0x21, 0x02, 0x48, 0x85, 0xC0];
+const P2P_DISPATCHER_GLOBAL_OFFSET: usize = 0x1_4486_3950 - 0x1_4000_0000;
+/// The manager's first dispatcher function (the request shim): a slot with it has a manager as its context.
+const P2P_MANAGER_SHIM_OFFSET: usize = 0x1_4264_3cb0 - 0x1_4000_0000;
+const P2P_SLOTS_OFF: usize = 0x30;
+const P2P_SLOT_SIZE: usize = 0x18;
+const P2P_SLOTS: usize = 4;
+/// The manager's session-request callback field.
+const MANAGER_REQUEST_CALLBACK_OFF: usize = 0x40;
+static DISPATCHER_LINES: AtomicU32 = AtomicU32::new(0);
+const DISPATCHER_LINES_MAX: u32 = 24;
+/// The game image's executable sections (start, end), read once at boot from its mapped headers.
+static CODE_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// This DLL's image (start, end), read once at boot.
+static OWN_IMAGE: Mutex<(usize, usize)> = Mutex::new((0, 0));
+/// The session-request landmarks read as charted at boot (logged only; nothing waits on it).
+static REQUEST_LANDMARKS_OK: AtomicBool = AtomicBool::new(false);
+
+/// A dispatcher value's name (pure): `0`, `ours` (this DLL), `rva {r}` (the game's code) or `FOREIGN {v}` (anything
+/// else).
+fn code_name(v: usize, image: usize, code: &[(usize, usize)], ours: (usize, usize)) -> String {
+    if v == 0 {
+        "0".to_string()
+    } else if v >= ours.0 && v < ours.1 {
+        "ours".to_string()
+    } else if code.iter().any(|&(a, b)| v >= a && v < b) {
+        format!("rva {:#x}", v - image)
+    } else {
+        format!("FOREIGN {v:#x}")
+    }
+}
+
+/// The game image's executable sections from its mapped section headers (boot). Plain reads of the mapped headers.
+fn read_code_ranges(image: usize) -> Vec<(usize, usize)> {
+    let pe = image + peek::<u32>(image + 0x3c) as usize;
+    let sections = peek::<u16>(pe + 6) as usize;
+    let first = pe + 0x18 + peek::<u16>(pe + 0x14) as usize;
+    (0..sections.min(96))
+        .filter_map(|i| {
+            let h = first + i * 0x28;
+            let (size, rva, flags) = (peek::<u32>(h + 8) as usize, peek::<u32>(h + 0x0c) as usize, peek::<u32>(h + 0x24));
+            // IMAGE_SCN_MEM_EXECUTE.
+            (flags & 0x2000_0000 != 0 && size != 0).then_some((image + rva, image + rva + size))
+        })
+        .collect()
+}
+
+/// This DLL's image (start, end): the module that holds [`standup_refuse_session`] and its SizeOfImage.
+fn own_image() -> (usize, usize) {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+    };
+    let mut module = HMODULE::default();
+    // SAFETY: with FROM_ADDRESS the name argument is an address inside the module; nothing is dereferenced by us.
+    let got = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            windows::core::PCWSTR(standup_refuse_session as *const () as *const u16),
+            &mut module,
+        )
+    };
+    let base = module.0 as usize;
+    if got.is_err() || base < 0x10000 {
+        return (0, 0);
+    }
+    let size = peek::<u32>(base + peek::<u32>(base + 0x3c) as usize + 0x50) as usize;
+    (base, base + size)
+}
+
+/// Boot: the session-request landmarks (one warning each when not as charted; nothing waits on them), the game's code
+/// sections and this DLL's image for the dispatcher dump.
+fn check_request_landmarks(image: usize) {
+    let checks: [(&str, usize, &[u8]); 8] = [
+        ("connection creator", CONN_CREATOR_OFFSET, &CONN_CREATOR_PROLOGUE),
+        ("session-request handler", SESSION_REQUEST_OFFSET, &SESSION_REQUEST_PROLOGUE),
+        ("session-request call", SESSION_REQUEST_CALL_OFFSET, &SESSION_REQUEST_CALL_PROLOGUE),
+        ("admit path", HOST_ADMIT_OFFSET, &HOST_ADMIT_PROLOGUE),
+        ("admit callback call", ADMIT_RESOLVE_CALL_OFFSET, &ADMIT_RESOLVE_CALL_PROLOGUE),
+        ("p2p register", P2P_REGISTER_OFFSET, &P2P_REGISTER_PROLOGUE),
+        ("p2p dispatch", P2P_DISPATCH_OFFSET, &P2P_DISPATCH_PROLOGUE),
+        ("p2p dispatcher getter", P2P_DISPATCHER_GET_OFFSET, &P2P_DISPATCHER_GET_PROLOGUE),
+    ];
+    let mut ok = true;
+    for (name, offset, bytes) in checks {
+        ok &= prologue_ok(name, image + offset, bytes);
+    }
+    // The getter's rel32 (after the 3-byte opcode) names the dispatcher global.
+    let get = image + P2P_DISPATCHER_GET_OFFSET;
+    let target = (get as i64 + 7 + i64::from(peek::<i32>(get + 3))) as usize;
+    if target != image + P2P_DISPATCHER_GLOBAL_OFFSET {
+        log::warn!("session-probe: boot check — the p2p dispatcher getter reads {:#x}, not the charted global", target.wrapping_sub(image));
+        ok = false;
+    }
+    REQUEST_LANDMARKS_OK.store(ok, Ordering::Relaxed);
+    *CODE_RANGES.lock().unwrap_or_else(|e| e.into_inner()) = read_code_ranges(image);
+    *OWN_IMAGE.lock().unwrap_or_else(|e| e.into_inner()) = own_image();
+}
+
+/// One line with the dispatcher's four slots (read only; at most [`DISPATCHER_LINES_MAX`] a process): each slot's two
+/// functions and context, and for a manager's slot its `+0x40` callback, named by [`code_name`]. Game thread.
+fn log_dispatcher_slots(why: &str) {
+    let image = IMAGE.load(Ordering::Relaxed);
+    if image == 0 || !crate::door_watch::take_line(&DISPATCHER_LINES, DISPATCHER_LINES_MAX, "session-probe: p2p dispatcher slots") {
+        return;
+    }
+    let dispatcher = peek::<usize>(image + P2P_DISPATCHER_GLOBAL_OFFSET);
+    let span = P2P_SLOTS_OFF + P2P_SLOTS * P2P_SLOT_SIZE;
+    // One-shot reads (24 lines a process, the cap taken above): `readable_always`, never refused by the OS budget.
+    if dispatcher < 0x10000 || !dispatcher.is_multiple_of(8) || !crate::door_watch::readable_always(dispatcher, span) {
+        log::info!("session-probe: p2p dispatcher slots ({why}) - not readable ({dispatcher:#x})");
+        return;
+    }
+    let code = CODE_RANGES.lock().map(|c| c.clone()).unwrap_or_default();
+    let ours = OWN_IMAGE.lock().map(|o| *o).unwrap_or((0, 0));
+    let manager = STANDUP_MANAGER.load(Ordering::Relaxed);
+    let slots: Vec<String> = (0..P2P_SLOTS)
+        .map(|i| {
+            let slot = dispatcher + P2P_SLOTS_OFF + i * P2P_SLOT_SIZE;
+            let (fn1, fn2, ctx) = (peek::<usize>(slot), peek::<usize>(slot + 8), peek::<usize>(slot + 0x10));
+            if fn1 == 0 && fn2 == 0 {
+                return format!("[{i}] empty");
+            }
+            let ctx_text = if ctx != 0 && ctx == manager { "ours (standup manager)".to_string() } else { format!("{ctx:#x}") };
+            let callback = if fn1 != image + P2P_MANAGER_SHIM_OFFSET {
+                "not a manager".to_string()
+            } else if ctx >= 0x10000 && crate::door_watch::readable_always(ctx + MANAGER_REQUEST_CALLBACK_OFF, 8) {
+                code_name(peek::<usize>(ctx + MANAGER_REQUEST_CALLBACK_OFF), image, &code, ours)
+            } else {
+                "unread".to_string()
+            };
+            format!(
+                "[{i}] {} / {} / ctx {ctx_text} (+0x40 = {callback})",
+                code_name(fn1, image, &code, ours),
+                code_name(fn2, image, &code, ours)
+            )
+        })
+        .collect();
+    log::info!("session-probe: p2p dispatcher slots ({why}) - {}", slots.join("; "));
+}
+
+// The ping context (no switch; plan check concern 7): the last 5 s of probe pings and SYN sends live in [`PING_RING`]
+// (nothing logged as they happen) and are written as one block when a session-end event is seen; every ping of the 5 s
+// after it is logged too. At most [`PING_EVENT_MAX`] ping lines an event and [`PING_SESSION_MAX`] a process.
+
+/// A session-end event the ping ring writes around.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PingEvent {
+    LinkEnd,
+    TargetChange,
+    ChannelClosed,
+    RefusedRequest,
+    LeaveRequest,
+    Teardown,
+}
+
+impl PingEvent {
+    fn text(self) -> &'static str {
+        match self {
+            PingEvent::LinkEnd => "link end",
+            PingEvent::TargetChange => "target change",
+            PingEvent::ChannelClosed => "channel 0 closed",
+            PingEvent::RefusedRequest => "refused request",
+            PingEvent::LeaveRequest => "leave request",
+            PingEvent::Teardown => "teardown",
+        }
+    }
+}
+
+/// What one probe send was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PingKind {
+    /// The channel-0 ping, and SendP2PPacket's answer.
+    Ping(bool),
+    /// The 14-byte SYN on the worker channel, and its answer.
+    Syn(bool),
+    /// The SYN was due and suppressed (`suppress_syn`).
+    SynSuppressed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PingEntry {
+    seq: u32,
+    at_ms: u64,
+    peer: u64,
+    kind: PingKind,
+}
+
+const PING_KEEP_MS: u64 = 5_000;
+const PING_EVENT_MAX: u32 = 40;
+const PING_SESSION_MAX: u32 = 400;
+const PING_RING_LEN: usize = 128;
+
+/// One ping as the lines name it (pure).
+fn ping_text(e: &PingEntry) -> String {
+    let what = match e.kind {
+        PingKind::Ping(ok) => format!("sent = {ok}"),
+        PingKind::Syn(ok) => format!("SYN sent = {ok}"),
+        PingKind::SynSuppressed => "syn suppressed".to_string(),
+    };
+    format!("#{} {} {what}", e.seq, unseamless_core::diagnostics::peer_tag(e.peer))
+}
+
+struct PingRing {
+    /// The pings of the last [`PING_KEEP_MS`] and whether each was written.
+    entries: std::collections::VecDeque<(PingEntry, bool)>,
+    /// The open window: its event, when it was seen, until when its pings are logged.
+    follow: Option<(PingEvent, u64, u64)>,
+    /// Ping lines of the current event, and of the process.
+    event_lines: u32,
+    lines: u32,
+}
+
+impl PingRing {
+    const fn new() -> Self {
+        PingRing { entries: std::collections::VecDeque::new(), follow: None, event_lines: 0, lines: 0 }
+    }
+
+    fn prune(&mut self, now: u64) {
+        while self.entries.front().is_some_and(|(e, _)| e.at_ms + PING_KEEP_MS < now) {
+            self.entries.pop_front();
+        }
+    }
+
+    /// One ping line may be written: both caps hold (and the line is counted).
+    fn take(&mut self) -> bool {
+        if self.event_lines >= PING_EVENT_MAX || self.lines >= PING_SESSION_MAX {
+            return false;
+        }
+        self.event_lines += 1;
+        self.lines += 1;
+        true
+    }
+
+    /// A ping was sent at `now` (ms): kept; inside an event's window, its line (pure).
+    fn note(&mut self, entry: PingEntry, now: u64) -> Option<String> {
+        self.prune(now);
+        let follow = self.follow;
+        let line = match follow {
+            Some((event, at, until)) if now <= until && self.take() => Some(format!(
+                "session-probe: ping {} {:+.2} s after {}",
+                ping_text(&entry),
+                now.saturating_sub(at) as f64 / 1000.0,
+                event.text()
+            )),
+            _ => None,
+        };
+        self.entries.push_back((entry, line.is_some()));
+        while self.entries.len() > PING_RING_LEN {
+            self.entries.pop_front();
+        }
+        line
+    }
+
+    /// A session-end event at `now` (ms) (pure): with a window open, the window is only extended; else the block of the
+    /// unwritten pings of the last 5 s (`none` when there are none) and a new 5 s window.
+    fn event(&mut self, event: PingEvent, now: u64) -> Option<String> {
+        self.prune(now);
+        if let Some(open) = self.follow.as_mut().filter(|f| now <= f.2) {
+            open.2 = now + PING_KEEP_MS;
+            return None;
+        }
+        self.follow = Some((event, now, now + PING_KEEP_MS));
+        self.event_lines = 0;
+        if self.lines >= PING_SESSION_MAX {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for i in 0..self.entries.len() {
+            if self.entries[i].1 {
+                continue;
+            }
+            if !self.take() {
+                break;
+            }
+            self.entries[i].1 = true;
+            let e = self.entries[i].0;
+            parts.push(format!("{} {:+.2} s", ping_text(&e), -(now.saturating_sub(e.at_ms) as f64) / 1000.0));
+        }
+        if parts.is_empty() {
+            // The block line itself counts once against the process cap.
+            self.lines += 1;
+            return Some(format!("session-probe: pings around {}: none in the last 5 s", event.text()));
+        }
+        Some(format!("session-probe: pings around {}: {}", event.text(), parts.join("; ")))
+    }
+}
+
+static PING_RING: Mutex<PingRing> = Mutex::new(PingRing::new());
+/// Events seen on another thread (the leave-request hook), written by the next frame tick.
+static PING_EVENTS_PENDING: AtomicU8 = AtomicU8::new(0);
+const PENDING_LEAVE: u8 = 1;
+
+/// A session-end event: its ping block (game thread).
+fn ping_event(event: PingEvent) {
+    let line = PING_RING.lock().unwrap_or_else(|e| e.into_inner()).event(event, crate::net_watch::mono_ms());
+    if let Some(line) = line {
+        log::info!("{line}");
+    }
+}
+
+/// A probe send: kept, and logged inside an event's window (game thread).
+fn ping_note(seq: u32, peer: u64, kind: PingKind) {
+    let entry = PingEntry { seq, at_ms: crate::net_watch::mono_ms(), peer, kind };
+    let line = PING_RING.lock().unwrap_or_else(|e| e.into_inner()).note(entry, entry.at_ms);
+    if let Some(line) = line {
+        log::info!("{line}");
+    }
+}
+
+// The drop probes (live switch `session_drop_watch`; research 6): what ends a session after a guest rest
+// (0x81040006: a member's `+0x68` read 0) and why a rejoin into a kept host session got the type-6 leave (0x81040007).
+// Members are the session's connection vector `[session+0x4F0..+0x4F8)` (the lookup `0x1423FFD30` walks it), each
+// checked before it is read: at most 16, 8-aligned, readable, its vtable in the game image.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Member {
+    ptr: usize,
+    /// `+0x68` (0 = dead: the session leaves with 0x81040006).
+    state: u32,
+    /// `+0x80`, the member's Steam id.
+    identity: u64,
+    /// `+0x150` (1 = the host's member) and `+0x168` (authenticated).
+    host: u8,
+    authed: u8,
+}
+
+const MEMBERS_MAX: usize = 16;
+const MEMBER_READ: usize = 0x170;
+static ROSTER_LINES: AtomicU32 = AtomicU32::new(0);
+const ROSTER_LINES_MAX: u32 = 40;
+static MEMBERS_LINES: AtomicU32 = AtomicU32::new(0);
+static HOST_STATE_LINES: AtomicU32 = AtomicU32::new(0);
+const STATE_LINES_MAX: u32 = 60;
+/// The guest's LEAVE-REQUEST 0x81040006 / 0x81040007 lines: their own cap, so nothing else can spend it.
+static LEAVE_PROBE_LINES: AtomicU32 = AtomicU32::new(0);
+const LEAVE_PROBE_LINES_MAX: u32 = 20;
+/// At most this many answers kept by [`MemberReads`] (a load clears it; a full table is cleared and refilled).
+const MEMBER_READS_KEPT: usize = 40;
+/// Members the game reset (MEMBER-RESET), with `net_watch::mono_ms()` then; at most [`RESETS_KEPT`].
+static MEMBER_RESETS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+const RESETS_KEPT: usize = 32;
+
+/// Whether a member pointer and its vtable look like a live member (pure): an aligned heap pointer whose vtable lies in
+/// the game image (`image` = start and end).
+fn member_plausible(ptr: usize, vtable: usize, image: (usize, usize)) -> bool {
+    ptr >= 0x10000 && ptr.is_multiple_of(8) && vtable >= image.0 && vtable < image.1
+}
+
+/// The session's members (any thread), every read checked by `check` (Some(readable), or None = not known now) as the
+/// section says. None when any answer was None or the vector reads torn (its span misaligned or over
+/// [`MEMBERS_MAX`]): the caller keeps what it knew and tries again later (a missed read is never "no members"). No
+/// session, an empty vector or an unreadable member are real answers (the member is left out).
+fn read_members_with(session: usize, image: (usize, usize), check: &mut dyn FnMut(usize, usize) -> Option<bool>) -> Option<Vec<Member>> {
+    if image.0 == 0 || session < 0x10000 {
+        return Some(Vec::new());
+    }
+    if !check(session + 0x4f0, 0x10)? {
+        return Some(Vec::new());
+    }
+    let (begin, end) = (peek::<usize>(session + 0x4f0), peek::<usize>(session + 0x4f8));
+    if begin == 0 || begin == end {
+        return Some(Vec::new());
+    }
+    let count = pointer_vector_count(begin, end, MEMBERS_MAX)?;
+    if begin < 0x10000 || !check(begin, count * 8)? {
+        return None;
+    }
+    let mut members = Vec::with_capacity(count);
+    for i in 0..count {
+        let ptr = peek::<usize>(begin + i * 8);
+        if ptr < 0x10000 || !ptr.is_multiple_of(8) || !check(ptr, MEMBER_READ)? {
+            continue;
+        }
+        if member_plausible(ptr, peek::<usize>(ptr), image) {
+            members.push(Member {
+                ptr,
+                state: peek::<u32>(ptr + 0x68),
+                identity: peek::<u64>(ptr + 0x80),
+                host: peek::<u8>(ptr + 0x150),
+                authed: peek::<u8>(ptr + 0x168),
+            });
+        }
+    }
+    Some(members)
+}
+
+/// The game image as (start, end), or (0, 0) before boot.
+fn image_range() -> (usize, usize) {
+    let image = IMAGE.load(Ordering::Relaxed);
+    if image == 0 { (0, 0) } else { (image, image + IMAGE_SIZE.load(Ordering::Relaxed)) }
+}
+
+/// The members for a one-shot read that a refusal would lose (the HOST-SEND-PHASE context, the guest's LEAVE-REQUEST
+/// probe; both rare and capped): `door_watch::readable_always`, as door_watch says for such reads.
+fn read_members_once(session: usize) -> Vec<Member> {
+    read_members_with(session, image_range(), &mut |a, l| Some(crate::door_watch::readable_always(a, l))).unwrap_or_default()
+}
+
+/// The drop probe's memory answers of this load, by (address, length checked): the frame tick reads the same session,
+/// vector and members every frame, so each is asked once per load (`door_watch::readable_now`, inside the shared OS
+/// budget) and steady frames ask the OS nothing. An over-budget None is not kept (asked again next frame). The
+/// convention of `door_watch::Known`: an answer holds for its pointer until a load; a changed pointer is asked again.
+struct MemberReads {
+    load: u32,
+    answers: Vec<(usize, usize, bool)>,
+}
+
+impl MemberReads {
+    fn new() -> Self {
+        MemberReads { load: u32::MAX, answers: Vec::new() }
+    }
+
+    /// Whether `len` bytes at `addr` can be read in load `load` (pure apart from `ask`): a kept answer that covers the
+    /// question (readable for at least `len` bytes, or refused for at most `len`), else `ask`, kept when it answered.
+    fn check(&mut self, addr: usize, len: usize, load: u32, ask: impl FnOnce(usize, usize) -> Option<bool>) -> Option<bool> {
+        if load != self.load {
+            self.load = load;
+            self.answers.clear();
+        }
+        if let Some(&(_, _, ok)) = self.answers.iter().find(|&&(a, kept, ok)| a == addr && if ok { kept >= len } else { kept <= len }) {
+            return Some(ok);
+        }
+        let ok = ask(addr, len)?;
+        self.answers.retain(|&(a, _, _)| a != addr);
+        if self.answers.len() >= MEMBER_READS_KEPT {
+            self.answers.clear();
+        }
+        self.answers.push((addr, len, ok));
+        Some(ok)
+    }
+}
+
+/// Another member of the same peer as `m` (pure): one seen before or in this frame's vector, with another pointer.
+fn older_member(seen: &[(usize, u64)], now: &[Member], m: &Member) -> Option<usize> {
+    if m.identity == 0 {
+        return None;
+    }
+    seen.iter()
+        .copied()
+        .chain(now.iter().map(|o| (o.ptr, o.identity)))
+        .find(|&(p, id)| p != m.ptr && id == m.identity)
+        .map(|(p, _)| p)
+}
+
+/// A guest rested on the host (pure): the guests' summed rest count grew (`u32::MAX` = not read yet).
+fn rest_seen(prev: u32, now: u32) -> bool {
+    prev != u32::MAX && now != u32::MAX && now > prev
+}
+
+/// How long ago `member` was reset this process, from [`MEMBER_RESETS`] (`try_lock`: any thread).
+fn reset_ago(member: usize) -> Option<Option<Duration>> {
+    let resets = MEMBER_RESETS.try_lock().ok()?;
+    Some(resets.iter().rev().find(|(p, _)| *p == member).map(|(_, at)| Duration::from_millis(crate::net_watch::mono_ms().saturating_sub(*at))))
+}
+
+/// The HOST-SEND-PHASE line's drop-probe part (the session thread): the session's state, the member the step looks up
+/// (its key `[[[[session+0x18]]+0x10]+0x38]`, found in the vector by `+0x80`), whether that member was reset this
+/// process, the last suppressed leave and the caller.
+fn send_phase_context(session: usize, caller_rva: usize) -> String {
+    // One-shot reads (the hook writes at most 8 lines a process): `readable_always`, never refused by the OS budget.
+    let state = if session >= 0x10000 && crate::door_watch::readable_always(session + 0x3cc, 4) { peek::<u32>(session + 0x3cc) } else { 0 };
+    let holder = step_holder(session);
+    let key = if holder >= 0x10000 && crate::door_watch::readable_always(holder + 0x38, 8) { peek::<u64>(holder + 0x38) } else { 0 };
+    let member = read_members_once(session).into_iter().find(|m| key != 0 && m.identity == key);
+    let member_text = match member {
+        Some(m) => format!("member {:#x} id {}", m.ptr, identity_text(m.identity)),
+        None => format!("member none (key {})", identity_text(key)),
+    };
+    let reset = match member.map(|m| reset_ago(m.ptr)) {
+        None => "no member".to_string(),
+        Some(None) => "unread".to_string(),
+        Some(Some(None)) => "never".to_string(),
+        Some(Some(Some(ago))) => format!("before {:.1} s ago", ago.as_secs_f64()),
+    };
+    let suppressed = match crate::stay_connected::last_suppressed() {
+        Some((ago, site)) => format!("{:.1} s ago at site {site}", ago.as_secs_f64()),
+        None => "never".to_string(),
+    };
+    format!(" | session {state}, {member_text}, reset {reset}, last suppressed leave {suppressed}, caller rva {caller_rva:#x}")
+}
+
+/// Guest, at a LEAVE-REQUEST with 0x81040006 / 0x81040007: the host member's `+0x68` and its last receive (the session
+/// thread; its own cap [`LEAVE_PROBE_LINES_MAX`]; one-shot reads through `readable_always`).
+fn guest_leave_probe(session: usize, code: u64) {
+    let reason = (code >> 32) as u32;
+    if !(reason == 0x8104_0006 || reason == 0x8104_0007) || !crate::door_watch::cap_open(&LEAVE_PROBE_LINES, LEAVE_PROBE_LINES_MAX) || !this_game_joins() {
+        return;
+    }
+    let members = read_members_once(session);
+    let line = match members.iter().find(|m| m.host == 1) {
+        Some(h) => format!(
+            "member {:#x} +0x68 {}, last receive {}",
+            h.ptr,
+            h.state,
+            ms_ago_text(crate::net_watch::last_in_age(h.identity))
+        ),
+        None => format!("no host member among {} members", members.len()),
+    };
+    if crate::door_watch::take_line(&LEAVE_PROBE_LINES, LEAVE_PROBE_LINES_MAX, "session-probe: host member at leave requests") {
+        log::info!("session-probe: host member at leave request {reason:#x}: {line}");
+    }
+}
+
+/// The session-end probe's state on the standup driver ([`TransportStandupDriver::session_end_tick`]).
+struct SessionEnd {
+    /// When this game last closed the probe's channel 0, received a probe ping, sent one.
+    last_close_at: Option<Instant>,
+    last_recv_at: Option<Instant>,
+    last_ping_at: Option<Instant>,
+    /// The refusal count the last line named, and when it was written.
+    refusals_seen: u32,
+    refusal_line_at: Option<Instant>,
+    /// The linked peer last frame (0 = none).
+    prev_link: u64,
+    /// The roster last frame.
+    last_players: u32,
+    /// Drop probes: the members seen last frame, the host member and its state (guest), the guests' rest count (host),
+    /// the load count.
+    members_seen: Vec<(usize, u64)>,
+    host_state: Option<(usize, u32)>,
+    rests: u32,
+    load_seq: Option<u32>,
+    /// The drop probe's memory answers of this load.
+    reads: MemberReads,
+}
+
+impl SessionEnd {
+    fn new() -> Self {
+        SessionEnd {
+            last_close_at: None,
+            last_recv_at: None,
+            last_ping_at: None,
+            refusals_seen: 0,
+            refusal_line_at: None,
+            prev_link: 0,
+            last_players: 0,
+            members_seen: Vec::new(),
+            host_state: None,
+            rests: u32::MAX,
+            load_seq: None,
+            reads: MemberReads::new(),
+        }
+    }
+}
+
+impl TransportStandupDriver {
+    /// Every frame, first (both roles, whatever the standup did): the crash block's frame, the refusal line, the ping
+    /// ring's events, and the drop probes when `session_drop_watch` is on.
+    fn session_end_tick(&mut self, frame: u64) {
+        crate::crashdump::note_frame(frame);
+        let now = Instant::now();
+        // The link ended (or went to another player).
+        let linked = crate::coop::linked_peer().unwrap_or(0);
+        if self.end.prev_link != 0 && linked != self.end.prev_link {
+            ping_event(if linked == 0 { PingEvent::LinkEnd } else { PingEvent::TargetChange });
+        }
+        self.end.prev_link = linked;
+        // Refused session requests.
+        let total = STANDUP_REFUSED.load(Ordering::Relaxed);
+        if refusal_line_due(total, self.end.refusals_seen, self.end.refusal_line_at.map(|t| now.saturating_duration_since(t))) {
+            self.end.refusals_seen = total;
+            self.end.refusal_line_at = Some(now);
+            if crate::door_watch::take_line(&REFUSAL_LINES, REFUSAL_LINES_MAX, "session-probe: standup manager refusals") {
+                self.log_refusal(total);
+            }
+            ping_event(PingEvent::RefusedRequest);
+        }
+        if PING_EVENTS_PENDING.swap(0, Ordering::Relaxed) & PENDING_LEAVE != 0 {
+            ping_event(PingEvent::LeaveRequest);
+        }
+        // The roster dropped (a member left or the session went).
+        let snap = snapshot();
+        let players = snap.as_ref().map_or(0, |s| s.players);
+        if players < self.end.last_players {
+            ping_event(PingEvent::Teardown);
+        }
+        self.end.last_players = players;
+        if crate::solo_rules::live_session_drop_watch() {
+            self.drop_probes(snap.as_ref());
+        }
+    }
+
+    /// The refusal line: the requester, the link, the close of channel 0, the game session (the manager's lobby and
+    /// protocol, and the session's own state `+0x3CC` as the HOST-SEND-PHASE line names it), the requester's last game
+    /// packet (net_watch; read whether or not our drain runs), and the last probe pings.
+    fn log_refusal(&self, total: u32) {
+        let peer = STANDUP_REFUSED_LAST.load(Ordering::Relaxed);
+        let live = crate::coop::linked_peer() == Some(peer);
+        let ended = if live { None } else { crate::coop::link_ended_ago(peer) };
+        let session = snapshot().map_or_else(
+            || "none".to_string(),
+            |s| {
+                // A one-shot read (at most 20 lines a process): `readable_always`.
+                let state = session_by_handle(&s)
+                    .filter(|&p| crate::door_watch::readable_always(p + 0x3cc, 4))
+                    .map_or_else(|| "?".to_string(), |p| peek::<u32>(p + 0x3cc).to_string());
+                format!("lobby {} protocol {} state {state}", s.lobby, s.protocol)
+            },
+        );
+        let since = |t: Option<Instant>| t.map(|t| t.elapsed());
+        log::info!(
+            "session-probe: standup manager refused P2P session request #{total} from {} | link {}, channel 0 closed {}, \
+             game session {session}, their last game packet {}, last partner ping {}, our ping {}",
+            unseamless_core::diagnostics::peer_tag(peer),
+            link_text(live, ended),
+            ago_text(since(self.end.last_close_at)),
+            ms_ago_text(crate::net_watch::last_in_age(peer)),
+            partner_ping_text(self.suppress_drain, since(self.end.last_recv_at)),
+            ago_text(since(self.end.last_ping_at)),
+        );
+    }
+
+    /// The drop probes of one frame (game thread): roster adds; host: every member at a guest rest or a load end;
+    /// guest: each change of the host member's `+0x68`.
+    ///
+    /// A frame whose member reads are not known (an over-budget OS question) changes nothing: the members seen, the host
+    /// member's state, the rest count and the load count stay as they were, so the next known frame compares with the
+    /// last known one (no false roster add or state change) and a rest or load end is logged then.
+    fn drop_probes(&mut self, snap: Option<&SessionSnapshot>) {
+        let session = snap.and_then(session_by_handle).unwrap_or(0);
+        let seq = crate::world_load::seq();
+        let reads = &mut self.end.reads;
+        let Some(members) =
+            read_members_with(session, image_range(), &mut |a, l| reads.check(a, l, seq, crate::door_watch::readable_now))
+        else {
+            return;
+        };
+        for m in &members {
+            if self.end.members_seen.iter().any(|(p, _)| *p == m.ptr) {
+                continue;
+            }
+            if crate::door_watch::take_line(&ROSTER_LINES, ROSTER_LINES_MAX, "session-probe: roster adds") {
+                let older = older_member(&self.end.members_seen, &members, m).map_or_else(|| "none".to_string(), |p| format!("{p:#x}"));
+                log::info!(
+                    "session-probe: roster add member {:#x} state {} identity {} authed {}; older member for this peer {older}",
+                    m.ptr,
+                    m.state,
+                    identity_text(m.identity),
+                    m.authed,
+                );
+            }
+        }
+        self.end.members_seen = members.iter().map(|m| (m.ptr, m.identity)).collect();
+        let lobby = snap.map_or(LOBBY_NONE, |s| s.lobby);
+        // Host: a guest rested, or this game finished a load.
+        let rests = crate::steam::GUEST_RESTS_FROM_GUESTS.load(Ordering::Relaxed);
+        let rested = rest_seen(self.end.rests, rests);
+        self.end.rests = rests;
+        let loaded = self.end.load_seq.is_some_and(|s| s != seq);
+        self.end.load_seq = Some(seq);
+        if lobby == LOBBY_HOST && (rested || loaded) {
+            self.log_members(if rested { "guest rest" } else { "load end" }, &members);
+        }
+        // Guest: the host member's state.
+        let host = if lobby == LOBBY_CLIENT { members.iter().find(|m| m.host == 1).map(|m| (m.ptr, m.state, m.identity)) } else { None };
+        match host {
+            Some((ptr, state, identity)) => {
+                let before = self.end.host_state;
+                if before != Some((ptr, state)) {
+                    let from = match before {
+                        Some((p, s)) if p == ptr => s.to_string(),
+                        Some((p, s)) => format!("{s} (member {p:#x}; now {ptr:#x})"),
+                        None => "none".to_string(),
+                    };
+                    if crate::door_watch::take_line(&HOST_STATE_LINES, STATE_LINES_MAX, "session-probe: host member states") {
+                        log::info!(
+                            "session-probe: host member +0x68 {from} -> {state} (last receive {})",
+                            ms_ago_text(crate::net_watch::last_in_age(identity))
+                        );
+                    }
+                }
+                self.end.host_state = Some((ptr, state));
+            }
+            None => self.end.host_state = None,
+        }
+    }
+
+    fn log_members(&self, why: &str, members: &[Member]) {
+        if !crate::door_watch::take_line(&MEMBERS_LINES, STATE_LINES_MAX, "session-probe: member states") {
+            return;
+        }
+        let parts: Vec<String> = members
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} +0x68 {}, last packet {}",
+                    identity_text(m.identity),
+                    m.state,
+                    ms_ago_text(crate::net_watch::last_in_age(m.identity))
+                )
+            })
+            .collect();
+        let text = if parts.is_empty() { "no members".to_string() } else { parts.join("; ") };
+        log::info!("session-probe: members at {why}: {text}");
+    }
+}
+
 impl Feature for TransportStandupDriver {
     fn name(&self) -> &'static str {
         "transport-standup-driver"
@@ -7790,7 +8657,8 @@ impl Feature for TransportStandupDriver {
         CSTaskGroupIndex::FrameBegin
     }
 
-    fn on_frame(&mut self, _tick: Tick) {
+    fn on_frame(&mut self, tick: Tick) {
+        self.session_end_tick(tick.frame);
         if self.built {
             self.drive_p2p();
             return;
@@ -7856,7 +8724,9 @@ impl Feature for TransportStandupDriver {
                  {ctxinit_ptr:#x} (holder {holder:#x}, before[+0]={before:#x})",
             );
             let ctxinit: extern "win64" fn(usize) -> usize = std::mem::transmute(ctxinit_ptr);
+            crate::crashdump::call_begin(crate::crashdump::call::CONTEXT_INIT);
             let ret = ctxinit(holder);
+            crate::crashdump::call_end();
             let h0 = (holder as *const usize).read_volatile();
             let h8 = ((holder + 8) as *const usize).read_volatile();
             // Layout confirmed live: [holder+0]=pFn (stays 0x142644b40), [holder+8]=counter, and pFn stores
@@ -7900,7 +8770,9 @@ impl Feature for TransportStandupDriver {
             log::info!("session-probe: transport-standup — service buf (leaked {SVC_SIZE:#x}B) = {buf:#x}");
             let ctor: extern "win64" fn(usize) -> usize =
                 std::mem::transmute(exe_base + SVC_BASE_CTOR_OFFSET);
+            crate::crashdump::call_begin(crate::crashdump::call::SERVICE_CTOR);
             let svc = ctor(buf);
+            crate::crashdump::call_end();
             let vtable = (svc as *const usize).read_volatile();
             log::info!(
                 "session-probe: transport-standup — SteamServiceImpl constructed @ {svc:#x} vtable={vtable:#x} \
@@ -7915,7 +8787,9 @@ impl Feature for TransportStandupDriver {
             if heap == 0 {
                 let make_heap: extern "win64" fn() -> usize =
                     std::mem::transmute(exe_base + HEAP_CREATE_OFFSET);
+                crate::crashdump::call_begin(crate::crashdump::call::HEAP_CREATE);
                 heap = make_heap();
+                crate::crashdump::call_end();
                 heap_global.write_volatile(heap);
                 log::info!("session-probe: transport-standup — created DLNR3D heap = {heap:#x}");
             }
@@ -7927,7 +8801,9 @@ impl Feature for TransportStandupDriver {
             // manager needs no peer; only the connection's Accept does. scan-vtable confirms it's live.
             let alloc: extern "win64" fn(usize, usize, usize) -> usize =
                 std::mem::transmute(exe_base + GAME_ALLOC_OFFSET);
+            crate::crashdump::call_begin(crate::crashdump::call::ALLOC);
             let mgr_buf = alloc(MANAGER_SIZE, 8, heap);
+            crate::crashdump::call_end();
             log::info!(
                 "session-probe: transport-standup — manager buf ({MANAGER_SIZE:#x}B off game heap) = {mgr_buf:#x}"
             );
@@ -7938,7 +8814,11 @@ impl Feature for TransportStandupDriver {
             }
             let mgr_ctor: extern "win64" fn(usize, usize) -> usize =
                 std::mem::transmute(exe_base + MANAGER_CTOR_OFFSET);
+            crate::crashdump::call_begin(crate::crashdump::call::MANAGER_CTOR);
             let mgr = mgr_ctor(mgr_buf, heap);
+            crate::crashdump::call_end();
+            STANDUP_MANAGER.store(mgr, Ordering::Relaxed);
+            crate::crashdump::note_object(crate::crashdump::obj::MANAGER, mgr);
             let mgr_vtable = (mgr as *const usize).read_volatile();
             log::info!(
                 "session-probe: transport-standup — SteamConnectionManager constructed @ {mgr:#x} vtable={mgr_vtable:#x} \
@@ -7952,14 +8832,32 @@ impl Feature for TransportStandupDriver {
             // the P2P callbacks. The prior increment built a *bare standalone* connection with no ring
             // buffers, so the session's activate faulted (INVALID_HANDLE, crashdump 2026-07-04). params:
             // [0]!=0 and [0x18]=count!=0 are the only guards; count=1, ring size 0 => default 0x4b0.
-            let mut params = [0u32; CONN_PARAMS_WORDS];
-            params[0] = 1; // [params+0x00] -> [manager+0x40] (nonzero guard)
-            params[CONN_PARAMS_COUNT_WORD] = 1; // [params+0x18] -> [manager+0x58] = connection count
-            let creator: extern "win64" fn(usize, *const u32) -> bool =
+            // Spec 2026-12-07c/01 (PORT item 126): params+0 becomes manager+0x40, the session-request callback. The
+            // request handler 0x142644860 calls it at 0x14264493b and the admit path 0x142644de0 at 0x142644e7a, the
+            // only calls through a manager field in the manager's code (research 1); both leave on a nonzero answer
+            // before they read its out buffer (research 2). Build 23 passed 1 there as a "nonzero guard": the first
+            // Steam P2P session request after a session ended made the game call address 1 (four guest crashes).
+            // It is now standup_refuse_session, which refuses every request. Once a process (decision 2).
+            if !creator_may_run(&CREATOR_RAN) {
+                log::error!(
+                    "session-probe: transport-standup — the connection creator already ran this process; a second call \
+                     is refused, never made (the P2P dispatcher has 4 slots)"
+                );
+                failed_at = "the connection creator (a second call)";
+                return;
+            }
+            let params = ConnParams { resolve: standup_refuse_session as *const () as usize, ctx: 0, _10: 0, count: 1, ring: 0, _20: [0; 2] };
+            let creator: extern "win64" fn(usize, *const ConnParams) -> bool =
                 std::mem::transmute(exe_base + CONN_CREATOR_OFFSET);
-            let created = creator(mgr, params.as_ptr());
+            crate::crashdump::call_begin(crate::crashdump::call::CONN_CREATOR);
+            let created = creator(mgr, &params);
+            crate::crashdump::call_end();
             log::info!(
-                "session-probe: transport-standup — connection-creator 0x142644510(manager, params{{count=1}}) = {created}",
+                "session-probe: transport-standup — connection-creator 0x142644510(manager, params{{count={}, ring={}, \
+                 callback context {:#x}}}) = {created}",
+                params.count,
+                params.ring,
+                params.ctx,
             );
             if !created {
                 log::error!(
@@ -7967,6 +8865,33 @@ impl Feature for TransportStandupDriver {
                 );
                 failed_at = "the connection creator";
                 return;
+            }
+            // Spec 2026-12-07c/01: read manager+0x40 back. Ours -> one line; anything else -> ours written, one error
+            // line; a write that does not read back -> the standup fails here (the socket layer is not published).
+            let callback_at = (mgr + MANAGER_REQUEST_CALLBACK_OFF) as *mut usize;
+            let before = callback_at.read_volatile();
+            let after_write = if before == params.resolve {
+                None
+            } else {
+                callback_at.write_volatile(params.resolve);
+                Some(callback_at.read_volatile())
+            };
+            match callback_verdict(before, after_write, params.resolve) {
+                CallbackCheck::Ours => log::info!(
+                    "session-probe: standup manager session-request callback = ours (refuses) (landmarks as charted: {})",
+                    REQUEST_LANDMARKS_OK.load(Ordering::Relaxed)
+                ),
+                CallbackCheck::Rewritten(v) => {
+                    log::error!("session-probe: standup manager session-request callback was {v:#x} after the creator - set to ours")
+                }
+                CallbackCheck::Failed(v) => {
+                    log::error!(
+                        "session-probe: standup manager session-request callback could not be set (it reads {v:#x}) - the \
+                         socket layer is not published"
+                    );
+                    failed_at = "the session-request callback";
+                    return;
+                }
             }
             // First connection slot: [manager+0x78] holds the array base; slot 0 = *(manager+0x78) + 0.
             let array_base = ((mgr + CONN_ARRAY_PTR_OFF) as *const usize).read_volatile();
@@ -7978,6 +8903,7 @@ impl Feature for TransportStandupDriver {
                 return;
             }
             let conn = array_base;
+            crate::crashdump::note_object(crate::crashdump::obj::CONNECTION, conn);
             // Bind ONLY the peer SteamID64 at +0x128 (the ctor zero-inits it; the session's connect path
             // keys on it). Do NOT touch +0x8 — on a *creator-built* connection [conn+0x8] is a DLNW3D
             // sub-object carrying a DLLightMutex (the session locks [[conn+8]+8]); the bare-ctor "+0x8 =
@@ -8020,7 +8946,10 @@ impl Feature for TransportStandupDriver {
             }
             let sm_ctor: extern "win64" fn(usize) -> usize =
                 std::mem::transmute(exe_base + SOCKMGR_CTOR_OFFSET);
+            crate::crashdump::call_begin(crate::crashdump::call::SOCKMGR_CTOR);
             let socketmgr = sm_ctor(sm_buf);
+            crate::crashdump::call_end();
+            crate::crashdump::note_object(crate::crashdump::obj::SOCKET_MANAGER, socketmgr);
             let sm_vtable = (socketmgr as *const usize).read_volatile();
             log::info!(
                 "session-probe: transport-standup — MTInternalThreadSteamSocketManager ctored @ {socketmgr:#x} \
@@ -8033,7 +8962,10 @@ impl Feature for TransportStandupDriver {
             }
             let wrap_init: extern "win64" fn(usize, usize) -> usize =
                 std::mem::transmute(exe_base + WRAPPER_INIT_OFFSET);
+            crate::crashdump::call_begin(crate::crashdump::call::WRAPPER_INIT);
             let wrapper = wrap_init(wrap_buf, socketmgr);
+            crate::crashdump::call_end();
+            crate::crashdump::note_object(crate::crashdump::obj::WRAPPER, wrapper);
             // The builder overwrites the init's transient vtable (0x1430ef980) with the final one.
             ((wrapper) as *mut usize).write_volatile(exe_base + WRAPPER_VTABLE_OFFSET);
             let wrap_vt = (wrapper as *const usize).read_volatile();
@@ -8047,6 +8979,11 @@ impl Feature for TransportStandupDriver {
         }));
         self.iface = resolved_iface;
         GAME_P2P_IFACE.store(resolved_iface, Ordering::Relaxed);
+        crate::crashdump::note_object(crate::crashdump::obj::STEAM_NETWORKING, resolved_iface);
+        // Spec 2026-12-07c/01: the dispatcher's four slots after the standup (ours named).
+        if CREATOR_RAN.load(Ordering::Relaxed) {
+            log_dispatcher_slots("after the standup");
+        }
         if rebuild {
             if steps_done {
                 STANDUP_STEPS.store(1, Ordering::Relaxed);
@@ -8104,7 +9041,10 @@ impl TransportStandupDriver {
                     let vtable = (iface as *const usize).read_volatile();
                     let close: extern "win64" fn(usize, u64, i32) -> bool =
                         std::mem::transmute(((vtable + ISTEAM_CLOSE_CHANNEL_SLOT) as *const usize).read_volatile());
-                    close(iface, gone, P2P_PROBE_CHANNEL)
+                    crate::crashdump::call_begin(crate::crashdump::call::STEAM_CLOSE);
+                    let closed = close(iface, gone, P2P_PROBE_CHANNEL);
+                    crate::crashdump::call_end();
+                    closed
                 })
                 .unwrap_or(false);
                 self.accepted_for = 0;
@@ -8119,6 +9059,10 @@ impl TransportStandupDriver {
                         unseamless_core::diagnostics::peer_tag(gone),
                     );
                 }
+                // Spec 2026-12-07c/01: the ping block around the close and the dispatcher's slots.
+                self.end.last_close_at = Some(Instant::now());
+                ping_event(PingEvent::ChannelClosed);
+                log_dispatcher_slots("channel 0 closed");
             }
         }
         let Some(peer) = target else {
@@ -8156,6 +9100,10 @@ impl TransportStandupDriver {
         let symmetric = self.symmetric;
         let suppress_syn = self.suppress_syn;
         let mut accepted_ok = false;
+        // Spec 2026-12-07c/01: this tick's sends and receive, for the ping ring after the closure.
+        let mut ping_sent: Option<bool> = None;
+        let mut syn_sent: Option<Option<bool>> = None;
+        let mut got_recv = false;
         // Build the plaintext type-5 payload on a throttle. The retained native FsdpConnection encodes and
         // sends it after the legacy-P2P maintenance block below.
         let type5_payload = if self.send_type5 && self.type5_send_throttle.tick() {
@@ -8179,7 +9127,9 @@ impl TransportStandupDriver {
                 std::mem::transmute(slot(ISTEAM_READ_SLOT));
 
             if do_accept {
+                crate::crashdump::call_begin(crate::crashdump::call::STEAM_ACCEPT);
                 let ok = accept(iface, peer);
+                crate::crashdump::call_end();
                 accepted_ok = true;
                 log::info!(
                     "session-probe: game-p2p — AcceptP2PSessionWithUser(peer {}) = {ok}",
@@ -8195,12 +9145,19 @@ impl TransportStandupDriver {
                 let mut buf = [0u8; 256];
                 let mut size: u32 = 0;
                 for _ in 0..16 {
-                    if !is_avail(iface, &mut size, P2P_PROBE_CHANNEL) {
+                    crate::crashdump::call_begin(crate::crashdump::call::STEAM_READ);
+                    let avail = is_avail(iface, &mut size, P2P_PROBE_CHANNEL);
+                    crate::crashdump::call_end();
+                    if !avail {
                         break;
                     }
                     let mut remote: u64 = 0;
                     let mut got: u32 = 0;
-                    if read(iface, buf.as_mut_ptr(), buf.len() as u32, &mut got, &mut remote, P2P_PROBE_CHANNEL) {
+                    crate::crashdump::call_begin(crate::crashdump::call::STEAM_READ);
+                    let read_one = read(iface, buf.as_mut_ptr(), buf.len() as u32, &mut got, &mut remote, P2P_PROBE_CHANNEL);
+                    crate::crashdump::call_end();
+                    if read_one {
+                        got_recv = true;
                         let n = (got as usize).min(buf.len());
                         log::info!(
                             "session-probe: game-p2p — RECV {n}B from peer {}: {:?} <<< GAME LEGACY P2P WORKS OFFLINE",
@@ -8226,21 +9183,33 @@ impl TransportStandupDriver {
                 let mut syn = [0u8; 14];
                 syn[0] = 0x0e;
                 syn[1] = 0x40;
+                crate::crashdump::call_begin(crate::crashdump::call::STEAM_SEND);
                 let ok = send(iface, peer, syn.as_ptr(), syn.len() as u32, P2P_SEND_RELIABLE, GAME_WORKER_CHANNEL);
+                crate::crashdump::call_end();
+                syn_sent = Some(Some(ok));
                 log::info!(
                     "session-probe: game-p2p — sent real 14B DLNW3D SYN [0x0e,0x40,..] to peer {} on channel {GAME_WORKER_CHANNEL} = {ok} \
                      (trips the peer's host-admit 0x142644de0 + feeds its pump — the channel the worker drains)",
                     unseamless_core::diagnostics::peer_tag(peer),
                 );
             } else if (!is_host || symmetric) && do_ping && suppress_syn {
-                log::debug!(
-                    "session-probe: game-p2p — SYN SUPPRESSED (suppress_syn) — letting the game's own endpoint \
-                     connect flow drive channel {GAME_WORKER_CHANNEL} (option-a experiment)"
-                );
+                syn_sent = Some(None);
+                // Spec 2026-12-07c/11 (`log_budgets`): counted; the line once a process.
+                let budgets = crate::solo_rules::live_log_budgets();
+                if budgets {
+                    let _ = with_beat(peer, |b| b.syn = b.syn.saturating_add(1));
+                }
+                if !budgets || !SYN_SAID.swap(true, Ordering::Relaxed) {
+                    log::debug!(
+                        "session-probe: game-p2p — SYN SUPPRESSED (suppress_syn) — letting the game's own endpoint \
+                         connect flow drive channel {GAME_WORKER_CHANNEL} (option-a experiment)"
+                    );
+                }
             }
             // Throttled outbound reliable ping.
             if do_ping {
                 let payload = format!("USC-GAMEP2P#{seq}");
+                crate::crashdump::call_begin(crate::crashdump::call::STEAM_SEND);
                 let ok = send(
                     iface,
                     peer,
@@ -8249,10 +9218,15 @@ impl TransportStandupDriver {
                     P2P_SEND_RELIABLE,
                     P2P_PROBE_CHANNEL,
                 );
-                log::info!(
-                    "session-probe: game-p2p — SendP2PPacket #{seq} to peer {} = {ok}",
-                    unseamless_core::diagnostics::peer_tag(peer),
-                );
+                crate::crashdump::call_end();
+                ping_sent = Some(ok);
+                // Spec 2026-12-07c/11 (`log_budgets`): the steady pings are counted (net_watch's stats line).
+                if !crate::solo_rules::live_log_budgets() || ping_heartbeat(peer, ok) {
+                    log::info!(
+                        "session-probe: game-p2p — SendP2PPacket #{seq} to peer {} = {ok}",
+                        unseamless_core::diagnostics::peer_tag(peer),
+                    );
+                }
                 // Rejoin probe (`rejoin_watch`): this ping went out after the side channel's link to that player
                 // ended (test 8: the survivor's sends after a goodbye opened a new Steam connection to a gone player).
                 if crate::solo_rules::live_rejoin_watch()
@@ -8279,6 +9253,19 @@ impl TransportStandupDriver {
         }
         if do_ping {
             self.ping_seq = seq;
+        }
+        // Spec 2026-12-07c/01: the ping ring (both roles; written only around a session-end event) and the last ping
+        // times the refusal line names.
+        let now = Instant::now();
+        if got_recv {
+            self.end.last_recv_at = Some(now);
+        }
+        if let Some(syn) = syn_sent {
+            ping_note(seq, peer, syn.map_or(PingKind::SynSuppressed, PingKind::Syn));
+        }
+        if let Some(ok) = ping_sent {
+            self.end.last_ping_at = Some(now);
+            ping_note(seq, peer, PingKind::Ping(ok));
         }
         // Host-side joiner-member drive: keep a member in the pending-conn queue for the peer while it's
         // linked, so the game's per-frame pump can build the member's endpoint (member+0x130) once the
@@ -8434,7 +9421,9 @@ impl TransportStandupDriver {
             let key: u64 = self_id;
             let add: extern "win64" fn(usize, *const u64, *const u64, u8) -> u8 =
                 std::mem::transmute(add_peer);
+            crate::crashdump::call_begin(crate::crashdump::call::ADD_PEER);
             let ret = add(session, &peer_info, &key, 0);
+            crate::crashdump::call_end();
             let (pend_a0, pend_a1) = (rq(session + 0x4f0), rq(session + 0x4f8));
             // Log the first fire, plus any time the pending queue grew (a fresh member was actually enqueued
             // this call — vs a dedup no-op once the member persists). Keeps the re-fire throttle quiet.
@@ -8600,6 +9589,76 @@ static VETO_LINES: Mutex<GapCap> = Mutex::new(GapCap::new());
 /// Every other rejoin line kind: 20 a session ([`crate::door_watch::take_line`]).
 const REJOIN_LINES_MAX: u32 = 20;
 static P2P_AFTER_END_LINES: AtomicU32 = AtomicU32::new(0);
+
+// docs/plans/2026-12-07c/11-logs-that-last-and-fewer-hitches.md decision 2 (live switch `log_budgets`): the game-p2p
+// probe's steady heartbeat lines ("SendP2PPacket #N ... = true" every 2 s, 1,146 lines on the host; "SYN SUPPRESSED"
+// every 2 s on the guest) are counted for net_watch's stats line instead of logged one by one. A ping's own line is still
+// written for the first ping to a peer and whenever its result changes (a refused send is an event); the pings around a
+// link end, a channel close, a refused request or a leave are spec 01's (`PING_RING`), untouched here.
+//
+// Review of the spec: the counts and the last written result are kept per peer. One process-wide count gave every peer's
+// pings to the first stats line that came due, and one last (peer, result) gave every ping its own line again as soon as
+// two peers' pings took turns (a session of three or more).
+
+/// One peer's probe pings since its last stats line, and the result of its last ping that got its own line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Beat {
+    sent: u32,
+    refused: u32,
+    syn: u32,
+    shown: Option<bool>,
+}
+
+impl Beat {
+    /// A probe ping's result, counted (pure): true when it gets its own line (the first ping to this peer, or a result
+    /// that differs from the last one written).
+    fn ping(&mut self, ok: bool) -> bool {
+        if ok {
+            self.sent = self.sent.saturating_add(1);
+        } else {
+            self.refused = self.refused.saturating_add(1);
+        }
+        if self.shown == Some(ok) {
+            return false;
+        }
+        self.shown = Some(ok);
+        true
+    }
+
+    /// The counts since the last take, started over (the last written result stays).
+    fn take(&mut self) -> (u32, u32, u32) {
+        let out = (self.sent, self.refused, self.syn);
+        (self.sent, self.refused, self.syn) = (0, 0, 0);
+        out
+    }
+}
+
+/// The peers' [`Beat`]s; at most [`HEARTBEAT_PEERS`] are kept (a peer past that is neither counted nor logged).
+static HEARTBEATS: Mutex<Option<std::collections::HashMap<u64, Beat>>> = Mutex::new(None);
+const HEARTBEAT_PEERS: usize = 16;
+/// The one "SYN SUPPRESSED" line of a process with `log_budgets` (the mode is known; the rest are counted).
+static SYN_SAID: AtomicBool = AtomicBool::new(false);
+
+/// `f` on `peer`'s [`Beat`] (try_lock: a busy table gives None).
+fn with_beat<R>(peer: u64, f: impl FnOnce(&mut Beat) -> R) -> Option<R> {
+    let mut g = HEARTBEATS.try_lock().ok()?;
+    let map = g.get_or_insert_with(std::collections::HashMap::new);
+    if map.len() >= HEARTBEAT_PEERS && !map.contains_key(&peer) {
+        return None;
+    }
+    Some(f(map.entry(peer).or_default()))
+}
+
+/// `peer`'s probe pings sent, refused and SYN-suppressed since the last call (net_watch's stats line for that peer).
+pub(crate) fn take_heartbeat_counts(peer: u64) -> (u32, u32, u32) {
+    let Ok(mut g) = HEARTBEATS.try_lock() else { return (0, 0, 0) };
+    g.as_mut().and_then(|m| m.get_mut(&peer)).map(Beat::take).unwrap_or_default()
+}
+
+/// A probe ping's line with `log_budgets` on: counted for its peer, and written only when [`Beat::ping`] says so.
+fn ping_heartbeat(peer: u64, ok: bool) -> bool {
+    with_beat(peer, |b| b.ping(ok)).unwrap_or(false)
+}
 /// Stack bytes above the return address scanned for return-address candidates, and how many are printed.
 const VETO_STACK_SCAN: usize = 0x200;
 const VETO_STACK_RETURNS: usize = 4;
@@ -9243,7 +10302,9 @@ fn build_socket_layer() -> bool {
         return fail("the socket manager", "its allocation returned 0");
     }
     let sm_ctor: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(image + SOCKMGR_CTOR_OFFSET) };
+    crate::crashdump::call_begin(crate::crashdump::call::SOCKMGR_CTOR);
     let socketmgr = sm_ctor(sm_buf);
+    crate::crashdump::call_end();
     if socketmgr < 0x10000 {
         return fail("the socket manager", "its constructor returned 0");
     }
@@ -9261,7 +10322,9 @@ fn build_socket_layer() -> bool {
         return fail("the wrapper", "its allocation returned 0 (the socket manager is left unused)");
     }
     let wrap_init: extern "win64" fn(usize, usize) -> usize = unsafe { std::mem::transmute(image + WRAPPER_INIT_OFFSET) };
+    crate::crashdump::call_begin(crate::crashdump::call::WRAPPER_INIT);
     let wrapper = wrap_init(wrap_buf, socketmgr);
+    crate::crashdump::call_end();
     if wrapper < 0x10000 {
         return fail("the wrapper", "its init returned 0");
     }
@@ -9269,6 +10332,8 @@ fn build_socket_layer() -> bool {
     // SAFETY: `wrapper` is the 0x10-byte object just made; its vtable is its first qword.
     unsafe { (wrapper as *mut usize).write_volatile(image + WRAPPER_VTABLE_OFFSET) };
     SPARE.store(wrapper, Ordering::Relaxed);
+    crate::crashdump::note_object(crate::crashdump::obj::SOCKET_MANAGER, socketmgr);
+    crate::crashdump::note_object(crate::crashdump::obj::WRAPPER, wrapper);
     if crate::door_watch::take_line(&SOCKET_BUILD_LINES, REJOIN_LINES_MAX, "session-probe: rejoin — socket layer builds") {
         log::info!("session-probe: rejoin — socket layer rebuilt (step 6): wrapper {wrapper:#x}");
     }
@@ -9344,6 +10409,7 @@ fn land_socket_holder(container: usize, overwrite: bool) -> Landing {
     }
     *LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Landed { container, holder, wrapper, socketmgr });
     HOLDER_LANDED.store(holder, Ordering::Relaxed);
+    crate::crashdump::note_object(crate::crashdump::obj::HOLDER, holder);
     // A released holder's address handed out again: this one is ours and live, never "released by the game".
     CLEANED.lock().unwrap_or_else(|e| e.into_inner()).retain(|&h| h != holder);
     Landing::Landed { holder, service }
@@ -9628,7 +10694,10 @@ pub(crate) fn game_p2p_state(peer: u64) -> String {
         let vtable = (iface as *const usize).read_volatile();
         let f: extern "win64" fn(usize, u64, *mut u8) -> bool =
             std::mem::transmute(((vtable + ISTEAM_STATE_SLOT) as *const usize).read_volatile());
-        f(iface, peer, st.as_mut_ptr())
+        crate::crashdump::call_begin(crate::crashdump::call::STEAM_STATE);
+        let got = f(iface, peer, st.as_mut_ptr());
+        crate::crashdump::call_end();
+        got
     }))
     .unwrap_or(false);
     if !got {
@@ -9657,6 +10726,40 @@ fn last_p2p_state_text(peer: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-07c/11 decision 2 (`log_budgets`): a probe ping's own line only for the first ping to a peer or a
+    /// changed result; the steady ones are counted.
+    #[test]
+    fn only_a_changed_probe_ping_gets_its_own_line() {
+        let mut b = Beat::default();
+        assert!(b.ping(true), "the first ping");
+        assert!(!b.ping(true), "steady");
+        assert!(b.ping(false), "a refused send");
+        assert!(!b.ping(false), "still refused: counted");
+        assert!(b.ping(true), "sent again");
+        assert_eq!(b.take(), (3, 2, 0));
+        assert_eq!(b.take(), (0, 0, 0), "taken");
+        assert!(!b.ping(true), "the last written result stays after a take");
+    }
+
+    /// Review of spec 2026-12-07c/11: two peers' pings taking turns are each steady for their own peer, and each peer's
+    /// stats line takes only its own counts.
+    #[test]
+    fn heartbeat_counts_are_kept_per_peer() {
+        let (a, b) = (0x0110_0001_0000_0a01u64, 0x0110_0001_0000_0b02u64);
+        let _ = take_heartbeat_counts(a);
+        let _ = take_heartbeat_counts(b);
+        let mut lines = 0;
+        for _ in 0..5 {
+            lines += usize::from(ping_heartbeat(a, true));
+            lines += usize::from(ping_heartbeat(b, true));
+        }
+        assert_eq!(lines, 2, "the first ping to each peer only");
+        assert_eq!(with_beat(b, |x| x.syn += 2), Some(()));
+        assert_eq!(take_heartbeat_counts(a), (5, 0, 0), "a's line takes a's pings only");
+        assert_eq!(take_heartbeat_counts(b), (5, 0, 2));
+        assert_eq!(take_heartbeat_counts(0x0110_0001_0000_0c03), (0, 0, 0), "a peer never pinged");
+    }
 
     /// Spec 2026-12-07b/06 (C2): the ping channel closes once when the target goes, changes or its link ended.
     #[test]
@@ -11130,5 +12233,247 @@ mod tests {
         assert_eq!(&desc[0x2c..0x38], &cfg[0x38..0x44]);
         assert_eq!(desc[0x3c], cfg[0x44]);
         assert!(desc[0x38..0x3c].iter().chain(&desc[0x3d..]).all(|b| *b == 0), "nothing else is written");
+    }
+
+    // --- docs/plans/2026-12-07c/01-session-end-never-crashes.md ---------------------------------------------------
+
+    /// The creator's params as the game copies them: 0x30 bytes, the callback at +0, its context at +8, the count at
+    /// +0x18 and the ring size at +0x1C.
+    #[test]
+    fn conn_params_layout() {
+        assert_eq!(size_of::<ConnParams>(), 0x30);
+        assert_eq!(std::mem::offset_of!(ConnParams, resolve), 0);
+        assert_eq!(std::mem::offset_of!(ConnParams, ctx), 8);
+        assert_eq!(std::mem::offset_of!(ConnParams, count), 0x18);
+        assert_eq!(std::mem::offset_of!(ConnParams, ring), 0x1c);
+        let p = ConnParams { resolve: standup_refuse_session as *const () as usize, ctx: 0, _10: 0, count: 1, ring: 0, _20: [0; 2] };
+        assert!(p.resolve != 0 && p.count != 0, "the creator's two guards pass");
+        assert_ne!(p.resolve, 1, "never build 23's address 1");
+    }
+
+    /// The callback refuses (nonzero), counts and keeps the last requester.
+    #[test]
+    fn standup_refuse_session_refuses_and_counts() {
+        let before = STANDUP_REFUSED.load(Ordering::Relaxed);
+        let mut out = [0u8; 0x80];
+        assert_ne!(standup_refuse_session(0x1100_0010_0000_0007, out.as_mut_ptr(), 0), 0);
+        assert!(STANDUP_REFUSED.load(Ordering::Relaxed) > before);
+        assert_eq!(STANDUP_REFUSED_LAST.load(Ordering::Relaxed), 0x1100_0010_0000_0007);
+        assert!(out.iter().all(|b| *b == 0), "the out buffer is never written");
+    }
+
+    /// The once-flag: the first call may run, every later one is refused.
+    #[test]
+    fn the_creator_runs_once() {
+        let flag = AtomicBool::new(false);
+        assert!(creator_may_run(&flag));
+        assert!(!creator_may_run(&flag));
+        assert!(!creator_may_run(&flag));
+    }
+
+    /// The read-back: ours as copied, another value rewritten, a rewrite that does not hold fails.
+    #[test]
+    fn the_callback_read_back_decides() {
+        const OURS: usize = 0x7ff8_1234_5000;
+        assert_eq!(callback_verdict(OURS, None, OURS), CallbackCheck::Ours);
+        assert_eq!(callback_verdict(1, Some(OURS), OURS), CallbackCheck::Rewritten(1));
+        assert_eq!(callback_verdict(1, Some(1), OURS), CallbackCheck::Failed(1));
+        assert_eq!(callback_verdict(0, None, OURS), CallbackCheck::Failed(0));
+    }
+
+    /// Build 23's channel-0 close table still holds (spec 2026-12-07b/06 C2, decision 3).
+    #[test]
+    fn ping_close_unchanged() {
+        const A: u64 = 0x1100_0010_0000_0001;
+        const B: u64 = 0x1100_0010_0000_0002;
+        assert_eq!(ping_close(0, Some(A), true), None);
+        assert_eq!(ping_close(A, Some(A), false), None);
+        assert_eq!(ping_close(A, None, false), Some(A));
+        assert_eq!(ping_close(A, Some(B), false), Some(A));
+        assert_eq!(ping_close(A, Some(A), true), Some(A));
+    }
+
+    /// The dispatcher dump's names: 0, ours, an exe rva, FOREIGN.
+    #[test]
+    fn dispatcher_slot_naming() {
+        let image = 0x1_4000_0000usize;
+        let code = [(image + 0x1000, image + 0x0300_0000)];
+        let ours = (0x7ff8_0000_0000usize, 0x7ff8_0100_0000usize);
+        assert_eq!(code_name(0, image, &code, ours), "0");
+        assert_eq!(code_name(image + 0x2643cb0, image, &code, ours), "rva 0x2643cb0");
+        assert_eq!(code_name(0x7ff8_0000_4000, image, &code, ours), "ours");
+        assert_eq!(code_name(0x7ffa_0000_1000, image, &code, ours), "FOREIGN 0x7ffa00001000");
+        // Inside the image but not its code (data) is not the game's code.
+        assert_eq!(code_name(image + 0x0400_0000, image, &code, ours), "FOREIGN 0x144000000");
+        assert_eq!(code_name(1, image, &code, ours), "FOREIGN 0x1");
+    }
+
+    fn ping(seq: u32, at_ms: u64) -> PingEntry {
+        PingEntry { seq, at_ms, peer: 0x1100_0010_0000_0003, kind: PingKind::Ping(true) }
+    }
+
+    /// The ring keeps 5 s of pings; an event writes them once and the next 5 s of pings; the caps hold.
+    #[test]
+    fn ping_ring_flushes_around_a_link_end() {
+        let mut ring = PingRing::new();
+        // Pings every second, nothing logged as they happen.
+        for i in 0..8u32 {
+            assert_eq!(ring.note(ping(i, u64::from(i) * 1000), u64::from(i) * 1000), None);
+        }
+        // The link ends at 7.5 s: pings 3..7 (2.5 s .. 7 s old 5 s back) are written, the older ones are gone.
+        let block = ring.event(PingEvent::LinkEnd, 7500).expect("a block");
+        assert!(block.starts_with("session-probe: pings around link end: #3 "), "{block}");
+        assert!(block.contains("#7 ") && !block.contains("#2 "), "{block}");
+        assert_eq!(block.matches("sent = true").count(), 5, "{block}");
+        // The next ping inside the window is logged after the event.
+        let line = ring.note(ping(8, 8000), 8000).expect("a follow line");
+        assert!(line.starts_with("session-probe: ping #8 ") && line.contains("+0.50 s after link end"), "{line}");
+        // A second event inside the window only extends it (no second block of the same pings).
+        assert_eq!(ring.event(PingEvent::ChannelClosed, 9000), None);
+        assert!(ring.note(ping(9, 13_500), 13_500).is_some(), "extended to 14 s");
+        assert_eq!(ring.note(ping(10, 14_500), 14_500), None, "the window is over");
+        // A later event writes only the pings not written yet.
+        let block = ring.event(PingEvent::Teardown, 15_000).expect("a block");
+        assert!(block.contains("#10 ") && !block.contains("#9 "), "{block}");
+        // No pings at all: one line says so.
+        let mut empty = PingRing::new();
+        assert_eq!(
+            empty.event(PingEvent::RefusedRequest, 1000).as_deref(),
+            Some("session-probe: pings around refused request: none in the last 5 s")
+        );
+
+        // The per-event cap: 60 pings in the last 5 s, 40 written.
+        let mut busy = PingRing::new();
+        for i in 0..60u32 {
+            busy.note(ping(i, u64::from(i) * 10), u64::from(i) * 10);
+        }
+        let block = busy.event(PingEvent::LeaveRequest, 700).expect("a block");
+        assert_eq!(block.matches("sent = true").count(), PING_EVENT_MAX as usize);
+        assert_eq!(busy.note(ping(60, 800), 800), None, "the event's cap is spent");
+        // The process cap: never more than PING_SESSION_MAX ping lines.
+        let mut lines = 0usize;
+        let mut ring = PingRing::new();
+        let mut t = 0u64;
+        for round in 0..40u32 {
+            for i in 0..30u32 {
+                t += 100;
+                if ring.note(ping(round * 100 + i, t), t).is_some() {
+                    lines += 1;
+                }
+            }
+            t += 6000;
+            if let Some(b) = ring.event(PingEvent::LinkEnd, t) {
+                lines += b.matches("sent = true").count();
+            }
+        }
+        assert!(lines <= PING_SESSION_MAX as usize, "{lines}");
+        assert_eq!(ring.lines, PING_SESSION_MAX);
+    }
+
+    /// The refusal line: new refusals, and none in the last second.
+    #[test]
+    fn the_refusal_line_is_due_once_a_second() {
+        assert!(!refusal_line_due(0, 0, None));
+        assert!(refusal_line_due(1, 0, None));
+        assert!(!refusal_line_due(3, 1, Some(Duration::from_millis(400))));
+        assert!(refusal_line_due(3, 1, Some(Duration::from_secs(1))));
+        assert!(!refusal_line_due(3, 3, Some(Duration::from_secs(9))));
+        assert_eq!(link_text(true, None), "live");
+        assert_eq!(link_text(false, Some(Duration::from_millis(2500))), "ended 2.5 s ago");
+        assert_eq!(link_text(false, None), "none");
+        assert_eq!(ago_text(None), "never");
+        assert_eq!(ms_ago_text(Some(Duration::from_millis(320))), "320 ms ago");
+    }
+
+    /// The drop probes' decisions: a guest rest, a plausible member, an older member of the same peer.
+    #[test]
+    fn the_drop_probes_decide() {
+        assert!(!rest_seen(u32::MAX, 3), "the first reading is a baseline");
+        assert!(!rest_seen(3, u32::MAX));
+        assert!(!rest_seen(3, 3));
+        assert!(rest_seen(3, 4));
+        let image = (0x1_4000_0000usize, 0x1_4600_0000usize);
+        assert!(member_plausible(0x2_0000_1000, 0x1_4320_0000, image));
+        assert!(!member_plausible(0x2_0000_1004, 0x1_4320_0000, image), "unaligned");
+        assert!(!member_plausible(0x2_0000_1000, 0x7ff8_0000_0000, image), "vtable outside the image");
+        assert!(!member_plausible(0x8000, 0x1_4320_0000, image), "not a heap pointer");
+        let member = |ptr: usize, identity: u64| Member { ptr, state: 1, identity, host: 0, authed: 0 };
+        let m = member(0x2_0000_2000, 7);
+        assert_eq!(older_member(&[(0x2_0000_1000, 7)], &[m], &m), Some(0x2_0000_1000));
+        assert_eq!(older_member(&[(0x2_0000_2000, 7)], &[m], &m), None, "itself is no older member");
+        assert_eq!(older_member(&[], &[m, member(0x2_0000_3000, 7)], &m), Some(0x2_0000_3000));
+        assert_eq!(older_member(&[(0x2_0000_1000, 8)], &[m], &m), None);
+        assert_eq!(older_member(&[(0x2_0000_1000, 0)], &[member(0x2_0000_2000, 0)], &member(0x2_0000_2000, 0)), None);
+    }
+
+    /// Cross review (spec 2026-12-07c/01): an over-budget memory question makes the frame unknown, never "no members";
+    /// definite answers (no session, an empty vector, an unreadable member) stay answers.
+    #[test]
+    fn a_missed_member_read_is_not_no_members() {
+        let image = (0x1_4000_0000usize, 0x1_4600_0000usize);
+        let make_member = |state: u64, identity: u64, host: u64| {
+            let mut m = vec![0u64; 0x30];
+            m[0] = 0x1_4320_0000;
+            m[0x68 / 8] = state;
+            m[0x80 / 8] = identity;
+            m[0x150 / 8] = host;
+            m[0x168 / 8] = 1;
+            m
+        };
+        let (a, b) = (make_member(2, 7, 1), make_member(1, 8, 0));
+        let vector = [a.as_ptr() as usize, b.as_ptr() as usize];
+        let mut session = vec![0u64; 0x100];
+        session[0x4f0 / 8] = vector.as_ptr() as u64;
+        session[0x4f8 / 8] = (vector.as_ptr() as usize + 16) as u64;
+        let s = session.as_ptr() as usize;
+        let all = read_members_with(s, image, &mut |_, _| Some(true)).expect("known");
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].state, all[0].identity, all[0].host, all[0].authed), (2, 7, 1, 1));
+        assert_eq!((all[1].state, all[1].identity, all[1].host), (1, 8, 0));
+        let second = b.as_ptr() as usize;
+        assert_eq!(read_members_with(s, image, &mut |p, _| (p != second).then_some(true)), None, "a member not known now");
+        assert_eq!(read_members_with(s, image, &mut |p, _| (p != s + 0x4f0).then_some(true)), None, "the vector not known now");
+        let one = read_members_with(s, image, &mut |p, _| Some(p != second)).expect("known");
+        assert_eq!(one.iter().map(|m| m.identity).collect::<Vec<_>>(), vec![7], "an unreadable member is left out");
+        assert_eq!(read_members_with(0, image, &mut |_, _| None), Some(Vec::new()), "no session");
+        assert_eq!(read_members_with(s, (0, 0), &mut |_, _| None), Some(Vec::new()), "not booted");
+        session[0x4f8 / 8] = session[0x4f0 / 8];
+        assert_eq!(read_members_with(session.as_ptr() as usize, image, &mut |_, _| Some(true)), Some(Vec::new()), "empty vector");
+        session[0x4f8 / 8] = session[0x4f0 / 8] + 4;
+        assert_eq!(read_members_with(session.as_ptr() as usize, image, &mut |_, _| Some(true)), None, "a torn vector");
+    }
+
+    /// Cross review (spec 2026-12-07c/01): the drop probe asks about each address once per load; a None is not kept.
+    #[test]
+    fn the_member_reads_are_kept_per_load() {
+        let mut reads = MemberReads::new();
+        let asks = std::cell::Cell::new(0u32);
+        let yes = |_: usize, _: usize| {
+            asks.set(asks.get() + 1);
+            Some(true)
+        };
+        assert_eq!(reads.check(0x2_0000_1000, 0x170, 5, yes), Some(true));
+        assert_eq!(reads.check(0x2_0000_1000, 0x170, 5, yes), Some(true));
+        assert_eq!(reads.check(0x2_0000_1000, 0x10, 5, yes), Some(true), "a shorter read is covered");
+        assert_eq!(asks.get(), 1, "steady frames ask nobody");
+        assert_eq!(reads.check(0x2_0000_1000, 0x200, 5, yes), Some(true), "a longer read is asked");
+        assert_eq!(asks.get(), 2);
+        assert_eq!(reads.check(0x2_0000_1000, 0x170, 6, yes), Some(true), "a new load asks again");
+        assert_eq!(asks.get(), 3);
+        assert_eq!(reads.check(0x2_0000_2000, 8, 6, |_, _| None), None, "over the budget");
+        assert_eq!(reads.check(0x2_0000_2000, 8, 6, |_, _| Some(false)), Some(false), "a None was not kept");
+        assert_eq!(reads.check(0x2_0000_2000, 16, 6, yes), Some(false), "a refusal covers a longer read");
+        assert_eq!(asks.get(), 3);
+        for i in 0..(MEMBER_READS_KEPT * 2) {
+            let _ = reads.check(0x3_0000_0000 + i * 0x1000, 8, 6, |_, _| Some(true));
+        }
+        assert!(reads.answers.len() <= MEMBER_READS_KEPT, "bounded");
+    }
+
+    #[test]
+    fn the_refusal_line_says_when_our_drain_is_off() {
+        assert_eq!(partner_ping_text(true, None), "not read (our drain is off)");
+        assert_eq!(partner_ping_text(false, None), "never");
+        assert_eq!(partner_ping_text(true, Some(Duration::from_millis(1500))), "1.5 s ago");
     }
 }

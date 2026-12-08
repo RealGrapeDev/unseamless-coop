@@ -402,6 +402,18 @@ pub(super) fn hold_off(id: u32, ret: usize, story: bool, home: bool) -> bool {
     .is_some()
 }
 
+/// This module's frame count (bumped by [`tick`]): "the same frame" for flag_sync's re-assert test (docs/plans/
+/// 2026-12-07c/08-world-mirror-npcs.md decision 5).
+pub(super) fn frame() -> u32 {
+    FRAME.load(Ordering::Relaxed)
+}
+
+/// An on that only re-asserted `id` (the batch setter's off of the same id in this frame, flag_sync's `note_on`):
+/// nothing changed, so the held off of `id` is dropped, not shared.
+pub(super) fn drop_off(id: u32) {
+    let _ = with_buf(|b| b.offs.retain(|o| o.id != id));
+}
+
 /// A shareable flag turned on (after_set). A story flag: true when it made a step (sent at the frame's end instead of
 /// the flag). A map-block flag (`map`): its step waits with it for the settle.
 pub(super) fn step_on(new: u32, map: bool, home: bool) -> bool {

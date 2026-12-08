@@ -272,6 +272,24 @@ fn at_ingame_update() {
     }
 }
 
+/// The ids of the map blocks this game has loaded, when the byte-checked calls behind [`loaded_blocks`] are ready
+/// (world_mirror.rs: a guest's spot flag groups). None before the install found them.
+pub(crate) fn blocks_now() -> Option<Vec<u32>> {
+    let base = BASE.load(Ordering::Relaxed);
+    (base != 0 && READY.load(Ordering::Relaxed)).then(|| loaded_blocks(base))
+}
+
+/// Whether the two game functions [`loaded_blocks`] calls read as charted (sign_watch asks before it lists blocks; the
+/// instant join's own callers run only after its install checked every call).
+pub(crate) fn loaded_blocks_checked(base: usize) -> bool {
+    ["allocator", "loaded blocks"].iter().all(|name| {
+        CALLS.iter().find(|(n, _, _)| n == name).is_some_and(|(_, v, bytes)| {
+            let site = va(base, *v);
+            (0..bytes.len()).all(|i| peek::<u8>(site + i) == bytes[i])
+        })
+    })
+}
+
 /// The ids of the map blocks this game has loaded (FieldArea's active areas).
 pub(crate) fn loaded_blocks(base: usize) -> Vec<u32> {
     let areas = peek::<usize>(global(base, FIELD_AREA_GLOBAL) + 0x18);

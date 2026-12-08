@@ -189,6 +189,18 @@ fn refuses_grace_talk(kind: u8, id: u32, share_on: bool) -> bool {
     share_on && matches!(kind, KIND_STORY | KIND_STORY_OFF) && GRACE_TALK_IDS.contains(&id)
 }
 
+/// Whether the world mirror (world_mirror.rs) leaves a flag as it is on this guest: Melina's acceptance Talk flags
+/// (4680, the accepted flag), which [`keeps_own`] keeps this guest's own, and the grace conversation's flags, each
+/// game's own (both with the switch on).
+pub(super) fn mirror_keeps(id: u32) -> bool {
+    mirror_keeps_with(id, share_on())
+}
+
+/// [`mirror_keeps`] (pure).
+fn mirror_keeps_with(id: u32, share_on: bool) -> bool {
+    share_on && (ACCEPT_TALK.contains(&id) || GRACE_TALK_IDS.contains(&id))
+}
+
 /// Whether a flag this game set stays its own instead of being sent (pure): the acceptance's Talk flags on a guest in
 /// another's world, with the switch on.
 fn guest_keeps(id: u32, guest_away: bool, share_on: bool) -> bool {
@@ -528,9 +540,6 @@ pub(super) fn talk_award_is_double(lot: u32, caller: usize) -> bool {
 
 /// From flag_sync's receiver: another game's progress. True when this module took the event (nothing else applies it).
 pub(super) fn on_event(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) -> bool {
-    if (is_melina_flag(e.id) && matches!(e.kind, KIND_STORY | KIND_STORY_OFF)) || e.kind == KIND_MELINA_DONE {
-        crate::talk_sync::melina_news();
-    }
     if refuses_grace_talk(e.kind, e.id, share_on()) {
         if crate::door_watch::take_line(&REFUSED_LINES, KEPT_MAX, "flag_sync: grace conversation flags refused") {
             log::info!("flag_sync: grace conversation flag {} from {} not applied — each game's own grace talk drives it", e.id, e.who);
@@ -591,11 +600,6 @@ pub(super) fn on_event(e: &crate::progress::ProgressEvent, lobby: Option<LobbySt
         None => log::warn!("flag_sync: a Melina bundle that does not read ({:?}) — not taken; the gift copy gives the whistle", e.who),
     }
     true
-}
-
-/// A Melina flag (the meeting's, the conversation's, the acceptance's): its arrival keeps the grace talk probe on.
-fn is_melina_flag(id: u32) -> bool {
-    MELINA_FLAGS.contains(&id) || MELINA_TALK_FLAGS.contains(&id) || ACCEPT_TALK.contains(&id)
 }
 
 /// From the gift copy's arm: true when the copy of `lot` from `from` is skipped (the bundle just taken from the same
@@ -960,6 +964,15 @@ fn wait_note(why: &str) {
 mod melina_share_tests {
     use super::*;
 
+    /// docs/plans/2026-12-07c/08-world-mirror-npcs.md decision 3: the mirror never writes the acceptance's Talk flags or
+    /// the grace conversation's; with the switch off it keeps nothing of Melina's (build 23 had no mirror).
+    #[test]
+    fn the_mirror_keeps_the_acceptance_and_grace_talk_flags() {
+        assert!(mirror_keeps_with(4680, true) && mirror_keeps_with(ACCEPTED, true) && mirror_keeps_with(4651, true));
+        assert!(!mirror_keeps_with(4680, false));
+        assert!(!mirror_keeps_with(3265, true) && !mirror_keeps_with(10_009_514, true));
+    }
+
     /// docs/plans/2026-12-06/06-melina-shared-outcome.md: a received gift copy is skipped only with the switch on and
     /// the lot's own flag on in this save (unknown: given, as build 21).
     #[test]
@@ -1145,6 +1158,5 @@ mod melina_share_tests {
         assert_eq!(KIND_MELINA_DONE, 35);
         // Not one of flag_sync's other kinds (2..=31, 40..=47) or the cutscene end (33).
         assert!(!(2..=33).contains(&KIND_MELINA_DONE) && !(40..=47).contains(&KIND_MELINA_DONE));
-        assert!(is_melina_flag(9000) && is_melina_flag(4680) && is_melina_flag(951) && !is_melina_flag(4700));
     }
 }

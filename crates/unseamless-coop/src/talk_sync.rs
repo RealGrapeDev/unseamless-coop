@@ -70,6 +70,15 @@
 //!   dies is ended at once, and its restarts (at most [`QUIET_REENDS_MAX`] a death); other boss lines play; in a wipe
 //!   the last death keeps it.
 //! - `talk_watch`: the probe lines (reports, classification, boss scripts' questions, slow starts).
+//!
+//! Build 24 (docs/plans/2026-12-07c/07-melina-on-both-screens.md, PORT item 132, live switch `melina_mirror`): build
+//! 22's WorldTalkMan+0x9350 poll is retired (that object is not the grace talk). Command 128 is hooked always (its body
+//! follows the switches): the game whose grace talk spawns Melina tells the others (melina_mirror.rs); command 129 is a
+//! returning hook now: the sender's 129 sends HIDE, and a receiver's own 129 on the mirrored controller is skipped. The
+//! command lines name the running script's key, whether rcx is its instance's controller and the state. Every talk
+//! script's update (before this module's switch gate) passes its instance and key to melina_mirror, which arms the
+//! receiver's own grace controller with the game's own command 128 inside that update. While she is a mirror here her
+//! own talk script is listen-only: its lines are never reported, and a talk her own ESD starts is ended.
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -589,6 +598,9 @@ fn on_update(script: usize) {
     if script >= 0x10000 && crate::solo_rules::live_melina_watch() {
         remember(script);
     }
+    if script >= 0x10000 {
+        note_script(script);
+    }
     if script < 0x10000 || !crate::solo_rules::live_talk_sync() {
         return;
     }
@@ -609,7 +621,12 @@ fn on_update(script: usize) {
         // Spec 2026-12-06/07: the instance's owner handle (a field of the same live instance the reads above use).
         owner: peek::<u64>(ti + TI_OWNER),
         load: crate::world_load::seq(),
+        listen_only: crate::melina_mirror::listen_only(key),
     };
+    // The Roundtable invitation probe (spec 2026-12-07c/07): its lines' first update, once per talk.
+    if u.active && matches!(u.base, 10_010_500 | 10_010_600) {
+        crate::melina_mirror::invitation_line(u.ti, u.base);
+    }
     let mut out = Actions::default();
     {
         let Ok(mut guard) = STATE.try_lock() else { return };
@@ -667,6 +684,8 @@ struct Update {
     owner: u64,
     /// The world load (`world_load::seq`) this update is in.
     load: u32,
+    /// Melina's own talk script while she is a mirror here (spec 2026-12-07c/07 decision 4): listen-only.
+    listen_only: bool,
 }
 
 /// A talk's owner classified: a boss of this fight or not, and what was looked at.
@@ -841,7 +860,24 @@ fn step(state: &mut State, u: &Update, sw: Switches, now: Instant, env: &mut imp
     {
         return;
     }
+    if u.listen_only {
+        her_own_talk(state, u, out);
+        return;
+    }
     talker(state, u, sw, now, env, out);
+}
+
+/// Melina's own talk script while she is a mirror here (pure): nothing is reported (the talking player's game reports
+/// her lines), and a talk her own ESD starts that the listener is not playing is ended.
+fn her_own_talk(state: &State, u: &Update, out: &mut Actions) {
+    if !u.active {
+        return;
+    }
+    let listening = state.listened.get(&u.key).is_some_and(|l| l.base == u.base) || state.replaying.get(&u.key) == Some(&u.base);
+    if !listening {
+        out.end = true;
+        out.log(Line::Echo, format!("melina_mirror: her own talk {} ended (listen-only)", u.base));
+    }
 }
 
 /// The other player's entry for this script, if any.
@@ -1502,31 +1538,30 @@ pub(crate) fn note_boss_question(ti: usize, id: u32, value: i32) {
     }
 }
 
-// ---- The grace talk probes (docs/plans/2026-12-06/06-melina-shared-outcome.md Part A; live switch `melina_watch`) ----
+// ---- The grace talk's commands (docs/plans/2026-12-06/06-melina-shared-outcome.md Part A; 2026-12-07c/07) ----------
+//
+// Build 22's poll of WorldTalkMan+0x9350 is retired (spec 2026-12-07c/07 decision 7, PORT item 132): that object is
+// not the grace talk (the poll read garbage, every command line said "controller ... unknown"). Static, 2.7.2.0: the
+// grace talk's controller is stepped inside TalkScript::Update, and talk command 128's single caller is the talk event
+// handler `0x140EA87F0`, which runs inside that update: the script whose update began last ([`LAST_SCRIPT`]) is the one
+// that issued the command. The command lines name it, whether rcx is its instance's controller and the state.
 
-/// WorldTalkMan's static slot (the Melina judge's reading; static, 2.7.2.0: 121 rip-relative references, stored only in
-/// `0x14061AEE0` and `0x14061FB00`).
-const WORLD_TALK_MAN_OFFSET: usize = 0x1_4459_2c28 - 0x1_4000_0000;
-/// The talk object WorldTalkMan's update `0x140EB14D0` updates at `0x140EB16A5` (constructor `0x140EAFE80` zeroes it,
-/// destructor `0x140EB0430` frees it).
-const WTM_GRACE_TALK: usize = 0x9350;
 /// The talk instance's controller of a spawned character (talk commands 128 / 129 call through `[ti+0xA8]`).
-const TI_CONTROLLER: usize = 0xA8;
-/// The controller: the spawned character (`0x140EA05F5` stores the creation's result), the spawn and dismiss requests
-/// (bytes set by commands 128 / 129), the four ids the spawn step passes on (command 128's first four arguments).
-const CTRL_SPAWNED: usize = 0xA8;
-const CTRL_SPAWN_ASKED: usize = 0xB0;
-const CTRL_DISMISS_ASKED: usize = 0xB1;
-const CTRL_REQUEST: usize = 0xB8;
-/// A character's NpcParam id.
-const CHR_NPC_PARAM: usize = 0x60;
+pub(crate) const TI_CONTROLLER: usize = 0xA8;
+/// The controller (`CSTalkDynamicChrCtrl`): its state (0 None, 1 Create, 2 WaitActivate, 3 Active, 4 Disappear,
+/// 5 Remove; vtable +0x50 returns it), the spawned character, the spawn and dismiss requests (bytes set by commands
+/// 128 / 129).
+pub(crate) const CTRL_STATE: usize = 0x40;
+pub(crate) const CTRL_SPAWNED: usize = 0xA8;
+pub(crate) const CTRL_SPAWN_ASKED: usize = 0xB0;
 /// Talk command 128 (spawn a talk character: rcx the controller, then eight arguments; stored only while the
-/// controller's state is 0) and 129 (dismiss: rcx, edx, a float in xmm2; stored only in states 2-3). Each prologue
-/// covers the 15 bytes the hook library moves (whole instructions; no relative operand) and the next instruction.
-const MELINA_SPAWN_OFFSET: usize = 0x1_40e9_f080 - 0x1_4000_0000;
+/// controller's state is 0) and 129 (dismiss: rcx, edx, a float in xmm2; stored only in states 2-3; returns nothing its
+/// caller reads). Each prologue covers the 15 bytes the hook library moves (whole instructions; no relative operand)
+/// and the next instruction.
+pub(crate) const MELINA_SPAWN_OFFSET: usize = 0x1_40e9_f080 - 0x1_4000_0000;
 const MELINA_SPAWN_PROLOGUE: [u8; 20] =
     [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20];
-const MELINA_DISMISS_OFFSET: usize = 0x1_40e9_f120 - 0x1_4000_0000;
+pub(crate) const MELINA_DISMISS_OFFSET: usize = 0x1_40e9_f120 - 0x1_4000_0000;
 const MELINA_DISMISS_PROLOGUE: [u8; 20] =
     [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x01, 0x8B, 0xFA, 0x0F, 0x29, 0x74, 0x24, 0x20];
 /// The talk start (the same function as [`START_OFFSET`], which the listener calls): its first eight instructions.
@@ -1535,132 +1570,28 @@ const TALK_START_HOOK_PROLOGUE: [u8; 24] = [
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x18, 0x57, 0x41, 0x54, 0x41, 0x56, 0x48,
     0x83, 0xEC, 0x50,
 ];
-/// Melina's flag that her grace talk runs (resting at a grace).
-const RESTING_FLAG: u32 = 9000;
-/// The poll's period, and how long a Melina flag or cutscene message keeps it on.
-const GRACE_POLL_EVERY: Duration = Duration::from_millis(250);
-const MELINA_NEAR: Duration = Duration::from_secs(60);
+/// Command 129's trampoline as the hook calls it: the controller, the animation (edx), the float in xmm2, r9 inert.
+type DismissFn = extern "win64" fn(u64, u64, f32, u64) -> u64;
+/// What the 129 hook forwards (hook.rs RETN_ARITY row "talk_sync: talk command 129 (dismiss)").
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const DISMISS_FORWARDS: usize = <DismissFn as crate::hook::Arity>::ARGS;
 /// Lines per session, at most (one cap line each).
-const GRACE_LINE_MAX: u32 = 200;
 const COMMAND_LINE_MAX: u32 = 50;
 const OUTSIDE_LINE_MAX: u32 = 100;
-static GRACE_LINES: AtomicU32 = AtomicU32::new(0);
 static SPAWN_LINES: AtomicU32 = AtomicU32::new(0);
 static DISMISS_LINES: AtomicU32 = AtomicU32::new(0);
 static OUTSIDE_LINES: AtomicU32 = AtomicU32::new(0);
 /// The talk start probe is installed (its body runs only then).
 static GRACE_HOOKED: AtomicBool = AtomicBool::new(false);
-/// When a Melina flag or cutscene message last came (either game).
-static MELINA_NEWS: Mutex<Option<Instant>> = Mutex::new(None);
+/// The last talk command 128 (spawn) this game ran: its number in this process and when (docs/plans/2026-12-07c/
+/// 11-logs-that-last-and-fewer-hitches.md: solo_rules' talk-question window). Set by [`on_spawn`] whatever the switches.
+static LAST_SPAWN: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
 /// Talk instances the update hook saw in this load (any script, active or not), and the load.
 const SEEN_TIS_MAX: usize = 512;
 static SEEN_TIS: Mutex<Option<(u32, HashSet<usize>)>> = Mutex::new(None);
-
-/// What the poll read of the grace talk object (values only; compared for a change).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct GraceView {
-    exists: bool,
-    esd: i32,
-    block: u32,
-    ti: usize,
-    active: bool,
-    base: i32,
-    line: i32,
-    ctrl: usize,
-    spawn_asked: u8,
-    dismiss_asked: u8,
-    request: [i32; 4],
-    spawned: usize,
-    npc: i32,
-    /// The vtables' rvas (object, instance, controller; 0: not in the game image), to name the classes statically.
-    vtables: [usize; 3],
-}
-
-/// The poll's pointer checks (review fix: a budget of OS questions). Each link keeps its last pointer and answer in this
-/// load, as `door_watch::Known` does; a new pointer is answered from the regions the OS reported in the last second
-/// where it can be, and otherwise asks the OS only while the poll's budget lasts ([`GRACE_ASKS_PER_POLL`]): past it the
-/// chain is put off to the next poll (250 ms later), never recorded as refused. Each OS question costs 6 to 10 ms in
-/// this game (build 21's own logs), so after a load or a spawn the chain is read over a few polls, not in one frame.
-/// Cross review of build 22: the OS question goes through `door_watch::readable_now`, and a question the shared
-/// `os_check_budget` refused (another probe asked the OS within 0.5 s) is put off the same way, never kept as "no".
-struct GraceLinks<const N: usize> {
-    load: u32,
-    links: [(usize, bool); N],
-}
-
-impl<const N: usize> GraceLinks<N> {
-    const fn new() -> Self {
-        Self { load: u32::MAX, links: [(0, false); N] }
-    }
-
-    /// Whether `len` bytes at `ptr` (link `i`) can be read in `load`: `Some` answer, or `None` when the poll's budget is
-    /// spent or `ask` gave no answer (None: the shared OS check budget refused it); nothing is kept then (pure apart from
-    /// `cached` / `ask`).
-    fn check(
-        &mut self,
-        i: usize,
-        (ptr, len): (usize, usize),
-        load: u32,
-        budget: &mut u32,
-        cached: impl FnOnce(usize, usize) -> bool,
-        ask: impl FnOnce(usize, usize) -> Option<bool>,
-    ) -> Option<bool> {
-        if load != self.load {
-            self.load = load;
-            self.links = [(0, false); N];
-        }
-        if ptr < 0x10000 {
-            return Some(false);
-        }
-        let link = self.links.get_mut(i)?;
-        if link.0 == ptr {
-            return Some(link.1);
-        }
-        let ok = if cached(ptr, len) {
-            true
-        } else if *budget == 0 {
-            return None;
-        } else {
-            *budget -= 1;
-            // Refused by the shared budget: put off like a spent poll budget (the link keeps its old pointer).
-            ask(ptr, len)?
-        };
-        *link = (ptr, ok);
-        Some(ok)
-    }
-}
-
-/// OS questions one poll may ask (the rest of the chain waits for the next poll).
-const GRACE_ASKS_PER_POLL: u32 = 1;
-
-struct GracePoll {
-    at: Option<Instant>,
-    last: Option<GraceView>,
-    /// WorldTalkMan, the object, the instance, the controller, the character, its modules, its physics module.
-    links: GraceLinks<7>,
-}
-static GRACE_POLL: Mutex<GracePoll> = Mutex::new(GracePoll { at: None, last: None, links: GraceLinks::new() });
-
-/// The grace talk's instance and controller as the poll last read them, with the load and the time (review fix: the
-/// command lines use them only from this load and within [`GRACE_FRESH`]; the poll forgets them when it stops).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct GraceSeen {
-    ti: usize,
-    ctrl: usize,
-    load: u32,
-    at: Instant,
-}
-static GRACE_SEEN: Mutex<Option<GraceSeen>> = Mutex::new(None);
-/// How long the poll's reading stands for the command lines (the poll reads every 250 ms while it runs).
-const GRACE_FRESH: Duration = Duration::from_secs(1);
-
-/// From flag_sync (game thread): a Melina flag from the other game, the Melina bundle, or an event 950 cutscene message
-/// on this game: the grace talk poll runs for the next minute.
-pub(crate) fn melina_news() {
-    if let Ok(mut n) = MELINA_NEWS.try_lock() {
-        *n = Some(Instant::now());
-    }
-}
+/// The script whose update began last: its talk instance and key (values; compared, read only while that update runs).
+static LAST_TI: AtomicUsize = AtomicUsize::new(0);
+static LAST_KEY: Mutex<Key> = Mutex::new((0, 0));
 
 fn note_seen_ti(ti: usize) {
     let load = crate::world_load::seq();
@@ -1681,84 +1612,54 @@ fn seen_put(set: &mut Option<(u32, HashSet<usize>)>, ti: usize, load: u32) {
     }
 }
 
-/// Whether the poll runs (pure): in a session, and Melina near (resting flag on here, or news within [`MELINA_NEAR`]).
-fn poll_wanted(in_session: bool, resting: bool, news_age: Option<Duration>) -> bool {
-    in_session && (resting || news_age.is_some_and(|d| d < MELINA_NEAR))
-}
-
-/// Whether a poll is due (pure): every [`GRACE_POLL_EVERY`].
-fn poll_due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|t| now.saturating_duration_since(t) >= GRACE_POLL_EVERY)
-}
-
-/// The vtable's rva of an object whose first word points into the game image (pure), else 0.
-fn vtable_rva(vtable: usize, base: usize, size: usize) -> usize {
-    if base != 0 && size != 0 && vtable >= base && vtable < base + size { vtable - base } else { 0 }
-}
-
-/// The poll line (pure).
-fn grace_text(v: &GraceView, pos: Option<(f32, f32, f32)>) -> String {
-    if !v.exists {
-        return "melina_watch: grace talk object none".to_string();
+/// Every talk script update (before the talk_sync switch's gate): the running script's instance and key, and the
+/// Melina mirror's part of the update (melina_mirror.rs).
+fn note_script(script: usize) {
+    LAST_SCRIPT.store(script, Ordering::Relaxed);
+    let ti = peek::<usize>(script + SCRIPT_TI);
+    LAST_TI.store(ti, Ordering::Relaxed);
+    let key: Key = (peek::<i32>(script + SCRIPT_ESD), peek::<u32>(script + SCRIPT_BLOCK));
+    if let Ok(mut k) = LAST_KEY.try_lock() {
+        *k = key;
     }
-    let spawned = if v.spawned == 0 {
-        "none".to_string()
-    } else {
-        let at = pos.map_or_else(|| "?".to_string(), |(x, y, z)| format!("({x:.1}, {y:.1}, {z:.1})"));
-        format!("NpcParam {} at {at}", v.npc)
-    };
+    if ti >= 0x10000 {
+        crate::melina_mirror::on_update(script, ti, key);
+    }
+}
+
+/// The running script as a command's hook sees it: (script, instance, key, the instance's controller); the instance is
+/// that script's own, live while its update runs.
+fn running_script() -> (usize, usize, Key, usize) {
+    let (script, ti) = (LAST_SCRIPT.load(Ordering::Relaxed), LAST_TI.load(Ordering::Relaxed));
+    let key = running_key();
+    let ctrl = if script >= 0x10000 && ti >= 0x10000 { peek::<usize>(ti + TI_CONTROLLER) } else { 0 };
+    (script, ti, key, ctrl)
+}
+
+/// The key of the talk script whose update began last (a Talk flag is set from inside that update).
+pub(crate) fn running_key() -> Key {
+    LAST_KEY.try_lock().map(|k| *k).unwrap_or((0, 0))
+}
+
+/// "yes" when rcx is the running script's instance's controller (pure).
+fn controller_word(rcx: usize, ctrl: usize) -> &'static str {
+    if ctrl != 0 && ctrl == rcx { "yes" } else { "no" }
+}
+
+/// The running script's part of a command line (pure).
+fn script_text(script: usize, key: Key, rcx: usize, ctrl: usize, state: u32) -> String {
     format!(
-        "melina_watch: grace talk object exists — ESD {} block {:#x}, instance {:#x} active {} talk {} line {}, controller {:#x} state (spawn asked {}, dismiss asked {}, request {:?}), spawned {spawned}; vtable rvas {:#x} {:#x} {:#x}",
-        v.esd,
-        v.block,
-        v.ti,
-        u8::from(v.active),
-        v.base,
-        v.line,
-        v.ctrl,
-        v.spawn_asked,
-        v.dismiss_asked,
-        v.request,
-        v.vtables[0],
-        v.vtables[1],
-        v.vtables[2]
+        "talk script {script:#x} ESD {} block {:#x}; controller of that script: {}; state {state}",
+        key.0,
+        key.1,
+        controller_word(rcx, ctrl)
     )
 }
 
-/// Where the command lines' grace talk pointers came from: read at the call (through already-known memory only), or the
-/// poll's fresh reading.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GraceFrom {
-    Call,
-    Poll,
-}
-
-/// The grace talk's (instance, controller) for a command line (pure): the reading at the call when it read, else the
-/// poll's from this load and younger than [`GRACE_FRESH`], else none ("unknown").
-fn grace_for_line(at_call: Option<(usize, usize)>, seen: Option<GraceSeen>, load: u32, now: Instant) -> Option<(usize, usize, GraceFrom)> {
-    if let Some((ti, ctrl)) = at_call {
-        return Some((ti, ctrl, GraceFrom::Call));
-    }
-    let s = seen?;
-    (s.load == load && now.saturating_duration_since(s.at) < GRACE_FRESH).then_some((s.ti, s.ctrl, GraceFrom::Poll))
-}
-
-/// Whether `rcx` is the grace talk's controller (pure): "yes", "no", or "unknown" (no reading of this load); the poll's
-/// reading is named as such.
-fn controller_word(rcx: usize, grace: Option<(usize, usize, GraceFrom)>) -> &'static str {
-    match grace {
-        None | Some((_, 0, _)) => "unknown",
-        Some((_, c, GraceFrom::Call)) if c == rcx => "yes",
-        Some((_, _, GraceFrom::Call)) => "no",
-        Some((_, c, GraceFrom::Poll)) if c == rcx => "yes, as polled",
-        Some((_, _, GraceFrom::Poll)) => "no, as polled",
-    }
-}
-
 /// Command 128's line (pure): the eight arguments as the game passes them (the 6th a byte, the 7th and 8th floats).
-fn spawn_text(rcx: usize, regs: [u64; 3], stack: [u64; 5], grace: Option<(usize, usize, GraceFrom)>) -> String {
+fn spawn_text(rcx: usize, regs: [u64; 3], stack: [u64; 5], script: &str) -> String {
     format!(
-        "melina_watch: talk command 128 (spawn) rcx {rcx:#x} rdx {} r8 {} r9 {} stack [{}, {}, {}, {:.3}, {:.3}] (controller of the grace talk: {})",
+        "melina_watch: talk command 128 (spawn) rcx {rcx:#x} rdx {} r8 {} r9 {} stack [{}, {}, {}, {:.3}, {:.3}] ({script})",
         regs[0] as i32,
         regs[1] as i32,
         regs[2] as i32,
@@ -1767,20 +1668,15 @@ fn spawn_text(rcx: usize, regs: [u64; 3], stack: [u64; 5], grace: Option<(usize,
         stack[2] as u8,
         f32::from_bits(stack[3] as u32),
         f32::from_bits(stack[4] as u32),
-        controller_word(rcx, grace)
     )
 }
 
 /// Command 129's line (pure).
-fn dismiss_text(rcx: usize, rdx: u64, xmm2: f32, grace: Option<(usize, usize, GraceFrom)>) -> String {
-    format!(
-        "melina_watch: talk command 129 (dismiss) rcx {rcx:#x} rdx {} xmm2 {xmm2:.3} (controller of the grace talk: {})",
-        rdx as i32,
-        controller_word(rcx, grace)
-    )
+fn dismiss_text(rcx: usize, rdx: u64, xmm2: f32, script: &str) -> String {
+    format!("melina_watch: talk command 129 (dismiss) rcx {rcx:#x} rdx {} xmm2 {xmm2:.3} ({script})", rdx as i32)
 }
 
-/// The talk start's line (pure). `grace_ti`: the grace talk's instance of this load (0: not known).
+/// The talk start's line (pure). `grace_ti`: the instance of the grace talk that has Melina now (0: none).
 fn outside_text(ti: usize, talk: i32, line: i32, args: [u64; 2], grace_ti: usize) -> String {
     let grace = if grace_ti != 0 && ti == grace_ti { ", the grace talk's instance" } else { "" };
     format!(
@@ -1789,32 +1685,37 @@ fn outside_text(ti: usize, talk: i32, line: i32, args: [u64; 2], grace_ti: usize
     )
 }
 
-/// Install the three log-only probes (talk_sync::install, after its own byte checks). Off in the switch file at start:
-/// none installed.
+/// The command lines are written with `melina_watch` or `melina_mirror` on.
+fn command_lines_on() -> bool {
+    crate::solo_rules::live_melina_watch() || crate::solo_rules::live_melina_mirror()
+}
+
+/// Install the command hooks (talk_sync::install, after its own byte checks): command 128 (a jump-back hook: the
+/// sender's SHOW, the handover, its line) and command 129 (a returning hook: the sender's HIDE, the receiver's skip for
+/// the mirrored controller, its line), their bodies follow the live switches; the log-only talk start probe only when
+/// `melina_watch` is not off in the switch file at start (build 22's rule). With `melina_mirror` off in the switch file
+/// at start (review fix), build 23's set: no hook at all with `melina_watch` off too, else 128 and 129 as jump-back log
+/// probes (the mirror then never arms in that run).
 fn install_grace_probes(base: usize) {
-    if crate::solo_rules::melina_watch_off_at_start() {
-        log::info!("melina_watch: grace talk hooks not installed (live switch melina_watch is off in the switch file at start)");
+    let mirror = !crate::solo_rules::melina_mirror_off_at_start();
+    if !mirror && crate::solo_rules::melina_watch_off_at_start() {
+        log::info!("melina_watch: grace talk hooks not installed (live switches melina_watch and melina_mirror are off in the switch file at start)");
         return;
     }
-    type Body = fn(*mut Registers);
-    let probes: [(&str, usize, &[u8], Body); 3] = [
-        ("talk command 128 (spawn)", MELINA_SPAWN_OFFSET, &MELINA_SPAWN_PROLOGUE, on_spawn),
-        ("talk command 129 (dismiss)", MELINA_DISMISS_OFFSET, &MELINA_DISMISS_PROLOGUE, on_dismiss),
-        ("talk start", TALK_START_HOOK_OFFSET, &TALK_START_HOOK_PROLOGUE, on_talk_start),
-    ];
-    for (name, offset, prologue, body) in probes {
-        let site = base + offset;
-        if !code_reads(site, prologue) {
-            log::warn!("melina_watch: {name} not hooked (the code differs at {site:#x})");
-            continue;
-        }
-        // SAFETY: a byte-checked function entry whose moved bytes hold no relative instruction; the body only reads
-        // registers, its own state and (guarded) game fields, and returns to the original.
+    if !mirror {
+        log::info!("melina_mirror: off in the switch file at start - talk commands 128 / 129 hooked as log probes only (build 23)");
+    }
+    let spawn = base + MELINA_SPAWN_OFFSET;
+    if !code_reads(spawn, &MELINA_SPAWN_PROLOGUE) {
+        log::warn!("melina_watch: talk command 128 (spawn) not hooked (the code differs at {spawn:#x}); the Melina mirror stays off");
+    } else {
+        // SAFETY: a byte-checked function entry whose moved bytes hold no relative instruction; the body reads registers,
+        // its own state and fields of the running script's live instance, and returns to the original.
         let hook = unsafe {
             hook_closure_jmp_back(
-                site,
+                spawn,
                 move |regs: *mut Registers| {
-                    let _ = catch_unwind(AssertUnwindSafe(|| body(regs)));
+                    let _ = catch_unwind(AssertUnwindSafe(|| on_spawn(regs)));
                 },
                 CallbackOption::None,
                 HookFlags::empty(),
@@ -1823,74 +1724,145 @@ fn install_grace_probes(base: usize) {
         match hook {
             Ok(h) => {
                 std::mem::forget(h);
-                if offset == TALK_START_HOOK_OFFSET {
-                    GRACE_HOOKED.store(true, Ordering::Relaxed);
+                if mirror {
+                    crate::melina_mirror::spawn_hooked();
                 }
-                log::info!("melina_watch: {name} hooked at {site:#x}");
+                log::info!("melina_watch: talk command 128 (spawn) hooked at {spawn:#x}");
             }
-            Err(e) => log::warn!("melina_watch: hooking {name} failed: {e:?}"),
+            Err(e) => log::warn!("melina_watch: hooking talk command 128 (spawn) failed: {e:?}"),
         }
     }
+    let dismiss = base + MELINA_DISMISS_OFFSET;
+    if !code_reads(dismiss, &MELINA_DISMISS_PROLOGUE) {
+        log::warn!("melina_watch: talk command 129 (dismiss) not hooked (the code differs at {dismiss:#x})");
+    } else if !mirror {
+        // SAFETY: as build 23: a byte-checked function entry whose moved bytes hold no relative instruction; the body
+        // only reads registers and (guarded) game fields and returns to the original (nothing is ever skipped).
+        let hook = unsafe {
+            hook_closure_jmp_back(
+                dismiss,
+                move |regs: *mut Registers| {
+                    let _ = catch_unwind(AssertUnwindSafe(|| on_dismiss(&*regs)));
+                },
+                CallbackOption::None,
+                HookFlags::empty(),
+            )
+        };
+        match hook {
+            Ok(h) => {
+                std::mem::forget(h);
+                log::info!("melina_watch: talk command 129 (dismiss) hooked at {dismiss:#x}");
+            }
+            Err(e) => log::warn!("melina_watch: hooking talk command 129 (dismiss) failed: {e:?}"),
+        }
+    } else {
+        // SAFETY: a byte-checked function entry (15 moved bytes, no relative operand); the body forwards the game's own
+        // three arguments (rcx, edx, xmm2) unless it skips the call for the mirrored controller (the function returns
+        // nothing its single caller reads).
+        match unsafe { ilhook::x64::hook_closure_retn(dismiss, gate_dismiss, CallbackOption::None, HookFlags::empty()) } {
+            Ok(h) => {
+                std::mem::forget(h);
+                crate::melina_mirror::dismiss_hooked();
+                log::info!("melina_watch: talk command 129 (dismiss) hooked at {dismiss:#x} (returning)");
+            }
+            Err(e) => log::warn!("melina_watch: hooking talk command 129 (dismiss) failed: {e:?}"),
+        }
+    }
+    if crate::solo_rules::melina_watch_off_at_start() {
+        log::info!("melina_watch: the talk start probe not installed (live switch melina_watch is off in the switch file at start)");
+        return;
+    }
+    let site = base + TALK_START_HOOK_OFFSET;
+    if !code_reads(site, &TALK_START_HOOK_PROLOGUE) {
+        log::warn!("melina_watch: talk start not hooked (the code differs at {site:#x})");
+        return;
+    }
+    // SAFETY: a byte-checked function entry whose moved bytes hold no relative instruction; the body only reads
+    // registers, its own state and (guarded) game fields, and returns to the original.
+    let hook = unsafe {
+        hook_closure_jmp_back(
+            site,
+            move |regs: *mut Registers| {
+                let _ = catch_unwind(AssertUnwindSafe(|| on_talk_start(regs)));
+            },
+            CallbackOption::None,
+            HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            GRACE_HOOKED.store(true, Ordering::Relaxed);
+            log::info!("melina_watch: talk start hooked at {site:#x}");
+        }
+        Err(e) => log::warn!("melina_watch: hooking talk start failed: {e:?}"),
+    }
 }
 
-/// The grace talk's (instance, controller) read at a hooked call (review fix: not only the poll's last reading), through
-/// memory the OS reported readable in the last second only: never an OS question inside the game's talk code. `None`
-/// when a link is not known that way (the poll's fresh reading is used then).
-fn grace_at_call() -> Option<(usize, usize)> {
-    let base = BASE.load(Ordering::Relaxed);
-    if base == 0 {
-        return None;
-    }
-    let cached = crate::door_watch::readable_cached;
-    let wtm = peek::<usize>(base + WORLD_TALK_MAN_OFFSET);
-    if !cached(wtm, WTM_GRACE_TALK + 8) {
-        return None;
-    }
-    let obj = peek::<usize>(wtm + WTM_GRACE_TALK);
-    if !cached(obj, SCRIPT_TI + 8) {
-        return None;
-    }
-    let ti = peek::<usize>(obj + SCRIPT_TI);
-    if !cached(ti, TI_CONTROLLER + 8) {
-        return None;
-    }
-    Some((ti, peek::<usize>(ti + TI_CONTROLLER)))
-}
-
-/// The grace talk for a command line now: read at the call, else the poll's of this load within [`GRACE_FRESH`].
-fn grace_now() -> Option<(usize, usize, GraceFrom)> {
-    let seen = GRACE_SEEN.try_lock().ok().and_then(|g| *g);
-    grace_for_line(grace_at_call(), seen, crate::world_load::seq(), Instant::now())
-}
-
-/// Command 128's entry: its arguments (registers and the five stack slots).
+/// Command 128's entry: its line, then the mirror's part (the sender's SHOW, the handover).
 /// `regs`: ilhook's saved register block of this call (read only).
 fn on_spawn(regs: *mut Registers) {
-    if !crate::solo_rules::live_melina_watch() || !crate::door_watch::cap_open(&SPAWN_LINES, COMMAND_LINE_MAX) {
-        return;
+    if let Ok(mut last) = LAST_SPAWN.try_lock() {
+        let n = last.map_or(1, |(n, _)| n.wrapping_add(1));
+        *last = Some((n, Instant::now()));
     }
     // SAFETY: ilhook's saved registers of this call (read only).
     let r = unsafe { &*regs };
-    let stack = crate::hook::stack_slots::<5>(r.rsp);
-    let text = spawn_text(r.rcx as usize, [r.rdx, r.r8, r.r9], stack, grace_now());
-    if crate::door_watch::take_line(&SPAWN_LINES, COMMAND_LINE_MAX, "melina_watch: talk command 128 lines") {
-        log::info!("{text}");
+    let rcx = r.rcx as usize;
+    if rcx < 0x10000 {
+        return;
     }
+    let stack = crate::hook::stack_slots::<5>(r.rsp);
+    let (script, ti, key, ctrl) = running_script();
+    // The controller's own state word (rcx: the live controller the game passes).
+    let state = peek::<u32>(rcx + CTRL_STATE);
+    if command_lines_on() && crate::door_watch::cap_open(&SPAWN_LINES, COMMAND_LINE_MAX) {
+        let text = spawn_text(rcx, [r.rdx, r.r8, r.r9], stack, &script_text(script, key, rcx, ctrl, state));
+        if crate::door_watch::take_line(&SPAWN_LINES, COMMAND_LINE_MAX, "melina_watch: talk command 128 lines") {
+            log::info!("{text}");
+        }
+    }
+    let args = [r.rdx as u32, r.r8 as u32, r.r9 as u32, stack[0] as u32, stack[1] as u32, stack[2] as u8 as u32, stack[3] as u32, stack[4] as u32];
+    crate::melina_mirror::on_128(rcx, ctrl == rcx, state, script, ti, key, args);
 }
 
-/// Command 129's entry.
-/// `regs`: ilhook's saved register block of this call (read only).
-fn on_dismiss(regs: *mut Registers) {
-    if !crate::solo_rules::live_melina_watch() || !crate::door_watch::cap_open(&DISMISS_LINES, COMMAND_LINE_MAX) {
-        return;
-    }
-    // SAFETY: ilhook's saved registers of this call (read only).
+/// The last talk command 128 this game ran (spec 2026-12-07c/11, read only): its number in this process (a new number is
+/// a new spawn) and how long ago. None before the first, or when the command's hook is not installed (`melina_watch` off
+/// at start) or the note is busy.
+pub(crate) fn last_spawn_age() -> Option<(u32, Duration)> {
+    LAST_SPAWN.try_lock().ok().and_then(|g| *g).map(|(n, at)| (n, at.elapsed()))
+}
+
+/// Command 129 (returning hook): its line, the mirror's part, then the game's own command unless it is skipped.
+fn gate_dismiss(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
-    let xmm2 = f32::from_bits(r.xmm2 as u32);
-    let text = dismiss_text(r.rcx as usize, r.rdx, xmm2, grace_now());
-    if crate::door_watch::take_line(&DISMISS_LINES, COMMAND_LINE_MAX, "melina_watch: talk command 129 lines") {
-        log::info!("{text}");
+    let skip = catch_unwind(AssertUnwindSafe(|| on_dismiss(r))).unwrap_or(false);
+    if skip {
+        return 0;
     }
+    // SAFETY: `ori` is ilhook's trampoline of command 129 `(controller, animation in edx, float in xmm2)`; its single
+    // caller sets rcx, edx and xmm2; the float goes back in xmm2, r9 is inert.
+    let f: DismissFn = unsafe { std::mem::transmute(ori) };
+    f(r.rcx, r.rdx, f32::from_bits(r.xmm2 as u32), r.r9) as usize
+}
+
+/// Command 129's line and the mirror's decision (true: skip the game's own command).
+fn on_dismiss(r: &Registers) -> bool {
+    let rcx = r.rcx as usize;
+    if rcx < 0x10000 {
+        return false;
+    }
+    let xmm2 = f32::from_bits(r.xmm2 as u32);
+    let (script, _, key, ctrl) = running_script();
+    let state = peek::<u32>(rcx + CTRL_STATE);
+    if command_lines_on() && crate::door_watch::cap_open(&DISMISS_LINES, COMMAND_LINE_MAX) {
+        let text = dismiss_text(rcx, r.rdx, xmm2, &script_text(script, key, rcx, ctrl, state));
+        if crate::door_watch::take_line(&DISMISS_LINES, COMMAND_LINE_MAX, "melina_watch: talk command 129 lines") {
+            log::info!("{text}");
+        }
+    }
+    crate::melina_mirror::on_129(rcx, state, r.rdx as i32, xmm2)
 }
 
 /// The talk start's entry: a start on an instance whose script the update hook has not seen in this load.
@@ -1912,132 +1884,10 @@ fn on_talk_start(regs: *mut Registers) {
     }
     // The instance's line, only from memory already known readable (no OS question inside the game's talk code).
     let line = if crate::door_watch::readable_cached(ti, TI_DURATION + 4) { peek::<i32>(ti + TI_LINE) } else { -1 };
-    let grace_ti = grace_now().map_or(0, |g| g.0);
-    let text = outside_text(ti, r.rdx as i32, line, [r.r8, r.r9], grace_ti);
+    let text = outside_text(ti, r.rdx as i32, line, [r.r8, r.r9], crate::melina_mirror::grace_ti());
     if crate::door_watch::take_line(&OUTSIDE_LINES, OUTSIDE_LINE_MAX, "melina_watch: talk starts outside the update hook") {
         log::info!("{text}");
     }
-}
-
-/// Whether a reading of the grace talk is still of use: its own lines or a command line not yet at its cap (review fix:
-/// the poll goes on reading after its own line cap, so the command lines never compare against a frozen reading).
-fn grace_reading_used() -> bool {
-    let caps: [(&AtomicU32, u32); 4] = [
-        (&GRACE_LINES, GRACE_LINE_MAX),
-        (&SPAWN_LINES, COMMAND_LINE_MAX),
-        (&DISMISS_LINES, COMMAND_LINE_MAX),
-        (&OUTSIDE_LINES, OUTSIDE_LINE_MAX),
-    ];
-    caps.iter().any(|(c, m)| crate::door_watch::cap_open(c, *m))
-}
-
-/// The poll stopped (Melina no longer near, out of the world): its reading no longer stands for the command lines.
-fn forget_grace() {
-    if let Ok(mut s) = GRACE_SEEN.try_lock() {
-        *s = None;
-    }
-}
-
-/// Per frame on the game thread: the grace talk poll (4 Hz, while Melina is near, in a session).
-pub fn tick() {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !crate::solo_rules::live_melina_watch() || !grace_reading_used() {
-            return;
-        }
-        let now = Instant::now();
-        let Ok(mut poll) = GRACE_POLL.try_lock() else { return };
-        if !poll_due(poll.at, now) {
-            return;
-        }
-        poll.at = Some(now);
-        let news = MELINA_NEWS.try_lock().ok().and_then(|n| n.map(|t| now.saturating_duration_since(t)));
-        let session = in_session();
-        let resting = session && crate::flag_sync::read_flag(RESTING_FLAG) == Some(true);
-        if !poll_wanted(session, resting, news) || !crate::runes::world_readable_for_logs() {
-            forget_grace();
-            return;
-        }
-        let load = crate::world_load::seq();
-        let mut budget = GRACE_ASKS_PER_POLL;
-        // Put off (this poll's OS question spent): the next poll goes on along the chain.
-        let Some((view, pos)) = read_grace(&mut poll.links, load, &mut budget) else { return };
-        if let Ok(mut s) = GRACE_SEEN.try_lock() {
-            *s = Some(GraceSeen { ti: view.ti, ctrl: view.ctrl, load, at: now });
-        }
-        if poll.last == Some(view) {
-            return;
-        }
-        poll.last = Some(view);
-        drop(poll);
-        if crate::door_watch::take_line(&GRACE_LINES, GRACE_LINE_MAX, "melina_watch: grace talk object lines") {
-            log::info!("{}", grace_text(&view, pos));
-        }
-    }));
-}
-
-/// Read the grace talk object, each pointer checked readable once per pointer and load ([`GraceLinks`], at most
-/// `budget` OS questions). `None`: put off (the budget is spent before the chain's end); the next poll goes on.
-/// What one poll read: the view, and the spawned character's position when it read.
-type GraceRead = (GraceView, Option<(f32, f32, f32)>);
-
-fn read_grace(links: &mut GraceLinks<7>, load: u32, budget: &mut u32) -> Option<GraceRead> {
-    use eldenring::cs::{CSChrPhysicsModule, ChrIns, ChrInsModuleContainer};
-    let mut v = GraceView::default();
-    let base = BASE.load(Ordering::Relaxed);
-    if base == 0 {
-        return Some((v, None));
-    }
-    let size = crate::net_watch::image_size(base);
-    let cached = crate::door_watch::readable_cached;
-    // Three answers (cross review of build 22): `os_check_budget` refusing the question puts the chain off, as the
-    // poll's own budget does; plain `readable` read that as "no" and GraceLinks kept it for the whole load.
-    let ask = |addr: usize, len: usize| crate::door_watch::readable_now(addr, len);
-    // A link that reads goes on; refused: the view so far; budget spent: put off.
-    macro_rules! link {
-        ($i:expr, $ptr:expr, $len:expr) => {
-            match links.check($i, ($ptr, $len), load, budget, cached, ask) {
-                None => return None,
-                Some(false) => return Some((v, None)),
-                Some(true) => {}
-            }
-        };
-    }
-    let wtm = peek::<usize>(base + WORLD_TALK_MAN_OFFSET);
-    link!(0, wtm, WTM_GRACE_TALK + 8);
-    let obj = peek::<usize>(wtm + WTM_GRACE_TALK);
-    link!(1, obj, SCRIPT_BLOCK + 4);
-    v.exists = true;
-    v.esd = peek::<i32>(obj + SCRIPT_ESD);
-    v.block = peek::<u32>(obj + SCRIPT_BLOCK);
-    v.vtables[0] = vtable_rva(peek::<usize>(obj), base, size);
-    let ti = peek::<usize>(obj + SCRIPT_TI);
-    link!(2, ti, TI_CONTROLLER + 8);
-    v.ti = ti;
-    v.active = peek::<u8>(ti + TI_ACTIVE) != 0;
-    v.base = peek::<i32>(ti + TI_BASE);
-    v.line = peek::<i32>(ti + TI_LINE);
-    v.vtables[1] = vtable_rva(peek::<usize>(ti), base, size);
-    let ctrl = peek::<usize>(ti + TI_CONTROLLER);
-    link!(3, ctrl, CTRL_REQUEST + 16);
-    v.ctrl = ctrl;
-    v.spawn_asked = peek::<u8>(ctrl + CTRL_SPAWN_ASKED);
-    v.dismiss_asked = peek::<u8>(ctrl + CTRL_DISMISS_ASKED);
-    v.request = std::array::from_fn(|i| peek::<i32>(ctrl + CTRL_REQUEST + i * 4));
-    v.vtables[2] = vtable_rva(peek::<usize>(ctrl), base, size);
-    let chr = peek::<usize>(ctrl + CTRL_SPAWNED);
-    link!(4, chr, std::mem::size_of::<ChrIns>());
-    // A character whose first word is no vtable of the game is not read further (a freed one).
-    if vtable_rva(peek::<usize>(chr), base, size) == 0 {
-        return Some((v, None));
-    }
-    v.spawned = chr;
-    v.npc = peek::<i32>(chr + CHR_NPC_PARAM);
-    let modules = peek::<usize>(chr + std::mem::offset_of!(ChrIns, modules));
-    link!(5, modules, std::mem::size_of::<ChrInsModuleContainer>());
-    let physics = peek::<usize>(modules + std::mem::offset_of!(ChrInsModuleContainer, physics));
-    link!(6, physics, std::mem::size_of::<CSChrPhysicsModule>());
-    let p = peek::<[f32; 4]>(physics + std::mem::offset_of!(CSChrPhysicsModule, position));
-    Some((v, Some((p[0], p[1], p[2]))))
 }
 
 #[cfg(test)]
@@ -2184,133 +2034,28 @@ mod melina_watch_tests {
 mod grace_probe_tests {
     use super::*;
 
-    /// docs/plans/2026-12-06/06-melina-shared-outcome.md Part A: the poll runs in a session while resting or within a
-    /// minute of Melina news, every 250 ms.
-    #[test]
-    fn the_grace_poll_runs_only_while_melina_is_near() {
-        assert!(poll_wanted(true, true, None));
-        assert!(poll_wanted(true, false, Some(Duration::from_secs(59))));
-        assert!(!poll_wanted(true, false, Some(MELINA_NEAR)));
-        assert!(!poll_wanted(true, false, None));
-        assert!(!poll_wanted(false, true, Some(Duration::ZERO)), "out of a session");
-        let t = Instant::now();
-        assert!(poll_due(None, t));
-        assert!(!poll_due(Some(t), t + Duration::from_millis(249)));
-        assert!(poll_due(Some(t), t + GRACE_POLL_EVERY));
-    }
-
-    /// The poll line names the object, its instance, its controller and the spawned character; none: one word.
-    #[test]
-    fn the_grace_line_reads_as_specified() {
-        assert_eq!(grace_text(&GraceView::default(), None), "melina_watch: grace talk object none");
-        let v = GraceView {
-            exists: true,
-            esd: 1000,
-            block: 0x3C2A_2500,
-            ti: 0x10_0000,
-            active: true,
-            base: 7000,
-            line: 2,
-            ctrl: 0x20_0000,
-            spawn_asked: 0,
-            dismiss_asked: 0,
-            request: [1, 2, 3, 4],
-            spawned: 0x30_0000,
-            npc: 21_800_000,
-            vtables: [0x2c0_0000, 0, 0x2c0_0100],
-        };
-        assert_eq!(
-            grace_text(&v, Some((1.0, 2.25, -3.0))),
-            "melina_watch: grace talk object exists — ESD 1000 block 0x3c2a2500, instance 0x100000 active 1 talk 7000 line 2, controller 0x200000 state (spawn asked 0, dismiss asked 0, request [1, 2, 3, 4]), spawned NpcParam 21800000 at (1.0, 2.2, -3.0); vtable rvas 0x2c00000 0x0 0x2c00100"
-        );
-        let none = GraceView { spawned: 0, ..v };
-        assert!(grace_text(&none, None).contains("spawned none;"));
-        assert!(grace_text(&v, None).contains("at ?;"));
-    }
-
-    /// The command lines carry the arguments as the game passes them and say whether rcx is the grace talk's controller.
+    /// Spec 2026-12-07c/07 decision 7: the command lines carry the arguments as the game passes them, the running
+    /// script's key, whether rcx is that script's instance's controller, and the controller's state.
     #[test]
     fn the_command_lines_read_as_specified() {
         let stack = [5, 6, 1, u64::from(2.5f32.to_bits()), u64::from(0.5f32.to_bits())];
-        let call = |c: usize| Some((0x10_0000, c, GraceFrom::Call));
+        let script = script_text(0x40_0000, (1000, 0x0A00_0000), 0x20_0000, 0x20_0000, 0);
+        assert_eq!(script, "talk script 0x400000 ESD 1000 block 0xa000000; controller of that script: yes; state 0");
         assert_eq!(
-            spawn_text(0x20_0000, [21_800_000, 0xFFFF_FFFF, 3], stack, call(0x20_0000)),
-            "melina_watch: talk command 128 (spawn) rcx 0x200000 rdx 21800000 r8 -1 r9 3 stack [5, 6, 1, 2.500, 0.500] (controller of the grace talk: yes)"
+            spawn_text(0x20_0000, [21_800_000, 0xFFFF_FFFF, 3], stack, &script),
+            "melina_watch: talk command 128 (spawn) rcx 0x200000 rdx 21800000 r8 -1 r9 3 stack [5, 6, 1, 2.500, 0.500] (talk script 0x400000 ESD 1000 block 0xa000000; controller of that script: yes; state 0)"
         );
-        assert!(spawn_text(0x20_0000, [0; 3], [0; 5], call(0x30_0000)).ends_with("(controller of the grace talk: no)"));
-        assert!(spawn_text(0x20_0000, [0; 3], [0; 5], None).ends_with("(controller of the grace talk: unknown)"));
-        assert!(spawn_text(0x20_0000, [0; 3], [0; 5], call(0)).ends_with("(controller of the grace talk: unknown)"));
-        let polled = Some((0x10_0000, 0x20_0000, GraceFrom::Poll));
-        assert!(spawn_text(0x20_0000, [0; 3], [0; 5], polled).ends_with("(controller of the grace talk: yes, as polled)"));
-        assert!(spawn_text(0x30_0000, [0; 3], [0; 5], polled).ends_with("(controller of the grace talk: no, as polled)"));
+        assert!(script_text(0x40_0000, (1000, 1), 0x20_0000, 0x30_0000, 3).ends_with("controller of that script: no; state 3"));
+        assert!(script_text(0, (0, 0), 0x20_0000, 0, 0).contains("controller of that script: no"));
         assert_eq!(
-            dismiss_text(0x20_0000, 7, 1.5, call(0x20_0000)),
-            "melina_watch: talk command 129 (dismiss) rcx 0x200000 rdx 7 xmm2 1.500 (controller of the grace talk: yes)"
+            dismiss_text(0x20_0000, 7, 1.5, "x"),
+            "melina_watch: talk command 129 (dismiss) rcx 0x200000 rdx 7 xmm2 1.500 (x)"
         );
         assert_eq!(
             outside_text(0x10_0000, 7000, 0, [0xFFFF_FFFF, 0xFFFF_FFFF], 0x10_0000),
             "melina_watch: a talk started outside the update hook: instance 0x100000 talk 7000 line 0 (a2 -1, flag -1, the grace talk's instance)"
         );
         assert!(outside_text(0x10_0000, 1, 0, [0, 0], 0).ends_with("(a2 0, flag 0)"));
-    }
-
-    /// Review fix: a command line compares with the grace talk read at the call, else with the poll's reading only from
-    /// the same load and younger than a second; an older load's or a stale reading is "unknown", never a "no".
-    #[test]
-    fn a_command_line_never_uses_a_stale_reading() {
-        let t = Instant::now();
-        let seen = Some(GraceSeen { ti: 0x10_0000, ctrl: 0x20_0000, load: 4, at: t });
-        assert_eq!(grace_for_line(Some((1, 2)), seen, 4, t), Some((1, 2, GraceFrom::Call)), "the call's own reading first");
-        assert_eq!(grace_for_line(None, seen, 4, t + Duration::from_millis(900)), Some((0x10_0000, 0x20_0000, GraceFrom::Poll)));
-        assert_eq!(grace_for_line(None, seen, 4, t + GRACE_FRESH), None, "a stale reading");
-        assert_eq!(grace_for_line(None, seen, 5, t), None, "another load's");
-        assert_eq!(grace_for_line(None, None, 4, t), None, "the poll stopped (forgotten)");
-    }
-
-    /// Review fix: the poll asks the OS at most its budget a poll; past it the chain is put off (never recorded as
-    /// refused), a known pointer and a cached region cost nothing, and a new load or pointer is checked again.
-    #[test]
-    fn the_grace_poll_keeps_to_its_os_budget() {
-        let mut links = GraceLinks::<3>::new();
-        let no = |_: usize, _: usize| false;
-        let yes = |_: usize, _: usize| true;
-        let ask_yes = |_: usize, _: usize| Some(true);
-        let ask_no = |_: usize, _: usize| Some(false);
-        let mut budget = 1;
-        assert_eq!(links.check(0, (0x1000_0000, 8), 1, &mut budget, no, ask_yes), Some(true), "one OS question");
-        assert_eq!(budget, 0);
-        assert_eq!(links.check(1, (0x2000_0000, 8), 1, &mut budget, no, |_, _| panic!("over the budget")), None, "put off");
-        assert_eq!(links.check(0, (0x1000_0000, 8), 1, &mut budget, no, |_, _| panic!("known")), Some(true));
-        assert_eq!(links.check(1, (0x2000_0000, 8), 1, &mut budget, yes, |_, _| panic!("cached")), Some(true));
-        assert_eq!(links.check(2, (0x10, 8), 1, &mut budget, yes, ask_yes), Some(false), "a null pointer");
-        let mut budget = 1;
-        assert_eq!(links.check(2, (0x3000_0000, 8), 1, &mut budget, no, ask_no), Some(false), "refused");
-        assert_eq!(links.check(2, (0x3000_0000, 8), 1, &mut 1, no, |_, _| panic!("a refusal is kept")), Some(false));
-        // A put-off link was not recorded: it is asked when the budget allows.
-        let mut fresh = GraceLinks::<2>::new();
-        assert_eq!(fresh.check(0, (0x1000_0000, 8), 1, &mut 0, no, ask_yes), None);
-        assert_eq!(fresh.check(0, (0x1000_0000, 8), 1, &mut 1, no, ask_yes), Some(true));
-        // A new load forgets every answer.
-        assert_eq!(fresh.check(0, (0x1000_0000, 8), 2, &mut 0, no, ask_yes), None);
-        assert_eq!(GRACE_ASKS_PER_POLL, 1);
-    }
-
-    /// Cross review of build 22: a question the shared `os_check_budget` refused (`readable_now` None: another probe
-    /// asked the OS within 0.5 s) is put off like a spent poll budget; nothing is kept, the next poll asks again, and
-    /// only a real "no" from the OS is kept for the load.
-    #[test]
-    fn a_question_the_shared_budget_refused_is_asked_on_the_next_poll() {
-        let no = |_: usize, _: usize| false;
-        let mut links = GraceLinks::<2>::new();
-        assert_eq!(links.check(0, (0x1000_0000, 8), 1, &mut 1, no, |_, _| None), None, "refused by the shared budget");
-        assert_eq!(links.check(0, (0x1000_0000, 8), 1, &mut 1, no, |_, _| Some(true)), Some(true), "asked again");
-        assert_eq!(links.check(0, (0x1000_0000, 8), 1, &mut 1, no, |_, _| panic!("known")), Some(true));
-        assert_eq!(links.check(1, (0x2000_0000, 8), 1, &mut 1, no, |_, _| None), None);
-        assert_eq!(links.check(1, (0x2000_0000, 8), 1, &mut 1, no, |_, _| Some(false)), Some(false), "a real refusal");
-        assert_eq!(links.check(1, (0x2000_0000, 8), 1, &mut 1, no, |_, _| panic!("a refusal is kept")), Some(false));
-        // A refused question after a known pointer changed keeps nothing for the new pointer either.
-        assert_eq!(links.check(0, (0x3000_0000, 8), 1, &mut 1, no, |_, _| None), None);
-        assert_eq!(links.check(0, (0x3000_0000, 8), 1, &mut 1, no, |_, _| Some(true)), Some(true));
     }
 
     /// The seen-instance set belongs to its load and stops growing when full.
@@ -2328,16 +2073,39 @@ mod grace_probe_tests {
         assert_eq!(set.as_ref().map(|(_, t)| t.len()), Some(SEEN_TIS_MAX));
     }
 
-    /// A vtable outside the game image reads 0 (a heap word, a freed object).
+    /// The hooked entries sit at their own functions; the talk start is the listener's start; command 129's hook
+    /// forwards the four registers (the game passes three: rcx, edx, xmm2).
     #[test]
-    fn a_vtable_is_named_only_inside_the_image() {
-        assert_eq!(vtable_rva(0x1_42c0_0000, 0x1_4000_0000, 0x600_0000), 0x2c0_0000);
-        assert_eq!(vtable_rva(0x7ff6_0000_0000, 0x1_4000_0000, 0x600_0000), 0);
-        assert_eq!(vtable_rva(0x1_42c0_0000, 0x1_4000_0000, 0), 0, "no image size");
-        // The three hooked entries sit at their own functions; the talk start is the listener's start.
+    fn the_hooked_entries_are_where_they_should_be() {
         assert_eq!(TALK_START_HOOK_OFFSET, START_OFFSET);
         assert_eq!(TALK_START_HOOK_PROLOGUE[..START_PROLOGUE.len()], START_PROLOGUE);
         assert!(MELINA_SPAWN_PROLOGUE.len() >= 15 && MELINA_DISMISS_PROLOGUE.len() >= 15 && TALK_START_HOOK_PROLOGUE.len() >= 15);
+        assert_eq!(DISMISS_FORWARDS, 4);
+        assert_eq!(crate::hook::retn_forwards("talk_sync: talk command 129 (dismiss)"), Some(DISMISS_FORWARDS));
+    }
+
+    /// Listen-only (spec 2026-12-07c/07 decision 4): while Melina is a mirror here, a talk her own script starts that
+    /// the listener is not playing is ended, never reported; the sender's line the listener plays is left alone.
+    #[test]
+    fn her_own_talk_is_ended_and_never_reported() {
+        let mut state = State::default();
+        let now = Instant::now();
+        let key: Key = (3000, 0xFFFF_FFFF);
+        let u = Update { key, script: 0x40_0000, ti: 0x50_0000, active: true, base: 1234, line: 0, owner: 0, load: 1, listen_only: true };
+        let mut out = Actions::default();
+        her_own_talk(&state, &u, &mut out);
+        assert!(out.end && out.reports.is_empty());
+        assert!(out.logs.iter().any(|(_, t)| t == "melina_mirror: her own talk 1234 ended (listen-only)"));
+        // The listener's own entry plays this base: nothing is ended.
+        state.listened.insert(key, Listened::new(1234, 0, false, now));
+        let mut out = Actions::default();
+        her_own_talk(&state, &u, &mut out);
+        assert!(!out.end && out.reports.is_empty() && out.logs.is_empty());
+        // Not active: nothing.
+        let idle = Update { active: false, ..u };
+        let mut out = Actions::default();
+        her_own_talk(&State::default(), &idle, &mut out);
+        assert!(!out.end && out.logs.is_empty());
     }
 }
 
@@ -2453,6 +2221,7 @@ mod echo_tests {
                 line: self.line,
                 owner: self.owner,
                 load: self.load,
+                listen_only: false,
             };
             step(&mut self.state, &u, sw, now, &mut self.env, &mut out);
             if out.end {

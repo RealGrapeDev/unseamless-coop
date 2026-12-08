@@ -792,6 +792,13 @@ pub(crate) fn playing_cached() -> bool {
     bits != u32::MAX && bits & 1 != 0
 }
 
+/// Whether this game's cutscene played as the last frame tick read it, None when the manager was not readable then
+/// (boss_start's host-ready check, where unknown is not quiet; [`playing`] reads unknown as not playing).
+pub(crate) fn playing_known() -> Option<bool> {
+    let bits = BITS_NOW.load(Ordering::Relaxed);
+    (bits != u32::MAX).then_some(bits & 1 != 0)
+}
+
 /// The cutscene manager's state as the last frame read it, for a line written off the game thread.
 pub(crate) fn state_text_cached() -> String {
     match BITS_NOW.load(Ordering::Relaxed) {

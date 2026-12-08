@@ -550,6 +550,17 @@ fn partner_has_fix(verdict: &Verdict, partner: &Partner) -> bool {
     })
 }
 
+/// Spec 2026-12-07c/01 (sweep A F4): the partner-fix answer a link keeps (pure). A known reading (a build token, an older
+/// partner, or a verdict) gives its answer; an unknown one (the partner gone from the lobby: no token and no verdict)
+/// keeps what the link knew. Build 23 recomputed it and read a lobby leave as "no fix", so a link to a build-23 partner
+/// ended with "Steam session left open".
+fn kept_fix(kept: Option<bool>, verdict: &Verdict, partner: &Partner) -> Option<bool> {
+    if *partner == Partner::Unknown && *verdict == Verdict::Unknown {
+        return kept;
+    }
+    Some(partner_has_fix(verdict, partner))
+}
+
 /// How the wait for our own goodbye's acknowledgement ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ack {
@@ -1729,6 +1740,9 @@ fn run_session(
     let our_build = crate::build_info::ours();
     let mut partner_seen = Partner::Unknown;
     let mut build_verdict = Verdict::Unknown;
+    // Spec 2026-12-07c/01 (sweep A F4): whether the partner runs the fix, as the first known reading of this link said
+    // it; a later Unknown reading (the partner left the lobby) keeps it ([`kept_fix`]). The next link starts fresh.
+    let mut fix_kept: Option<bool> = None;
     let mut lost = false;
     let mut relinks = 0u64;
     // Host, `session_repeat`: the partner's presence in our lobby, asked once a second.
@@ -1784,7 +1798,7 @@ fn run_session(
                     _ if said => LinkEnd::OwnBye,
                     _ => LinkEnd::Leave,
                 };
-                end_link(&*wire, peer_id, generation, why, &flags, partner_has_fix(&build_verdict, &partner_seen), said, repairs);
+                end_link(&*wire, peer_id, generation, why, &flags, fix_kept.unwrap_or_else(|| partner_has_fix(&build_verdict, &partner_seen)), said, repairs);
             }
             rejoin_link_end(&watch, link_status.as_ref(), peer_id, true);
             return SessionEnd::Ended;
@@ -1854,7 +1868,7 @@ fn run_session(
                 generation,
                 LinkEnd::ByeReceived(code),
                 &flags,
-                partner_has_fix(&build_verdict, &partner_seen),
+                fix_kept.unwrap_or_else(|| partner_has_fix(&build_verdict, &partner_seen)),
                 false,
                 repairs,
             );
@@ -1923,7 +1937,7 @@ fn run_session(
                                 generation,
                                 LinkEnd::AbsenceLeft,
                                 &flags,
-                                partner_has_fix(&build_verdict, &partner_seen),
+                                fix_kept.unwrap_or_else(|| partner_has_fix(&build_verdict, &partner_seen)),
                                 false,
                                 repairs,
                             );
@@ -1966,6 +1980,7 @@ fn run_session(
         if *discovery.partner_build() != partner_seen {
             partner_seen = discovery.partner_build().clone();
             let v = build_check::verdict(&our_build, &partner_seen);
+            fix_kept = kept_fix(fix_kept, &v, &partner_seen);
             if v != build_verdict {
                 build_verdict = v;
                 match build_verdict {
@@ -2048,7 +2063,7 @@ fn run_session(
                         heard_at.elapsed().as_secs()
                     );
                 }
-                end_link(&*wire, peer_id, generation, LinkEnd::LostEnd, &flags, partner_has_fix(&build_verdict, &partner_seen), false, repairs);
+                end_link(&*wire, peer_id, generation, LinkEnd::LostEnd, &flags, fix_kept.unwrap_or_else(|| partner_has_fix(&build_verdict, &partner_seen)), false, repairs);
                 rejoin_link_end(&watch, link_status.as_ref(), peer_id, true);
                 return SessionEnd::LostEnd;
             }
@@ -2062,7 +2077,7 @@ fn run_session(
                 let reading = discovery.owner_is_self();
                 let lobby_lost = owner_lost(is_host, reading, &mut owner_readings);
                 if owner_ends_link(is_host, lobby_lost, lost, heard_at.elapsed(), crate::session_probe::join_state()) {
-                    let fix = partner_has_fix(&build_verdict, &partner_seen);
+                    let fix = fix_kept.unwrap_or_else(|| partner_has_fix(&build_verdict, &partner_seen));
                     if is_host {
                         if crate::door_watch::take_line(&OWNER_LINES, LINK_LINES_MAX, "coop: lobby owner") {
                             log::info!(
@@ -2125,7 +2140,7 @@ fn run_session(
             // (never retried).
             let why = if matches!(build_verdict, Verdict::Differ(_)) { LinkEnd::Differ } else { LinkEnd::GaveUp };
             if lifecycle {
-                end_link(&*wire, peer_id, generation, why, &flags, partner_has_fix(&build_verdict, &partner_seen), false, repairs);
+                end_link(&*wire, peer_id, generation, why, &flags, fix_kept.unwrap_or_else(|| partner_has_fix(&build_verdict, &partner_seen)), false, repairs);
             }
             if forward {
                 note_forwarded(forwarded_sent, session.peer().dropped_logs(), crate::forward::queue_drops().saturating_sub(queue_drops_before));
@@ -2703,6 +2718,32 @@ mod tests {
         assert!(!partner_has_fix(&Verdict::Unknown, &Partner::Older));
         assert!(!partner_has_fix(&Verdict::Unknown, &Partner::Unknown));
         assert!(!partner_has_fix(&Verdict::Unknown, &Partner::Token("garbage".into())));
+    }
+
+    /// Spec 2026-12-07c/01 (sweep A F4): the first known reading of a link decides; a lobby leave (Unknown) keeps it; a
+    /// new link (None) starts fresh.
+    #[test]
+    fn the_fix_verdict_survives_a_lobby_leave() {
+        let token = |release: &str| Partner::Token(format!("1|{release}|abc123|def456"));
+        // Link start: nothing known yet.
+        assert_eq!(kept_fix(None, &Verdict::Unknown, &Partner::Unknown), None);
+        // The partner's build-23 token arrives: the fix is known.
+        let kept = kept_fix(None, &Verdict::Differ("x".into()), &token("23"));
+        assert_eq!(kept, Some(true));
+        // The partner leaves the lobby: the reading turns Unknown, the answer stays.
+        assert_eq!(kept_fix(kept, &Verdict::Unknown, &Partner::Unknown), Some(true));
+        // Same build, then the leave.
+        let same = kept_fix(None, &Verdict::Same, &Partner::Unknown);
+        assert_eq!(same, Some(true));
+        assert_eq!(kept_fix(same, &Verdict::Unknown, &Partner::Unknown), Some(true));
+        // A known older partner is a known "no", kept the same way.
+        let older = kept_fix(None, &Verdict::Unknown, &Partner::Older);
+        assert_eq!(older, Some(false));
+        assert_eq!(kept_fix(older, &Verdict::Unknown, &Partner::Unknown), Some(false));
+        // A new known reading in the same link replaces it.
+        assert_eq!(kept_fix(Some(true), &Verdict::Unknown, &token("22")), Some(false));
+        // The next link starts from None again: Unknown stays unknown (build 23's answer, no fix).
+        assert_eq!(kept_fix(None, &Verdict::Unknown, &Partner::Unknown), None);
     }
 
     #[test]

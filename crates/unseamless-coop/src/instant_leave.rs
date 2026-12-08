@@ -300,6 +300,9 @@ pub fn at_ingame_update(step: usize) {
         refuse(why);
         return;
     }
+    // A Melina shown here for another player goes first, through her controller's own Remove step (spec 2026-12-07c/07
+    // decision 6): the switch must not leave a mirrored character of the host's world standing in this one.
+    crate::melina_mirror::remove_before_switch();
     switch_home(base);
 }
 

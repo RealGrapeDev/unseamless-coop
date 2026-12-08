@@ -1,0 +1,413 @@
+//! docs/plans/2026-12-07c/05-boss-wipe-and-grace.md (pure): after a wipe (every player down in a boss fight) no one
+//! keeps a boss bar, and a host who dies while the guest fights on is held by the guest's place message too.
+//!
+//! The coop crate keeps the state (boss_rules' `WIPE_OWED`, respawn_target's place messages); these are its decisions.
+use std::time::Duration;
+
+/// A place message is fresh this long (decision 7).
+pub const PLACE_FRESH: Duration = Duration::from_secs(2);
+/// The load-end guard is armed this long after each own load end on a guest (decision 3).
+pub const GUARD_ARMED: Duration = Duration::from_secs(15);
+/// The guard's log-only follow-up comes this long after a bar filled without a wipe owed (decision 3).
+pub const GUARD_FOLLOW_UP: Duration = Duration::from_secs(5);
+/// A wipe owed is dropped this long after the first load end that follows it.
+pub const OWED_AFTER_LOAD: Duration = Duration::from_secs(15);
+/// Review of spec 05 (findings 8 and 11): the stale bar of a wipe comes back with the load's first event scripts (G
+/// 02:00:55.747, 17 ms after the events started, 2.7 s after the load end). The guard takes a bar down only when it
+/// fills this soon after the events started; a later bar is a real attempt (a guest that walks into the fog first).
+pub const GUARD_STALE: Duration = Duration::from_secs(5);
+/// The same window counted from the load end when the events' start was not seen (draw_watch saw no instruction).
+pub const GUARD_STALE_NO_EVENTS: Duration = Duration::from_secs(8);
+
+/// Why a wipe is owed (decision 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WipeWhy {
+    /// This player's own death found no other player alive while its fight was on (`gate_start`).
+    AllDownHere,
+    /// This player's held death was let go because every other player is down or gone (`release_early`).
+    HeldReleased,
+    /// The host's "death reset pending" notice (kind 51), taken while this guest was dead, held or restarting.
+    HostNotice,
+}
+
+impl WipeWhy {
+    /// The wipe line's reason text.
+    pub fn text(self) -> &'static str {
+        match self {
+            WipeWhy::AllDownHere => "all down here",
+            WipeWhy::HeldReleased => "held death released",
+            WipeWhy::HostNotice => "host's notice",
+        }
+    }
+
+    /// Whether this game saw the wipe itself (the host's notice is sent only for such a wipe, decision 9).
+    pub fn seen_here(self) -> bool {
+        !matches!(self, WipeWhy::HostNotice)
+    }
+}
+
+/// Whether this player's own death leaves a wipe here (decisions 1, 5, 6): in a session, its fight on, this player dead,
+/// no other player alive (by its copy or its fresh place message) and (review of spec 05, findings 9 and 11) the other
+/// player SEEN down (`down_seen`: its copy present at entry status 4 reading dead, or its fresh place message saying
+/// dead). A missing or rebuilding copy with no fresh place is not evidence: no wipe. A death with another player alive
+/// owes nothing.
+pub fn wipe_here(in_session: bool, fight: bool, own_dead: bool, other_alive: bool, down_seen: bool) -> bool {
+    in_session && fight && own_dead && !other_alive && down_seen
+}
+
+/// Whether a guest acts on a wipe it owes (review of spec 05, findings 9 and 11): only once the host's notice (kind 51,
+/// sent only after a wipe the host saw) confirmed it. Its own "no one else alive" or "held death released" are noted
+/// and logged but read this game's copy of the host, which a rebuild can leave reading dead while the host fights on
+/// (sweep F6): acting on them alone could clear a live fight's flags and take a live bar down (decision 5).
+pub fn guest_acts(confirmed_by_host: bool) -> bool {
+    confirmed_by_host
+}
+
+/// Whether the host's notice makes this guest owe a wipe (decision 9): only while this guest's own player is dead, held
+/// or in its own death restart. A living guest owes nothing.
+pub fn owe_on_notice(this_dead: bool, this_held: bool, own_restart: bool) -> bool {
+    this_dead || this_held || own_restart
+}
+
+/// Whether the host sends the notice from its go-home (decision 9): a death restart of the host in a session that
+/// follows a wipe it saw itself.
+pub fn host_sends_notice(host: bool, in_session: bool, death_restart: bool, wiped_here: bool) -> bool {
+    host && in_session && death_restart && wiped_here
+}
+
+/// Whether the load-end guard takes a bar down (decision 3): a filled slot while the guard is armed and a wipe is owed.
+/// A bar without a wipe owed is only logged (whatever the host's place says). Review of spec 05 (findings 8 and 11):
+/// also only the wiped fight's bar (`its_fight`: one of its bosses or a boss of its blocks), only a stale refill
+/// (`stale_window`, [`stale_refill_window`]) and never while the host's place, sent since this load ended, says it
+/// fights (`host_fighting`): a real new attempt keeps its bar.
+pub fn guard_acts(bar_filled: bool, wipe_owed: bool, armed: bool, its_fight: bool, stale_window: bool, host_fighting: bool) -> bool {
+    bar_filled && wipe_owed && armed && its_fight && stale_window && !host_fighting
+}
+
+/// Whether a bar fill is early enough to be the wipe's stale refill: within [`GUARD_STALE`] of the load's events
+/// starting (`since_events`), or, when their start was not seen, within [`GUARD_STALE_NO_EVENTS`] of the load end.
+pub fn stale_refill_window(since_load_end: Duration, since_events: Option<Duration>) -> bool {
+    match since_events {
+        Some(e) => e <= GUARD_STALE,
+        None => since_load_end <= GUARD_STALE_NO_EVENTS,
+    }
+}
+
+/// Whether the guard is armed at `since_load_end` after an own load end.
+pub fn guard_armed(since_load_end: Duration) -> bool {
+    since_load_end < GUARD_ARMED
+}
+
+/// Whether another player counts as alive for a held death (decision 7): this game's copy of it alive, or (`switch`:
+/// `hold_by_place`) its place message `place = (alive, age, in this fight's map)` alive, fresh (within
+/// [`PLACE_FRESH`]) and in this fight's map. A place older than that or saying dead counts as gone.
+pub fn other_alive(copy_alive: bool, switch: bool, place: Option<(bool, Duration, bool)>) -> bool {
+    copy_alive || (switch && place.is_some_and(|(alive, age, here)| alive && age <= PLACE_FRESH && here))
+}
+
+/// The held death's missing time (decision 7): `None` while another player counts alive ([`other_alive`]), else since
+/// the first frame it did not.
+pub fn missing_since<T: Copy>(prev: Option<T>, other_alive: bool, now: T) -> Option<T> {
+    if other_alive { None } else { Some(prev.unwrap_or(now)) }
+}
+
+/// Where a held death's camera goes (decision 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cam {
+    /// This game's copy of the other player, alive.
+    Copy,
+    /// That player's copy (entry status 4) although it reads dead or stale: its place message says alive.
+    CopyByPlace,
+    /// No copy to follow: the death camera stays (no YOU DIED; the hold goes on).
+    DeathCam,
+}
+
+/// The held death's camera (decision 7): the living copy; else, when the place says alive, the copy there whatever it
+/// reads; else the death camera.
+pub fn camera(copy_alive: bool, copy_present: bool, place_alive: bool) -> Cam {
+    if copy_alive {
+        Cam::Copy
+    } else if place_alive && copy_present {
+        Cam::CopyByPlace
+    } else {
+        Cam::DeathCam
+    }
+}
+
+/// Whether a temp event flag belongs to a map block (decision 2): a legacy map's flags are `AABB####` (area AA, block BB:
+/// `flag / 10000 == AA * 100 + BB`, eight digits); an open-world tile's (area 60) are `10XXZZ####` (`flag / 10000 ==
+/// 100000 + XX * 100 + ZZ`, the block's grid x and z). Other areas, and a block of 0 or `u32::MAX`, match nothing.
+pub fn flag_in_block(flag: u32, block: u32) -> bool {
+    if block == 0 || block == u32::MAX {
+        return false;
+    }
+    let area = block >> 24;
+    let (b1, b2) = ((block >> 16) & 0xff, (block >> 8) & 0xff);
+    let head = flag / 10_000;
+    match area {
+        60 => (1_000_000_000..2_000_000_000).contains(&flag) && head == 100_000 + b1 * 100 + b2,
+        a if a < 60 => (10_000_000..100_000_000).contains(&flag) && head == a * 100 + b1,
+        _ => false,
+    }
+}
+
+/// The ids of `on_now` that belong to one of `blocks` (decision 2: no cap), in `on_now`'s order.
+pub fn ids_in_blocks(on_now: &[u32], blocks: &[u32]) -> Vec<u32> {
+    on_now.iter().copied().filter(|id| blocks.iter().any(|b| flag_in_block(*id, *b))).collect()
+}
+
+/// A followed world reset's plan (decision 4): every on flag of the fight's blocks is cleared (none of them capped);
+/// the other blocks keep the newest-`limit` rule; the host is asked about at most `limit` of the cleared or kept ones.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResetPlan {
+    /// The ids the reset takes (cleared or kept by the caller's own rule), newest first.
+    pub taken: Vec<u32>,
+    /// The ids asked about (at most `limit`).
+    pub asked: Vec<u32>,
+    /// The ids left as they are (other blocks, over the limit).
+    pub left: Vec<u32>,
+    /// How many of the fight's block's ids the newest-`limit` rule alone would have left.
+    pub fight_extra: usize,
+}
+
+/// [`ResetPlan`] for the on ids `on_now` (newest first), the fight's `blocks` and the ask `limit`.
+pub fn reset_plan(on_now: &[u32], blocks: &[u32], limit: usize) -> ResetPlan {
+    let in_fight = |id: u32| blocks.iter().any(|b| flag_in_block(id, *b));
+    let mut plan = ResetPlan::default();
+    let mut others = 0;
+    for (i, &id) in on_now.iter().enumerate() {
+        if in_fight(id) {
+            plan.taken.push(id);
+            if i >= limit {
+                plan.fight_extra += 1;
+            }
+        } else if others < limit {
+            others += 1;
+            plan.taken.push(id);
+        } else {
+            plan.left.push(id);
+        }
+    }
+    plan.asked = plan.taken.iter().copied().take(limit).collect();
+    plan
+}
+
+/// The blocks a fight's boss bar handles name (the handle's high dword; global-set bosses, 0 or `u32::MAX`, have none),
+/// each once; `own` is used when none does.
+pub fn fight_blocks(handles: &[u64], own: Option<u32>) -> Vec<u32> {
+    let mut blocks: Vec<u32> = Vec::new();
+    for h in handles {
+        if *h as u32 == u32::MAX {
+            continue;
+        }
+        let b = (h >> 32) as u32;
+        if b != 0 && b != u32::MAX && !blocks.contains(&b) {
+            blocks.push(b);
+        }
+    }
+    if blocks.is_empty()
+        && let Some(o) = own.filter(|o| *o != 0 && *o != u32::MAX)
+    {
+        blocks.push(o);
+    }
+    blocks
+}
+
+/// The notice's `who`: the blocks in hex, comma separated (no name: a build 23 peer logs it in its unknown-kind line).
+pub fn blocks_text(blocks: &[u32]) -> String {
+    blocks.iter().map(|b| format!("{b:08x}")).collect::<Vec<_>>().join(",")
+}
+
+/// [`blocks_text`] read back (at most 8 blocks; anything unreadable: `None`).
+pub fn parse_blocks(who: &str) -> Option<Vec<u32>> {
+    if who.is_empty() {
+        return Some(Vec::new());
+    }
+    let blocks = who.split(',').map(|b| u32::from_str_radix(b.trim(), 16).ok()).collect::<Option<Vec<u32>>>()?;
+    (blocks.len() <= 8).then_some(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn wipe_owed_only_when_every_other_player_is_down() {
+        // Godrick, 02:19: the host died first (held at HP 0), then the guest; the guest's copy of the host reads dead.
+        assert!(wipe_here(true, true, true, false, true));
+        assert!(!wipe_here(true, true, true, true, true), "another player alive");
+        assert!(!wipe_here(true, false, true, false, true), "no fight: a field death");
+        assert!(!wipe_here(false, true, true, false, true), "alone");
+        assert!(!wipe_here(true, true, false, false, true), "this player alive");
+        // A fresh place saying alive keeps the other player alive, so no wipe.
+        let alive = other_alive(false, true, Some((true, MS(500), true)));
+        assert!(!wipe_here(true, true, true, alive, true));
+        // A stale place with the copy seen dead, or a fresh place saying dead: a wipe.
+        assert!(wipe_here(true, true, true, other_alive(false, true, Some((true, MS(2500), true))), true));
+        assert!(wipe_here(true, true, true, other_alive(false, true, Some((false, MS(100), true))), true));
+        assert!(WipeWhy::AllDownHere.seen_here() && WipeWhy::HeldReleased.seen_here() && !WipeWhy::HostNotice.seen_here());
+    }
+
+    /// Review of spec 05 (findings 9 and 11): a missing or rebuilding copy of the other player with no fresh place
+    /// message is no evidence that it is down (sweep F6: the host's rebuilt copy of the living guest failed the alive
+    /// test): no wipe; and a guest acts on a wipe only once the host's notice confirmed it.
+    #[test]
+    fn a_missing_copy_is_not_a_wipe() {
+        assert!(!wipe_here(true, true, true, false, false), "copy none or stale, no place: unknown");
+        assert!(!guest_acts(false), "the guest's own reading alone");
+        assert!(guest_acts(true), "the host's notice");
+    }
+
+    #[test]
+    fn a_guest_death_with_the_host_alive_owes_nothing() {
+        // The guest dies, the host fights on (its copy alive): held, no wipe; its reload rejoins a live fight.
+        assert!(!wipe_here(true, true, true, other_alive(true, true, None), false));
+        assert!(!wipe_here(true, true, true, other_alive(true, false, None), false));
+        // Nor does the host send its notice for a death that was not a wipe.
+        assert!(!host_sends_notice(true, true, true, false));
+    }
+
+    #[test]
+    fn a_living_guest_ignores_the_hosts_notice() {
+        assert!(!owe_on_notice(false, false, false));
+        assert!(owe_on_notice(true, false, false));
+        assert!(owe_on_notice(false, true, false));
+        assert!(owe_on_notice(false, false, true));
+    }
+
+    #[test]
+    fn the_host_sends_the_notice_only_after_a_wipe() {
+        assert!(host_sends_notice(true, true, true, true));
+        assert!(!host_sends_notice(false, true, true, true), "a guest never sends it");
+        assert!(!host_sends_notice(true, false, true, true), "no session");
+        assert!(!host_sends_notice(true, true, false, true), "not a death restart");
+        assert!(!host_sends_notice(true, true, true, false), "the guest lives");
+    }
+
+    #[test]
+    fn guard_acts_only_on_a_filled_slot_with_a_wipe_owed() {
+        assert!(guard_acts(true, true, true, true, true, false));
+        assert!(!guard_acts(false, true, true, true, true, false));
+        assert!(!guard_acts(true, true, false, true, true, false));
+        // A peaceful host's place alone never acts: no wipe owed, no action.
+        assert!(!guard_acts(true, false, true, true, true, false));
+        assert!(guard_armed(MS(14_999)));
+        assert!(!guard_armed(GUARD_ARMED));
+    }
+
+    /// Review of spec 05 (findings 8 and 11): with a wipe owed, the guard takes down only the wiped fight's stale
+    /// refill. Margit, G 02:00: the bar came back 17 ms after the events started (2.7 s after the load end) -> taken
+    /// down. A guest that walks back through the fog 8-12 s after its load end, a bar of another fight, or a host whose
+    /// fresh place says it fights -> the bar stays (log only).
+    #[test]
+    fn the_guard_leaves_a_real_retry_alone() {
+        let stale = stale_refill_window(MS(2_717), Some(MS(17)));
+        assert!(stale);
+        assert!(guard_acts(true, true, true, true, stale, false), "the stale refill");
+        let retry = stale_refill_window(MS(9_000), Some(MS(6_300)));
+        assert!(!retry);
+        assert!(!guard_acts(true, true, true, true, retry, false), "a guest back through the fog");
+        assert!(!guard_acts(true, true, true, false, true, false), "another boss's bar");
+        assert!(!guard_acts(true, true, true, true, true, true), "the host fights");
+        // The events' start not seen: counted from the load end.
+        assert!(stale_refill_window(MS(7_000), None));
+        assert!(!stale_refill_window(MS(8_500), None));
+    }
+
+    /// Decision 7 (sweep F6, Godrick death 2): the host's copy of the guest was rebuilt by its own load and read not
+    /// alive; the guest's fresh place said alive. The hold starts and its missing time never starts while the place
+    /// messages keep coming; a stale or dead place lets it go after `PARTNER_GONE` (3 s) as today.
+    #[test]
+    fn the_place_message_keeps_the_hold() {
+        let gone = Duration::from_secs(3);
+        let place = |alive: bool, age: u64| Some((alive, MS(age), true));
+        assert!(other_alive(false, true, place(true, 200)), "held by the place");
+        assert!(!other_alive(false, false, place(true, 200)), "hold_by_place off: build 23");
+        assert!(!other_alive(false, true, Some((true, MS(200), false))), "a place in another map");
+        let t0 = Duration::ZERO;
+        let mut missing = None;
+        for frame in 0..240u64 {
+            let now = t0 + MS(frame * 16);
+            missing = missing_since(missing, other_alive(false, true, place(true, frame % 60 * 16)), now);
+            assert!(missing.is_none_or(|m: Duration| now - m < gone));
+        }
+        assert!(missing.is_none(), "not released after 3 s");
+        // Stale place: released 3 s later.
+        let mut missing = None;
+        let mut released = None;
+        for frame in 0..400u64 {
+            let now = t0 + MS(frame * 16);
+            missing = missing_since(missing, other_alive(false, true, place(true, 2_100 + frame * 16)), now);
+            if released.is_none() && missing.is_some_and(|m: Duration| now - m >= gone) {
+                released = Some(now);
+            }
+        }
+        assert!(released.is_some());
+        // Dead place: released too.
+        let mut missing = None;
+        missing = missing_since(missing, other_alive(false, true, place(false, 10)), t0);
+        missing = missing_since(missing, other_alive(false, true, place(false, 10)), t0 + gone);
+        assert!(missing.is_some_and(|m| t0 + gone - m >= gone));
+    }
+
+    #[test]
+    fn camera_falls_back_to_the_copy_by_place_then_the_death_cam() {
+        assert_eq!(camera(true, true, false), Cam::Copy);
+        assert_eq!(camera(true, true, true), Cam::Copy);
+        assert_eq!(camera(false, true, true), Cam::CopyByPlace);
+        assert_eq!(camera(false, false, true), Cam::DeathCam, "no copy here: the death camera stays");
+        assert_eq!(camera(false, true, false), Cam::DeathCam);
+    }
+
+    #[test]
+    fn flags_belong_to_their_map_block() {
+        // Stormveil (m10_00_00_00): Margit's fight-start flag and Godrick's.
+        assert!(flag_in_block(10_002_860, 0x0A00_0000));
+        assert!(flag_in_block(10_002_805, 0x0A00_0000));
+        assert!(!flag_in_block(10_002_860, 0x0A01_0000), "the Chapel is block 1");
+        assert!(flag_in_block(10_012_805, 0x0A01_0000));
+        // An open-world tile (m60_42_36_00).
+        assert!(flag_in_block(1_042_362_800, 0x3C2A_2400));
+        assert!(!flag_in_block(1_042_372_800, 0x3C2A_2400));
+        assert!(!flag_in_block(71_800, 0x0A00_0000), "a grace flag of another range");
+        assert!(!flag_in_block(10_002_860, 0), "no block");
+        assert_eq!(ids_in_blocks(&[10_002_860, 71_800, 10_002_805], &[0x0A00_0000]), vec![10_002_860, 10_002_805]);
+    }
+
+    /// Decision 2: the wipe's reset has no cap (G 02:00:58: the 56 cap left 118 others on).
+    #[test]
+    fn the_wipe_ids_have_no_cap() {
+        let on: Vec<u32> = (0..174).map(|i| 10_002_000 + i).collect();
+        assert_eq!(ids_in_blocks(&on, &[0x0A00_0000]).len(), 174);
+    }
+
+    #[test]
+    fn a_followed_reset_takes_the_whole_fight_block() {
+        // Newest first: 60 other-block ids, then 30 of the fight's block.
+        let mut on: Vec<u32> = (0..60).map(|i| 11_052_000 + i).collect();
+        on.extend((0..30).map(|i| 10_002_800 + i));
+        let plan = reset_plan(&on, &[0x0A00_0000], 56);
+        assert_eq!(plan.taken.len(), 56 + 30);
+        assert_eq!(plan.left.len(), 4);
+        assert_eq!(plan.asked.len(), 56);
+        assert_eq!(plan.fight_extra, 30, "every fight id was past the newest 56");
+        // No fight block: the newest-56 rule alone.
+        let plan = reset_plan(&on, &[], 56);
+        assert_eq!((plan.taken.len(), plan.left.len(), plan.fight_extra), (56, 34, 0));
+    }
+
+    #[test]
+    fn fight_blocks_come_from_the_bar_handles() {
+        let h = |block: u32, sel: u32| (u64::from(block) << 32) | u64::from(sel);
+        assert_eq!(fight_blocks(&[h(0x0A00_0000, 5), u64::MAX, h(0x0A00_0000, 6)], Some(0x0A01_0000)), vec![0x0A00_0000]);
+        assert_eq!(fight_blocks(&[u64::MAX; 3], Some(0x0A01_0000)), vec![0x0A01_0000]);
+        assert_eq!(fight_blocks(&[h(0, 5)], None), Vec::<u32>::new());
+        let text = blocks_text(&[0x0A00_0000, 0x3C2A_2400]);
+        assert_eq!(text, "0a000000,3c2a2400");
+        assert_eq!(parse_blocks(&text), Some(vec![0x0A00_0000, 0x3C2A_2400]));
+        assert_eq!(parse_blocks(""), Some(Vec::new()));
+        assert_eq!(parse_blocks("zz"), None);
+    }
+}

@@ -8,6 +8,12 @@
 //! game's death fade (alpha 0) after its player respawned inside the session, and nothing undoes it but the viewer's
 //! own reload. These functions decide when the cdylib undoes it in place, in the game's own restore order.
 //!
+//! docs/plans/2026-12-07c/09-revived-copy-slides.md (live switch `revive_watch`): the bit at `[[chr+0x58]+0xC8]+0x24`
+//! is the death-done latch (build 23 called it the fade bit): the death handler `0x1403FCE20` is its only setter, and the
+//! death check `0x1403F8550` clears the death flag while it is set. The probes of a revived copy ([`after_secs`],
+//! [`re_death_seen`], [`revived_anim`]) are decided here. The spec's fix (the game's own in-place revive, `revive_full`)
+//! is not built: its research stopped it (PORT item 134), so no `Path` / `choose` / `Guard` / `re_death` exist.
+//!
 //! Kept here so the rules are tested on the host; the cdylib only reads the copy and writes its fields.
 
 use std::time::{Duration, Instant};
@@ -33,8 +39,8 @@ pub struct CopyRead {
     pub target: u8,
     /// The target decision's reason mask (ChrIns+0x1B0).
     pub mask: u32,
-    /// Bit 0 at `[[chr+0x58]+0xC8]+0x24` (the fade bit the game's restore clears).
-    pub fade_bit: bool,
+    /// Bit 0 at `[[chr+0x58]+0xC8]+0x24`: the death-done latch (the death handler sets it, the game's restore clears it).
+    pub latch: bool,
     /// The product of the tint alphas +0x240, +0x238 and +0x248.
     pub alpha_product: f32,
 }
@@ -45,11 +51,11 @@ pub fn still_hidden(c: &CopyRead) -> bool {
 }
 
 /// Whether the copy fails the target decision's transparency gate exactly as a death fade leaves it: held (target 2,
-/// no transparency bit), the fade bit set and the alphas' product not above 0 (a NaN product passes the game's test, so
-/// it is no candidate either). A copy with the fade bit clear and alpha 0 (camouflage, an invisible effect) is drawn
+/// no transparency bit), the death-done latch set and the alphas' product not above 0 (a NaN product passes the game's
+/// test, so it is no candidate either). A copy with the latch clear and alpha 0 (camouflage, an invisible effect) is drawn
 /// by the game's own rule and is never a candidate.
 pub fn gate_failed(c: &CopyRead) -> bool {
-    still_hidden(c) && c.fade_bit && c.alpha_product <= 0.0
+    still_hidden(c) && c.latch && c.alpha_product <= 0.0
 }
 
 /// What the copy's death looks like this pass.
@@ -163,16 +169,96 @@ pub fn should_revive(c: &CopyRead, s: &Seen, this_game_loading: bool, now: Insta
     }
 }
 
+/// The death-done latch is read every frame for this long after a revive: set again inside it, the copy's death
+/// handler ran again (spec 09's re-death warning).
+pub const RE_DEATH_WINDOW: Duration = Duration::from_secs(3);
+/// The revived window: every change of the copy's animation is logged this long after a revive.
+pub const REVIVED_WINDOW: Duration = Duration::from_secs(10);
+/// At most this many animation lines per revive in the revived window.
+pub const REVIVED_LINES: u32 = 40;
+
+/// The seconds after a try at which its "after" lines are written: build 23's +1 s and +3 s, and +10 s with the probe on
+/// (live switch `revive_watch`).
+pub fn after_secs(watch: bool) -> &'static [u64] {
+    if watch { &[1, 3, 10] } else { &[1, 3] }
+}
+
+/// Whether the after line at `secs` is the probe's own (+10 s) rather than one of build 23's (+1 s, +3 s): the probe's
+/// lines have their own budget (spec 09 review).
+pub fn after_is_probe(secs: u64) -> bool {
+    !after_secs(false).contains(&secs)
+}
+
+/// What the frame watch remembers of one revive (live switch `revive_watch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Watch {
+    /// The death-done latch read clear since the revive (or the revive cleared it itself).
+    pub latch_clear_seen: bool,
+    /// The re-death warning was written for this revive.
+    pub warned: bool,
+    /// The copy's animation at the last frame read.
+    pub last_anim: Option<i32>,
+    /// Animation lines written for this revive.
+    pub anim_lines: u32,
+}
+
+impl Watch {
+    /// A watch for a revive that cleared the latch itself (`cleared`) or wrote nothing (the latch must first read clear).
+    pub fn new(cleared: bool) -> Self {
+        Self { latch_clear_seen: cleared, ..Self::default() }
+    }
+}
+
+/// Whether the frame watch is still due `since` the revive (the revived window is the longer of the two).
+pub fn watch_due(since: Duration) -> bool {
+    since <= REVIVED_WINDOW
+}
+
+/// One frame's latch read `since` the revive (pure): `true` exactly once per revive, the first time the latch reads set
+/// again within [`RE_DEATH_WINDOW`] after it was clear (the copy's death handler ran again). An unread latch (`None`)
+/// tells nothing.
+pub fn re_death_seen(w: &mut Watch, latch: Option<bool>, since: Duration) -> bool {
+    if w.warned || since > RE_DEATH_WINDOW {
+        return false;
+    }
+    match latch {
+        Some(false) => {
+            w.latch_clear_seen = true;
+            false
+        }
+        Some(true) if w.latch_clear_seen => {
+            w.warned = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One frame's animation read `since` the revive (pure): `true` when it is to be logged: within [`REVIVED_WINDOW`], the
+/// first read and every change after it, at most [`REVIVED_LINES`] per revive (a change past the cap is still
+/// remembered, so the cap never turns into a late line).
+pub fn revived_anim(w: &mut Watch, anim: i32, since: Duration) -> bool {
+    if since > REVIVED_WINDOW || w.last_anim == Some(anim) {
+        return false;
+    }
+    w.last_anim = Some(anim);
+    if w.anim_lines >= REVIVED_LINES {
+        return false;
+    }
+    w.anim_lines += 1;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn faded() -> CopyRead {
-        CopyRead { target: 2, mask: 0x416, fade_bit: true, alpha_product: 0.0 }
+        CopyRead { target: 2, mask: 0x416, latch: true, alpha_product: 0.0 }
     }
 
     fn shown() -> CopyRead {
-        CopyRead { target: 4, mask: 0x496, fade_bit: false, alpha_product: 1.0 }
+        CopyRead { target: 4, mask: 0x496, latch: false, alpha_product: 1.0 }
     }
 
     /// A copy whose player died at `t0 + 1 s` and loaded (L7) at `t0 + 10 s`; nothing tried yet.
@@ -190,7 +276,7 @@ mod tests {
         assert!(gate_failed(&faded()));
         assert!(!gate_failed(&CopyRead { target: 4, ..faded() }));
         assert!(!gate_failed(&CopyRead { mask: 0x496, ..faded() }));
-        assert!(!gate_failed(&CopyRead { fade_bit: false, ..faded() }));
+        assert!(!gate_failed(&CopyRead { latch: false, ..faded() }));
         assert!(!gate_failed(&CopyRead { alpha_product: 0.5, ..faded() }));
         assert!(gate_failed(&CopyRead { alpha_product: -0.0, ..faded() }));
         assert!(!gate_failed(&CopyRead { alpha_product: f32::NAN, ..faded() }), "the game's test passes a NaN product");
@@ -199,8 +285,8 @@ mod tests {
 
     #[test]
     fn bit_0_clear_with_zero_alpha_is_not_a_candidate() {
-        // Camouflage and the like: alpha 0 but the fade bit clear; the game draws it by its own rule.
-        let c = CopyRead { target: 4, mask: 0x496, fade_bit: false, alpha_product: 0.0 };
+        // Camouflage and the like: alpha 0 but the death-done latch clear; the game draws it by its own rule.
+        let c = CopyRead { target: 4, mask: 0x496, latch: false, alpha_product: 0.0 };
         assert!(!gate_failed(&c));
         let t0 = Instant::now();
         assert_eq!(should_revive(&c, &seen(t0), false, t0 + Duration::from_secs(11)), Step::Wait);
@@ -253,7 +339,7 @@ mod tests {
             ..seen(t0)
         };
         // Still held 3 s after the first try (the alphas may read 1 again): one retry.
-        let held = CopyRead { alpha_product: 1.0, fade_bit: false, ..faded() };
+        let held = CopyRead { alpha_product: 1.0, latch: false, ..faded() };
         assert_eq!(should_revive(&held, &tried(1, 3100), false, now), Step::Revive);
         // Not before the 3 s.
         assert_eq!(should_revive(&held, &tried(1, 2900), false, now), Step::Wait);
@@ -383,5 +469,56 @@ mod tests {
         assert_eq!(death_mark(None, None, None, &faded_now, later), Some(later));
         // No sign at all: no mark, whatever the last word.
         assert_eq!(death_mark(None, None, None, &Signs { watching_at: Some(w), ..Signs::default() }, now), None);
+    }
+
+    /// Spec 09: the after lines at +1 and +3 s (build 23), and +10 s with `revive_watch` on.
+    #[test]
+    fn after_lines_at_1_3_10() {
+        assert_eq!(after_secs(true), &[1, 3, 10]);
+        assert_eq!(after_secs(false), &[1, 3]);
+        assert!(after_secs(true).iter().filter(|s| after_is_probe(**s)).eq([10].iter()));
+        assert!(watch_due(Duration::from_secs(10)));
+        assert!(!watch_due(Duration::from_millis(10_001)));
+    }
+
+    /// Spec 09: the latch set again within 3 s of a revive warns once; a latch never seen clear, an unread one or one
+    /// set after 3 s does not.
+    #[test]
+    fn re_death_warn_once_within_3_s() {
+        let ms = Duration::from_millis;
+        // The revive cleared it: set again at 400 ms warns, once.
+        let mut w = Watch::new(true);
+        assert!(!re_death_seen(&mut w, Some(false), ms(16)));
+        assert!(re_death_seen(&mut w, Some(true), ms(400)));
+        assert!(!re_death_seen(&mut w, Some(true), ms(420)));
+        assert!(!re_death_seen(&mut w, Some(false), ms(500)));
+        assert!(!re_death_seen(&mut w, Some(true), ms(600)), "one warning per revive");
+        // Nothing written (switch off): the latch still set from the death is no new death until it read clear.
+        let mut w = Watch::new(false);
+        assert!(!re_death_seen(&mut w, Some(true), ms(16)));
+        assert!(!re_death_seen(&mut w, None, ms(32)));
+        assert!(!re_death_seen(&mut w, Some(false), ms(48)));
+        assert!(re_death_seen(&mut w, Some(true), ms(64)));
+        // After the window: no warning.
+        let mut w = Watch::new(true);
+        assert!(!re_death_seen(&mut w, Some(true), ms(3001)));
+        assert!(re_death_seen(&mut w, Some(true), ms(3000)), "3 s itself is inside");
+    }
+
+    /// Spec 09: the revived window logs the first animation and every change for 10 s, at most 40 per revive.
+    #[test]
+    fn revived_window_logs_each_change_for_10_s() {
+        let ms = Duration::from_millis;
+        let mut w = Watch::new(true);
+        assert!(revived_anim(&mut w, 18060, ms(16)), "the first read is logged (a frozen death clip shows here)");
+        assert!(!revived_anim(&mut w, 18060, ms(32)));
+        assert!(revived_anim(&mut w, 10004050, ms(48)));
+        assert!(revived_anim(&mut w, 63000, ms(9_900)));
+        assert!(!revived_anim(&mut w, 10000000, ms(10_001)), "the window is over");
+        // The cap: 40 lines, then quiet, and a change past the cap is remembered.
+        let mut w = Watch::new(true);
+        let written = (0..50).filter(|i| revived_anim(&mut w, *i, ms(100))).count();
+        assert_eq!(written as u32, REVIVED_LINES);
+        assert_eq!(w.last_anim, Some(49));
     }
 }

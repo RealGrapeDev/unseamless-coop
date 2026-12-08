@@ -206,6 +206,25 @@ pub(crate) fn spot_from(from: u64) -> Option<(Spot, Instant)> {
     r.as_ref()?.get(&from).copied()
 }
 
+/// docs/plans/2026-12-07c/05-boss-wipe-and-grace.md (decision 7, read only): the newest place message from any session
+/// member, with its age.
+pub(crate) fn newest_place() -> Option<(Spot, Duration)> {
+    let r = RECEIVED.lock().ok()?;
+    r.as_ref()?.values().max_by_key(|(_, t)| *t).map(|(s, t)| (*s, t.elapsed()))
+}
+
+/// Same spec: the newest place message, if younger than `max_age` and in `map`'s area (areas compared by `block >> 24`,
+/// as boss_rules' bars: an arena's tiles and blocks are one area): its alive bit. `None`: no such message. The sender
+/// is unchanged.
+pub(crate) fn fresh_place_alive(max_age: Duration, map: u32) -> Option<bool> {
+    newest_place().and_then(|(s, age)| place_alive_in(s.block, s.alive, age, max_age, map))
+}
+
+/// [`fresh_place_alive`]'s test (pure).
+fn place_alive_in(block: u32, alive: bool, age: Duration, max_age: Duration, map: u32) -> Option<bool> {
+    (age <= max_age && block != 0 && block >> 24 == map >> 24).then_some(alive)
+}
+
 /// The newest living player's spot within `fresh`.
 fn living_spot(fresh: Duration) -> Option<Spot> {
     let r = RECEIVED.lock().ok()?;
@@ -363,6 +382,17 @@ pub fn before_host_death_reload() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/plans/2026-12-07c/05: a place counts for the hold only while fresh and in the fight's area.
+    #[test]
+    fn a_place_counts_only_fresh_and_in_the_fights_area() {
+        let two = Duration::from_secs(2);
+        assert_eq!(place_alive_in(0x0A00_0000, true, Duration::from_millis(500), two, 0x0A00_0000), Some(true));
+        assert_eq!(place_alive_in(0x0A00_0000, false, Duration::from_millis(500), two, 0x0A00_0000), Some(false));
+        assert_eq!(place_alive_in(0x0A00_0000, true, Duration::from_millis(2500), two, 0x0A00_0000), None);
+        assert_eq!(place_alive_in(0x3C2A_2400, true, Duration::ZERO, two, 0x0A00_0000), None);
+        assert_eq!(place_alive_in(0, false, Duration::ZERO, two, 0x0A00_0000), None);
+    }
 
     #[test]
     fn a_place_round_trips_as_text() {

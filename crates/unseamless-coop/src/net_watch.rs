@@ -99,6 +99,11 @@ struct Clock {
     ours_over: u32,
     ours_in_slow: u32,
     ours_longest: Duration,
+    /// Spec 2026-12-07c/11 decision 4 (`log_budgets`): the same with the hooks' time added (frames over [`OURS_SLOW`],
+    /// how many were slow frames, and the frame where ticks and hooks together took longest, with its parts).
+    all_over: u32,
+    all_in_slow: u32,
+    all_longest: OursFrame,
 }
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 
@@ -312,6 +317,106 @@ static OURS_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// were slow frames, and the longest.
 fn ours_note(over: u32, in_slow: u32, longest: Duration) -> String {
     format!("; ours over 4 ms in {over} frame(s) ({in_slow} of the slow ones), longest {:.1} ms", longest.as_secs_f32() * 1000.0)
+}
+
+/// One frame of this mod's own time (spec 2026-12-07c/11 decision 4): its module ticks, its timed hooks (OS queries left
+/// out) and door_watch's OS queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OursFrame {
+    ticks: Duration,
+    hooks_ns: u64,
+    os_ns: u64,
+}
+
+impl OursFrame {
+    fn total(&self) -> Duration {
+        self.ticks + Duration::from_nanos(self.hooks_ns.saturating_add(self.os_ns))
+    }
+}
+
+/// The slow-frame line's own part with `log_budgets` (pure, decision 4): build 23's "ours" timed the module ticks only,
+/// so it was read as all of ours; now ours is ticks and hooks, and the longest frame's parts carry their own labels.
+fn ours_note_split(over: u32, in_slow: u32, longest: OursFrame, hooks_timed: bool) -> String {
+    let ms = |ns: u64| ns as f64 / 1_000_000.0;
+    let total = longest.total().as_secs_f64() * 1000.0;
+    let ticks = longest.ticks.as_secs_f64() * 1000.0;
+    if hooks_timed {
+        format!(
+            "; ours (module ticks and hooks) over 4 ms in {over} frame(s) ({in_slow} of the slow ones), longest {total:.1} ms: module ticks {ticks:.1} ms, hooks {:.1} ms, OS queries {:.1} ms",
+            ms(longest.hooks_ns),
+            ms(longest.os_ns)
+        )
+    } else {
+        format!(
+            "; ours over 4 ms in {over} frame(s) ({in_slow} of the slow ones), longest {total:.1} ms: module ticks {ticks:.1} ms (hooks not timed: hook_timing off)"
+        )
+    }
+}
+
+/// The last frame's hook time (OS queries left out) and OS query time (ns): written by [`hook_tick`] (0 when the hooks
+/// are not timed), read by [`frame`] in the same game-thread tick.
+static FRAME_HOOKS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAME_OS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// ---- docs/plans/2026-12-07c/11-logs-that-last-and-fewer-hitches.md decision 2 (`log_budgets`): stats on change ----------
+//
+// Build 23 wrote each player's stats line every 2 s whatever changed (1.17 MB of the host's 11.6 MB with the message
+// counts and the side channel's line). With the switch the line is written when its shape changed (the rates' and gaps'
+// bands, a stale last packet, Steam's link state) or [`STATS_EVERY`] after the last one; the steady probe pings' counts
+// ride on it.
+
+/// A player's stats line is written at least this often.
+const STATS_EVERY: Duration = Duration::from_secs(30);
+
+/// What a player's stats line must show at once when it changes (pure).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StatsShape {
+    in_rate: u8,
+    out_rate: u8,
+    in_gap: u8,
+    out_gap: u8,
+    /// The last packet in arrived within 1 s.
+    in_fresh: bool,
+    /// Steam's link: 0 unreachable, 1 no session, else (active, connecting, error, relay, anything queued).
+    link: (u8, u8, u8, u8, u8, bool),
+}
+
+/// The band of a packet rate (per second; pure): 0 below 0.5, then 10, 25, 45 and 75 (30 and 60 a second differ).
+fn rate_band(per_s: f32) -> u8 {
+    [0.5f32, 10.0, 25.0, 45.0, 75.0].iter().filter(|t| per_s >= **t).count() as u8
+}
+
+/// The band of a longest gap (ms; pure): 50, 150, 500 and 2000.
+fn gap_band(ms: f32) -> u8 {
+    [50.0f32, 150.0, 500.0, 2000.0].iter().filter(|t| ms >= **t).count() as u8
+}
+
+/// Steam's link as the shape keeps it (pure).
+fn link_shape(sess: Option<Option<P2PSessionState>>) -> (u8, u8, u8, u8, u8, bool) {
+    match sess {
+        None => (0, 0, 0, 0, 0, false),
+        Some(None) => (1, 0, 0, 0, 0, false),
+        Some(Some(st)) => (2, st.active, st.connecting, st.error, st.relay, st.bytes_queued != 0 || st.packets_queued != 0),
+    }
+}
+
+/// Whether a player's stats line is due (pure): the first, a changed shape, or [`STATS_EVERY`] since the last.
+fn stats_due(last: Option<&(StatsShape, Instant)>, shape: &StatsShape, now: Instant) -> bool {
+    match last {
+        None => true,
+        Some((was, at)) => was != shape || now.saturating_duration_since(*at) >= STATS_EVERY,
+    }
+}
+
+/// The last stats line written per player (its shape and when).
+static STATS_SHOWN: Mutex<Option<HashMap<u64, (StatsShape, Instant)>>> = Mutex::new(None);
+
+/// The probe pings' counts for the stats line (pure): empty when none.
+fn heartbeat_text(sent: u32, refused: u32, syn: u32) -> String {
+    if sent == 0 && refused == 0 && syn == 0 {
+        return String::new();
+    }
+    format!(" | probe pings since the last line: {sent} sent, {refused} refused, {syn} SYN suppressed")
 }
 
 /// Network-thread activity (B6): the last game packet read or sent (monotonic ms) and the gaps between them, kept as
@@ -684,7 +789,7 @@ pub fn on_send(to: u64, len: u32) {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct P2PSessionState {
     active: u8,
     connecting: u8,
@@ -698,12 +803,17 @@ struct P2PSessionState {
 
 /// Steam's view of the game's P2P link to `peer` (flat API `SteamAPI_ISteamNetworking_GetP2PSessionState`).
 fn p2p_state(peer: u64) -> Option<String> {
-    match p2p_session(peer)? {
-        None => Some("no P2P session".to_string()),
-        Some(st) => Some(format!(
+    p2p_session(peer).map(p2p_text)
+}
+
+/// Steam's link state as the stats line writes it.
+fn p2p_text(sess: Option<P2PSessionState>) -> String {
+    match sess {
+        None => "no P2P session".to_string(),
+        Some(st) => format!(
             "p2p active {} connecting {} error {} relay {} queued {} B / {} packets",
             st.active, st.connecting, st.error, st.relay, st.bytes_queued, st.packets_queued
-        )),
+        ),
     }
 }
 
@@ -760,6 +870,12 @@ pub fn log_links_now(why: &str) {
             p2p_state(id).unwrap_or_else(|| "p2p state unavailable".to_string())
         );
     }
+}
+
+/// Spec 2026-12-07c/01 (drop probes): how long ago the last game packet from `peer` was read, or None (never, or the
+/// table is busy: `try_lock`, any thread).
+pub(crate) fn last_in_age(peer: u64) -> Option<Duration> {
+    PEERS.try_lock().ok()?.as_ref()?.get(&peer)?.inbound.last.map(|t| t.elapsed())
 }
 
 /// Every frame on the game thread.
@@ -854,11 +970,20 @@ static NET_PARTNER_LOAD_LOGS: AtomicU32 = AtomicU32::new(0);
 /// The other players whose load started and has not ended, by Steam id, with when the word arrived (game thread:
 /// progress delivery and [`quick_net_tick`]).
 static PARTNER_LOADS: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
+/// The same words for spec 03's load pause (docs/plans/2026-12-07/03-fast-enemy-sync.md, review 2026-12-07): kept
+/// until that player's "finished loading" word or goodbye, never dropped by the 30 s expiry above (a load longer than
+/// 30 s must not get 60 enemy position messages a second); spec 03 applies its own, much longer safety expiry and
+/// forgets them at its session end ([`forget_held_loads`]).
+static HELD_LOADS: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
 
 /// Game thread (flag_sync's progress dispatch): another player's load started.
 pub(crate) fn partner_loading(from: u64) {
+    let now = Instant::now();
     if let Ok(mut g) = PARTNER_LOADS.lock() {
-        g.get_or_insert_with(HashMap::new).insert(from, Instant::now());
+        g.get_or_insert_with(HashMap::new).insert(from, now);
+    }
+    if let Ok(mut g) = HELD_LOADS.lock() {
+        g.get_or_insert_with(HashMap::new).insert(from, now);
     }
 }
 
@@ -867,6 +992,11 @@ pub(crate) fn partner_loading(from: u64) {
 /// never sends the "finished" word (review 2026-12-05).
 pub(crate) fn partner_loaded(from: u64) {
     if let Ok(mut g) = PARTNER_LOADS.lock()
+        && let Some(loads) = g.as_mut()
+    {
+        loads.remove(&from);
+    }
+    if let Ok(mut g) = HELD_LOADS.lock()
         && let Some(loads) = g.as_mut()
     {
         loads.remove(&from);
@@ -893,12 +1023,39 @@ fn lost_load_words(dropped: &[u64], members: &[u64]) -> usize {
     dropped.iter().filter(|from| members.contains(from)).count()
 }
 
-/// The Steam ids of the other players in this game's session roster (read only when a load word expires).
-fn other_members() -> Vec<u64> {
+/// The Steam ids of the other players in this game's session roster (read when a load word expires, by the clock
+/// ping and the unread guard, and at most once a second by `combat_caps`; game thread).
+pub(crate) fn other_members() -> Vec<u64> {
     crate::sdk::with_instance::<CSSessionManager, _>(|s| {
         s.players.iter().filter(|p| !p.is_local_player).map(|p| p.base.steam_id).collect::<Vec<u64>>()
     })
     .unwrap_or_default()
+}
+
+/// The held load words (pure): (Steam id, age in ms at `now`), lowest Steam id first.
+fn held_ages(loads: &HashMap<u64, Instant>, now: Instant) -> Vec<(u64, u64)> {
+    let mut ages: Vec<(u64, u64)> = loads
+        .iter()
+        .map(|(id, since)| (*id, u64::try_from(now.saturating_duration_since(*since).as_millis()).unwrap_or(u64::MAX)))
+        .collect();
+    ages.sort_unstable();
+    ages
+}
+
+/// Every other player's load word that has not ended (its "finished" word or goodbye), with its age in ms (game
+/// thread; spec 03's load pause, which decides itself how old is too old). None while the map is busy.
+pub(crate) fn held_loads() -> Option<Vec<(u64, u64)>> {
+    let g = HELD_LOADS.try_lock().ok()?;
+    Some(g.as_ref().map(|l| held_ages(l, Instant::now())).unwrap_or_default())
+}
+
+/// Spec 03's session end: the held words are forgotten.
+pub(crate) fn forget_held_loads() {
+    if let Ok(mut g) = HELD_LOADS.lock()
+        && let Some(loads) = g.as_mut()
+    {
+        loads.clear();
+    }
 }
 
 /// [`partner_loads_due`] on the live map, with its capped line; out of a session the map is emptied.
@@ -1022,6 +1179,14 @@ fn wanted_period(switch_on: bool, settled_for: Option<Duration>) -> u32 {
 /// no more are open than there are guests.
 fn joins_open(open: usize, was: usize, players: usize, reset: bool) -> usize {
     open.saturating_add(players.saturating_sub(was)).saturating_sub(usize::from(reset)).min(players.saturating_sub(1))
+}
+
+/// Host: whether a guest's join is still open ([`joins_open`], as the last frame's tick left it: from the roster's
+/// growth to the world reset this game runs for it, at most [`NET_JOIN_WAIT`]). None when unknown (the tick has not run,
+/// or its lock is busy). boss_start's host-ready check: a guest-started boss waits while one is open (the join's world
+/// reset re-creates every character).
+pub(crate) fn guest_join_open() -> Option<bool> {
+    NET_TICK.try_lock().ok()?.as_ref().map(|t| t.joins_open > 0)
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -1407,6 +1572,9 @@ fn frame() {
         ours_over: 0,
         ours_in_slow: 0,
         ours_longest: Duration::ZERO,
+        all_over: 0,
+        all_in_slow: 0,
+        all_longest: OursFrame::default(),
     });
     let now = Instant::now();
     let sess = session();
@@ -1420,6 +1588,21 @@ fn frame() {
             c.ours_over += 1;
             if ft >= SLOW_FRAME {
                 c.ours_in_slow += 1;
+            }
+        }
+        // Spec 2026-12-07c/11 decision 4: the same with this frame's hooks and OS queries (hook_tick ran just before).
+        let all = OursFrame {
+            ticks: ours,
+            hooks_ns: FRAME_HOOKS_NS.load(Ordering::Relaxed),
+            os_ns: FRAME_OS_NS.load(Ordering::Relaxed),
+        };
+        if all.total() > c.all_longest.total() {
+            c.all_longest = all;
+        }
+        if all.total() > OURS_SLOW {
+            c.all_over += 1;
+            if ft >= SLOW_FRAME {
+                c.all_in_slow += 1;
             }
         }
     }
@@ -1461,12 +1644,20 @@ fn frame() {
     let (slow, longest, slow_cut) = (std::mem::take(&mut c.slow), std::mem::take(&mut c.longest), std::mem::take(&mut c.slow_cut));
     let (ours_over, ours_in_slow, ours_longest) =
         (std::mem::take(&mut c.ours_over), std::mem::take(&mut c.ours_in_slow), std::mem::take(&mut c.ours_longest));
+    let (all_over, all_in_slow, all_longest) =
+        (std::mem::take(&mut c.all_over), std::mem::take(&mut c.all_in_slow), std::mem::take(&mut c.all_longest));
+    let budgets = crate::solo_rules::live_log_budgets();
     // Spec 2026-12-07b/04 item 1 (`hook_timing`): each frame of 250 ms or more since the last line, with the hooks' share.
     // Review: a window whose only slow frames were in this game's cutscene has no slow-frame line; its long frames get
     // a line of their own, so every long frame's share is written once.
     let tails = take_long_frames();
     if in_session && let Some(note) = slow_note(slow, longest, slow_cut, secs) {
-        log::info!("{note}{}{tails}", ours_note(ours_over, ours_in_slow, ours_longest));
+        let ours = if budgets {
+            ours_note_split(all_over, all_in_slow, all_longest, crate::solo_rules::live_hook_timing())
+        } else {
+            ours_note(ours_over, ours_in_slow, ours_longest)
+        };
+        log::info!("{note}{ours}{tails}");
     } else if in_session && let Some(line) = cutscene_long_note(&tails) {
         log::info!("{line}");
     }
@@ -1489,8 +1680,29 @@ fn frame() {
             rates.get_or_insert_with(HashMap::new).insert(id, (p.inbound.packets as f32 / secs, window_from, now));
         }
         let since = |w: &Way| w.last.map_or("never".to_string(), |t| format!("{:.2} s ago", t.elapsed().as_secs_f32()));
+        let sess = p2p_session(id);
+        // Spec 2026-12-07c/11 decision 2 (`log_budgets`): on change or every 30 s, with the probe pings' counts.
+        let mut pings = String::new();
+        if budgets {
+            let shape = StatsShape {
+                in_rate: rate_band(p.inbound.packets as f32 / secs),
+                out_rate: rate_band(p.outbound.packets as f32 / secs),
+                in_gap: gap_band(p.inbound.max_gap.as_secs_f32() * 1000.0),
+                out_gap: gap_band(p.outbound.max_gap.as_secs_f32() * 1000.0),
+                in_fresh: p.inbound.last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)),
+                link: link_shape(sess),
+            };
+            let Ok(mut shown) = STATS_SHOWN.try_lock() else { continue };
+            let shown = shown.get_or_insert_with(HashMap::new);
+            if !stats_due(shown.get(&id), &shape, now) {
+                continue;
+            }
+            shown.insert(id, (shape, now));
+            let (sent, refused, syn) = crate::session_probe::take_heartbeat_counts(id);
+            pings = heartbeat_text(sent, refused, syn);
+        }
         log::info!(
-            "net: {} — in {:.1} packets/s {:.0} B/s, longest gap {:.0} ms, last {} | out {:.1} packets/s {:.0} B/s, longest gap {:.0} ms | {}",
+            "net: {} — in {:.1} packets/s {:.0} B/s, longest gap {:.0} ms, last {} | out {:.1} packets/s {:.0} B/s, longest gap {:.0} ms | {}{pings}",
             peer_tag(id),
             p.inbound.packets as f32 / secs,
             p.inbound.bytes as f32 / secs,
@@ -1499,7 +1711,7 @@ fn frame() {
             p.outbound.packets as f32 / secs,
             p.outbound.bytes as f32 / secs,
             p.outbound.max_gap.as_secs_f32() * 1000.0,
-            p2p_state(id).unwrap_or_else(|| "p2p state unavailable".to_string())
+            sess.map(p2p_text).unwrap_or_else(|| "p2p state unavailable".to_string())
         );
     }
 }
@@ -2125,9 +2337,13 @@ pub(crate) enum HookSlot {
     TraceSend,
     /// door_watch's OS memory asks (the time the OS took).
     OsAsk,
+    /// combat_watch's hit hooks (the damage modules' "receive a hit", docs/plans/2026-12-07/01-combat-probes.md).
+    CombatHit,
+    /// enemy_sync's timer check (docs/plans/2026-12-07/03-fast-enemy-sync.md).
+    EnemyTimer,
 }
 
-const HOOK_SLOTS: usize = 7;
+const HOOK_SLOTS: usize = 9;
 
 impl HookSlot {
     const ALL: [HookSlot; HOOK_SLOTS] = [
@@ -2138,6 +2354,8 @@ impl HookSlot {
         HookSlot::TraceRead,
         HookSlot::TraceSend,
         HookSlot::OsAsk,
+        HookSlot::CombatHit,
+        HookSlot::EnemyTimer,
     ];
 
     fn text(self) -> &'static str {
@@ -2149,6 +2367,8 @@ impl HookSlot {
             HookSlot::TraceRead => "session read",
             HookSlot::TraceSend => "session send",
             HookSlot::OsAsk => "OS memory asks",
+            HookSlot::CombatHit => "combat hit",
+            HookSlot::EnemyTimer => "enemy sync timer",
         }
     }
 }
@@ -2162,6 +2382,37 @@ static HOOK_LINES: AtomicU32 = AtomicU32::new(0);
 /// lines of the stalls the probe is for).
 const HOOK_LONG_LINES_MAX: u32 = 900;
 static HOOK_LONG_LINES: AtomicU32 = AtomicU32::new(0);
+/// docs/plans/2026-12-07c/11-logs-that-last-and-fewer-hitches.md decision 1 (`log_budgets`): build 23's 900 a session
+/// ran out on the host at 02:12:29, before Stormveil and Godrick; with the switch each kind has this many per load. Review
+/// of the spec: its 150 a load would have run out in about 5 minutes of one long load (a line every 2 s window while the
+/// OS asks keep a slot busy), sooner than build 23's 900 did, so a load keeps build 23's whole-session number and the
+/// session total is only a safety cap ([`HOOK_SAFETY_MAX`] per kind, on the build 23 counters).
+const HOOK_LOAD_LINES_MAX: u32 = 900;
+const HOOK_SAFETY_MAX: u32 = 6_000;
+static HOOK_LOAD_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOOK_LONG_LOAD_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One hook-timing window line of kind `cap`: build 23's session caps, or with `log_budgets` the load's and the safety cap.
+fn hook_take_line(cap: HookCap) -> bool {
+    if crate::solo_rules::live_log_budgets() {
+        let load = crate::world_load::seq();
+        let (per_load, session, what, whole) = match cap {
+            HookCap::Long => (
+                &HOOK_LONG_LOAD_LINES,
+                &HOOK_LONG_LINES,
+                "net_watch: hook timing with a long frame",
+                "net_watch: hook timing with a long frame (whole session)",
+            ),
+            HookCap::Slots => (&HOOK_LOAD_LINES, &HOOK_LINES, "net_watch: hook timing", "net_watch: hook timing (whole session)"),
+        };
+        return crate::door_watch::take_load_line(per_load, load, HOOK_LOAD_LINES_MAX, what)
+            && crate::door_watch::take_line(session, HOOK_SAFETY_MAX, whole);
+    }
+    match cap {
+        HookCap::Long => crate::door_watch::take_line(&HOOK_LONG_LINES, HOOK_LONG_LINES_MAX, "net_watch: hook timing with a long frame"),
+        HookCap::Slots => crate::door_watch::take_line(&HOOK_LINES, HOOK_LINES_MAX, "net_watch: hook timing"),
+    }
+}
 /// The long frames kept for the next slow-frame line (more in one window are counted, not described).
 const LONG_FRAMES_KEPT: usize = 8;
 
@@ -2349,6 +2600,8 @@ static HOOK_WINDOW: Mutex<HookWindow> = Mutex::new(HookWindow { last_frame: None
 fn hook_tick() {
     let on = crate::solo_rules::live_hook_timing();
     let was = HOOK_TIMING_ON.swap(on, Ordering::Relaxed);
+    FRAME_HOOKS_NS.store(0, Ordering::Relaxed);
+    FRAME_OS_NS.store(0, Ordering::Relaxed);
     let Ok(mut w) = HOOK_WINDOW.try_lock() else { return };
     if !on {
         if was {
@@ -2360,6 +2613,10 @@ fn hook_tick() {
     let now = Instant::now();
     let in_session = session().is_some_and(|(l, _)| matches!(l, LobbyState::Host | LobbyState::Client));
     let frame_ns = HOOKS.take_frame();
+    // Spec 2026-12-07c/11 decision 4: this frame's hook and OS time for the slow-frame line's "ours" (frame, next).
+    let os_ns = frame_ns[HookSlot::OsAsk as usize];
+    FRAME_HOOKS_NS.store(frame_ns.iter().sum::<u64>().saturating_sub(os_ns), Ordering::Relaxed);
+    FRAME_OS_NS.store(os_ns, Ordering::Relaxed);
     let took = w.last_frame.replace(now).map(|last| now - last);
     if !in_session {
         // Out of a session nothing is said; the window starts again.
@@ -2389,12 +2646,7 @@ fn hook_tick() {
     let tails: String = if crate::solo_rules::live_net_watch() { String::new() } else { w.long.drain(..).map(|f| f.tail()).collect() };
     drop(w);
     if let Some(line) = hooks_line(&stats, long_frames, &tails)
-        && match hook_line_cap(long_frames) {
-            HookCap::Long => {
-                crate::door_watch::take_line(&HOOK_LONG_LINES, HOOK_LONG_LINES_MAX, "net_watch: hook timing with a long frame")
-            }
-            HookCap::Slots => crate::door_watch::take_line(&HOOK_LINES, HOOK_LINES_MAX, "net_watch: hook timing"),
-        }
+        && hook_take_line(hook_line_cap(long_frames))
     {
         log::info!("{line}");
     }
@@ -2738,6 +2990,22 @@ mod tests {
         // An instant from before the word (a clock read earlier) is not an overflow.
         loads.insert(3, t0 + Duration::from_secs(70));
         assert_eq!(partner_loads_due(&mut loads, t0 + Duration::from_secs(69)), (true, vec![]));
+    }
+
+    /// Spec 03's load pause reads every held word with its age, lowest Steam id first; nothing expires here (review
+    /// 2026-12-07: the 30 s expiry let 60 messages a second reach a game still loading).
+    #[test]
+    fn held_load_words_keep_their_age_past_thirty_seconds() {
+        let t0 = Instant::now();
+        let mut loads = HashMap::new();
+        assert!(held_ages(&loads, t0).is_empty());
+        loads.insert(7u64, t0 + Duration::from_secs(10));
+        loads.insert(3u64, t0);
+        assert_eq!(held_ages(&loads, t0 + Duration::from_secs(11)), [(3, 11_000), (7, 1_000)]);
+        assert_eq!(held_ages(&loads, t0 + Duration::from_secs(45)), [(3, 45_000), (7, 35_000)]);
+        // A clock read from before the word is age 0, not an overflow.
+        assert_eq!(held_ages(&loads, t0), [(3, 0), (7, 0)]);
+        assert_eq!(loads.len(), 2, "nothing is dropped by the read");
     }
 
     #[test]
@@ -3095,5 +3363,61 @@ mod tests {
         }
         assert_eq!(rearms, REARMS_PER_MEMBER as usize);
         assert_eq!(capped, 2);
+    }
+
+    /// Spec 2026-12-07c/11 decision 2 (`log_budgets`): a player's stats line is written the first time, when a band or the
+    /// link changes, and otherwise only every 30 s; a rate's small wobble is no change.
+    #[test]
+    fn stats_only_on_change_or_30_s() {
+        let t = Instant::now();
+        let link = link_shape(Some(Some(P2PSessionState { active: 1, ..Default::default() })));
+        let shape = |in_rate: f32, gap: f32| StatsShape {
+            in_rate: rate_band(in_rate),
+            out_rate: rate_band(60.0),
+            in_gap: gap_band(gap),
+            out_gap: gap_band(18.0),
+            in_fresh: true,
+            link,
+        };
+        let first = shape(59.9, 34.0);
+        assert!(stats_due(None, &first, t), "the first line");
+        let last = (first.clone(), t);
+        // 59.9 -> 60.5 packets/s and 34 -> 27 ms: the same bands, no line before 30 s.
+        assert!(!stats_due(Some(&last), &shape(60.5, 27.0), t + Duration::from_secs(2)));
+        assert!(!stats_due(Some(&last), &shape(60.0, 30.0), t + Duration::from_millis(29_999)));
+        assert!(stats_due(Some(&last), &shape(60.0, 30.0), t + STATS_EVERY), "30 s since the last line");
+        // 30 -> 60 a second (the quick net tick taking hold), a 600 ms hole, a stale last packet, a relay: at once.
+        assert!(stats_due(Some(&last), &shape(30.0, 34.0), t + Duration::from_secs(2)));
+        assert!(stats_due(Some(&last), &shape(59.9, 600.0), t + Duration::from_secs(2)));
+        assert!(stats_due(Some(&last), &StatsShape { in_fresh: false, ..first.clone() }, t + Duration::from_secs(2)));
+        let relay = link_shape(Some(Some(P2PSessionState { active: 1, relay: 1, ..Default::default() })));
+        assert!(stats_due(Some(&last), &StatsShape { link: relay, ..first.clone() }, t + Duration::from_secs(2)));
+        assert_ne!(link_shape(None), link_shape(Some(None)), "no Steam API vs no session");
+        assert_eq!((rate_band(0.0), rate_band(0.5), rate_band(30.0), rate_band(60.0), rate_band(80.0)), (0, 1, 3, 4, 5));
+        assert_eq!((gap_band(34.0), gap_band(120.0), gap_band(400.0), gap_band(1500.0), gap_band(6500.0)), (0, 1, 2, 3, 4));
+        assert_eq!(heartbeat_text(0, 0, 0), "");
+        assert_eq!(heartbeat_text(15, 0, 3), " | probe pings since the last line: 15 sent, 0 refused, 3 SYN suppressed");
+    }
+
+    /// Spec 2026-12-07c/11 decision 4: with `log_budgets` the slow-frame line's "ours" is ticks and hooks together, and
+    /// the longest frame's parts carry their own labels; without hook timing it says the hooks were not timed.
+    #[test]
+    fn ours_adds_the_hooks_with_their_own_label() {
+        let f = OursFrame { ticks: Duration::from_micros(200), hooks_ns: 1_300_000, os_ns: 32_600_000 };
+        assert_eq!(f.total(), Duration::from_micros(34_100));
+        assert_eq!(
+            ours_note_split(1, 1, f, true),
+            "; ours (module ticks and hooks) over 4 ms in 1 frame(s) (1 of the slow ones), longest 34.1 ms: module ticks 0.2 ms, hooks 1.3 ms, OS queries 32.6 ms"
+        );
+        assert!(ours_note_split(0, 0, OursFrame::default(), false).contains("hooks not timed"));
+        // Build 23's note is unchanged for the switch off.
+        assert_eq!(
+            ours_note(0, 0, Duration::from_micros(700)),
+            "; ours over 4 ms in 0 frame(s) (0 of the slow ones), longest 0.7 ms"
+        );
+        // Review of the spec: a load writes no fewer hook-timing lines than build 23's whole session did; the session
+        // total is a safety cap above that.
+        const { assert!(HOOK_LOAD_LINES_MAX >= HOOK_LINES_MAX && HOOK_LOAD_LINES_MAX >= HOOK_LONG_LINES_MAX) };
+        const { assert!(HOOK_SAFETY_MAX > HOOK_LOAD_LINES_MAX) };
     }
 }

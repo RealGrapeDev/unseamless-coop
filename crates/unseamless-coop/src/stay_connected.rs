@@ -128,6 +128,20 @@ static SUPPRESSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LAST_SITE: AtomicU8 = AtomicU8::new(0);
 /// Site A's last suppressed caller return address (rig legibility: which event path fired).
 static LAST_CALLER: AtomicUsize = AtomicUsize::new(0);
+/// Spec 2026-12-07c/01 (drop probes): when the last leave was suppressed, `net_watch::mono_ms() + 1` (0 = never).
+static LAST_SUPPRESSED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Spec 2026-12-07c/01 (drop probes): how long ago the last leave was suppressed and at which site ('A' leave_session,
+/// 'B' the update task's inline leave), or None when none was this process.
+pub(crate) fn last_suppressed() -> Option<(std::time::Duration, char)> {
+    let at = LAST_SUPPRESSED_MS.load(Ordering::Relaxed);
+    if at == 0 {
+        return None;
+    }
+    let ago = crate::net_watch::mono_ms().saturating_sub(at - 1);
+    let site = if LAST_SITE.load(Ordering::Relaxed) == SITE_PRIMITIVE { 'A' } else { 'B' };
+    Some((std::time::Duration::from_millis(ago), site))
+}
 /// Resolved live VA of the inline join point (set before the site-B hook installs; the armed hook
 /// returns it as the jump destination).
 static INLINE_JOIN_VA: AtomicUsize = AtomicUsize::new(0);
@@ -286,6 +300,7 @@ fn suppress_now() -> bool {
 fn record_suppression(site: u8, caller: usize, path: &str) {
     SUPPRESSED_TOTAL.fetch_add(1, Ordering::Relaxed);
     LAST_SITE.store(site, Ordering::Relaxed);
+    LAST_SUPPRESSED_MS.store(crate::net_watch::mono_ms() + 1, Ordering::Relaxed);
     // Site A stores its caller; site B clears it (0) so the milestone line never misattributes a
     // stale site-A return address to a site-B event.
     LAST_CALLER.store(if site == SITE_PRIMITIVE { caller } else { 0 }, Ordering::Relaxed);

@@ -23,6 +23,19 @@
 //! waygates, coffins, scripted trips) is sent as "A" and a living guest takes it at once, without a prompt, after
 //! [`AUTO_DELAY`] (if its own game moved it in that time, nothing more happens). A dead player is never offered a
 //! trip: its held death follows the traveller instead (follow_host.rs). Live switch `follow_host_warps`.
+//!
+//! Build 24 (docs/plans/2026-12-07c/07-melina-on-both-screens.md decisions 8-9, PORT item 132; live switch
+//! `roundtable_trip`). Owner: "The guest also got their own Melina to the roundtable cutscene and prompt, but clicking
+//! yes did nothing." A guest's yes only sets 104 / 11109786 (flag_sync queues it, [`queue_roundtable_trip`]); common
+//! event 945, which makes the trip in vanilla, cannot run on a guest in the host's world. Within 3 s this tick makes
+//! the guest's own trip through the game's WarpPlayer entry `0x1405F8DD0` with event 945's arguments (m11_10_00_00,
+//! start point 11100980), then the popup id `0x14067BCE0(61000)` as the event's case does; the entry's warp core call
+//! returns at rva 0x5f8e5e, which solo_rules' warp-core hook treats as a guest's script trip (the guest stays in the
+//! host's world) and [`on_warp_requested`] offers the host to follow. Static (PORT item 132): the entry takes (area,
+//! block, region, index, &entity) in ecx, edx, r8d, r9d and its fifth slot, writes only GameMan fields through plain
+//! setters and calls the warp core; it needs nothing of the EMEVD executor and takes no lock. After a completed load
+//! into the Roundtable in another's world, the guest's own save gets the game's arrival state (104, 105, 945 on,
+//! 11109786 off), so its next home load neither re-offers nor warps it.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -31,6 +44,7 @@ use std::time::Instant;
 
 use eldenring::cs::{BonfireWarpParam, CSSessionManager, LobbyState, SoloParamRepository, WorldChrMan};
 use fromsoftware_shared::Subclass;
+use unseamless_core::roundtable::{self, Yes};
 
 /// `Progress` kind 6 was the old follow-on-arrival report (no longer sent or used).
 pub const KIND_TRAVEL: u8 = 6;
@@ -72,6 +86,19 @@ const TARGET_BLOCK_PROLOGUE: [u8; 10] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8
 const WARP_CORE_OFFSET: usize = 0x1_405f_8e70 - 0x1_4000_0000;
 const WARP_CORE_PROLOGUE: [u8; 12] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xB1, 0x01];
 const GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
+/// The game's WarpPlayer entry (EMEVD 2003[14]'s case: `(area, block, region, index, &entity)`) and the popup id setter
+/// its case calls after it (`GameMan+0xC60`), for a guest's Roundtable trip.
+const TRIP_WARP_OFFSET: usize = 0x1_405f_8dd0 - 0x1_4000_0000;
+const TRIP_WARP_PROLOGUE: [u8; 13] = [0x48, 0x83, 0xEC, 0x48, 0x48, 0xC7, 0x44, 0x24, 0x28, 0xFE, 0xFF, 0xFF, 0xFF];
+const TRIP_POPUP_OFFSET: usize = 0x1_4067_bce0 - 0x1_4000_0000;
+const TRIP_POPUP_PROLOGUE: [u8; 14] = [0x48, 0x8B, 0x05, 0xC1, 0x4C, 0x6F, 0x03, 0x89, 0x88, 0x60, 0x0C, 0x00, 0x00, 0xC3];
+/// A queued trip waits this long for the talk to finish setting its flags, and is refused when it cannot run by then.
+const TRIP_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+const TRIP_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+/// Flags of one talk this close together are one yes.
+const TRIP_ONE_TALK: std::time::Duration = std::time::Duration::from_secs(30);
+/// An arrival this soon after this game's own trip was that trip (else it followed someone).
+const TRIP_ARRIVAL: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The GameMan warp-target fields a follower copies: (offset, size in bytes). +0x14 goes through the
 /// game's target-block setter; the rest are written as they were read.
@@ -127,6 +154,12 @@ static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
 static AUTO: Mutex<Option<(Offer, Instant, u32, std::time::Duration)>> = Mutex::new(None);
 /// The last follow (when, its target block): a second load there by this game itself is logged.
 static LAST_FOLLOW: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+/// A guest's Roundtable trip: queued (when, which flag), the last yes (one trip per talk), the last trip made, and the
+/// load whose arrival was checked.
+static TRIP: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+static TRIP_YES: Mutex<Option<Instant>> = Mutex::new(None);
+static TRIP_MADE: Mutex<Option<Instant>> = Mutex::new(None);
+static ARRIVAL_LOAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if addr < 0x10000 {
@@ -429,7 +462,7 @@ pub fn offer_start(from: u64, who: &str) {
 /// (`FD4PadManager`'s `CSInGamePad_UserInput1`) checked through the player's key assignment, keyboard and
 /// controller alike; the game itself ignores input while its window is in the background. Only if the
 /// pad manager cannot be read: the default bindings, keyboard E or an XInput pad's Y.
-fn use_button_down() -> bool {
+pub(crate) fn use_button_down() -> bool {
     use eldenring::cs::UserInputKey;
     use eldenring::fd4::FD4PadManager;
     let game = crate::sdk::with_instance::<FD4PadManager, _>(|pads| {
@@ -460,6 +493,141 @@ fn use_button_down() -> bool {
 pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(follow_key));
     let _ = catch_unwind(AssertUnwindSafe(auto_follow));
+    let _ = catch_unwind(AssertUnwindSafe(trip_tick));
+    let _ = catch_unwind(AssertUnwindSafe(arrival_tick));
+}
+
+/// From flag_sync's setter (inside the game's flag write; nothing is called here): this guest's talk set 104 or
+/// 11109786 in another's world. One trip per talk.
+pub(crate) fn queue_roundtable_trip(id: u32, world: u8) {
+    let now = Instant::now();
+    let Ok(mut yes) = TRIP_YES.try_lock() else { return };
+    let queued = yes.is_some_and(|t| now.saturating_duration_since(t) < TRIP_ONE_TALK);
+    if roundtable::guest_yes(world, true, true, false, false, queued) != Yes::Trip {
+        return;
+    }
+    *yes = Some(now);
+    drop(yes);
+    if let Ok(mut t) = TRIP.try_lock() {
+        *t = Some((now, id));
+    }
+    log::info!("roundtable: Melina's yes on this guest - trip queued (flag {id})");
+}
+
+/// A queued trip: made within [`TRIP_WITHIN`] when this guest can travel, else refused with a message.
+fn trip_tick() {
+    let Ok(mut guard) = TRIP.try_lock() else { return };
+    let Some((at, _)) = *guard else { return };
+    let age = at.elapsed();
+    if age < TRIP_SETTLE {
+        return;
+    }
+    let lobby = in_session();
+    let decision = roundtable::guest_yes(
+        crate::flag_sync::world_type_now(),
+        lobby.is_some(),
+        crate::solo_rules::player_alive() == Some(true),
+        !player_in_world(),
+        crate::cutscene_watch::playing(),
+        false,
+    );
+    let busy = if FOLLOWING.load(Ordering::Relaxed) {
+        Some("a follow is under way")
+    } else if AUTO.try_lock().map(|a| a.is_some()).unwrap_or(true) {
+        Some("the host's trip is being taken along")
+    } else if OFFER.try_lock().map(|o| o.as_ref().is_some_and(|o| matches!(o.dialog, Dialog::Asked { .. }))).unwrap_or(true) {
+        Some("the follow dialog is up")
+    } else {
+        None
+    };
+    let why = match (decision, busy) {
+        (Yes::Ignore, _) => Some("not in another player's world"),
+        (Yes::Refuse(why), _) | (Yes::Trip, Some(why)) => {
+            if age < TRIP_WITHIN {
+                return;
+            }
+            Some(why)
+        }
+        (Yes::Trip, None) => None,
+    };
+    *guard = None;
+    drop(guard);
+    if !crate::solo_rules::live_roundtable_trip() {
+        return;
+    }
+    let why = why.or_else(|| (!make_trip()).then_some("the game's warp entry differs"));
+    if let Some(why) = why {
+        log::info!("roundtable: Melina's yes on this guest - refused: {why}");
+        crate::coop_messages::show(&format!("Melina's trip: can't travel right now ({why})"));
+    }
+}
+
+/// This guest's own trip to the Roundtable Hold, as event 945's WarpPlayer makes it. False: a function differs.
+fn make_trip() -> bool {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0
+        || !code_reads(base + TRIP_WARP_OFFSET, &TRIP_WARP_PROLOGUE)
+        || !code_reads(base + TRIP_POPUP_OFFSET, &TRIP_POPUP_PROLOGUE)
+        || !entry_ok(base + WARP_CORE_OFFSET, &WARP_CORE_PROLOGUE)
+        || !code_reads(base + TARGET_BLOCK_OFFSET, &TARGET_BLOCK_PROLOGUE)
+        || peek::<usize>(base + GAME_MAN_OFFSET) < 0x10000
+    {
+        log::warn!("travel: the WarpPlayer entry or its helpers do not read as expected; no Roundtable trip");
+        return false;
+    }
+    let [area, block, region, index] = roundtable::TRIP_MAP;
+    let entity = roundtable::TRIP_ENTITY as i32;
+    // SAFETY: the byte-checked WarpPlayer entry `(area, block, region, index, &entity)` on the game thread from this
+    // module's frame tick (it writes GameMan's warp-target fields through the game's own setters and calls the warp
+    // core, whose hooks see the entry's own return address), then the popup id setter (one GameMan field), as event
+    // 945's WarpPlayer case calls them.
+    unsafe {
+        std::mem::transmute::<usize, extern "win64" fn(u32, u32, u32, u32, *const i32) -> u8>(base + TRIP_WARP_OFFSET)(
+            u32::from(area),
+            u32::from(block),
+            u32::from(region),
+            u32::from(index),
+            &entity,
+        );
+        std::mem::transmute::<usize, extern "win64" fn(u32)>(base + TRIP_POPUP_OFFSET)(roundtable::TRIP_POPUP);
+    }
+    if let Ok(mut m) = TRIP_MADE.lock() {
+        *m = Some(Instant::now());
+    }
+    log::info!(
+        "roundtable: Melina's yes on this guest - trip made (block {:#010x} entity {}; the warp core returns at rva {:#x})",
+        roundtable::ROUNDTABLE_BLOCK,
+        roundtable::TRIP_ENTITY,
+        roundtable::TRIP_CORE_RET_RVA
+    );
+    true
+}
+
+/// After each completed load: a guest in another's world that arrived in the Roundtable Hold gets the game's own
+/// arrival state in its own save.
+fn arrival_tick() {
+    let load = crate::world_load::seq();
+    if ARRIVAL_LOAD.load(Ordering::Relaxed) == load || !player_in_world() {
+        return;
+    }
+    ARRIVAL_LOAD.store(load, Ordering::Relaxed);
+    if !crate::solo_rules::live_roundtable_trip() || in_session().is_none() {
+        return;
+    }
+    if !roundtable::arrived(crate::boss_rules::own_block(), crate::flag_sync::world_type_now()) {
+        return;
+    }
+    let own = TRIP_MADE.lock().ok().and_then(|m| *m).is_some_and(|t| t.elapsed() < TRIP_ARRIVAL);
+    let missed: Vec<String> = roundtable::ARRIVAL_WRITES
+        .iter()
+        .filter(|(id, on)| !crate::flag_sync::home_write(*id, *on))
+        .map(|(id, _)| id.to_string())
+        .collect();
+    let tail = if missed.is_empty() { String::new() } else { format!(" (not read back: {})", missed.join(", ")) };
+    log::info!(
+        "roundtable: arrived at m11_10 ({}) - own save 104/105/945 on, 11109786 off written{tail}",
+        if own { "own trip" } else { "following" }
+    );
 }
 
 /// A host's trip that is not a fast travel: a living guest takes it [`AUTO_DELAY`] after it began, once no cutscene

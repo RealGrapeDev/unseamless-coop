@@ -145,6 +145,7 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("coop_messages: co-op message queue (row)", 5, 5),
     ("net_trace: the per-member read", 6, 6),
     ("sign_watch: the NPC sign add", 8, 8),
+    ("sign_watch: the sign context", 7, 7),
     // Register arguments only (no target reads a stack slot above its home space).
     ("door_watch: the action-button condition", 4, 3),
     ("coop_messages: co-op message queue (fixed)", 5, 3),
@@ -157,12 +158,17 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("boss_rules: death step (host)", 4, 2),
     ("boss_rules: death step (guest)", 4, 3),
     ("boss_rules: rune add", 4, 3),
+    // The condition-group caller passes three (the condition, a scratch pointer, the asking event).
+    ("boss_start: the region test", 4, 3),
     ("cutscene_watch: the end wait's area chain", 2, 2),
     ("cutscene_watch: the cutscene end wait (world ready)", 1, 1),
+    ("draw_watch: the bank 2004 handler", 4, 3),
     ("draw_watch: the bank 2005 handler", 4, 3),
     ("draw_watch: the bank 2006 handler", 4, 3),
     ("draw_watch: the bank 2012 handler", 4, 3),
     ("ending: the ending check", 4, 1),
+    // The session manager's 67 ms timer check (a leaf reading rcx only; docs/plans/2026-12-07/03-fast-enemy-sync.md).
+    ("enemy_sync: the enemy sync timer check", 4, 1),
     ("boot volume: the settings copy", 4, 2),
     ("grace_map: the map pin open test", 1, 1),
     ("instant_leave: OnLeave_Limit", 4, 3),
@@ -185,6 +191,8 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("session_items: goods caption", 4, 2),
     // Hooked after its null test (the stack is the entry's): the sign manager and the sign.
     ("sign_watch: the summon from a sign", 4, 2),
+    // Reached only by the 2003[82] thunk's tail jump (no direct caller): the sign manager and &entity.
+    ("sign_watch: the sign delete", 4, 2),
     ("solo_feel: the menu slot check", 1, 0),
     ("solo_rules: world multiplay-state condition", 4, 1),
     ("solo_rules: phantom look", 4, 1),
@@ -214,6 +222,8 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("spirit_share: the spirit share create read", 4, 2),
     ("stay_connected: leave_session (site A)", 4, 1),
     ("travel: the follow dialog's text lookup", 2, 2),
+    // The float argument travels in xmm2 (forwarded as an f32 in the third position); the game passes rcx, edx, xmm2.
+    ("talk_sync: talk command 129 (dismiss)", 4, 3),
 ];
 
 /// The arguments one row of [`RETN_ARITY`] forwards, by hook name.
@@ -273,6 +283,8 @@ mod tests {
             ("coop_messages: co-op message queue (fixed)", crate::coop_messages::CALL_ORIGINAL_FORWARDS),
             ("net_trace: the per-member read", crate::net_trace::READ_FORWARDS),
             ("sign_watch: the NPC sign add", 4 + crate::sign_watch::ADD_STACK_SLOTS),
+            ("talk_sync: talk command 129 (dismiss)", crate::talk_sync::DISMISS_FORWARDS),
+            ("sign_watch: the sign context", 4 + crate::sign_watch::CONTEXT_STACK_SLOTS),
         ];
         for (name, body) in tied {
             assert_eq!(retn_forwards(name), Some(body), "{name}: the row says one count, the body forwards {body}");

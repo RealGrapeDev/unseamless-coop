@@ -30,7 +30,7 @@
 //! *previous* filter, so each re-assert doubles as detection, and the guard warns (once per displacement
 //! episode, not per tick) naming the module that took the slot — or that the slot was cleared to null.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use windows::Win32::Foundation::HMODULE;
@@ -39,9 +39,168 @@ use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::PCWSTR;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+// --- docs/plans/2026-12-07c/01-session-end-never-crashes.md: a crash names itself ---------------------------------
+//
+// Build 23's four guest crashes logged only rip/rsp/rbp and the exe's return addresses, so which object the faulting
+// call went through could only be inferred. The block now also prints every general register (as a module offset, an
+// object of ours or raw), the caller of an execute fault (`[rsp]`), the thread (the game's main thread or another),
+// the stack values in our DLL and Steam's two modules, and our last call into the game (a breadcrumb the session
+// probe sets around its game calls) with its frame. Everything here stays free of `crate::` (the dx12 harness
+// includes this file): the session probe fills the tables through the `pub` functions below.
+
+/// Objects of this mod's own that a register or stack value may point into, filled by the session probe's standup:
+/// a value inside one prints as `{name}+{offset}`.
+#[allow(dead_code)] // The dx12 harness includes this file and names none of them.
+pub mod obj {
+    pub const MANAGER: usize = 0;
+    pub const CONNECTION: usize = 1;
+    pub const SOCKET_MANAGER: usize = 2;
+    pub const WRAPPER: usize = 3;
+    pub const HOLDER: usize = 4;
+    pub const STEAM_NETWORKING: usize = 5;
+}
+const OBJ_NAMES: [&str; 6] =
+    ["the standup manager", "the standup connection", "the socket manager", "the socket-manager wrapper", "the socket holder", "ISteamNetworking"];
+/// Each object's size (the manager 0x1B8, a connection slot 0x140, the socket manager 0x150, the wrapper 0x10, the
+/// holder 0x18; the interface is named only at its first qword).
+const OBJ_SIZES: [usize; 6] = [0x1b8, 0x140, 0x150, 0x10, 0x18, 0x8];
+static OBJECTS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+
+/// Our calls into the game the breadcrumb names (`call::*` index this table; 0 = none yet).
+const CALL_NAMES: [&str; 15] = [
+    "none",
+    "SteamInternal_ContextInit",
+    "the service constructor",
+    "the heap creator",
+    "the game allocator",
+    "the manager constructor",
+    "the connection creator",
+    "the socket-manager constructor",
+    "the wrapper init",
+    "ISteamNetworking AcceptP2PSessionWithUser",
+    "ISteamNetworking SendP2PPacket",
+    "ISteamNetworking IsP2PPacketAvailable/ReadP2PPacket",
+    "ISteamNetworking CloseP2PChannelWithUser",
+    "ISteamNetworking GetP2PSessionState",
+    "the add-peer drive 0x142401c30",
+];
+#[allow(dead_code)] // As `obj`.
+pub mod call {
+    pub const CONTEXT_INIT: u32 = 1;
+    pub const SERVICE_CTOR: u32 = 2;
+    pub const HEAP_CREATE: u32 = 3;
+    pub const ALLOC: u32 = 4;
+    pub const MANAGER_CTOR: u32 = 5;
+    pub const CONN_CREATOR: u32 = 6;
+    pub const SOCKMGR_CTOR: u32 = 7;
+    pub const WRAPPER_INIT: u32 = 8;
+    pub const STEAM_ACCEPT: u32 = 9;
+    pub const STEAM_SEND: u32 = 10;
+    pub const STEAM_READ: u32 = 11;
+    pub const STEAM_CLOSE: u32 = 12;
+    pub const STEAM_STATE: u32 = 13;
+    pub const ADD_PEER: u32 = 14;
+}
+static LAST_CALL: AtomicU32 = AtomicU32::new(0);
+static LAST_CALL_FRAME: AtomicU64 = AtomicU64::new(0);
+static CALL_RUNNING: AtomicBool = AtomicBool::new(false);
+/// The game frame the session probe's frame task last saw, and the thread it runs on (the game's main thread).
+static FRAME: AtomicU64 = AtomicU64::new(0);
+static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// An object of ours, for the crash block's labels (`which` = an `obj::*`; address 0 forgets it).
+#[allow(dead_code)] // The dx12 harness includes this file and has no such objects.
+pub fn note_object(which: usize, addr: usize) {
+    if let Some(slot) = OBJECTS.get(which) {
+        slot.store(addr, Ordering::Relaxed);
+    }
+}
+
+/// The frame task's tick: the frame number, and the thread (recorded the first time: the game's main thread).
+#[allow(dead_code)]
+pub fn note_frame(frame: u64) {
+    FRAME.store(frame, Ordering::Relaxed);
+    if MAIN_THREAD.load(Ordering::Relaxed) == 0 {
+        // SAFETY: a plain query of the calling thread's id.
+        MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+    }
+}
+
+/// Our call `id` (a `call::*`) into the game starts now (atomics only: callable from any thread or hook).
+#[allow(dead_code)]
+pub fn call_begin(id: u32) {
+    LAST_CALL.store(id, Ordering::Relaxed);
+    LAST_CALL_FRAME.store(FRAME.load(Ordering::Relaxed), Ordering::Relaxed);
+    CALL_RUNNING.store(true, Ordering::Relaxed);
+}
+
+/// The call [`call_begin`] named returned.
+#[allow(dead_code)]
+pub fn call_end() {
+    CALL_RUNNING.store(false, Ordering::Relaxed);
+}
+
+/// Frames since the breadcrumb's frame (pure; 0 when the frame counter is behind it).
+fn breadcrumb_age(at: u64, now: u64) -> u64 {
+    now.saturating_sub(at)
+}
+
+/// The breadcrumb's line (pure).
+fn breadcrumb_text(id: u32, at: u64, now: u64, running: bool) -> String {
+    let name = CALL_NAMES.get(id as usize).copied().unwrap_or("an unknown call");
+    if id == 0 {
+        return "crashdump: our last game call none (no call into the game was made by the session probe)".to_string();
+    }
+    format!(
+        "crashdump: our last game call {name} at frame {at} ({} frames ago; {})",
+        breadcrumb_age(at, now),
+        if running { "it had not returned" } else { "it had returned" }
+    )
+}
+
+/// The objects of ours as (start, size, name), those set only.
+fn known_objects() -> Vec<(usize, usize, &'static str)> {
+    (0..OBJECTS.len())
+        .filter_map(|i| {
+            let at = OBJECTS[i].load(Ordering::Relaxed);
+            (at != 0).then_some((at, OBJ_SIZES[i], OBJ_NAMES[i]))
+        })
+        .collect()
+}
+
+/// A value inside one of `objects` as `{name}+{offset}` (pure).
+fn known_label(v: usize, objects: &[(usize, usize, &str)]) -> Option<String> {
+    objects
+        .iter()
+        .find(|(at, size, _)| v >= *at && v < at.saturating_add((*size).max(1)))
+        .map(|(at, _, name)| if v == *at { (*name).to_string() } else { format!("{name}+{:#x}", v - at) })
+}
+
+/// A register or stack value's label (pure): an object of ours first, then its module (`module` answers
+/// `module+offset` or nothing), else the raw value.
+fn value_label(v: usize, objects: &[(usize, usize, &str)], module: impl Fn(usize) -> Option<String>) -> String {
+    if let Some(known) = known_label(v, objects) {
+        return format!("{v:#x} ({known})");
+    }
+    match module(v) {
+        Some(m) => format!("{v:#x} ({m})"),
+        None => format!("{v:#x}"),
+    }
+}
+
+/// `module+offset` of the module that owns `addr`, if any (small values are never asked).
+fn module_of(addr: usize) -> Option<String> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let s = module_at(addr);
+    (!s.ends_with("(no owning module)")).then_some(s)
+}
 
 /// How often the guard thread re-asserts the filter. A sleeping thread at this cadence is free, and a
 /// few seconds caps how long a set-and-hold displacer keeps the slot unlogged (the 2026-07-01 crash
@@ -210,6 +369,50 @@ fn log_stack_backtrace(rsp: usize) {
     }
 }
 
+/// The handle of the module that owns `addr` (0 = none).
+fn module_handle_of(addr: usize) -> usize {
+    let mut hmod = HMODULE::default();
+    // SAFETY: with FROM_ADDRESS the name argument is an address inside the module; nothing is dereferenced by us.
+    let got = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(addr as *const u16),
+            &mut hmod,
+        )
+    };
+    if got.is_err() { 0 } else { hmod.0 as usize }
+}
+
+/// Spec 2026-12-07c/01: the same stack window as [`log_stack_backtrace`], for the values that fall in this mod's own
+/// module, `steam_api64.dll` or `steamclient64.dll` (the exe's are the `bt` lines), each labelled `st[n]`.
+fn log_stack_modules(rsp: usize) {
+    let ours = module_handle_of(handler as *const () as usize);
+    // SAFETY: plain lookups of already-loaded modules by name (0 when not loaded).
+    let api = unsafe { GetModuleHandleW(windows::core::w!("steam_api64.dll")) }.map_or(0, |h| h.0 as usize);
+    let client = unsafe { GetModuleHandleW(windows::core::w!("steamclient64.dll")) }.map_or(0, |h| h.0 as usize);
+    let mut printed = 0u32;
+    for i in 0..256usize {
+        // SAFETY: the faulting thread's stack, the same bounded window the exe scan reads.
+        let v = unsafe { ((rsp + i * 8) as *const usize).read_volatile() };
+        if v < 0x10000 {
+            continue;
+        }
+        let owner = module_handle_of(v);
+        if owner == 0 || !(owner == ours || owner == api || owner == client) {
+            continue;
+        }
+        let label = if owner == ours { format!("ours ({})", module_at(v)) } else { module_at(v) };
+        log::error!("crashdump:   st[{printed}] {label}  (stack {:#018x})", rsp + i * 8);
+        printed += 1;
+        if printed >= 24 {
+            break;
+        }
+    }
+    if printed == 0 {
+        log::error!("crashdump:   st: no values of our module or Steam's in the scanned window");
+    }
+}
+
 /// Human label for the common SEH exception codes (so a log reader doesn't decode hex).
 fn code_name(code: u32) -> &'static str {
     match code {
@@ -267,10 +470,91 @@ unsafe extern "system" fn handler(info: *const EXCEPTION_POINTERS) -> i32 {
                 ctx.Rsp,
                 ctx.Rbp,
             );
+            // Spec 2026-12-07c/01: every general register, labelled.
+            let objects = known_objects();
+            let regs: [(&str, u64); 16] = [
+                ("rax", ctx.Rax),
+                ("rbx", ctx.Rbx),
+                ("rcx", ctx.Rcx),
+                ("rdx", ctx.Rdx),
+                ("rsi", ctx.Rsi),
+                ("rdi", ctx.Rdi),
+                ("rbp", ctx.Rbp),
+                ("rsp", ctx.Rsp),
+                ("r8", ctx.R8),
+                ("r9", ctx.R9),
+                ("r10", ctx.R10),
+                ("r11", ctx.R11),
+                ("r12", ctx.R12),
+                ("r13", ctx.R13),
+                ("r14", ctx.R14),
+                ("r15", ctx.R15),
+            ];
+            let text: Vec<String> =
+                regs.iter().map(|(name, v)| format!("{name} {}", value_label(*v as usize, &objects, module_of))).collect();
+            log::error!("crashdump: registers {}", text.join(" "));
+            // An execute fault jumped or called through a bad pointer: the return address on top of the stack names
+            // the call (build 23's crashes: a call to address 1).
+            if code == 0xC000_0005 && rec.NumberParameters >= 2 && rec.ExceptionInformation[0] == 8 && ctx.Rsp != 0 {
+                // SAFETY: the faulting thread's own stack pointer; one aligned qword at it.
+                let ret = unsafe { (ctx.Rsp as *const usize).read_volatile() };
+                log::error!("crashdump: called from {}", value_label(ret, &objects, module_of));
+            }
             log_stack_backtrace(ctx.Rsp as usize);
+            log_stack_modules(ctx.Rsp as usize);
         }
+        // SAFETY: a plain query of the calling (faulting) thread's id.
+        let thread = unsafe { GetCurrentThreadId() };
+        let main = MAIN_THREAD.load(Ordering::Relaxed);
+        log::error!(
+            "crashdump: thread {thread} ({})",
+            if main == 0 { "the main thread was not recorded" } else if main == thread { "main" } else { "other" }
+        );
+        log::error!(
+            "{}",
+            breadcrumb_text(
+                LAST_CALL.load(Ordering::Relaxed),
+                LAST_CALL_FRAME.load(Ordering::Relaxed),
+                FRAME.load(Ordering::Relaxed),
+                CALL_RUNNING.load(Ordering::Relaxed)
+            )
+        );
         log::error!("crashdump: ==== end ==== (symbolicate our frames: addr2line on a --diag build at ImageBase+offset; see the /windows-test skill)");
         log::logger().flush();
     });
     EXECUTE_HANDLER
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A register reads as an object of ours (with its offset), else as its module, else raw.
+    #[test]
+    fn register_labels() {
+        let objects = [(0x5000_0000usize, 0x1b8usize, "the standup manager"), (0x6000_0000, 0x8, "ISteamNetworking")];
+        let module = |v: usize| (0x1_4000_0000..0x1_4800_0000).contains(&v).then(|| format!("eldenring.exe+{:#x}", v - 0x1_4000_0000));
+        assert_eq!(value_label(0x5000_0040, &objects, module), "0x50000040 (the standup manager+0x40)");
+        assert_eq!(value_label(0x5000_0000, &objects, module), "0x50000000 (the standup manager)");
+        assert_eq!(value_label(0x6000_0000, &objects, module), "0x60000000 (ISteamNetworking)");
+        assert_eq!(value_label(0x5000_01b8, &objects, module), "0x500001b8", "one past the object is not it");
+        assert_eq!(value_label(0x1_4264_493e, &objects, module), "0x14264493e (eldenring.exe+0x264493e)");
+        assert_eq!(value_label(0x1, &objects, module), "0x1");
+        assert_eq!(known_label(0x6000_0008, &objects), None, "the interface is named at its first qword only");
+    }
+
+    /// The breadcrumb names the call, its frame and how long ago, and whether it returned.
+    #[test]
+    fn breadcrumb_age() {
+        assert_eq!(super::breadcrumb_age(100, 130), 30);
+        assert_eq!(super::breadcrumb_age(130, 100), 0, "a frame counter behind the call reads 0");
+        assert_eq!(
+            breadcrumb_text(call::CONN_CREATOR, 7, 9, true),
+            "crashdump: our last game call the connection creator at frame 7 (2 frames ago; it had not returned)"
+        );
+        assert!(breadcrumb_text(call::STEAM_SEND, 7, 7, false).ends_with("(0 frames ago; it had returned)"));
+        assert!(breadcrumb_text(0, 0, 50, false).contains("none"));
+        assert!(breadcrumb_text(99, 1, 2, false).contains("an unknown call"));
+        assert_eq!(CALL_NAMES.len(), call::ADD_PEER as usize + 1);
+    }
 }

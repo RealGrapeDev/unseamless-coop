@@ -74,10 +74,14 @@ mod rebuild_players;
 mod revive_players;
 mod stamina_watch;
 mod talk_sync;
+// Melina at a grace on both screens (docs/plans/2026-12-07c/07-melina-on-both-screens.md).
+mod melina_mirror;
 mod cutscene_watch;
 mod net_watch;
 mod runes;
 mod boss_rules;
+mod boss_start;
+mod boss_watch;
 mod build_info;
 mod grace_watch;
 mod world_load;
@@ -85,6 +89,10 @@ mod join_speed;
 mod show_players;
 mod horse_watch;
 mod net_trace;
+mod combat_watch;
+mod combat_caps;
+mod enemy_sync;
+mod claim_watch;
 mod boss_clear;
 mod instant_join;
 mod instant_leave;
@@ -94,6 +102,7 @@ mod ending;
 mod items_both;
 mod quest_watch;
 mod grace_map;
+mod world_mirror;
 mod pad_glyphs;
 mod session_items;
 mod guest_objacts;
@@ -106,6 +115,7 @@ mod solo_rules;
 mod stay_connected;
 mod steam;
 mod steam_ready;
+mod item_popup;
 
 /// Our own module handle, captured in `DllMain`, so the init thread can find the game folder (and
 /// the `mods/` dir next to it) regardless of the process working directory.

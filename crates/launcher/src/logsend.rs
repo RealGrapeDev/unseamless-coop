@@ -439,7 +439,16 @@ const REBUILT_LINES: [&str; 5] = [
 const REPAIR_LINE: &str = "session-probe: rehost — repair ";
 /// Spec 2026-12-07b/06: the side channel's repair, and the guest's retry series.
 const LINK_REPAIR_LINE: &str = "coop: repairing the side channel to ";
-const RETRY_LINE: &str = "auto-session: retry series armed";
+/// Spec 2026-12-07c/01 (F8): a series that only armed is no retry; the flag needs a try line
+/// (`auto-session: retry {n} (...)`), see [`is_retry_try`].
+const RETRY_TRY_LINE: &str = "auto-session: retry ";
+/// Spec 2026-12-07c/01: the standup manager's refusing session-request callback answered a P2P session request.
+const REFUSED_LINE: &str = "session-probe: standup manager refused P2P session request #";
+
+/// One retry try line: `auto-session: retry ` then a digit (the armed line goes on with `series`) (pure).
+fn is_retry_try(line: &str) -> bool {
+    line.split_once(RETRY_TRY_LINE).is_some_and(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
 
 /// The summary flags one mod log's text raises, in a fixed order (pure).
 pub fn log_flags(text: &str) -> Vec<&'static str> {
@@ -468,8 +477,11 @@ pub fn log_flags(text: &str) -> Vec<&'static str> {
     if text.contains(LINK_REPAIR_LINE) {
         flags.push("link repaired");
     }
-    if text.contains(RETRY_LINE) {
+    if text.lines().any(is_retry_try) {
         flags.push("retried by itself");
+    }
+    if text.contains(REFUSED_LINE) {
+        flags.push("session request refused");
     }
     flags
 }
@@ -496,6 +508,7 @@ fn staged_flags(root: &Path, names: &[String]) -> Vec<&'static str> {
         "create repaired",
         "link repaired",
         "retried by itself",
+        "session request refused",
     ];
     flags.sort_by_key(|f| order.iter().position(|o| o == f));
     flags
@@ -666,14 +679,15 @@ mod tests {
         let repair = "12:00:01 INFO coop: repairing the side channel to peer-ab12: send EResult 35, state 4, end reason 1001 \"x\"; closed, accepted, hello again";
         let retry = "12:00:02 INFO auto-session: retry series armed (gave up); try 1 in 3 s";
         let other = "12:00:03 INFO auto-session: retry 1 (gave up)";
-        assert_eq!(log_flags(other), Vec::<&str>::new(), "a try alone is no series line");
+        // Spec 2026-12-07c/01 (F8): the try line raises the flag; a series that only armed does not.
+        assert_eq!(log_flags(other), ["retried by itself"], "a try line is a retry");
         assert_eq!(log_flags("coop: link to x ended (lost)"), Vec::<&str>::new());
         assert_eq!(log_flags(repair), ["link repaired"]);
-        assert_eq!(log_flags(retry), ["retried by itself"]);
+        assert_eq!(log_flags(retry), Vec::<&str>::new(), "armed alone is no retry");
         assert_eq!(log_flags(&format!("{retry}\n{other}\n{repair}\n")), ["link repaired", "retried by itself"]);
 
         let folder = temp_folder("flags-link");
-        std::fs::write(folder.join("logs").join("a.log"), format!("{retry}\n")).unwrap();
+        std::fs::write(folder.join("logs").join("a.log"), format!("{retry}\n{other}\n")).unwrap();
         std::fs::write(folder.join("logs").join("b.log"), format!("{repair}\n")).unwrap();
         let staged = Staged {
             folder: folder.clone(),
@@ -686,9 +700,33 @@ mod tests {
             names_known: 0,
         };
         assert_eq!(staged_flags(&staged.folder, &staged.names), ["link repaired", "retried by itself"]);
-        std::fs::write(folder.join("logs").join("a.log"), format!("{other}\n")).unwrap();
+        std::fs::write(folder.join("logs").join("a.log"), format!("{retry}\n")).unwrap();
         std::fs::write(folder.join("logs").join("b.log"), "nothing\n").unwrap();
         assert_eq!(staged_flags(&staged.folder, &staged.names), Vec::<&str>::new());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Spec 2026-12-07c/01 (F8): only `auto-session: retry {n}` is a try; the armed line and other text are not.
+    #[test]
+    fn retried_needs_a_try_line() {
+        assert!(is_retry_try("12:00:03 INFO auto-session: retry 2 (gave up)"));
+        assert!(!is_retry_try("12:00:02 INFO auto-session: retry series armed (gave up); try 1 in 3 s"));
+        assert!(!is_retry_try("auto-session: retry "));
+        assert!(!is_retry_try("coop: retry 1"));
+    }
+
+    /// Spec 2026-12-07c/01: the refusing callback's line raises its own flag, last in the order.
+    #[test]
+    fn refused_flag() {
+        let refused = "12:00:04 INFO session-probe: standup manager refused P2P session request #1 from peer-ab12 | link none";
+        let other = "12:00:03 INFO auto-session: retry 1 (gave up)";
+        assert_eq!(log_flags(refused), ["session request refused"]);
+        assert_eq!(log_flags(&format!("{refused}\n{other}\n")), ["retried by itself", "session request refused"]);
+        let folder = temp_folder("flags-refused");
+        std::fs::write(folder.join("logs").join("a.log"), format!("{refused}\n")).unwrap();
+        std::fs::write(folder.join("logs").join("b.log"), format!("{other}\n")).unwrap();
+        let names: Vec<String> = vec!["logs/a.log".into(), "logs/b.log".into()];
+        assert_eq!(staged_flags(&folder, &names), ["retried by itself", "session request refused"]);
         let _ = std::fs::remove_dir_all(&folder);
     }
 
