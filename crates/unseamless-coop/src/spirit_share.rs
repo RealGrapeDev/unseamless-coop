@@ -61,6 +61,21 @@ const SHARE_FIND_PROLOGUE: [u8; 12] = [0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0xFF,
 /// The per-load WorldChrMan teardown (`rcx` = WorldChrMan).
 const SHARE_TEARDOWN_OFFSET: usize = 0x1_4050_c560 - 0x1_4000_0000;
 const SHARE_TEARDOWN_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57];
+/// Spec 2026-12-09/03 (PORT item 160; switch `spirit_create_any_block` reserved), probe only: the 0x4E reader's
+/// per-element check (`rcx` = the parsed element; a bool in al). Its first chunk is 0x1F bytes: a push, the frame, the
+/// -1 test, a register move and a local's store (21 bytes, no relative operand) before its first branch. The reader
+/// (`0x140CA5800`, reached through the dispatcher's thunk) is its one caller.
+const SHARE_BLOCK_CHECK_OFFSET: usize = 0x1_40ca_89a0 - 0x1_4000_0000;
+const SHARE_BLOCK_CHECK_PROLOGUE: [u8; 21] =
+    [0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x83, 0x79, 0x04, 0xFF, 0x48, 0x8B, 0xF9, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00];
+const SHARE_READER_OFFSET: usize = 0x1_40ca_5800 - 0x1_4000_0000;
+/// The reader's call of the check returns here (checked by the port script).
+const SHARE_BLOCK_CHECK_RETURN_OFFSET: usize = 0x1_40ca_5977 - 0x1_4000_0000;
+/// The trampoline type the check's body calls (hook.rs' RETN_ARITY row is tied to it).
+pub(crate) type BlockCheckFn = extern "win64" fn(u64) -> u64;
+/// The build 26 probe lines' own budget.
+static LOGS26: AtomicU32 = AtomicU32::new(0);
+const LOG26_MAX: u32 = 120;
 
 const RECORD_LEN: usize = 0x48;
 const RESEND_AFTER: Duration = Duration::from_secs(3);
@@ -130,6 +145,12 @@ fn note(text: impl FnOnce() -> String) {
 
 fn note25(text: impl FnOnce() -> String) {
     if LOGS25.fetch_add(1, Ordering::Relaxed) < LOG25_MAX {
+        log::info!("spirit_share: {}", text());
+    }
+}
+
+fn note26(text: impl FnOnce() -> String) {
+    if LOGS26.fetch_add(1, Ordering::Relaxed) < LOG26_MAX {
         log::info!("spirit_share: {}", text());
     }
 }
@@ -229,6 +250,7 @@ pub fn install(base: usize) {
                     }
                     Err(e) => log::warn!("spirit_share: hooking the delete send failed: {e:?}"),
                 }
+                install_block_probe(base);
             }
             (a, b, c) => log::warn!(
                 "spirit_share: hooking failed (create send {:?}, create read {:?}, teardown {:?})",
@@ -238,6 +260,58 @@ pub fn install(base: usize) {
             ),
         }
     }
+}
+
+/// Spec 2026-12-09/03 (PORT item 160): the stop rule reserved `spirit_create_any_block` (the element check already
+/// accepts every block but -1 and the Colosseum's, so lifting it changes nothing outside the Colosseum); this probe
+/// hook only logs what the check answers for each element (the game's own answer, unchanged).
+fn install_block_probe(base: usize) {
+    let site = base + SHARE_BLOCK_CHECK_OFFSET;
+    if !crate::patch::code_matches(site, &SHARE_BLOCK_CHECK_PROLOGUE) {
+        log::warn!("spirit_share: the 0x4E element check at {site:#x} does not read as expected; its probe is off");
+        return;
+    }
+    // SAFETY: a byte-checked entry whose 21 stolen bytes hold no relative operand; the body forwards rcx (the check's one
+    // argument) to the original and returns its answer unchanged.
+    match unsafe { crate::hook::place_retn("spirit_share: the 0x4E element check (log)", site, block_check, CallbackOption::None, HookFlags::empty()) } {
+        Ok(h) => {
+            std::mem::forget(h);
+            log::info!(
+                "spirit_share: the 0x4E element check hooked at {site:#x} (log only; called by the reader {:#x}): spirit_create_any_block is reserved (PORT item 160)",
+                base + SHARE_READER_OFFSET
+            );
+        }
+        Err(e) => log::warn!("spirit_share: hooking the 0x4E element check failed: {e:?}"),
+    }
+}
+
+/// The element check's body: the game's own answer, then one probe line (game thread: the WorldChrMan update).
+fn block_check(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook's entry registers (read only), forwarded by value.
+    let r = unsafe { &*regs };
+    // SAFETY: the trampoline of the element check, one register argument, a bool in al.
+    let f: BlockCheckFn = unsafe { std::mem::transmute(ori) };
+    let answer = f(r.rcx);
+    let _ = catch_unwind(AssertUnwindSafe(|| block_probe(r, answer as u8 != 0)));
+    answer as usize
+}
+
+fn block_probe(r: &Registers, verdict: bool) {
+    if !on() || !crate::door_watch::readable_always(r.rcx as usize, 0x18) {
+        return;
+    }
+    let elem = r.rcx as usize;
+    let block = peek::<i32>(elem + 4);
+    let handle = peek::<u64>(elem + 8);
+    let owner = peek::<u64>(elem + 0x10);
+    let from_reader = r.rsp >= 0x10000 && peek::<usize>(r.rsp as usize) == at(SHARE_BLOCK_CHECK_RETURN_OFFSET);
+    note26(|| {
+        format!(
+            "0x4E element read: handle {handle:#x} owner {owner:#x} block {block:#x}: the game's check {}{} (spirit_create_any_block reserved, PORT item 160)",
+            spirits::create_block_words(block, verdict),
+            if from_reader { "" } else { "; called from another place" }
+        )
+    });
 }
 
 /// A create 0x4E leaves this game: its record is kept for a later re-send.
@@ -252,6 +326,14 @@ fn create_sent(r: &Registers) {
         *b = peek::<u8>(rec + i);
     }
     let handle = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default());
+    // Spec 2026-12-09/03 probe: the block the receivers' element check reads (+4).
+    let block = i32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0xFF; 4]));
+    note26(|| {
+        format!(
+            "create sent for handle {handle:#x}: its block {block:#x} (the receivers' element check {})",
+            if spirits::game_accepts_create_block(block) { "passes it" } else { "refuses it" }
+        )
+    });
     if let Ok(mut m) = RECORDS.lock() {
         m.get_or_insert_with(HashMap::new).insert(handle, bytes);
     }

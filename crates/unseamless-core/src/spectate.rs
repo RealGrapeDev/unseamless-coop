@@ -92,6 +92,77 @@ pub fn shown_skill(watched: Option<Skill>, last_shown: Option<Skill>) -> ShownSk
     }
 }
 
+/// The HUD's ammo element as a player's own HUD step showed it (docs/plans/2026-12-09/12-spectating-shows-ammo-and-swaps.md,
+/// PORT item 169): its shown byte and its two slots, (item id as the HUD's descriptor holds it, count); id -1 = none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ammo {
+    pub shown: bool,
+    pub slots: [(i32, i32); 2],
+}
+
+/// A player's bottom-left items message (progress kind 28): the four slots (right, left, spell, quick item) and, from
+/// version 2 on, the ammo element. Version 1 is the four "id count" pairs; version 2 appends `2`, the shown byte and the
+/// two ammo pairs (14 integers). A message with no ammo read (no HUD capture yet) goes out as version 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemsMsg {
+    pub slots: [(i32, i32); 4],
+    pub ammo: Option<Ammo>,
+}
+
+/// The version marker of an items message with ammo.
+pub const ITEMS_V2: i32 = 2;
+
+impl ItemsMsg {
+    pub fn encode(&self) -> String {
+        let mut words: Vec<String> = self.slots.iter().map(|(id, n)| format!("{id} {n}")).collect();
+        if let Some(a) = self.ammo {
+            words.push(format!("{ITEMS_V2} {}", u8::from(a.shown)));
+            words.extend(a.slots.iter().map(|(id, n)| format!("{id} {n}")));
+        }
+        words.join(" ")
+    }
+
+    /// Exactly 8 integers (version 1: no ammo) or 14 with the version 2 marker and a shown byte of 0 or 1.
+    pub fn decode(text: &str) -> Option<ItemsMsg> {
+        let p: Vec<i32> = text.split_whitespace().map(|v| v.parse().ok()).collect::<Option<_>>()?;
+        let pair = |i: usize| (p[i], p[i + 1]);
+        let slots = |p: &[i32]| [(p[0], p[1]), (p[2], p[3]), (p[4], p[5]), (p[6], p[7])];
+        match p.len() {
+            8 => Some(ItemsMsg { slots: slots(&p), ammo: None }),
+            14 if p[8] == ITEMS_V2 && (0..=1).contains(&p[9]) => {
+                Some(ItemsMsg { slots: slots(&p), ammo: Some(Ammo { shown: p[9] == 1, slots: [pair(10), pair(12)] }) })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What the spectator's ammo element shows (pure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmmoShow {
+    /// The spectator's own element, as the game built it (`spectate_ammo` off: build 25).
+    Own,
+    /// Hidden: the watched player shows none, or its game sends version 1 (no ammo known).
+    Hidden,
+    /// The watched player's two slots.
+    Watched([(i32, i32); 2]),
+}
+
+/// The spectator's ammo element for a watched player's message ammo (`None`: a version 1 message or no message).
+pub fn ammo_show(switch_on: bool, ammo: Option<Ammo>) -> AmmoShow {
+    match (switch_on, ammo) {
+        (false, _) => AmmoShow::Own,
+        (true, Some(a)) if a.shown => AmmoShow::Watched(a.slots),
+        (true, _) => AmmoShow::Hidden,
+    }
+}
+
+/// Whether a watched slot changed its item (pure): a known earlier item with another id. A count change (a quick item
+/// used, arrows shot) is no swap; the first items of a watch (`old` unknown) are no change.
+pub fn slot_changed(old: Option<(i32, i32)>, new: (i32, i32)) -> bool {
+    old.is_some_and(|(id, _)| id != new.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +243,45 @@ mod tests {
     #[test]
     fn no_message_gives_the_empty_box_never_the_own() {
         assert_eq!(shown_skill(None, None), ShownSkill::Empty);
+    }
+
+    // docs/plans/2026-12-09/12-spectating-shows-ammo-and-swaps.md (PORT item 169).
+
+    #[test]
+    fn items_v2_round_trips_ammo() {
+        let slots = [(2_000_000, 1), (31_000_000, 1), (0x4000_0FA0, 1), (0x4000_03E8, 12)];
+        let m = ItemsMsg { slots, ammo: Some(Ammo { shown: true, slots: [(50_000_000, 99), (50_010_000, 20)] }) };
+        assert_eq!(ItemsMsg::decode(&m.encode()), Some(m));
+        assert!(m.encode().ends_with(" 2 1 50000000 99 50010000 20"), "{}", m.encode());
+        let hidden = ItemsMsg { slots, ammo: Some(Ammo { shown: false, slots: [(-1, 0), (-1, 0)] }) };
+        assert_eq!(ItemsMsg::decode(&hidden.encode()), Some(hidden));
+        // No ammo read: version 1, which a build 25 game reads.
+        let v1 = ItemsMsg { slots, ammo: None };
+        assert_eq!(v1.encode().split_whitespace().count(), 8);
+        assert_eq!(ItemsMsg::decode(&v1.encode()), Some(v1));
+        // Junk: a wrong marker, a shown byte other than 0/1, a wrong length.
+        assert_eq!(ItemsMsg::decode("1 1 2 1 3 1 4 1 3 1 5 1 6 1"), None);
+        assert_eq!(ItemsMsg::decode("1 1 2 1 3 1 4 1 2 2 5 1 6 1"), None);
+        assert_eq!(ItemsMsg::decode("1 1 2 1 3 1 4 1 2 1 5 1"), None);
+    }
+
+    #[test]
+    fn a_v1_message_hides_ammo() {
+        let v1 = ItemsMsg::decode("1 1 2 1 3 1 4 1").unwrap();
+        assert_eq!(ammo_show(true, v1.ammo), AmmoShow::Hidden);
+        assert_eq!(ammo_show(true, None), AmmoShow::Hidden, "no message");
+        assert_eq!(ammo_show(true, Some(Ammo { shown: false, slots: [(7, 1), (8, 1)] })), AmmoShow::Hidden, "the watched HUD shows none");
+        let a = Ammo { shown: true, slots: [(7, 30), (-1, 0)] };
+        assert_eq!(ammo_show(true, Some(a)), AmmoShow::Watched([(7, 30), (-1, 0)]));
+        assert_eq!(ammo_show(false, Some(a)), AmmoShow::Own, "switch off: build 25");
+    }
+
+    #[test]
+    fn only_a_changed_slot_highlights() {
+        assert!(slot_changed(Some((100, 1)), (200, 1)));
+        assert!(!slot_changed(Some((100, 1)), (100, 1)));
+        assert!(!slot_changed(Some((0x4000_03E8, 12)), (0x4000_03E8, 11)), "a quick item used is no swap");
+        assert!(!slot_changed(None, (100, 1)), "the first items of a watch");
+        assert!(slot_changed(Some((-1, 0)), (100, 1)) && slot_changed(Some((100, 1)), (-1, 0)));
     }
 }

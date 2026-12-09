@@ -48,6 +48,37 @@
 //! apply's return address (review of item 157: the apply's 4th argument r9b is 1 on local paths too): the 0x0F
 //! receive's call ([`CRIT_NETWORK_RETURN_OFFSET`]) is "network", every other caller "local".
 //!
+//! ## Build 26: hits while thrown, the window, no stance (docs/plans/2026-12-09/05-crit-coop-hits-and-stance.md, PORT 162)
+//! Build 25's gate opened hits only on the last thrown frame and in the 3 s tail: the other player's swings never
+//! reached slot 7 while the enemy was thrown, and the tail hits took stance (a boss broke stance 6 times in 70 s).
+//! Static, 2.7.2.0 (read-only, PORT item 162 R-a1): the hit test `0x14044AF50` (rcx = the damage struct, rdx = the
+//! victim, r8 = the attacker; one caller, the damage manager's pair dispatch) refuses before slot 7 on the victim's
+//! debug word (+0x538 bit 3), the struct's +0x54 = 3, a position test, and the may-hit `0x1404449D0` (rcx = the
+//! attacker's damage module, rdx = the victim, r8 = the struct): dead, the victim's vtable slot +0x1D8 (enemies
+//! `0x1403F3DC0`: action-modifier bits 0, 1, 4, 5 and ChrIns+0x1C5 bit 4; bit 3, the crit flag, is not read there), the
+//! action-flag module's +0x210 bit 0, then the team test. Nothing on that path reads the throw node.
+//! - Decision 1 (live switch `crit_thrown_hits`): a register-only hook on the may-hit's invincibility call
+//!   ([`CRIT_INVINCIBLE_PROLOGUE`], 17 bytes, four plain instructions ending with the vtable call; no branch into
+//!   them) answers "not invincible" and goes on after the call ([`CRIT_INVINCIBLE_RESUME_OFFSET`]) only in the gate's
+//!   case: the hit test's normal-hit call (the may-hit's return address, [`CRIT_MAYHIT_NORMAL_RETURN_OFFSET`]), a
+//!   session with crit co-op on, a `PlayerIns` attacker that is not the thrower, an enemy not friendly, throw node 4/6
+//!   (`combat::thrown_hit_allowed`). Every other call runs the game's own test (ilhook's moved copy). The apply's gate
+//!   below then opens bit 3 as in build 25.
+//! - The probe: a log-only hook at the hit test's entry ([`CRIT_HIT_TEST_PROLOGUE`]) counts, per thrown enemy, the
+//!   hit-test calls by a non-thrower player and the first test that would refuse each (`combat::hit_exit`, read from
+//!   the same fields); the apply's gate counts the slot-7 hits while thrown. One line per crit at its window's end:
+//!   `crit co-op: enemy cid {cid} thrown {ms} ms: hit-test calls by non-thrower {n}, exits by ...` (n = 0: the filter
+//!   is before the hit test, the collision layer).
+//! - Decision 2: the thrower is the enemy's `counter_party` handle, else (the copy view) a player of this game whose
+//!   own throw node says thrower (3/5) in this crit ([`THROWERS`], the tick's player walk); the 60 s totals count
+//!   handle matches, copy-view matches and no matches.
+//! - Decision 3 (with `crit_thrown_hits`): the window is the thrown phase plus while bit 3 stays up after the get-up
+//!   (`combat::crit_window_open`, at most `CRIT_WINDOW_MAX_MS` after it), not a fixed 3 s tail. Off: build 25's tail.
+//! - Decision 4 (live switch `crit_stance_kept`, R-b1): the super-armor (stance) damage `0x14047E4E0` and the toughness
+//!   damage `0x140487230` both take the damage struct's +0x100 times +0x244; the gate writes 0.0 to +0x100 of an opened
+//!   hit's struct (HP damage untouched), only in the apply that runs. R-b2: the stance (`CSChrSuperArmorModule`
+//!   `sa_durability`) at thrown, get-up and the window's end, one line per crit.
+//!
 //! ## Which enemies (live switch `crit_every_enemy`)
 //! Build 23 and the upstream port cleared the flag on every character of `open_field_chr_set` only, every frame, crit
 //! or not. With `crit_every_enemy` on (default) the frame walk reads every map character set (the open field and the
@@ -69,13 +100,14 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use eldenring::cs::{
     CSChrThrowModule, CSPairAnimNode, CSSessionManager, CSTaskGroupIndex, CSThrowNode, ChrIns, ChrInsModuleContainer, ChrSet, LobbyState,
     WorldChrMan,
 };
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
+use unseamless_core::combat::{HitExit, ThrownHit};
 use unseamless_core::util::Latch;
 
 use crate::feature::{Feature, Tick};
@@ -107,6 +139,32 @@ const APPLY_RETURN_AT: usize = 0x48;
 const CRIT_NETWORK_RETURN_OFFSET: usize = 0x1_4050_f83a - 0x1_4000_0000;
 /// The RTTI vtable of `PlayerIns` (as combat_watch's `HIT_PLAYER_INS_VTABLE_OFFSET`).
 const CRIT_PLAYER_INS_VTABLE_OFFSET: usize = 0x1_42a8_1cb0 - 0x1_4000_0000;
+/// Spec 2026-12-09/05 (PORT item 162): the hit test's entry (rcx = the damage struct, rdx = the victim, r8 = the
+/// attacker), a log-only probe: `mov rax,rsp`, five pushes and the frame pointer (17 bytes, no relative operand).
+const CRIT_HIT_TEST_OFFSET: usize = 0x1_4044_af50 - 0x1_4000_0000;
+const CRIT_HIT_TEST_PROLOGUE: [u8; 17] = [0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x78, 0xFC, 0xFF, 0xFF];
+/// The may-hit (rcx = the attacker's damage module, kept in rdi; rdx = the victim, rbx; r8 = the struct, rsi).
+const CRIT_MAYHIT_OFFSET: usize = 0x1_4044_49d0 - 0x1_4000_0000;
+/// Its call of the victim's vtable slot +0x1D8 (the invincibility test): `mov rax,[rbx]; lea rdx,[rsp+40h];
+/// mov rcx,rbx; call [rax+1D8h]` (17 bytes, no relative operand; the jump at `0x140444A7B` lands on its first byte).
+const CRIT_INVINCIBLE_OFFSET: usize = 0x1_4044_4a80 - 0x1_4000_0000;
+const CRIT_INVINCIBLE_PROLOGUE: [u8; 17] = [0x48, 0x8B, 0x03, 0x48, 0x8D, 0x54, 0x24, 0x40, 0x48, 0x8B, 0xCB, 0xFF, 0x90, 0xD8, 0x01, 0x00, 0x00];
+/// Right after that call (`test al,al`): an opened hit goes on with al = 0 ("not invincible").
+const CRIT_INVINCIBLE_RESUME_OFFSET: usize = 0x1_4044_4a91 - 0x1_4000_0000;
+/// The may-hit's frame at the call: three pushes and `sub rsp,60h` (its return address at rsp + 0x78).
+const MAYHIT_RETURN_AT: usize = 0x78;
+/// The hit test's normal-hit call of the may-hit, its return address (the parry, force-parry and bullet calls differ).
+const CRIT_MAYHIT_NORMAL_RETURN_OFFSET: usize = 0x1_4044_b3a0 - 0x1_4000_0000;
+/// The damage struct's kind (+0x34; 0x40 and up: the parry block), its +0x54 test, and its stance damage (+0x100, a
+/// float the stance and toughness damage multiply by +0x244; R-b1).
+const DAMAGE_KIND: usize = 0x34;
+const DAMAGE_KIND54: usize = 0x54;
+const DAMAGE_STANCE: usize = 0x100;
+const DAMAGE_STANCE_RATE: usize = 0x244;
+/// The victim's debug word (the hit test's first exit, bit 3) and the action-flag module's +0x210 (the may-hit's).
+const CHR_DEBUG_FLAGS: usize = std::mem::offset_of!(ChrIns, debug_flags);
+const CHR_FLAGS_1C5: usize = std::mem::offset_of!(ChrIns, chr_flags1c5);
+const ACTION_210: usize = 0x210;
 
 /// The damage module's owner `ChrIns` (the getter `0x14043D2E0` returns `[module+8]`).
 const DAMAGE_OWNER: usize = 0x8;
@@ -179,6 +237,31 @@ static EVENT_SEQ: [AtomicU64; EVENTS] = [const { AtomicU64::new(0) }; EVENTS];
 static EVENT_VICTIM: [AtomicUsize; EVENTS] = [const { AtomicUsize::new(0) }; EVENTS];
 static EVENT_IDS: [AtomicU64; EVENTS] = [const { AtomicU64::new(0) }; EVENTS];
 static EVENT_BITS: [AtomicU64; EVENTS] = [const { AtomicU64::new(0) }; EVENTS];
+/// Spec 2026-12-09/05: live switches `crit_thrown_hits` (decisions 1-3) and `crit_stance_kept` (decision 4), the tick's.
+static THROWN_ON: AtomicBool = AtomicBool::new(false);
+static STANCE_ON: AtomicBool = AtomicBool::new(false);
+/// Decision 2's copy view: the players of this game whose throw node says thrower (3/5) in a crit whose window is open
+/// (the tick; 0 = free).
+const THROWER_SLOTS: usize = 6;
+static THROWERS: [AtomicUsize; THROWER_SLOTS] = [const { AtomicUsize::new(0) }; THROWER_SLOTS];
+/// Decision 2's totals: a player's hit on an enemy in its window whose attacker was the thrower by handle, by the copy
+/// view, or neither.
+static THROWER_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Decision 4: opened hits whose stance damage was zeroed.
+static STANCE_ZEROED: AtomicU64 = AtomicU64::new(0);
+/// The per-crit probe (decision 1's lines): a slot per enemy in a crit (claimed by a hook with a compare-exchange,
+/// freed by the tick at the window's end), its hit-test calls by a non-thrower player, their predicted exits, the
+/// invincibility tests the hook answered, the slot-7 hits while thrown, the hits opened, and the stance damage those
+/// hits carried and took (hundredths).
+const PROBE_SLOTS: usize = 8;
+static PROBE_VICTIM: [AtomicUsize; PROBE_SLOTS] = [const { AtomicUsize::new(0) }; PROBE_SLOTS];
+static PROBE_CALLS: [AtomicU32; PROBE_SLOTS] = [const { AtomicU32::new(0) }; PROBE_SLOTS];
+static PROBE_EXITS: [[AtomicU32; HitExit::COUNT]; PROBE_SLOTS] = [const { [const { AtomicU32::new(0) }; HitExit::COUNT] }; PROBE_SLOTS];
+static PROBE_PASSED: [AtomicU32; PROBE_SLOTS] = [const { AtomicU32::new(0) }; PROBE_SLOTS];
+static PROBE_SLOT7: [AtomicU32; PROBE_SLOTS] = [const { AtomicU32::new(0) }; PROBE_SLOTS];
+static PROBE_OPENED: [AtomicU32; PROBE_SLOTS] = [const { AtomicU32::new(0) }; PROBE_SLOTS];
+static PROBE_CARRIED: [AtomicU32; PROBE_SLOTS] = [const { AtomicU32::new(0) }; PROBE_SLOTS];
+static PROBE_TOOK: [AtomicU32; PROBE_SLOTS] = [const { AtomicU32::new(0) }; PROBE_SLOTS];
 
 /// What the hook does with one hit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -329,6 +412,130 @@ fn thrower_of(chr: usize) -> u64 {
     if handle_known(h) { h } else { 0 }
 }
 
+/// The probe slot of an enemy in a crit (`claim`: take a free one; atomics only).
+fn probe_slot(victim: usize, claim: bool) -> Option<usize> {
+    if victim < LOW {
+        return None;
+    }
+    if let Some(i) = PROBE_VICTIM.iter().position(|v| v.load(Ordering::Acquire) == victim) {
+        return Some(i);
+    }
+    if !claim {
+        return None;
+    }
+    PROBE_VICTIM.iter().position(|v| v.compare_exchange(0, victim, Ordering::AcqRel, Ordering::Relaxed).is_ok())
+}
+
+/// A stance value in hundredths for the probe's sums (pure; negative and non-finite read as 0).
+fn hundredths(v: f32) -> u32 {
+    if v.is_finite() && v > 0.0 { (v * 100.0).min(u32::MAX as f32 / 2.0) as u32 } else { 0 }
+}
+
+/// Who the attacker is to the thrown enemy (decision 2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ThrowerIs {
+    /// Its handle is the enemy's thrower (`counter_party`, live while thrown, else as the walk kept it).
+    Handle,
+    /// A player whose own throw node says thrower in this crit (the copy view; with `crit_thrown_hits`).
+    View,
+    /// Neither: another player.
+    Other,
+}
+
+/// The thrower class (pure): the handle first, then the copy view (only with `crit_thrown_hits`, build 25 otherwise).
+fn thrower_is(handle_match: bool, view_on: bool, in_view: bool) -> ThrowerIs {
+    if handle_match {
+        ThrowerIs::Handle
+    } else if view_on && in_view {
+        ThrowerIs::View
+    } else {
+        ThrowerIs::Other
+    }
+}
+
+/// [`thrower_is`] for a hit (guarded raw reads and atomics).
+fn thrower_of_hit(victim: usize, attacker: usize, throw: u8, tail: Option<u64>) -> ThrowerIs {
+    let live = if matches!(throw, 4 | 6) { thrower_of(victim) } else { 0 };
+    let thrower = if handle_known(live) { live } else { tail.unwrap_or(0) };
+    let handle_match = handle_known(thrower) && peek::<u64>(attacker + CHR_HANDLE) == thrower;
+    let in_view = attacker >= LOW && THROWERS.iter().any(|t| t.load(Ordering::Relaxed) == attacker);
+    thrower_is(handle_match, THROWN_ON.load(Ordering::Relaxed), in_view)
+}
+
+/// The hit test's entry (log only, spec 2026-12-09/05's probe): a non-thrower player's hit on a thrown enemy is counted
+/// with the first test that would refuse it. Atomics and guarded reads only.
+fn hit_test_probe(r: &Registers) {
+    if !GATE_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    let (dmg, victim, attacker) = (r.rcx as usize, r.rdx as usize, r.r8 as usize);
+    if base == 0 || dmg < LOW || victim < LOW || attacker < LOW {
+        return;
+    }
+    let player = base + CRIT_PLAYER_INS_VTABLE_OFFSET;
+    if peek::<usize>(attacker) != player || peek::<usize>(victim) == player || FRIENDLY.contains(&peek::<i32>(victim + CHR_TYPE)) {
+        return;
+    }
+    let throw = crate::claim_watch::throw_of(victim);
+    if !matches!(throw, 4 | 6) || thrower_of_hit(victim, attacker, throw, tail_of(victim)) != ThrowerIs::Other {
+        return;
+    }
+    let Some(i) = probe_slot(victim, true) else { return };
+    PROBE_CALLS[i].fetch_add(1, Ordering::Relaxed);
+    let modules = peek::<usize>(victim + CHR_MODULES);
+    let flags = peek::<usize>(modules + MODULE_ACTION_FLAG);
+    let exit = unseamless_core::combat::hit_exit(
+        peek::<u32>(victim + CHR_DEBUG_FLAGS),
+        peek::<u32>(dmg + DAMAGE_KIND54),
+        peek::<i32>(dmg + DAMAGE_KIND),
+        if flags >= LOW { peek::<u64>(flags + ACTION_WORD) } else { 0 },
+        peek::<u8>(victim + CHR_FLAGS_1C5),
+        if flags >= LOW { peek::<u8>(flags + ACTION_210) } else { 0 },
+    );
+    PROBE_EXITS[i][exit.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The hook's body at [`CRIT_INVINCIBLE_OFFSET`] (decision 1): `ori` runs the game's own invincibility test; an allowed
+/// hit skips it with al = 0 and goes on after the call.
+fn invincible_gate(r: &mut Registers, ori: usize) -> usize {
+    if !GATE_ON.load(Ordering::Relaxed) || !THROWN_ON.load(Ordering::Relaxed) || r.rsp == 0 {
+        return ori;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return ori;
+    }
+    let normal_hit = peek::<usize>(r.rsp as usize + MAYHIT_RETURN_AT).wrapping_sub(base) == CRIT_MAYHIT_NORMAL_RETURN_OFFSET;
+    let victim = r.rbx as usize;
+    let attacker = peek::<usize>(r.rdi as usize + DAMAGE_OWNER);
+    if !normal_hit || victim < LOW || attacker < LOW {
+        return ori;
+    }
+    let player = base + CRIT_PLAYER_INS_VTABLE_OFFSET;
+    let throw = crate::claim_watch::throw_of(victim);
+    let view = ThrownHit {
+        gate_on: true,
+        switch_on: true,
+        normal_hit,
+        attacker_player: peek::<usize>(attacker) == player,
+        by_thrower: matches!(throw, 4 | 6) && thrower_of_hit(victim, attacker, throw, tail_of(victim)) != ThrowerIs::Other,
+        victim_player: peek::<usize>(victim) == player,
+        victim_friendly: FRIENDLY.contains(&peek::<i32>(victim + CHR_TYPE)),
+        throw,
+    };
+    if !unseamless_core::combat::thrown_hit_allowed(view) {
+        return ori;
+    }
+    if let Some(i) = probe_slot(victim, true) {
+        PROBE_PASSED[i].fetch_add(1, Ordering::Relaxed);
+    }
+    // The test's answer in al: not invincible.
+    r.rax = 0;
+    base + CRIT_INVINCIBLE_RESUME_OFFSET
+}
+
+/// The hook's body at [`CRIT_GATE_OFFSET`]: `ori` runs the game's own three loads and goes on after them.
 /// The hook's body at [`CRIT_GATE_OFFSET`]: `ori` runs the game's own three loads and goes on after them.
 fn gate(r: &mut Registers, ori: usize) -> usize {
     if !GATE_ON.load(Ordering::Relaxed) {
@@ -357,10 +564,18 @@ fn gate(r: &mut Registers, ori: usize) -> usize {
     let chr_type = peek::<i32>(victim + CHR_TYPE);
     let throw = crate::claim_watch::throw_of(victim);
     let tail = tail_of(victim);
-    // The thrower: live while thrown, else as the walk kept it for the get-up.
-    let live = if matches!(throw, 4 | 6) { thrower_of(victim) } else { 0 };
-    let thrower = if handle_known(live) { live } else { tail.unwrap_or(0) };
-    let by_thrower = handle_known(thrower) && peek::<u64>(attacker + CHR_HANDLE) == thrower;
+    // The thrower: live while thrown, else as the walk kept it for the get-up; spec 2026-12-09/05 decision 2: else the
+    // copy view (a player of this game throwing in this crit).
+    let who = thrower_of_hit(victim, attacker, throw, tail);
+    let by_thrower = who != ThrowerIs::Other;
+    if attacker_player && !victim_player && (matches!(throw, 4 | 6) || tail.is_some()) {
+        let at = match who {
+            ThrowerIs::Handle => 0,
+            ThrowerIs::View => 1,
+            ThrowerIs::Other => 2,
+        };
+        THROWER_COUNTS[at].fetch_add(1, Ordering::Relaxed);
+    }
     let verdict = gate_verdict(word, throw_hit, attacker_player, victim_player, chr_type, throw, tail.is_some(), by_thrower);
     if verdict == Gate::Pass {
         return ori;
@@ -383,6 +598,25 @@ fn gate(r: &mut Registers, ori: usize) -> usize {
     }
     let opened = if network { &OPENED_NETWORK } else { &OPENED_LOCAL };
     opened.fetch_add(1, Ordering::Relaxed);
+    // Spec 2026-12-09/05 decision 4: the opened hit's stance damage (struct +0x100, which the stance and toughness
+    // damage multiply by +0x244) is zeroed in this apply's struct; its HP damage is untouched.
+    let dmg = r.rbx as usize;
+    let carried = peek::<f32>(dmg + DAMAGE_STANCE) * peek::<f32>(dmg + DAMAGE_STANCE_RATE);
+    let kept = STANCE_ON.load(Ordering::Relaxed) && dmg >= LOW;
+    if kept {
+        // SAFETY: the damage struct the game passed to the apply that is running (read above through the same guard); a
+        // plain f32 store into it before the apply reads it.
+        unsafe { ((dmg + DAMAGE_STANCE) as *mut f32).write_unaligned(0.0) };
+        STANCE_ZEROED.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(i) = probe_slot(victim, true) {
+        PROBE_OPENED[i].fetch_add(1, Ordering::Relaxed);
+        if matches!(throw, 4 | 6) {
+            PROBE_SLOT7[i].fetch_add(1, Ordering::Relaxed);
+        }
+        PROBE_CARRIED[i].fetch_add(hundredths(carried), Ordering::Relaxed);
+        PROBE_TOOK[i].fetch_add(hundredths(unseamless_core::combat::opened_stance(carried, kept)), Ordering::Relaxed);
+    }
     // The three loads' results, bit 3 cleared in the register only.
     r.rax = flags as u64;
     r.rcx = word & !FLAG_BIT;
@@ -416,6 +650,55 @@ pub fn install(base: usize) {
             );
         }
         Err(e) => log::warn!("crit co-op: the crit gate hook failed at {site:#x}: {e:?} - crits stay vanilla"),
+    }
+    install_thrown(base);
+}
+
+/// Spec 2026-12-09/05 (PORT item 162): the may-hit's invincibility call (decision 1, live switch `crit_thrown_hits`) and
+/// the hit test's entry probe. Each placed when its bytes read as charted; the tick's atomics decide what they do.
+fn install_thrown(base: usize) {
+    let site = base + CRIT_INVINCIBLE_OFFSET;
+    if crate::patch::code_matches(site, &CRIT_INVINCIBLE_PROLOGUE) {
+        let body = move |regs: *mut Registers, ori: usize| -> usize {
+            // SAFETY: ilhook hands the saved registers of this very call; nothing else holds them.
+            let Some(r) = (unsafe { regs.as_mut() }) else { return ori };
+            catch_unwind(AssertUnwindSafe(|| invincible_gate(r, ori))).unwrap_or(ori)
+        };
+        // SAFETY: byte-checked straight-line instructions with no relative operand and no jump into them (the jump at
+        // 0x140444A7B lands on the first byte); the body returns the moved original, or sets al = 0 as the call's answer
+        // and resumes right after the call (the volatile registers are the call's to clobber).
+        match unsafe { crate::hook::place_jmp("crit_coop: the may-hit's invincibility test", site, body, CallbackOption::None, HookFlags::empty()) } {
+            Ok(h) => {
+                std::mem::forget(h);
+                log::info!(
+                    "crit co-op: the may-hit's invincibility test hooked at {site:#x} in the may-hit {:#x} (another player's hit on a thrown enemy goes on to the hit; crit_thrown_hits)",
+                    base + CRIT_MAYHIT_OFFSET
+                );
+            }
+            Err(e) => log::warn!("crit co-op: the invincibility test hook failed at {site:#x}: {e:?} - hits while thrown stay build 25's"),
+        }
+    } else {
+        log::warn!("crit co-op: the may-hit's invincibility call reads differently at {site:#x} - not hooked (hits while thrown stay build 25's)");
+    }
+    let site = base + CRIT_HIT_TEST_OFFSET;
+    if !crate::patch::code_matches(site, &CRIT_HIT_TEST_PROLOGUE) {
+        log::warn!("crit co-op: the hit test reads differently at {site:#x} - its crit probe is not placed");
+        return;
+    }
+    let body = |regs: *mut Registers| {
+        // SAFETY: ilhook's saved registers of this call (read only).
+        if let Some(r) = unsafe { regs.as_ref() } {
+            let _ = catch_unwind(AssertUnwindSafe(|| hit_test_probe(r)));
+        }
+    };
+    // SAFETY: a byte-checked function entry (no relative operand); the callback only reads and counts in atomics.
+    let probe = unsafe { crate::hook::place_jmp_back("crit_coop: the hit test's crit probe", site, body, CallbackOption::None, HookFlags::empty()) };
+    match probe {
+        Ok(h) => {
+            std::mem::forget(h);
+            log::info!("crit co-op: the hit test's crit probe at {site:#x} (counts a non-thrower's hits on a thrown enemy)");
+        }
+        Err(e) => log::warn!("crit co-op: the hit test probe failed at {site:#x}: {e:?}"),
     }
 }
 
@@ -533,7 +816,83 @@ struct Seen {
     refused_logged: bool,
     /// Last time it was seen thrown or hit.
     last_ms: u64,
+    /// Spec 2026-12-09/05: its crit window is open (decision 3), when this crit's throw began and its get-up came, its
+    /// cid, and its stance (`sa_durability`) at the throw and at the get-up (R-b2).
+    window: bool,
+    throw_start_ms: Option<u64>,
+    getup_ms: Option<u64>,
+    cid: u32,
+    stance_at: [Option<f32>; 2],
 }
+
+/// The tail table's wanted entries with the window rule (pure, decision 3): `(enemy, throw start, thrower)` of the
+/// enemies whose window is open, the most recent throw first, at most [`TAIL_SLOTS`], as `(enemy, thrower)`.
+fn window_list(open: &[(usize, u64, u64)]) -> Vec<(usize, u64)> {
+    let mut v = open.to_vec();
+    v.sort_by_key(|(_, t, _)| std::cmp::Reverse(*t));
+    v.into_iter().take(TAIL_SLOTS).map(|(a, _, thrower)| (a, thrower)).collect()
+}
+
+/// One crit's probe counts (the hooks' slot, read and reset at its window's end).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CritCounts {
+    calls: u32,
+    exits: [u32; HitExit::COUNT],
+    passed: u32,
+    slot7: u32,
+    opened: u32,
+    carried: f32,
+    took: f32,
+}
+
+/// The per-crit hit line (pure): `n = 0` says the filter is before the hit test.
+fn crit_hits_text(cid: u32, thrown_ms: Option<u64>, c: &CritCounts) -> String {
+    let exits: Vec<String> = c.exits.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, n)| format!("{} {n}", HitExit::words_at(i))).collect();
+    let exits = if exits.is_empty() { "-".to_string() } else { exits.join(", ") };
+    let thrown = thrown_ms.map_or_else(|| "?".to_string(), |ms| ms.to_string());
+    let filter = if c.calls == 0 { " (none reached the hit test: the filter is before it)" } else { "" };
+    format!(
+        "crit co-op: enemy cid {cid} thrown {thrown} ms: hit-test calls by non-thrower {}{filter}, exits by {exits}, invincibility test answered {}, slot-7 hits {}",
+        c.calls, c.passed, c.slot7
+    )
+}
+
+/// The per-crit stance line (pure, R-b2): the stance at the throw, the get-up and the window's end; what the opened
+/// hits carried and took.
+fn crit_stance_text(cid: u32, stance: [Option<f32>; 3], c: &CritCounts, kept: bool) -> String {
+    let s = |v: Option<f32>| v.map_or_else(|| "?".to_string(), |v| format!("{v:.1}"));
+    format!(
+        "crit co-op: enemy cid {cid} stance {} -> {} -> {}; {} opened hits took {:.1} (carried {:.1}, {})",
+        s(stance[0]),
+        s(stance[1]),
+        s(stance[2]),
+        c.opened,
+        c.took,
+        c.carried,
+        if kept { "zeroed: crit_stance_kept" } else { "kept: crit_stance_kept off" }
+    )
+}
+
+/// Read and reset probe slot `i`'s counts, then free it (the tick).
+fn take_counts(i: usize) -> CritCounts {
+    let get = |a: &AtomicU32| a.swap(0, Ordering::Relaxed);
+    let c = CritCounts {
+        calls: get(&PROBE_CALLS[i]),
+        exits: std::array::from_fn(|k| get(&PROBE_EXITS[i][k])),
+        passed: get(&PROBE_PASSED[i]),
+        slot7: get(&PROBE_SLOT7[i]),
+        opened: get(&PROBE_OPENED[i]),
+        carried: get(&PROBE_CARRIED[i]) as f32 / 100.0,
+        took: get(&PROBE_TOOK[i]) as f32 / 100.0,
+    };
+    PROBE_VICTIM[i].store(0, Ordering::Release);
+    c
+}
+
+/// Per-crit lines a session (two a crit), then one cap line.
+const CRIT_PROBE_LINES_MAX: u32 = 60;
+/// A probe slot claimed by a hook for an enemy whose window the tick never saw open is freed after this many frames.
+const SLOT_STRAY_FRAMES: u32 = 120;
 
 /// One character's throw node as the probe last saw it (keyed by its `ChrIns` address).
 #[derive(Default)]
@@ -686,6 +1045,15 @@ pub struct CritCoop {
     in_session: bool,
     throwing_was: bool,
     thrown_this_frame: bool,
+    /// Spec 2026-12-09/05: `crit_thrown_hits` and `crit_stance_kept` this frame; the players throwing (address, start,
+    /// end) for the copy view; the per-crit lines written; frames each probe slot has been held for an enemy with no
+    /// open window; windows that closed this frame (enemy, stance at the end).
+    thrown_on: bool,
+    stance_on: bool,
+    throwers: Vec<(usize, u64, Option<u64>)>,
+    crit_lines: u32,
+    slot_stray: [u32; PROBE_SLOTS],
+    closed: Vec<(usize, Option<f32>)>,
 }
 
 impl CritCoop {
@@ -757,7 +1125,30 @@ impl CritCoop {
         let flags = &chr.modules.action_flag.action_modifiers_flags;
         // SAFETY: the bitfield is one u64 (the SDK's `ChrActionModifiersFlags(u64)`), read as its word for the probe.
         let word = unsafe { std::ptr::from_ref(flags).cast::<u64>().read_unaligned() };
-        let thrown_now = matches!(crate::claim_watch::throw_of(addr), 4 | 6);
+        let node = crate::claim_watch::throw_of(addr);
+        let thrown_now = matches!(node, 4 | 6);
+        // Spec 2026-12-09/05 decision 3: the window (thrown, then while bit 3 stays up after the get-up) and R-b2's stance.
+        if thrown_now || self.seen.get(&addr).is_some_and(|s| s.window) {
+            let stance = chr.modules.super_armor.sa_durability;
+            let seen = self.seen.entry(addr).or_default();
+            let was = seen.window;
+            if thrown_now && !was {
+                seen.throw_start_ms = Some(now);
+                seen.getup_ms = None;
+                seen.stance_at = [Some(stance), None];
+            }
+            seen.cid = cid;
+            if !thrown_now && seen.getup_ms.is_none() {
+                seen.getup_ms = Some(now);
+                seen.stance_at[1] = Some(stance);
+            }
+            let capped = !thrown_now && seen.getup_ms.is_some_and(|g| now.saturating_sub(g) > unseamless_core::combat::CRIT_WINDOW_MAX_MS);
+            seen.window = unseamless_core::combat::crit_window_open(node, word & FLAG_BIT != 0, was) && !capped;
+            seen.last_ms = now;
+            if was && !seen.window {
+                self.closed.push((addr, Some(stance)));
+            }
+        }
         let mut thrower = 0;
         if thrown_now {
             let seen = self.seen.entry(addr).or_default();
@@ -840,7 +1231,15 @@ impl CritCoop {
         ];
         let window: [u64; 4] = std::array::from_fn(|i| total[i].saturating_sub(self.totals_at[i]));
         self.totals_at = total;
-        if let Some(text) = totals_text(window, total, self.lost) {
+        // Spec 2026-12-09/05: the thrower check (decision 2) and the zeroed stance (decision 4), since start.
+        let more = format!(
+            "; thrower check since start: {} handle match, {} copy view match, {} no match; {} opened hits' stance zeroed",
+            THROWER_COUNTS[0].load(Ordering::Relaxed),
+            THROWER_COUNTS[1].load(Ordering::Relaxed),
+            THROWER_COUNTS[2].load(Ordering::Relaxed),
+            STANCE_ZEROED.load(Ordering::Relaxed)
+        );
+        if let Some(text) = totals_text(window, total, self.lost).map(|t| t + &more) {
             if self.totals_lines < TOTALS_LINES_MAX {
                 self.totals_lines += 1;
                 log::info!("{text}");
@@ -873,6 +1272,76 @@ impl CritCoop {
     }
 }
 
+impl CritCoop {
+    /// A per-crit line, inside [`CRIT_PROBE_LINES_MAX`] a session (one cap line after).
+    fn crit_line(&mut self, text: String) {
+        if self.crit_lines < CRIT_PROBE_LINES_MAX {
+            self.crit_lines += 1;
+            log::info!("{text}");
+        } else if self.crit_lines == CRIT_PROBE_LINES_MAX {
+            self.crit_lines += 1;
+            log::info!("{}", cap_line("crit co-op per-crit lines", CRIT_PROBE_LINES_MAX, Per::Session));
+        }
+    }
+
+    /// Spec 2026-12-09/05: the windows that closed this frame get their two lines and free their probe slots; a slot a
+    /// hook holds for an enemy with no open window is freed after [`SLOT_STRAY_FRAMES`].
+    fn close_crits(&mut self, now: u64) {
+        // An enemy the walk no longer finds (dead, unloaded) closes its window after a second.
+        for (addr, s) in &mut self.seen {
+            if s.window && now.saturating_sub(s.last_ms) > 1_000 {
+                s.window = false;
+                self.closed.push((*addr, None));
+            }
+        }
+        for (addr, end) in std::mem::take(&mut self.closed) {
+            let Some(seen) = self.seen.get(&addr) else { continue };
+            let (cid, start, getup, stance) = (seen.cid, seen.throw_start_ms, seen.getup_ms, seen.stance_at);
+            let counts = probe_slot(addr, false).map(take_counts).unwrap_or_default();
+            let thrown_ms = start.map(|s| getup.unwrap_or(now).saturating_sub(s));
+            self.crit_line(crit_hits_text(cid, thrown_ms, &counts));
+            self.crit_line(crit_stance_text(cid, [stance[0], stance[1], end], &counts, self.stance_on));
+        }
+        for (i, stray) in self.slot_stray.iter_mut().enumerate() {
+            let victim = PROBE_VICTIM[i].load(Ordering::Acquire);
+            if victim == 0 || self.seen.get(&victim).is_some_and(|s| s.window) {
+                *stray = 0;
+                continue;
+            }
+            *stray += 1;
+            if *stray >= SLOT_STRAY_FRAMES {
+                *stray = 0;
+                let _ = take_counts(i);
+            }
+        }
+    }
+
+    /// Decision 2's copy view: the players of this game throwing now, kept after their throw ends while an enemy whose
+    /// throw began within a second of theirs still has its window open; written to [`THROWERS`].
+    fn update_throwers(&mut self, throwing: &[usize], now: u64) {
+        for &p in throwing {
+            match self.throwers.iter_mut().find(|t| t.0 == p) {
+                Some(t) if t.2.is_some() => *t = (p, now, None),
+                Some(_) => {}
+                None => self.throwers.push((p, now, None)),
+            }
+        }
+        for t in &mut self.throwers {
+            if t.2.is_none() && !throwing.contains(&t.0) {
+                t.2 = Some(now);
+            }
+        }
+        let windows: Vec<u64> = self.seen.values().filter(|s| s.window).filter_map(|s| s.throw_start_ms).collect();
+        self.throwers.retain(|&(_, start, end)| {
+            end.is_none() || windows.iter().any(|&w| w + 1_000 >= start && w <= end.unwrap_or(now) + 1_000)
+        });
+        self.throwers.truncate(THROWER_SLOTS);
+        for (i, slot) in THROWERS.iter().enumerate() {
+            slot.store(self.throwers.get(i).map_or(0, |t| t.0), Ordering::Relaxed);
+        }
+    }
+}
+
 impl Feature for CritCoop {
     fn name(&self) -> &'static str {
         "crit-coop"
@@ -894,6 +1363,11 @@ impl Feature for CritCoop {
         })
         .unwrap_or(false);
         GATE_ON.store(enabled && every && in_session, Ordering::Relaxed);
+        // Spec 2026-12-09/05: the two switches the hooks read.
+        self.thrown_on = crate::solo_rules::live_crit_thrown_hits();
+        self.stance_on = crate::solo_rules::live_crit_stance_kept();
+        THROWN_ON.store(self.thrown_on, Ordering::Relaxed);
+        STANCE_ON.store(self.stance_on, Ordering::Relaxed);
         if self.latch.changed(&enabled) {
             log::info!(
                 "crit co-op {} ({})",
@@ -936,9 +1410,11 @@ impl Feature for CritCoop {
                 wcm.debug_chr_set.entries.as_ptr() as usize,
             ];
             // The probe's "none seen" line only (log only): a player in this game starting a throw.
-            let player_throwing = walk_entries(&wcm.player_chr_set).any(|(_, status, target, chr)| {
-                walked(status, target) && matches!(crate::claim_watch::throw_of(chr.as_ptr() as usize), 3 | 5)
-            });
+            let throwing: Vec<usize> = walk_entries(&wcm.player_chr_set)
+                .filter(|(_, status, target, chr)| walked(*status, *target) && matches!(crate::claim_watch::throw_of(chr.as_ptr() as usize), 3 | 5))
+                .map(|(_, _, _, chr)| chr.as_ptr() as usize)
+                .collect();
+            let player_throwing = !throwing.is_empty();
             let open_field: &ChrSet<ChrIns> = &wcm.open_field_chr_set.base;
             let open_ptr = open_field.entries.as_ptr() as usize;
             let mut sets: Vec<(SetAt, &ChrSet<ChrIns>)> = vec![(SetAt::OpenField, open_field)];
@@ -971,18 +1447,31 @@ impl Feature for CritCoop {
                 );
             }
             self.throwing_was = player_throwing;
+            (live, other, throwing)
+        });
+        let counts = counts.map(|(live, other, throwing)| {
+            self.update_throwers(&throwing, now);
             (live, other)
         });
 
-        // The tail table the hook reads: enemies thrown within TAIL_MS.
-        let thrown: Vec<(usize, u64, u64)> = self.seen.iter().filter_map(|(a, s)| s.thrown_ms.map(|t| (*a, t, s.thrower))).collect();
-        let slots = tail_slots(&self.tail, &tail_list(&thrown, now));
+        // The tail table the hook reads: enemies thrown within TAIL_MS (build 25), or (spec 2026-12-09/05 decision 3,
+        // `crit_thrown_hits`) the enemies whose crit window is open.
+        let wanted = if self.thrown_on {
+            let open: Vec<(usize, u64, u64)> =
+                self.seen.iter().filter(|(_, s)| s.window).map(|(a, s)| (*a, s.throw_start_ms.unwrap_or(0), s.thrower)).collect();
+            window_list(&open)
+        } else {
+            let thrown: Vec<(usize, u64, u64)> = self.seen.iter().filter_map(|(a, s)| s.thrown_ms.map(|t| (*a, t, s.thrower))).collect();
+            tail_list(&thrown, now)
+        };
+        let slots = tail_slots(&self.tail, &wanted);
         for (i, (new, old)) in slots.iter().zip(self.tail).enumerate() {
             if *new != old {
                 put_tail(i, new.0, new.1);
             }
         }
         self.tail = slots;
+        self.close_crits(now);
         self.drain(now);
         self.totals(now);
         if let Some((live, other)) = counts {
@@ -1003,6 +1492,58 @@ mod tests {
     use eldenring::cs::{CSChrActionFlagModule, ChrInsModuleContainer};
 
     const ENEMY: i32 = 5;
+
+    /// Spec 2026-12-09/05 (PORT item 162): the may-hit hook's site, resume and frame, and the probe's fields.
+    #[test]
+    fn the_thrown_hooks_sit_where_charted() {
+        assert_eq!(CRIT_INVINCIBLE_OFFSET + CRIT_INVINCIBLE_PROLOGUE.len(), CRIT_INVINCIBLE_RESUME_OFFSET);
+        assert_eq!(CRIT_INVINCIBLE_OFFSET - CRIT_MAYHIT_OFFSET, 0xb0, "inside the may-hit");
+        assert_eq!(&CRIT_INVINCIBLE_PROLOGUE[11..], &[0xFF, 0x90, 0xD8, 0x01, 0x00, 0x00], "the call of slot +0x1D8");
+        assert_eq!(MAYHIT_RETURN_AT, 3 * 8 + 0x60);
+        assert_eq!(CRIT_MAYHIT_NORMAL_RETURN_OFFSET - CRIT_HIT_TEST_OFFSET, 0x450, "inside the hit test (0x65B bytes)");
+        assert_eq!(CHR_DEBUG_FLAGS, 0x538);
+        assert_eq!(CHR_FLAGS_1C5, 0x1c5);
+        assert_eq!(CRIT_HIT_TEST_PROLOGUE.len(), 17);
+        assert_eq!(hundredths(12.345), 1234);
+        assert_eq!(hundredths(-3.0), 0);
+        assert_eq!(hundredths(f32::NAN), 0);
+    }
+
+    /// Decision 2: the handle first; the copy view only with `crit_thrown_hits` (build 25 otherwise).
+    #[test]
+    fn the_copy_view_tells_the_thrower() {
+        assert_eq!(thrower_is(true, false, false), ThrowerIs::Handle);
+        assert_eq!(thrower_is(true, true, true), ThrowerIs::Handle);
+        assert_eq!(thrower_is(false, true, true), ThrowerIs::View);
+        assert_eq!(thrower_is(false, false, true), ThrowerIs::Other, "switch off: build 25");
+        assert_eq!(thrower_is(false, true, false), ThrowerIs::Other);
+    }
+
+    /// Decision 3: the tail table holds the enemies whose window is open, the most recent throw first.
+    #[test]
+    fn the_window_list_holds_the_open_crits() {
+        let list = window_list(&[(0xa, 100, 1), (0xb, 300, 2), (0xc, 200, 3)]);
+        assert_eq!(list, vec![(0xb, 2), (0xc, 3), (0xa, 1)]);
+        let many: Vec<(usize, u64, u64)> = (1..=10).map(|i| (i, i as u64, 0)).collect();
+        assert_eq!(window_list(&many).len(), TAIL_SLOTS);
+        assert_eq!(window_list(&many)[0].0, 10);
+    }
+
+    /// The per-crit lines (decision 1's probe, R-b2).
+    #[test]
+    fn the_per_crit_lines_name_the_exits_and_the_stance() {
+        let mut c = CritCounts { calls: 5, passed: 3, slot7: 3, opened: 4, carried: 40.0, took: 0.0, ..CritCounts::default() };
+        c.exits[HitExit::Invincible(0).index()] = 3;
+        c.exits[HitExit::None.index()] = 2;
+        let t = crit_hits_text(2130, Some(3565), &c);
+        assert!(t.starts_with("crit co-op: enemy cid 2130 thrown 3565 ms: hit-test calls by non-thrower 5, exits by bit 0 (perfect invincibility) 3, none 2"));
+        assert!(t.ends_with("invincibility test answered 3, slot-7 hits 3"));
+        let none = crit_hits_text(2130, None, &CritCounts::default());
+        assert!(none.contains("thrown ? ms") && none.contains("the filter is before it") && none.contains("exits by -"));
+        let s = crit_stance_text(2130, [Some(80.0), Some(80.0), None], &c, true);
+        assert_eq!(s, "crit co-op: enemy cid 2130 stance 80.0 -> 80.0 -> ?; 4 opened hits took 0.0 (carried 40.0, zeroed: crit_stance_kept)");
+        assert!(crit_stance_text(1, [None; 3], &c, false).ends_with("kept: crit_stance_kept off)"));
+    }
 
     /// PORT item 157: a player's hit on an enemy in its crit (thrown, or in the get-up tail) is opened; with no throw
     /// seen it is refused (and counted); everything else is the game's own answer.

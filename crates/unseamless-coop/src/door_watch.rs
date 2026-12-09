@@ -710,6 +710,11 @@ fn slowest_text(slowest: Option<&SlowAsk>, skipped: u32) -> Option<String> {
     }
 }
 
+/// The frames started so far ([`frame_begin`]): talk_sync's per-key idle frames (spec 2026-12-09/09 decision 2).
+pub(crate) fn frame_seq() -> u32 {
+    FRAME_SEQ.load(Ordering::Relaxed)
+}
+
 /// A frame starts (the session-actions feature's frame, before any module tick, whatever the switches): the frame
 /// budget's count (no OS call here).
 pub(crate) fn frame_begin() {

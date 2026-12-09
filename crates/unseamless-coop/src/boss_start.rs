@@ -23,6 +23,14 @@
 //! again next frame, so the start waits and runs the first frame the host is ready (a first encounter's intro then pulls
 //! the host in). A refused read keeps the game's answer. Switch off in the switch file at start: not hooked (build 23's
 //! code path); turned off later: the hook only reads and logs (the decision lines still name the copy inside).
+//!
+//! Distance starts (docs/plans/2026-12-09/02-a-guest-walks-in-on-margit.md, PORT item 159, live switch
+//! `boss_start_distance`): some boss starts (Margit, 10002860) wait on 3[3] "entity X within R m of 10000" instead of a
+//! region. On a guest, solo_rules' distance test hook reads the game's own verdict of such a test of a recognised start
+//! and sends its false->true edge to the host once per event and load (kind 72); the host keeps the word and, at its own
+//! next test of that event (vanilla false), makes the verdict true when the word is fresh, the guest's copy is a living
+//! member in the event's map block and the host is ready (the region rule's waits), and records that guest as the
+//! intro's walker (boss_intro). A refusal goes back to the guest (kind 72, `refused`), shown on its screen.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -32,7 +40,9 @@ use std::time::Instant;
 use eldenring::cs::{CSSessionManager, LobbyState, PlayerIns, WorldChrMan};
 use fromsoftware_shared::Subclass;
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
-use unseamless_core::boss_start::{self as rule, Ask, CopySeen, CopyState, FogPhase, LineBudget, LinkMemo, Recognised, RegionTest, StartLog, Take};
+use unseamless_core::boss_start::{
+    self as rule, Ask, CopySeen, CopyState, DistanceLatch, Edge, FogPhase, LineBudget, LinkMemo, Recognised, RegionTest, StartLog, Take,
+};
 use unseamless_core::diagnostics::peer_tag;
 
 /// `CS::EcTestRegionSide`'s test (vtable slot 1). Its first 14 bytes are moved by the hook library: three plain
@@ -298,32 +308,223 @@ pub(crate) fn recognised_start(id: u32) -> Option<bool> {
     recognised(id, crate::world_load::seq()).flatten()
 }
 
-/// The distance starts already logged (event, load), at most [`DISTANCE_SEEN_MAX`].
+// ---------------------------------------------------------------------------------------------------------------
+// Distance starts by any player (docs/plans/2026-12-09/02-a-guest-walks-in-on-margit.md, PORT item 159, live switch
+// `boss_start_distance`, decision A).
+
+/// `Progress` kind: a guest's distance test of a boss start turned true (guest -> host: `id` = the event, `who` =
+/// [`rule::distance_word`]); or the host's refusal of one (host -> guests: `who` = [`rule::refusal_word`]).
+pub(crate) const KIND_DISTANCE_START: u8 = 72;
+
+/// The guest's latch: one word per event per load, every edge logged.
+static DISTANCE_LATCH: Mutex<DistanceLatch> = Mutex::new(DistanceLatch::new());
+/// Whether each asking event id is a boss start a distance test can start (kept like [`BOSS_STARTS`]).
+static DISTANCE_STARTS: Mutex<Option<Recognised>> = Mutex::new(None);
+/// The host's guest words waiting for its own test of that event.
+static DISTANCE_WORDS: Mutex<Vec<DistanceWord>> = Mutex::new(Vec::new());
+/// The host's failed distance tests already logged (event, load), at most [`DISTANCE_SEEN_MAX`].
 static DISTANCE_SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 const DISTANCE_SEEN_MAX: usize = 64;
+/// The guest's edge and word lines (their own budget).
+static EDGE_LINES: Mutex<LineBudget> = Mutex::new(LineBudget::new());
 
-/// Spec 2026-12-08/04 decision 5 (reserved `boss_start_distance`, PORT item 146): no game lookup of a distance test's
-/// other entity was proven, so a guest copy cannot be measured against it; the host's failed distance test of a boss
-/// start (an inside test with 10000 as one entity, vanilla false, a living guest copy) is logged once per event and
-/// load with the copies' distances to the host. Called from solo_rules' `STORY_DISTANCE_TEST` hook (`this` the
-/// condition, `event` the asking event); nothing is changed.
-pub(crate) fn distance_probe(this: usize, event: usize) {
-    if this < 0x10000 || peek::<u8>(this + 0x29) == 0 || peek::<u8>(this + 0x18) & 1 != 0 {
+/// A guest's distance word on the host.
+#[derive(Clone, Copy, Debug)]
+struct DistanceWord {
+    event: u32,
+    from: u64,
+    other: u32,
+    radius: f32,
+    /// The guest's own map block (its word).
+    block: u32,
+    /// This game's load number when the word came.
+    load: u32,
+    at: Instant,
+    /// The host's last wait reason already logged for this word.
+    waited: Option<rule::HostWait>,
+}
+
+/// Whether event `id` (running at `event`) is a boss start a distance test starts: the kept answer, else read from its
+/// instruction list once (a yes is also kept as a boss start for boss_intro's walker rule). None: busy this frame.
+fn distance_start(id: u32, event: usize, load: u32) -> Option<Option<bool>> {
+    let known = DISTANCE_STARTS.try_lock().ok()?.get_or_insert_with(Recognised::default).get(id, load);
+    if known.is_some() {
+        return Some(known);
+    }
+    let answer = crate::door_watch::instruction_ids(event).map(|ids| rule::is_distance_start(&ids));
+    if let Ok(mut cache) = DISTANCE_STARTS.try_lock() {
+        cache.get_or_insert_with(Recognised::default).put(id, load, answer);
+    }
+    if answer == Some(true)
+        && let Ok(mut cache) = BOSS_STARTS.try_lock()
+    {
+        let starts = cache.get_or_insert_with(Recognised::default);
+        if starts.get(id, load) != Some(true) {
+            starts.put(id, load, Some(true));
+        }
+    }
+    Some(answer)
+}
+
+/// From solo_rules' `STORY_DISTANCE_TEST` hook (game thread, after the game's own test; `this` the condition, `event`
+/// the asking event): on a guest, a recognised start's false->true edge is sent to the host (decision A); on the host, a
+/// guest's waiting word makes this test's verdict true when the host accepts it, and a failed test with a living guest
+/// copy and no word is logged once per event and load (decision C).
+pub(crate) fn distance_test(this: usize, event: usize) {
+    if this < 0x10000 || event < 0x10000 {
         return;
     }
-    let (a, b) = (peek::<u32>(this + 0x2c), peek::<u32>(this + 0x30));
-    if a != rule::LOCAL_PLAYER && b != rule::LOCAL_PLAYER {
+    let Some(row) = rule::distance_row(peek::<u8>(this + 0x29) != 0, peek::<u32>(this + 0x2c), peek::<u32>(this + 0x30), peek::<f32>(this + 0x34))
+    else {
+        return;
+    };
+    let vanilla = peek::<u8>(this + 0x18) & 1 != 0;
+    match lobby() {
+        Some(LobbyState::Client) => guest_distance(row, vanilla, event),
+        Some(LobbyState::Host) => host_distance(this, row, vanilla, event),
+        _ => {}
+    }
+}
+
+fn guest_distance(row: rule::DistanceRow, vanilla: bool, event: usize) {
+    if !crate::solo_rules::live_boss_start_distance() {
         return;
     }
     let Some((id, _)) = crate::door_watch::event_of(event) else { return };
     let load = crate::world_load::seq();
-    let Some(known) = recognised(id, load) else { return };
+    // The kept answer first: the common enemy wake-ups ask "10000 within X m" every frame; their list is read once (and
+    // only once one of their verdicts is true).
+    let known = DISTANCE_STARTS.try_lock().ok().map(|mut c| c.get_or_insert_with(Recognised::default).get(id, load));
+    let recognised = match known {
+        None => return,
+        Some(Some(known)) => known,
+        Some(None) if !vanilla => return,
+        Some(None) => distance_start(id, event, load).flatten() == Some(true),
+    };
+    if !recognised {
+        return;
+    }
+    let Ok(edge) = DISTANCE_LATCH.try_lock().map(|mut l| l.step(id, load, vanilla)) else { return };
+    let how = match edge {
+        Edge::None => return,
+        Edge::Send { first: true } => "load",
+        Edge::Send { first: false } | Edge::Again => "edge",
+    };
+    let block = own_block().unwrap_or(0);
+    let sent = matches!(edge, Edge::Send { .. });
+    if sent {
+        crate::progress::report(KIND_DISTANCE_START, id, rule::distance_word(row.other, row.radius, block));
+        // This guest walked in: the host's 0x68 for it is never dropped here (boss_intro's own-walk record).
+        crate::boss_intro::record_own_walk(id);
+    }
+    edge_line(load, || {
+        format!(
+            "boss_start: guest distance test event {id} entity {} r {:.1} verdict 1 ({how}) in block {block:#x} - {}",
+            row.other,
+            row.radius,
+            if sent { "sent to the host" } else { "already sent this load" }
+        )
+    });
+}
+
+fn host_distance(this: usize, row: rule::DistanceRow, vanilla: bool, event: usize) {
+    let Some((id, _)) = crate::door_watch::event_of(event) else { return };
+    let load = crate::world_load::seq();
+    let word = DISTANCE_WORDS.try_lock().ok().and_then(|w| w.iter().find(|w| w.event == id).copied());
+    if vanilla {
+        // The host's own body is within: the host walked in (a waiting word for it is spent).
+        if let Some(w) = word {
+            forget_word(id);
+            decision_line(load, || {
+                format!("boss_start: distance start by {}: event {id} - this player's own body is within {:.1} m of entity {} - the host's own start", peer_tag(w.from), row.radius, row.other)
+            });
+        }
+        if distance_known(id, load) == Some(true) {
+            crate::boss_intro::record_host_body(id, load);
+        }
+        return;
+    }
+    let Some(w) = word else {
+        distance_note(id, event, load, row);
+        return;
+    };
+    let Some(recognised) = distance_start(id, event, load) else { return };
+    let block = peek::<u32>(event + 0x7c);
+    let copy = copy_place(w.from);
+    let alive = copy.is_some_and(|c| c.0);
+    let same_block = copy.map(|c| c.1 == block);
+    let ready = if recognised == Some(true) && alive && same_block == Some(true) { host_ready() } else { Ok(()) };
+    let verdict = rule::accept_distance_word(w.at.elapsed(), w.load, load, recognised, alive, same_block, ready);
+    let what = || {
+        format!(
+            "event {id} copy in block {:#x} (event block {block:#x}; r {:.1} from entity {}; its word: entity {} r {:.1} block {:#x})",
+            copy.map_or(0, |c| c.1),
+            row.radius,
+            row.other,
+            w.other,
+            w.radius,
+            w.block
+        )
+    };
+    match verdict {
+        Ok(true) => {
+            let flags = (this + 0x18) as *mut u8;
+            // SAFETY: the live condition object the game's own test just evaluated (its flags byte, bit 0 the verdict).
+            unsafe { flags.write_volatile(flags.read_volatile() | 1) };
+            forget_word(id);
+            STARTED_LOAD.store(load.wrapping_add(1), Ordering::Relaxed);
+            crate::boss_intro::start_asked(id, block, load);
+            // The walker of this start is the guest whose own test was true (spec 2026-12-08/04 decision 1).
+            crate::boss_intro::record_walker(id, load, w.from);
+            decision_line(load, || {
+                format!("boss_start: distance start by {}: {} - started after {:.1} s", peer_tag(w.from), what(), w.at.elapsed().as_secs_f32())
+            });
+        }
+        Ok(false) => {
+            let why = ready.err();
+            if why.is_some() && why != w.waited {
+                if let Ok(mut words) = DISTANCE_WORDS.try_lock()
+                    && let Some(k) = words.iter_mut().find(|k| k.event == id)
+                {
+                    k.waited = why;
+                }
+                wait_line(load, || format!("boss_start: distance start by {}: {} - waits: the host is {}", peer_tag(w.from), what(), why.map_or("?", |w| w.text())));
+            }
+        }
+        Err(why) => {
+            forget_word(id);
+            refuse(w.from, id, why);
+            decision_line(load, || format!("boss_start: distance start by {}: {} - refused ({})", peer_tag(w.from), what(), why.text()));
+        }
+    }
+}
+
+/// The kept distance-start answer for `id` (None: not asked yet or busy; a busy memory reads "not asked", and the
+/// callers then read nothing more than one list per id).
+fn distance_known(id: u32, load: u32) -> Option<bool> {
+    DISTANCE_STARTS.try_lock().ok()?.get_or_insert_with(Recognised::default).get(id, load)
+}
+
+fn forget_word(id: u32) {
+    if let Ok(mut words) = DISTANCE_WORDS.try_lock() {
+        words.retain(|w| w.event != id);
+    }
+}
+
+fn refuse(to: u64, id: u32, why: rule::DistanceRefusal) {
+    crate::progress::report(KIND_DISTANCE_START, id, rule::refusal_word(to, why));
+}
+
+/// Decision C on the host: a failed distance test of a recognised start with a living guest copy and no guest word is
+/// logged once per event and load (the guest's own test decides now; nothing is changed here).
+fn distance_note(id: u32, event: usize, load: u32, row: rule::DistanceRow) {
+    // The kept answer first (no player-set walk for the common enemy wake-ups); the list is read only with a living copy.
+    let known = distance_known(id, load);
     if known == Some(false) || lobby() != Some(LobbyState::Host) {
         return;
     }
-    let found = copy_list();
-    let living = found.iter().filter(|c| c.2).count();
-    if living == 0 || (known.is_none() && !recognise(id, event, load)) {
+    let living = copy_list().iter().filter(|c| c.2).count();
+    if living == 0 || (known.is_none() && distance_start(id, event, load).flatten() != Some(true)) {
         return;
     }
     let new = DISTANCE_SEEN.try_lock().is_ok_and(|mut seen| {
@@ -336,18 +537,133 @@ pub(crate) fn distance_probe(this: usize, event: usize) {
         }
         new
     });
-    if !new {
-        return;
+    if new {
+        note_line(load, || {
+            format!(
+                "boss_start: distance start by another player: event {id} entity {} r {:.1} m, {living} living peer copies, this player outside - waiting for a guest's own test (boss_start_distance)",
+                row.other, row.radius
+            )
+        });
     }
-    let other = if a == rule::LOCAL_PLAYER { b } else { a };
-    let radius = peek::<f32>(this + 0x34);
-    let start = unseamless_core::boss_intro::distance_start(true, true, true, false, false);
-    note_line(load, || {
-        format!(
-            "boss_start: distance start by another player: event {id} entity {other} r {radius:.1} m, {living} living peer copies - {} (boss_start_distance reserved: the other entity's place is not read)",
-            if start { "started" } else { "not started, the host's own body decides" }
-        )
-    });
+}
+
+/// A distance word (flag_sync's dispatch, game thread): on the host a guest's word is kept for its own test of that
+/// event; on a guest the host's refusal for this player is shown.
+pub(crate) fn on_distance_word(from: u64, id: u32, who: &str) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let load = crate::world_load::seq();
+        match lobby() {
+            Some(LobbyState::Host) => {
+                let Some((other, radius, block)) = rule::parse_distance_word(who) else { return };
+                if !crate::solo_rules::live_boss_start_distance() {
+                    decision_line(load, || format!("boss_start: distance word from {} for {id}: not taken (boss_start_distance off)", peer_tag(from)));
+                    return;
+                }
+                if !copy_place(from).is_some_and(|c| c.0) {
+                    refuse(from, id, rule::DistanceRefusal::NotAlive);
+                    decision_line(load, || format!("boss_start: distance word from {} for {id}: refused ({})", peer_tag(from), rule::DistanceRefusal::NotAlive.text()));
+                    return;
+                }
+                let kept = DISTANCE_WORDS.try_lock().is_ok_and(|mut words| {
+                    words.retain(|w| w.event != id);
+                    if words.len() >= rule::DISTANCE_WORDS_MAX {
+                        words.remove(0);
+                    }
+                    words.push(DistanceWord { event: id, from, other, radius, block, load, at: Instant::now(), waited: None });
+                    true
+                });
+                decision_line(load, || {
+                    format!(
+                        "boss_start: distance word from {} for {id} (entity {other} r {radius:.1}, its block {block:#x}): {}",
+                        peer_tag(from),
+                        if kept { "accepted (this game's own test of it decides)" } else { "not kept (busy)" }
+                    )
+                });
+            }
+            Some(LobbyState::Client) => {
+                let Some((to, why)) = rule::parse_refusal(who) else { return };
+                if Some(to) != crate::steam::self_steam_id() {
+                    return;
+                }
+                edge_line(load, || format!("boss_start: the host refused this player's distance start of {id}: {}", why.text()));
+                crate::coop_messages::show(&format!("The boss does not wake: {}", refusal_text(why)));
+            }
+            _ => {}
+        }
+    }));
+}
+
+/// The player's text for a refusal (plain: a diagnostic, never a Steam id or name).
+fn refusal_text(why: rule::DistanceRefusal) -> &'static str {
+    match why {
+        rule::DistanceRefusal::HostBusy(rule::HostWait::Cutscene) => "the host is in a cutscene",
+        rule::DistanceRefusal::HostBusy(rule::HostWait::Dead) => "the host is dead",
+        rule::DistanceRefusal::HostBusy(rule::HostWait::Held) | rule::DistanceRefusal::HostBusy(rule::HostWait::HoldUnknown) => "the host is held",
+        rule::DistanceRefusal::HostBusy(rule::HostWait::Loading) => "the host is loading",
+        rule::DistanceRefusal::HostBusy(rule::HostWait::Joining) => "a player is still joining",
+        rule::DistanceRefusal::OtherBlock => "the host's game sees you elsewhere",
+        rule::DistanceRefusal::NotAlive => "the host's game does not see you alive",
+        rule::DistanceRefusal::NotABossStart => "the host's game does not know this boss",
+        rule::DistanceRefusal::Stale => "the host's game did not reach it in time",
+    }
+}
+
+/// Every frame (game thread): a host word whose event never asked its test in time is refused (the guest is told).
+pub fn tick() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if lobby() != Some(LobbyState::Host) {
+            return;
+        }
+        let load = crate::world_load::seq();
+        let stale: Vec<DistanceWord> = {
+            let Ok(mut words) = DISTANCE_WORDS.try_lock() else { return };
+            if words.is_empty() {
+                return;
+            }
+            let (old, keep): (Vec<DistanceWord>, Vec<DistanceWord>) =
+                words.iter().partition(|w| w.load != load || w.at.elapsed() > rule::DISTANCE_WORD_KEEP + std::time::Duration::from_secs(1));
+            *words = keep;
+            old
+        };
+        for w in stale {
+            let why = match w.waited {
+                Some(wait) if w.load == load => rule::DistanceRefusal::HostBusy(wait),
+                _ => rule::DistanceRefusal::Stale,
+            };
+            refuse(w.from, w.event, why);
+            decision_line(load, || {
+                format!("boss_start: distance word from {} for {}: refused ({}; this game's test of it did not turn in time)", peer_tag(w.from), w.event, why.text())
+            });
+        }
+    }));
+}
+
+/// This game's own player's map block.
+fn own_block() -> Option<u32> {
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| wcm.main_player.as_ref().map(|p| i32::from(p.current_block_id) as u32)).flatten()
+}
+
+/// The copy of the player with Steam id `steam` in this game's player set: (a living guest's body by
+/// [`rule::copy_alive`], its map block).
+fn copy_place(steam: u64) -> Option<(bool, u32)> {
+    if steam == 0 {
+        return None;
+    }
+    let (addr, _, alive) = copy_list().into_iter().find(|c| c.1 == steam)?;
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        let set = &wcm.player_chr_set;
+        (0..set.capacity as usize).find_map(|i| {
+            // SAFETY: an index inside the set's entry array; a plain read of its pointer.
+            let chr = unsafe { std::ptr::read(std::ptr::addr_of!((*set.entries.as_ptr().add(i)).chr_ins)) }?;
+            if chr.as_ptr() as usize != addr {
+                return None;
+            }
+            // SAFETY: the same PlayerIns copy_list just read at a loaded status (its block id is part of the PlayerIns).
+            let p: &PlayerIns = unsafe { chr.as_ref() };
+            Some((alive, i32::from(p.current_block_id) as u32))
+        })
+    })
+    .flatten()
 }
 
 /// The recogniser's kept answer for event `id`: `Some(None)` not asked yet, `Some(Some(yes))` kept; None when the memory
@@ -570,6 +886,10 @@ fn wait_line(load: u32, line: impl FnOnce() -> String) {
 
 fn note_line(load: u32, line: impl FnOnce() -> String) {
     say(&NOTE_LINES, "notice", load, line);
+}
+
+fn edge_line(load: u32, line: impl FnOnce() -> String) {
+    say(&EDGE_LINES, "distance edge", load, line);
 }
 
 #[cfg(test)]

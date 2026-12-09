@@ -79,6 +79,19 @@
 //! script's update (before this module's switch gate) passes its instance and key to melina_mirror, which arms the
 //! receiver's own grace controller with the game's own command 128 inside that update. While she is a mirror here her
 //! own talk script is listen-only: its lines are never reported, and a talk her own ESD starts is ended.
+//!
+//! Build 26 (docs/plans/2026-12-09/09-talk-heard-on-both-games.md, PORT item 166). Build 25's Roundtable: two talk
+//! scripts shared one key (talk ESD, block); the one playing reported its line and the idle one its END in the same
+//! frame, so the listener heard nothing; and Melina's relayed line started on an ESD 3000 script with no character 18 s
+//! before her mirror existed. With `talk_key_owner` (218) a key carries its owner (the entity id of the character the
+//! instance's +0x40 handle names through the game's lookup `0x140508CD0`, as `boss_talk_local`; no character: the
+//! script's order among its (ESD, block)'s scripts in this load; ESD 3000 none), sent as a 5th field (`e<entity>` /
+//! `o<order>`; a build 25 peer ignores it, its own lines have none and match any owner here); a key's END goes only
+//! after none of its scripts was active for 2 frames; a received line starts on the script with its owner (no script
+//! here has it: the first script, logged), and a talk is "both play it" only when this game's own copy played it, never
+//! from this game's own start. With `talk_on_mirror` (219) a Melina line starts only on her mirror's own talk script,
+//! held while her mirror is coming (at most 5 s), and starts again on the mirror when it appears mid-talk. talk_watch
+//! folds identical repeats into one count line. Pure parts: unseamless_core::talk_keys.
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -87,6 +100,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
+use unseamless_core::talk_keys::{self, MelinaStart, Registry, Script};
 
 /// `Progress` kind: the talker's NPC is on a line (`id` = base talk id, `who` = "name|esd|block|line").
 pub const KIND_LINE: u8 = 11;
@@ -113,6 +127,8 @@ const TI_DURATION: usize = 0x58;
 /// Spec 2026-12-06/07: the talk instance's owner handle (static: `0x140E9CDB0` passes the address of +0x40 to the
 /// handle lookup `0x140508CD0`).
 const TI_OWNER: usize = 0x40;
+/// The character's event entity id (`ChrIns` +0x1E8, as solo_rules' NPC look lines read it): spec 2026-12-09/09's owner.
+const CHR_ENTITY: usize = 0x1e8;
 
 /// `talk_no_echo` (C): a start not seen playing is made again after this long, at most [`START_RETRIES`] times.
 const START_TAKE: Duration = Duration::from_secs(1);
@@ -143,6 +159,8 @@ const QUIET_WINDOW: Duration = Duration::from_secs(3);
 const QUIET_FIRST: Duration = Duration::from_secs(1);
 const QUIET_EARLY: Duration = Duration::from_millis(200);
 const QUIET_REENDS_MAX: u32 = 3;
+/// Spec 2026-12-09/09 decision 2: a held END goes at the latest this long after the key's last active script.
+const END_IDLE_MAX: Duration = Duration::from_millis(250);
 /// Line caps: the classification lines, the absorbed / not started / given up lines, the D lines (whole session), the
 /// probe lines per load, the slow start lines and the boss question lines (whole session).
 const CLASS_LINES_MAX: u32 = 100;
@@ -162,8 +180,10 @@ const CLASS_LOGGED_MAX: usize = 64;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// A talk script: (talk ESD id, map block).
-type Key = (i32, u32);
+/// A talk script's key: (talk ESD id, map block, owner tag; 0 = none, build 25's key).
+type Key = (i32, u32, u32);
+/// An NPC's talk script as the command probes name it: (talk ESD id, map block).
+type Npc = (i32, u32);
 
 struct Listened {
     base: i32,
@@ -189,6 +209,11 @@ struct Listened {
     first_line: i32,
     /// `boss_talk_local`: this NPC's talk here is the boss's, classified once per reported base (`None`: not yet).
     boss: Option<bool>,
+    /// Spec 2026-12-09/09: when this base was first reported (a Melina line waits at most 5 s for her mirror), and
+    /// whether its hold / wrong-owner line was written.
+    first_at: Instant,
+    held_logged: bool,
+    owner_logged: bool,
 }
 
 impl Listened {
@@ -209,11 +234,16 @@ impl Listened {
             start_load: 0,
             first_line: line,
             boss: None,
+            first_at: at,
+            held_logged: false,
+            owner_logged: false,
         }
     }
 
     /// A report of another base (`line` its first line): a new talk for this entry.
-    fn new_talk(&mut self, line: i32) {
+    fn new_talk(&mut self, line: i32, now: Instant) {
+        self.first_at = now;
+        self.held_logged = false;
         self.started = false;
         self.phase = Phase::None;
         self.both_here = false;
@@ -279,6 +309,10 @@ struct Own {
     /// When this base began, and whether the death line test is over for it.
     since: Instant,
     quiet_done: bool,
+    /// Spec 2026-12-09/09 decision 2: the last frame a script of this key was active, and whether a held END was said.
+    last_active: u32,
+    last_active_at: Instant,
+    end_held: bool,
 }
 
 impl Own {
@@ -432,11 +466,13 @@ pub fn on_progress(kind: u8, base: u32, who: &str) {
     let esd = parts.next().and_then(|v| v.parse::<i32>().ok());
     let block = parts.next().and_then(|v| v.parse::<u32>().ok());
     let line = parts.next().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+    // Spec 2026-12-09/09: the owner (a build 25 peer sends none: 0).
+    let owner = parts.next().map_or(0, talk_keys::parse_owner_word);
     let (Some(esd), Some(block)) = (esd, block) else { return };
     if let Ok(mut inbox) = INBOX.lock()
         && inbox.len() < 256
     {
-        inbox.push(((esd, block), base as i32, line, kind == KIND_END));
+        inbox.push(((esd, block, owner), base as i32, line, kind == KIND_END));
     }
 }
 
@@ -609,20 +645,35 @@ fn on_update(script: usize) {
     if ti < 0x10000 {
         return;
     }
-    let key: Key = (peek::<i32>(script + SCRIPT_ESD), peek::<u32>(script + SCRIPT_BLOCK));
+    let npc: Npc = (peek::<i32>(script + SCRIPT_ESD), peek::<u32>(script + SCRIPT_BLOCK));
     let sw = Switches::now();
     let now = Instant::now();
+    // Spec 2026-12-06/07: the instance's owner handle (a field of the same live instance the reads above use).
+    let owner = peek::<u64>(ti + TI_OWNER);
+    let load = crate::world_load::seq();
+    // Spec 2026-12-09/09 decision 1: the key's owner tag (0 with the switch off, and for Melina's ESD 3000).
+    let (tag, owner_chr) = owner_of(npc, script, owner, load, sw);
+    let ctrl = peek::<usize>(ti + TI_CONTROLLER);
+    let speaker = owner_chr || (ctrl >= 0x10000 && peek::<usize>(ctrl + CTRL_SPAWNED) >= 0x10000);
+    let (her, coming) = if sw.on_mirror && npc.0 == unseamless_core::melina_mirror::MELINA_TALK_ESD {
+        crate::melina_mirror::talk_target()
+    } else {
+        (None, false)
+    };
     let u = Update {
-        key,
+        key: (npc.0, npc.1, tag),
         script,
         ti,
         active: peek::<u8>(ti + TI_ACTIVE) != 0,
         base: peek::<i32>(ti + TI_BASE),
         line: peek::<i32>(ti + TI_LINE),
-        // Spec 2026-12-06/07: the instance's owner handle (a field of the same live instance the reads above use).
-        owner: peek::<u64>(ti + TI_OWNER),
-        load: crate::world_load::seq(),
-        listen_only: crate::melina_mirror::listen_only(key),
+        owner,
+        load,
+        listen_only: crate::melina_mirror::listen_only(npc),
+        frame: crate::door_watch::frame_seq(),
+        speaker,
+        her,
+        coming,
     };
     // The Roundtable invitation probe (spec 2026-12-07c/07): its lines' first update, once per talk.
     if u.active && matches!(u.base, 10_010_500 | 10_010_600) {
@@ -658,6 +709,10 @@ struct Switches {
     quiet: bool,
     /// `talk_watch` (probes).
     watch: bool,
+    /// `talk_key_owner` (spec 2026-12-09/09 decisions 1-3).
+    key_owner: bool,
+    /// `talk_on_mirror` (same spec, decision 4).
+    on_mirror: bool,
 }
 
 impl Switches {
@@ -668,6 +723,8 @@ impl Switches {
             no_echo: crate::solo_rules::live_talk_no_echo(),
             quiet: crate::solo_rules::live_boss_death_line_quiet(),
             watch: crate::solo_rules::live_talk_watch(),
+            key_owner: crate::solo_rules::live_talk_key_owner(),
+            on_mirror: crate::solo_rules::live_talk_on_mirror(),
         }
     }
 }
@@ -687,6 +744,13 @@ struct Update {
     load: u32,
     /// Melina's own talk script while she is a mirror here (spec 2026-12-07c/07 decision 4): listen-only.
     listen_only: bool,
+    /// Spec 2026-12-09/09: the frame (door_watch's count; decision 2), whether the instance's owner names a character
+    /// or its controller has one (the relay start line's "speaker present"), and for ESD 3000 with `talk_on_mirror`
+    /// her mirror's own talk instance and whether her mirror is coming (decision 4).
+    frame: u32,
+    speaker: bool,
+    her: Option<usize>,
+    coming: bool,
 }
 
 /// A talk's owner classified: a boss of this fight or not, and what was looked at.
@@ -707,6 +771,10 @@ struct Down {
 trait Env {
     fn classify(&mut self, owner: u64) -> Class;
     fn down(&mut self) -> Down;
+    /// Spec 2026-12-09/09: whether a talk script of `npc` in `load` has the owner `tag` here.
+    fn owner_here(&mut self, npc: Npc, load: u32, tag: u32) -> bool;
+    /// The first talk script of `npc` seen in `load`.
+    fn first_script(&mut self, npc: Npc, load: u32) -> Option<usize>;
 }
 
 /// The game's answers (boss_rules' reads).
@@ -724,6 +792,54 @@ impl Env for GameEnv {
         let others = if dead_at.is_some() { crate::boss_rules::others_alive() } else { 0 };
         Down { dead_at, others }
     }
+
+    fn owner_here(&mut self, npc: Npc, load: u32, tag: u32) -> bool {
+        // Unknown (the registry busy): yes, so nothing is played on a wrong script.
+        REGISTRY.try_lock().map(|r| r.has_owner(load, npc, tag)).unwrap_or(true)
+    }
+
+    fn first_script(&mut self, npc: Npc, load: u32) -> Option<usize> {
+        REGISTRY.try_lock().ok().and_then(|r| r.first(load, npc))
+    }
+}
+
+/// Spec 2026-12-09/09: the talk scripts seen per (ESD, block) in this load and their owners (game thread only).
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
+/// The "key has n scripts" research lines (PORT item 166 research 1), a session.
+const OWNERS_LINE_MAX: u32 = 60;
+static OWNERS_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// A talk script's owner tag and whether it has a speaker (spec 2026-12-09/09 decision 1): the entity id of the
+/// character its instance's owner handle names (the game's lookup, once per (script, handle) a load), else its order
+/// among its (ESD, block)'s scripts. 0 (build 25's key) with `talk_key_owner` off and for Melina's ESD 3000 (her
+/// lines are placed by decision 4). The first time two or more scripts share an (ESD, block) in a load, their owners
+/// are logged (research 1).
+fn owner_of(npc: Npc, script: usize, handle: u64, load: u32, sw: Switches) -> (u32, bool) {
+    if !sw.key_owner && !sw.on_mirror {
+        return (0, false);
+    }
+    let Ok(mut reg) = REGISTRY.try_lock() else { return (0, false) };
+    let empty = handle == 0 || handle as u32 == u32::MAX;
+    // A lookup that cannot run now (a load) is not cached: the next update asks again.
+    let (entity, chr, cache) = match reg.cached(load, npc, script, handle) {
+        Some((e, c)) => (e, c, true),
+        None if empty => (0, false, true),
+        None if !crate::horse_watch::lookup_ready() => (0, false, false),
+        None => match crate::horse_watch::chr_by_handle(handle) {
+            Some(chr) => (peek::<u32>(chr + CHR_ENTITY), true, true),
+            None => (0, false, true),
+        },
+    };
+    let noted = reg.note(load, npc, Script { script, handle: if cache { handle } else { 0 }, entity, chr });
+    drop(reg);
+    if let Some(owners) = noted.shared
+        && crate::door_watch::take_line(&OWNERS_LINES, OWNERS_LINE_MAX, "talk_sync: shared key lines")
+    {
+        let words: Vec<String> = owners.iter().map(|t| talk_keys::owner_word(*t)).collect();
+        log::info!("talk_sync: key {}/{:#x} has {} scripts: owners [{}]", npc.0, npc.1, owners.len(), words.join(" "));
+    }
+    let tag = if sw.key_owner && npc.0 != unseamless_core::melina_mirror::MELINA_TALK_ESD { noted.tag } else { 0 };
+    (tag, chr)
 }
 
 /// A line for the other game: a talk's line or its end.
@@ -751,6 +867,8 @@ enum Line {
     Quiet,
     /// `talk_watch`'s lines ([`WATCH_LOAD_MAX`] a load).
     Watch,
+    /// `talk_watch`'s line of a talk (base, line): identical repeats folded (spec 2026-12-09/09 decision 5).
+    WatchTalk(i32, i32),
 }
 
 /// What an update decided; `on_update` carries it out after the state's lock is let go.
@@ -778,6 +896,8 @@ impl Actions {
 /// `talk_no_echo` a line report of a talk both games play is absorbed (nothing answers it).
 fn receive(state: &mut State, msgs: &[(Key, i32, i32, bool)], now: Instant, sw: Switches, out: &mut Actions) {
     for &(k, base, line, ended) in msgs {
+        // Spec 2026-12-09/09: with `talk_key_owner` off every key is build 25's (no owner).
+        let k = if sw.key_owner { k } else { (k.0, k.1, 0) };
         let entry = state.listened.entry(k).or_insert_with(|| Listened::new(base, line, ended, now));
         if entry.base != base {
             // Build 22 review: the old talk this game started may still play on its instance. A replay marker keeps the
@@ -785,7 +905,7 @@ fn receive(state: &mut State, msgs: &[(Key, i32, i32, bool)], now: Instant, sw: 
             if sw.no_echo && entry.started && entry.start_ti != 0 && matches!(entry.phase, Phase::Started | Phase::SeenPlaying) {
                 mark_replaying(&mut state.replaying, k, entry.base);
             }
-            entry.new_talk(line);
+            entry.new_talk(line, now);
         }
         let absorbed = sw.no_echo && !ended && entry.phase == Phase::Both;
         entry.base = base;
@@ -799,11 +919,12 @@ fn receive(state: &mut State, msgs: &[(Key, i32, i32, bool)], now: Instant, sw: 
             let own = state.own.get(&k).map_or_else(|| "none".to_string(), Own::text);
             let what = if ended { "END" } else { "line" };
             out.log(
-                Line::Watch,
+                Line::WatchTalk(base, line),
                 format!(
-                    "talk_sync: received {what} talk {base} line {line} ESD {} block {:#x} — own {own}, entry {}",
+                    "talk_sync: received {what} talk {base} line {line} ESD {} block {:#x}{} — own {own}, entry {}",
                     k.0,
                     k.1,
+                    owner_text(k.2),
                     entry.text()
                 ),
             );
@@ -883,18 +1004,53 @@ fn her_own_talk(state: &State, u: &Update, out: &mut Actions) {
 
 /// The other player's entry for this script, if any.
 fn listened_step(state: &mut State, u: &Update, sw: Switches, now: Instant, env: &mut impl Env, out: &mut Actions) -> Option<Flow> {
-    let State { own, listened, starts, own_played, class_logged, .. } = state;
-    let l = listened.get_mut(&u.key)?;
+    let State { own, listened, starts, own_played, class_logged, replaying, .. } = state;
+    let k = entry_key(listened, u, sw, env, out)?;
+    let l = listened.get_mut(&k)?;
     l.ti = u.ti;
+    if sw.on_mirror && u.key.0 == unseamless_core::melina_mirror::MELINA_TALK_ESD && !l.ended {
+        // Decision 4: a Melina line starts on her mirror's own talk script only.
+        match talk_keys::melina_start(u.her, u.coming, u.ti, now.saturating_duration_since(l.first_at)) {
+            MelinaStart::Hold => {
+                if !l.held_logged {
+                    l.held_logged = true;
+                    out.log(Line::Echo, format!("talk_sync: line {} of {} held for the mirror", l.line, l.base));
+                }
+                return Some(Flow::wait(false));
+            }
+            MelinaStart::Start if l.phase != Phase::None && l.start_ti != u.ti => {
+                // Her mirror appeared mid-talk: the current line starts on it (the entry starts over).
+                l.started = false;
+                l.start_ti = 0;
+                l.start_at = None;
+                l.tries = 0;
+                l.phase = Phase::None;
+                out.log(Line::Echo, format!("talk_sync: line {} of {} started on the mirror (mid-talk)", l.line, l.base));
+            }
+            _ => {}
+        }
+    }
     if sw.boss_local && l.boss.is_none() && !l.ended {
         // A: the NPC's talk here is classified once per reported base, by this game's own instance's owner.
         let c = env.classify(u.owner);
         l.boss = Some(c.boss);
         classified(u, l.base, &c, sw, class_logged, out);
     }
+    // Decision 3: a talk this game started on this instance (or still replays) is never "both play it".
+    let ours = sw.key_owner
+        && (starts.get(&u.key).is_some_and(|s| s.ti == u.ti && s.key.2 == l.base) || replaying.get(&u.key) == Some(&l.base));
     let flow = if sw.boss_local && l.boss == Some(true) && !l.ended {
         // A: a boss's talk plays from each game's own copy; the report is kept only to absorb its repeats.
         Flow::TALKER
+    } else if sw.no_echo && ours && l.phase == Phase::None && !l.ended && u.active && u.base == l.base {
+        // This game's own start of it (an entry that began again): followed as started here, never absorbed as both
+        // games playing it.
+        l.started = true;
+        l.phase = Phase::SeenPlaying;
+        l.start_ti = u.ti;
+        l.start_seen = now;
+        l.start_load = u.load;
+        Flow::wait(true)
     } else if sw.no_echo {
         listen_new(u, l, starts, own_played, sw, now, out)
     } else {
@@ -903,12 +1059,49 @@ fn listened_step(state: &mut State, u: &Update, sw: Switches, now: Instant, env:
         Flow { remove: l.ended, own_remove: true, talker: false }
     };
     if flow.remove {
-        listened.remove(&u.key);
+        listened.remove(&k);
     }
     if flow.own_remove {
         own.remove(&u.key);
     }
     Some(flow)
+}
+
+/// The entry this update plays (spec 2026-12-09/09 decision 3): its own key; with `talk_key_owner`, else a build 25
+/// peer's (no owner); else, on the first script of the (ESD, block), an entry whose owner no script here has (logged
+/// once: the line plays on the first script, as build 25).
+fn entry_key(listened: &mut HashMap<Key, Listened>, u: &Update, sw: Switches, env: &mut impl Env, out: &mut Actions) -> Option<Key> {
+    if listened.contains_key(&u.key) {
+        return Some(u.key);
+    }
+    if !sw.key_owner {
+        return None;
+    }
+    let plain = (u.key.0, u.key.1, 0);
+    if listened.contains_key(&plain) {
+        return Some(plain);
+    }
+    let npc = (u.key.0, u.key.1);
+    let k = *listened.keys().find(|k| (k.0, k.1) == npc && k.2 != 0)?;
+    if env.owner_here(npc, u.load, k.2) || env.first_script(npc, u.load) != Some(u.script) {
+        return None;
+    }
+    let l = listened.get_mut(&k)?;
+    if !l.owner_logged {
+        l.owner_logged = true;
+        out.log(
+            Line::Echo,
+            format!(
+                "talk_sync: no talk script here has owner {} of ESD {} block {:#x} - talk {} plays on the first script {:#x}",
+                talk_keys::owner_word(k.2),
+                k.0,
+                k.1,
+                l.base,
+                u.script
+            ),
+        );
+    }
+    Some(k)
 }
 
 /// Build 21's listener (`talk_no_echo` off): play the other player's conversation on this game's instance.
@@ -988,8 +1181,14 @@ fn start_or_skip(u: &Update, l: &mut Listened, starts: &mut HashMap<Key, LastSta
     out.log(
         Line::Info,
         format!(
-            "talk_sync: playing the other player's talk {} (line {}) here (talk script {:#x}, ESD {} block {:#x}){retry}",
-            l.base, l.line, u.script, u.key.0, u.key.1
+            "talk_sync: playing the other player's talk {} (line {}) here (talk script {:#x}, ESD {} block {:#x}{}; speaker present {}){retry}",
+            l.base,
+            l.line,
+            u.script,
+            u.key.0,
+            u.key.1,
+            if u.key.2 != 0 { format!(", owner {}", talk_keys::owner_word(u.key.2)) } else { String::new() },
+            if u.speaker { "yes" } else { "no" }
         ),
     );
     out.start = Some(l.base);
@@ -1176,7 +1375,19 @@ fn talker(state: &mut State, u: &Update, sw: Switches, now: Instant, env: &mut i
     }
     let last = state.own.get(&u.key).copied();
     if !u.active {
-        if let Some(o) = last {
+        if let Some(mut o) = last {
+            // Spec 2026-12-09/09 decision 2: the key's END waits until none of its scripts was active for 2 frames (or
+            // 0.25 s, should the frame count stand still).
+            let idle = u.frame.wrapping_sub(o.last_active);
+            let held = sw.key_owner && !talk_keys::end_due(idle) && now.saturating_duration_since(o.last_active_at) < END_IDLE_MAX;
+            if held {
+                if talk_keys::key_playing(&[u.active, idle == 0]) && o.reported && !o.end_held {
+                    o.end_held = true;
+                    state.own.insert(u.key, o);
+                    out.log(Line::Echo, format!("talk_sync: END for {} held - another script of the key still plays", o.base));
+                }
+                return;
+            }
             state.own.remove(&u.key);
             if o.reported {
                 let probe = sw.watch.then(|| sent_text(u.key, true, o.base, o.line, "none", state.listened.get(&u.key)));
@@ -1186,7 +1397,7 @@ fn talker(state: &mut State, u: &Update, sw: Switches, now: Instant, env: &mut i
         return;
     }
     let mut rec = match last {
-        Some(o) if o.base == u.base => Own { line: u.line, ..o },
+        Some(o) if o.base == u.base => Own { line: u.line, last_active: u.frame, last_active_at: now, ..o },
         _ => {
             let boss = if sw.boss_local || sw.quiet || sw.watch {
                 let c = env.classify(u.owner);
@@ -1195,7 +1406,18 @@ fn talker(state: &mut State, u: &Update, sw: Switches, now: Instant, env: &mut i
             } else {
                 false
             };
-            Own { base: u.base, line: u.line, boss, reported: false, muted: false, since: now, quiet_done: false }
+            Own {
+                base: u.base,
+                line: u.line,
+                boss,
+                reported: false,
+                muted: false,
+                since: now,
+                quiet_done: false,
+                last_active: u.frame,
+                last_active_at: now,
+                end_held: false,
+            }
         }
     };
     if sw.quiet {
@@ -1216,7 +1438,12 @@ fn talker(state: &mut State, u: &Update, sw: Switches, now: Instant, env: &mut i
 fn sent_text(key: Key, end: bool, base: i32, line: i32, own: &str, entry: Option<&Listened>) -> String {
     let what = if end { "END" } else { "line" };
     let entry = entry.map_or_else(|| "none".to_string(), Listened::text);
-    format!("talk_sync: sent {what} talk {base} line {line} ESD {} block {:#x} — own {own}, entry {entry}", key.0, key.1)
+    format!("talk_sync: sent {what} talk {base} line {line} ESD {} block {:#x}{} — own {own}, entry {entry}", key.0, key.1, owner_text(key.2))
+}
+
+/// A key's owner for the probe lines (pure): nothing for none.
+fn owner_text(tag: u32) -> String {
+    if tag == 0 { String::new() } else { format!(" owner {}", talk_keys::owner_word(tag)) }
 }
 
 /// Remember that this game's own copy plays (script, base) now (pure), at most [`OWN_PLAYED_MAX`] entries (the oldest
@@ -1389,15 +1616,19 @@ fn apply(u: &Update, out: Actions, sw: Switches) {
     }
     if !out.reports.is_empty() && in_session() {
         let name = crate::flag_sync::own_name();
+        // Spec 2026-12-09/09: the owner as a 5th field (an END carries its last line before it; a build 25 peer reads
+        // neither for an END).
+        let owner = talk_keys::owner_word(u.key.2);
         for r in out.reports {
-            let (kind, who) = if r.end {
-                (KIND_END, format!("{name}|{}|{}", u.key.0, u.key.1))
-            } else {
-                (KIND_LINE, format!("{name}|{}|{}|{}", u.key.0, u.key.1, r.line))
+            let (kind, who) = match (r.end, owner.is_empty()) {
+                (true, true) => (KIND_END, format!("{name}|{}|{}", u.key.0, u.key.1)),
+                (true, false) => (KIND_END, format!("{name}|{}|{}|{}|{owner}", u.key.0, u.key.1, r.line)),
+                (false, true) => (KIND_LINE, format!("{name}|{}|{}|{}", u.key.0, u.key.1, r.line)),
+                (false, false) => (KIND_LINE, format!("{name}|{}|{}|{}|{owner}", u.key.0, u.key.1, r.line)),
             };
             crate::progress::report(kind, r.base as u32, who);
             if let Some(p) = r.probe {
-                write_line(Line::Watch, &p);
+                write_line(Line::WatchTalk(r.base, r.line), &p);
             }
         }
     }
@@ -1418,11 +1649,24 @@ fn write_line(kind: Line, text: &str) {
         Line::Echo => crate::door_watch::take_line(&ECHO_LINES, ECHO_LINES_MAX, "talk_sync: absorbed, not started and given-up talks"),
         Line::Quiet => crate::door_watch::take_line(&QUIET_LINES, QUIET_LINES_MAX, "talk_sync: ended death lines"),
         Line::Watch => watch_take(),
+        Line::WatchTalk(base, line) => {
+            // Spec 2026-12-09/09 decision 5: an identical repeat of one of the last two lines is counted, not written.
+            let Ok((write, said)) = FOLD.try_lock().map(|mut f| f.admit(text, base, line)) else { return };
+            for (b, l, n) in said {
+                if watch_take() {
+                    log::info!("talk_sync: {n} repeats of line {b}/{l} folded");
+                }
+            }
+            write && watch_take()
+        }
     };
     if ok {
         log::info!("{text}");
     }
 }
+
+/// talk_watch's repeat folding (spec 2026-12-09/09 decision 5).
+static FOLD: Mutex<talk_keys::Fold> = Mutex::new(talk_keys::Fold::new());
 
 /// `talk_watch`'s lines: at most [`WATCH_LOAD_MAX`] a load, with one cap line.
 static WATCH_CAP: Mutex<LoadCap> = Mutex::new(LoadCap::new());
@@ -1592,7 +1836,7 @@ const SEEN_TIS_MAX: usize = 512;
 static SEEN_TIS: Mutex<Option<(u32, HashSet<usize>)>> = Mutex::new(None);
 /// The script whose update began last: its talk instance and key (values; compared, read only while that update runs).
 static LAST_TI: AtomicUsize = AtomicUsize::new(0);
-static LAST_KEY: Mutex<Key> = Mutex::new((0, 0));
+static LAST_KEY: Mutex<Npc> = Mutex::new((0, 0));
 
 fn note_seen_ti(ti: usize) {
     let load = crate::world_load::seq();
@@ -1619,7 +1863,7 @@ fn note_script(script: usize) {
     LAST_SCRIPT.store(script, Ordering::Relaxed);
     let ti = peek::<usize>(script + SCRIPT_TI);
     LAST_TI.store(ti, Ordering::Relaxed);
-    let key: Key = (peek::<i32>(script + SCRIPT_ESD), peek::<u32>(script + SCRIPT_BLOCK));
+    let key: Npc = (peek::<i32>(script + SCRIPT_ESD), peek::<u32>(script + SCRIPT_BLOCK));
     if let Ok(mut k) = LAST_KEY.try_lock() {
         *k = key;
     }
@@ -1630,7 +1874,7 @@ fn note_script(script: usize) {
 
 /// The running script as a command's hook sees it: (script, instance, key, the instance's controller); the instance is
 /// that script's own, live while its update runs.
-fn running_script() -> (usize, usize, Key, usize) {
+fn running_script() -> (usize, usize, Npc, usize) {
     let (script, ti) = (LAST_SCRIPT.load(Ordering::Relaxed), LAST_TI.load(Ordering::Relaxed));
     let key = running_key();
     let ctrl = if script >= 0x10000 && ti >= 0x10000 { peek::<usize>(ti + TI_CONTROLLER) } else { 0 };
@@ -1638,7 +1882,7 @@ fn running_script() -> (usize, usize, Key, usize) {
 }
 
 /// The key of the talk script whose update began last (a Talk flag is set from inside that update).
-pub(crate) fn running_key() -> Key {
+pub(crate) fn running_key() -> Npc {
     LAST_KEY.try_lock().map(|k| *k).unwrap_or((0, 0))
 }
 
@@ -1648,7 +1892,7 @@ fn controller_word(rcx: usize, ctrl: usize) -> &'static str {
 }
 
 /// The running script's part of a command line (pure).
-fn script_text(script: usize, key: Key, rcx: usize, ctrl: usize, state: u32) -> String {
+fn script_text(script: usize, key: Npc, rcx: usize, ctrl: usize, state: u32) -> String {
     format!(
         "talk script {script:#x} ESD {} block {:#x}; controller of that script: {}; state {state}",
         key.0,
@@ -2094,8 +2338,22 @@ mod grace_probe_tests {
     fn her_own_talk_is_ended_and_never_reported() {
         let mut state = State::default();
         let now = Instant::now();
-        let key: Key = (3000, 0xFFFF_FFFF);
-        let u = Update { key, script: 0x40_0000, ti: 0x50_0000, active: true, base: 1234, line: 0, owner: 0, load: 1, listen_only: true };
+        let key: Key = (3000, 0xFFFF_FFFF, 0);
+        let u = Update {
+            key,
+            script: 0x40_0000,
+            ti: 0x50_0000,
+            active: true,
+            base: 1234,
+            line: 0,
+            owner: 0,
+            load: 1,
+            listen_only: true,
+            frame: 0,
+            speaker: true,
+            her: None,
+            coming: false,
+        };
         let mut out = Actions::default();
         her_own_talk(&state, &u, &mut out);
         assert!(out.end && out.reports.is_empty());
@@ -2120,7 +2378,7 @@ mod echo_tests {
     use super::*;
     use crate::boss_rules::BossView;
 
-    const KEY: Key = (204101000, 0x0A00_0000);
+    const KEY: Key = (204101000, 0x0A00_0000, 0);
     const TI: usize = 0x7ff4_aa3e_6000;
     const SCRIPT: usize = 0x7ff4_aa3e_5500;
     /// Margit's bar handle in test 7 (the boss); another NPC's handle.
@@ -2130,9 +2388,12 @@ mod echo_tests {
     const KILL_LINE: i32 = 20480100;
     const FRAME: Duration = Duration::from_millis(16);
 
-    const ON: Switches = Switches { talk_once: true, boss_local: true, no_echo: true, quiet: true, watch: true };
+    /// Build 25's behaviour switches (spec 2026-12-09/09's two off: these tests are of the one-script key).
+    const ON: Switches =
+        Switches { talk_once: true, boss_local: true, no_echo: true, quiet: true, watch: true, key_owner: false, on_mirror: false };
     /// Build 21: `talk_once` on, the three behaviour switches and the probes off.
-    const BUILD_21: Switches = Switches { talk_once: true, boss_local: false, no_echo: false, quiet: false, watch: false };
+    const BUILD_21: Switches =
+        Switches { talk_once: true, boss_local: false, no_echo: false, quiet: false, watch: false, key_owner: false, on_mirror: false };
 
     struct Fake {
         /// The boss in a bar slot.
@@ -2149,6 +2410,14 @@ mod echo_tests {
 
         fn down(&mut self) -> Down {
             Down { dead_at: self.dead_at, others: self.others }
+        }
+
+        fn owner_here(&mut self, _npc: Npc, _load: u32, _tag: u32) -> bool {
+            true
+        }
+
+        fn first_script(&mut self, _npc: Npc, _load: u32) -> Option<usize> {
+            Some(SCRIPT)
         }
     }
 
@@ -2169,6 +2438,8 @@ mod echo_tests {
         /// Whether a start action makes the instance play.
         starts_take: bool,
         inbox: Vec<(Key, i32, i32, bool)>,
+        /// The frame count (spec 2026-12-09/09 decision 2).
+        frames: u32,
         lines: u32,
         ends: u32,
         starts: u32,
@@ -2191,6 +2462,7 @@ mod echo_tests {
                 talk_len: Duration::from_millis(6500),
                 starts_take: true,
                 inbox: Vec::new(),
+                frames: 0,
                 lines: 0,
                 ends: 0,
                 starts: 0,
@@ -2226,7 +2498,12 @@ mod echo_tests {
                 owner: self.owner,
                 load: self.load,
                 listen_only: false,
+                frame: self.frames,
+                speaker: true,
+                her: None,
+                coming: false,
             };
+            self.frames = self.frames.wrapping_add(1);
             step(&mut self.state, &u, sw, now, &mut self.env, &mut out);
             if out.end {
                 self.end_calls += 1;
@@ -2758,7 +3035,18 @@ mod echo_tests {
     #[test]
     fn the_sent_line_reads_as_specified() {
         let t = Instant::now();
-        let own = Own { base: PHASE_LINE, line: 1, boss: false, reported: true, muted: false, since: t, quiet_done: true };
+        let own = Own {
+            base: PHASE_LINE,
+            line: 1,
+            boss: false,
+            reported: true,
+            muted: false,
+            since: t,
+            quiet_done: true,
+            last_active: 0,
+            last_active_at: t,
+            end_held: false,
+        };
         let mut l = Listened::new(PHASE_LINE, 0, false, t);
         l.phase = Phase::Both;
         assert_eq!(
@@ -2786,5 +3074,117 @@ mod echo_tests {
         }
         assert_eq!(map.len(), OWN_PLAYED_MAX);
         assert!(!map.contains_key(&(KEY, 0)) && map.contains_key(&(KEY, OWN_PLAYED_MAX as i32 + 4)));
+    }
+
+    /// Spec 2026-12-09/09: the update of one talk script at a frame (test values).
+    fn upd(key: Key, script: usize, ti: usize, active: bool, base: i32, frame: u32) -> Update {
+        Update {
+            key,
+            script,
+            ti,
+            active,
+            base,
+            line: 0,
+            owner: NPC,
+            load: 1,
+            listen_only: false,
+            frame,
+            speaker: true,
+            her: None,
+            coming: false,
+        }
+    }
+
+    const OWNER_ON: Switches = Switches { key_owner: true, on_mirror: true, ..ON };
+
+    /// Spec 2026-12-09/09 decision 2 (build 25's Roundtable): two scripts of one key, one playing, the other idle in the
+    /// same frame: one line goes and no END until neither played for 2 frames; build 25 sent an END every frame.
+    #[test]
+    fn two_scripts_of_one_key_send_no_end_while_one_plays() {
+        let key: Key = (314_001_110, 0x0b0a_0000, 0);
+        let t0 = Instant::now();
+        for (sw, ends_while_playing) in [(OWNER_ON, 0), (ON, 10)] {
+            let mut state = State::default();
+            let mut env = Fake { boss: MARGIT, dead_at: None, others: 1 };
+            let (mut lines, mut ends) = (0, 0);
+            for f in 0..10u32 {
+                let now = t0 + FRAME * f;
+                for u in [upd(key, 0xa0, 0xa000, true, 31_400_100, f), upd(key, 0xb0, 0xb000, false, 0, f)] {
+                    let mut out = Actions::default();
+                    step(&mut state, &u, sw, now, &mut env, &mut out);
+                    lines += out.reports.iter().filter(|r| !r.end).count();
+                    ends += out.reports.iter().filter(|r| r.end).count();
+                }
+            }
+            assert_eq!(ends, ends_while_playing);
+            if sw.key_owner {
+                assert_eq!(lines, 1);
+                // A stops: the END goes once both were idle for 2 frames.
+                let mut end_at = None;
+                for f in 10..16u32 {
+                    let now = t0 + FRAME * f;
+                    for u in [upd(key, 0xa0, 0xa000, false, 0, f), upd(key, 0xb0, 0xb000, false, 0, f)] {
+                        let mut out = Actions::default();
+                        step(&mut state, &u, sw, now, &mut env, &mut out);
+                        if out.reports.iter().any(|r| r.end) {
+                            assert!(end_at.is_none(), "one END");
+                            end_at = Some(f);
+                        }
+                    }
+                }
+                assert_eq!(end_at, Some(11), "the second idle frame");
+            }
+        }
+    }
+
+    /// Spec 2026-12-09/09 decisions 1 and 3: a line of the owner e11000100 starts on that owner's script, not on another
+    /// NPC's script of the same talk ESD and block.
+    #[test]
+    fn a_line_starts_on_the_owners_script() {
+        let mut state = State::default();
+        let mut env = Fake { boss: MARGIT, dead_at: None, others: 1 };
+        let now = Instant::now();
+        let mine: Key = (314_001_110, 0x0b0a_0000, 11_000_100);
+        let other: Key = (314_001_110, 0x0b0a_0000, talk_keys::ORDER_TAG | 1);
+        let mut out = Actions::default();
+        receive(&mut state, &[(mine, 31_400_200, 0, false)], now, OWNER_ON, &mut out);
+        let mut out = Actions::default();
+        step(&mut state, &upd(other, 0xb0, 0xb000, false, 0, 1), OWNER_ON, now, &mut env, &mut out);
+        assert_eq!(out.start, None, "another NPC's script");
+        let mut out = Actions::default();
+        step(&mut state, &upd(mine, 0xa0, 0xa000, false, 0, 1), OWNER_ON, now, &mut env, &mut out);
+        assert_eq!(out.start, Some(31_400_200));
+        // A build 25 peer's line (no owner) still plays here.
+        let mut state = State::default();
+        let mut out = Actions::default();
+        receive(&mut state, &[((mine.0, mine.1, 0), 31_400_300, 0, false)], now, OWNER_ON, &mut out);
+        let mut out = Actions::default();
+        step(&mut state, &upd(mine, 0xa0, 0xa000, false, 0, 1), OWNER_ON, now, &mut env, &mut out);
+        assert_eq!(out.start, Some(31_400_300));
+    }
+
+    /// Spec 2026-12-09/09 decision 4: a relayed Melina line is held while her mirror is coming, never started on another
+    /// ESD 3000 script, and started on her mirror's own talk script.
+    #[test]
+    fn a_melina_line_starts_on_her_mirror() {
+        let mut state = State::default();
+        let mut env = Fake { boss: MARGIT, dead_at: None, others: 1 };
+        let now = Instant::now();
+        let key: Key = (3000, 0xFFFF_FFFF, 0);
+        let mut out = Actions::default();
+        receive(&mut state, &[(key, 10_003_000, 0, false)], now, OWNER_ON, &mut out);
+        let bare = Update { coming: true, ..upd(key, 0xa0, 0xa000, false, 0, 1) };
+        let mut out = Actions::default();
+        step(&mut state, &bare, OWNER_ON, now, &mut env, &mut out);
+        assert_eq!(out.start, None);
+        assert!(out.logs.iter().any(|(_, t)| t == "talk_sync: line 0 of 10003000 held for the mirror"));
+        let her = Update { her: Some(0xb000), ..bare };
+        let mut out = Actions::default();
+        step(&mut state, &her, OWNER_ON, now, &mut env, &mut out);
+        assert_eq!(out.start, None, "not her script");
+        let mut out = Actions::default();
+        step(&mut state, &Update { script: 0xb0, ti: 0xb000, ..her }, OWNER_ON, now, &mut env, &mut out);
+        assert_eq!(out.start, Some(10_003_000));
+        assert!(out.logs.iter().any(|(_, t)| t.contains("speaker present yes")));
     }
 }

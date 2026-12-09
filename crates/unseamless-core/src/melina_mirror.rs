@@ -610,6 +610,79 @@ pub fn arm_candidate(tried: &[usize], ti: usize) -> bool {
     !tried.contains(&ti)
 }
 
+// ---- on time and moving (docs/plans/2026-12-09/10-melina-mirror-on-time-and-moving.md, PORT item 167) -----------------
+//
+// Build 25: a SHOW's arm used up the right grace script's 2 s while the watcher was 26 m away (the controller steps only
+// for a player in its talk range), so she came 22 s late. With `melina_rearm_in_range` a script is tried only while this
+// player is within its talk range of her spot, and in range a script whose controller never took the request (still in
+// state None) is left after [`TRY_FRAMES`] frames. Her gestures: the probe lines only (switch 221 reserved).
+
+/// The talk range a script uses when its own (+0x84) is negative: WorldTalkMan's default (PORT item 132 research 2).
+pub const TALK_RANGE_DEFAULT: f32 = 17.0;
+/// In range, an armed script whose controller is still in state None after this many frames is left for the next one
+/// (8 graces in under 2 s).
+pub const TRY_FRAMES: u32 = 10;
+/// Her animation changes are logged at most once in this time (a few a second).
+pub const ANIM_GAP: Duration = Duration::from_millis(250);
+
+/// A script's talk range from its +0x84 field (pure).
+pub fn talk_range(field: f32) -> f32 {
+    if field.is_finite() && field >= 0.0 { field } else { TALK_RANGE_DEFAULT }
+}
+
+/// Whether a script may be armed (or its try counted) now (pure): this player within `range` of her spot; an unknown
+/// distance counts as in range (build 25).
+pub fn may_try(dist: Option<f32>, range: f32) -> bool {
+    match dist {
+        Some(d) if d.is_finite() => d <= range,
+        _ => true,
+    }
+}
+
+/// Frames an armed script gets in range to take the spawn request (pure).
+pub fn try_budget_frames() -> u32 {
+    TRY_FRAMES
+}
+
+/// The armed script's progress with `melina_rearm_in_range` (pure): created -> Created; this player out of range ->
+/// Wait (nothing counts, nothing moves on); in range, a controller still in state None after [`TRY_FRAMES`] frames ->
+/// Unarm (the request not taken: the wrong grace); one that took it -> [`create_check`] on the time armed in range.
+pub fn try_check(created: bool, in_range: bool, frames_in_range: u32, state: u32, armed_for: Duration) -> Create {
+    if created {
+        Create::Created
+    } else if !in_range {
+        Create::Wait
+    } else if state == 0 {
+        if frames_in_range >= try_budget_frames() { Create::Unarm } else { Create::Wait }
+    } else {
+        create_check(armed_for, false)
+    }
+}
+
+/// Whether her animation `anim` is logged now (pure): a new id (not -1, unread), at most one each [`ANIM_GAP`]; a change
+/// held back is logged once the gap is over (its id still differs from the last logged).
+pub fn anim_due(last: Option<(i32, Instant)>, anim: i32, now: Instant) -> bool {
+    if anim < 0 {
+        return false;
+    }
+    match last {
+        None => true,
+        Some((id, at)) => id != anim && now.saturating_duration_since(at) >= ANIM_GAP,
+    }
+}
+
+/// Her facing toward `target` (pure): her yaw, the bearing to the target (`atan2(dx, dz)`; the game's yaw convention is
+/// not charted, so both are logged raw) and their difference, in degrees; `None` with the target on her spot.
+pub fn facing(her: [f32; 3], yaw: f32, target: [f32; 3]) -> Option<(f32, f32, f32)> {
+    let (dx, dz) = (target[0] - her[0], target[2] - her[2]);
+    let d2 = dx * dx + dz * dz;
+    if d2.is_nan() || d2 < 1e-4 {
+        return None;
+    }
+    let bearing = dx.atan2(dz);
+    Some((wrap_pi(yaw).to_degrees(), bearing.to_degrees(), yaw_diff_deg(yaw, bearing)))
+}
+
 /// The dismiss the grace talk itself issues (every command 129 in build 23's logs: animation 20010, 1.4 s): a receiver
 /// hides her with it when the sender's own arguments are not known (a stale heartbeat, the sender gone).
 pub const DISMISS_ANIM: i32 = 20010;
@@ -654,6 +727,55 @@ impl Hide {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-09/10 decision 1: out of range the try is kept (no unarm, nothing counts); an unknown distance
+    /// counts as in range; a negative range field is the default 17 m.
+    #[test]
+    fn out_of_range_keeps_the_try() {
+        assert_eq!(talk_range(-1.0), TALK_RANGE_DEFAULT);
+        assert_eq!(talk_range(f32::NAN), TALK_RANGE_DEFAULT);
+        assert_eq!(talk_range(12.0), 12.0);
+        assert!(!may_try(Some(26.4), talk_range(-1.0)), "build 25: the host 26.4 m away");
+        assert!(may_try(Some(1.5), talk_range(-1.0)));
+        assert!(may_try(None, 17.0));
+        assert_eq!(try_check(false, false, 50, 0, Duration::from_secs(30)), Create::Wait);
+        assert_eq!(try_check(true, false, 0, 3, Duration::ZERO), Create::Created);
+    }
+
+    /// Same decision: in range, a controller that never took the request is left after 10 frames; one that took it gets
+    /// build 25's 2 s.
+    #[test]
+    fn ten_frames_per_candidate() {
+        assert_eq!(try_budget_frames(), 10);
+        assert_eq!(try_check(false, true, 9, 0, Duration::from_millis(150)), Create::Wait);
+        assert_eq!(try_check(false, true, 10, 0, Duration::from_millis(160)), Create::Unarm);
+        assert_eq!(try_check(false, true, 40, 1, Duration::from_millis(700)), Create::Wait, "taken: creating");
+        assert_eq!(try_check(false, true, 120, 1, CREATE_WITHIN), Create::Unarm);
+        // 8 graces of a block tried in under 2 s at 60 fps.
+        assert!(8 * try_budget_frames() < 120);
+    }
+
+    /// Same spec, decision 2's probe: a change of her animation is logged at most once each 250 ms, a held-back change
+    /// once the gap is over; an unread animation never.
+    #[test]
+    fn animation_changes_are_rate_limited() {
+        let t = Instant::now();
+        assert!(anim_due(None, 0, t));
+        assert!(!anim_due(None, -1, t));
+        assert!(!anim_due(Some((90000, t)), 90000, t + Duration::from_secs(5)), "no change");
+        assert!(!anim_due(Some((90000, t)), 90010, t + Duration::from_millis(100)));
+        assert!(anim_due(Some((90000, t)), 90010, t + ANIM_GAP));
+    }
+
+    /// Same spec, decision 3: the facing line's angles.
+    #[test]
+    fn facing_names_the_bearing_and_the_difference() {
+        let (yaw, bearing, off) = facing([0.0; 3], 0.0, [0.0, 0.0, 5.0]).unwrap();
+        assert!(yaw.abs() < 1e-3 && bearing.abs() < 1e-3 && off.abs() < 1e-3);
+        let (_, bearing, off) = facing([0.0; 3], 0.0, [5.0, 1.0, 0.0]).unwrap();
+        assert!((bearing - 90.0).abs() < 1e-3 && (off + 90.0).abs() < 1e-3);
+        assert_eq!(facing([1.0, 0.0, 1.0], 0.0, [1.0, 3.0, 1.0]), None);
+    }
 
     #[test]
     fn armed_only_when_ready_and_idle() {

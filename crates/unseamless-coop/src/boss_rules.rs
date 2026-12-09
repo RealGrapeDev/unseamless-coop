@@ -111,7 +111,7 @@ use std::sync::{Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use eldenring::cs::{CSSessionManager, LobbyState, WorldChrMan, WorldChrManDbg};
+use eldenring::cs::{CSSessionManager, LobbyState, SoloParamRepository, SpEffectParam, WorldChrMan, WorldChrManDbg};
 use fromsoftware_shared::Subclass;
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::death_restart::{DriveWhy, GateClear, OwnDeathTrace, Step as DStep};
@@ -1040,7 +1040,8 @@ fn note_death_start() -> StartNote {
     // The other players' state and the place matter only above 0 HP (the floor's test). Review of spec 03 (finding 5):
     // the floor exists only for the world owner (lobby Host or no session) in a scripted-loss map.
     let above = hp.is_some_and(|h| h > 0);
-    let floor_here = above && lobby() != Some(LobbyState::Client) && scripted_loss_here();
+    // Spec 2026-12-09/06: a host whose floor effect was vetoed in this load has no floor (its death is a real one).
+    let floor_here = above && lobby() != Some(LobbyState::Client) && scripted_loss_here() && !floor_vetoed();
     let other_dead = floor_here && other_player_dead();
     let own = unseamless_core::death_restart::own_death_start(hp, other_dead, floor_here);
     let now = Instant::now();
@@ -1824,6 +1825,8 @@ pub fn tick() {
 
 fn frame() {
     let now = Instant::now();
+    // Spec 2026-12-09/06: the scripted loss's veto, floor and loop guard.
+    loss_tick();
     let playing = crate::cutscene_watch::playing();
     // 2026-12-05b: since when this game's cutscene has been off (the quiet releases' wait, `scripted_loss_ends_fight`).
     if let Ok(mut t) = NO_CUTSCENE_SINCE.lock() {
@@ -2107,7 +2110,158 @@ fn scripted_loss_here() -> bool {
 /// How long every other player is down before a held death is let go: longer in a scripted loss, where the host's
 /// death is the story's and its move to the next map follows (follow_host then respawns this player there quietly).
 fn partner_gone_after() -> Duration {
-    if scripted_loss_here() { SCRIPTED_LOSS_WAIT } else { PARTNER_GONE }
+    // Spec 2026-12-09/06: a host held with its floor vetoed waits for no story move (its wipe is a wipe).
+    if scripted_loss_here() && !floor_vetoed() { SCRIPTED_LOSS_WAIT } else { PARTNER_GONE }
+}
+
+// ---- the Chapel's scripted loss for a host (docs/plans/2026-12-09/06-chapel-loss-for-both.md, PORT item 163) ----------
+
+/// The tick's answer for the next floor-effect apply (solo_rules' SpEffect hook reads it): veto it.
+static LOSS_VETO_OK: AtomicBool = AtomicBool::new(false);
+/// The load (seq + 1) in which the floor was vetoed, and in which it was put back (0: none).
+static LOSS_VETOED_LOAD: AtomicU32 = AtomicU32::new(0);
+static LOSS_RESTORED_LOAD: AtomicU32 = AtomicU32::new(0);
+/// A veto was followed by a load with the boss not beaten (the loop guard, this session).
+static LOSS_SPENT: AtomicBool = AtomicBool::new(false);
+/// A floor-effect apply was seen (its param line is due once a session) and the line was written.
+static LOSS_FLOOR_SEEN: AtomicBool = AtomicBool::new(false);
+static LOSS_PARAM_LOGGED: AtomicBool = AtomicBool::new(false);
+/// The held instruction's last step written (0 none, 1 held, 2 won, 3 wipe), so each step logs once per load.
+static LOSS_STEP_LOGGED: AtomicU32 = AtomicU32::new(0);
+static LOSS_LINES: AtomicU32 = AtomicU32::new(0);
+/// The load (seq + 1) whose held real death was written.
+static LOSS_DEATH_LOGGED: AtomicU32 = AtomicU32::new(0);
+const LOSS_LINES_MAX: u32 = 40;
+
+/// One scripted-loss line, inside [`LOSS_LINES_MAX`] a session (one cap line after).
+fn loss_line() -> bool {
+    let n = LOSS_LINES.fetch_add(1, Ordering::Relaxed);
+    if n == LOSS_LINES_MAX {
+        log::info!("{}", unseamless_core::log_budget::cap_line("scripted_loss lines", LOSS_LINES_MAX, unseamless_core::log_budget::Per::Session));
+    }
+    n < LOSS_LINES_MAX
+}
+
+/// The scripted loss's boss flag in this map (`SCRIPTED_LOSS_STORY`), read.
+fn loss_boss_beaten() -> bool {
+    own_block()
+        .and_then(|b| SCRIPTED_LOSS_STORY.iter().find(|(m, _, _)| *m == b))
+        .is_some_and(|&(_, flag, _)| crate::flag_sync::read_flag(flag) == Some(true))
+}
+
+/// What the scripted loss's rules read (`full`: with the boss flag, the others and this player's HP; else the cheap
+/// fields only, for the death poll).
+fn loss_view(full: bool) -> wipe::LossView {
+    let load = crate::world_load::seq().wrapping_add(1);
+    let mut v = wipe::LossView {
+        switch_on: crate::solo_rules::live_scripted_loss_host_dies(),
+        host: lobby() == Some(LobbyState::Host),
+        loss_map: scripted_loss_here(),
+        vetoed: LOSS_VETOED_LOAD.load(Ordering::Relaxed) == load,
+        restored: LOSS_RESTORED_LOAD.load(Ordering::Relaxed) == load,
+        spent: LOSS_SPENT.load(Ordering::Relaxed),
+        ..wipe::LossView::default()
+    };
+    if full {
+        v.boss_beaten = loss_boss_beaten();
+        v.others_alive = others_alive();
+        v.own_alive = crate::solo_rules::own_hp().is_some_and(|h| h > 0);
+    }
+    v
+}
+
+/// Whether this host's floor is off in this load (vetoed, not put back): its death is a real one.
+fn floor_vetoed() -> bool {
+    wipe::floor_off(loss_view(false))
+}
+
+/// solo_rules' SpEffect hook: a floor-effect apply by the event script (its param line is due).
+pub(crate) fn note_loss_floor_seen() {
+    LOSS_FLOOR_SEEN.store(true, Ordering::Relaxed);
+}
+
+/// solo_rules' SpEffect hook: whether the floor-effect apply now is vetoed (the tick's answer), and if so, notes it.
+pub(crate) fn take_loss_veto() -> bool {
+    if !LOSS_VETO_OK.load(Ordering::Relaxed) {
+        return false;
+    }
+    LOSS_VETOED_LOAD.store(crate::world_load::seq().wrapping_add(1), Ordering::Relaxed);
+    LOSS_STEP_LOGGED.store(0, Ordering::Relaxed);
+    true
+}
+
+/// boss_intro's bank-2002 hook, for 10010030's scene instruction on the host: `Some(false)` holds it (answered 0, asked
+/// again next frame), `None` runs the game's own handler (decisions 2-3).
+pub(crate) fn scripted_loss_step() -> Option<bool> {
+    let step = wipe::scripted_loss_held(loss_view(true));
+    let (code, text, answer) = match step {
+        wipe::Hold::Vanilla => return None,
+        wipe::Hold::Hold => (1, "held (host held, partner alive)", Some(false)),
+        wipe::Hold::Release(wipe::LossEnd::Won) => (2, "released (won): the game's scene for everyone", None),
+        wipe::Hold::Release(wipe::LossEnd::Wipe) => (3, "released (wipe): waits for the wipe's load, which drops it", Some(false)),
+    };
+    if LOSS_STEP_LOGGED.swap(code, Ordering::Relaxed) != code && loss_line() {
+        log::info!("scripted_loss: {} 2002[12] {text}", wipe::LOSS_EVENT);
+    }
+    answer
+}
+
+/// Per frame: the veto's answer for the next apply, the floor put back when nobody else is alive, the loop guard and
+/// R3's line after the load that follows a veto, and R1's param line once.
+fn loss_tick() {
+    if !in_session() {
+        LOSS_SPENT.store(false, Ordering::Relaxed);
+    }
+    let view = loss_view(true);
+    LOSS_VETO_OK.store(wipe::scripted_loss_veto(view), Ordering::Relaxed);
+    let load = crate::world_load::seq().wrapping_add(1);
+    if wipe::scripted_loss_restore(view) && crate::sdk::apply_speffect_to_main_player(wipe::LOSS_FLOOR_EFFECT, true) {
+        LOSS_RESTORED_LOAD.store(load, Ordering::Relaxed);
+        if loss_line() {
+            log::info!("scripted_loss: floor effect {} put back for the host (nobody else alive in the fight): the loss is the game's again", wipe::LOSS_FLOOR_EFFECT);
+        }
+    }
+    let vetoed = LOSS_VETOED_LOAD.load(Ordering::Relaxed);
+    if vetoed != 0 && vetoed != load && crate::world_load::active() {
+        LOSS_VETOED_LOAD.store(0, Ordering::Relaxed);
+        LOSS_STEP_LOGGED.store(0, Ordering::Relaxed);
+        let beaten = view.boss_beaten || crate::flag_sync::read_flag(SCRIPTED_LOSS_STORY[0].1) == Some(true);
+        let spent = wipe::veto_spent(Some(vetoed), load, beaten);
+        if spent {
+            LOSS_SPENT.store(true, Ordering::Relaxed);
+        }
+        if loss_line() {
+            let flag = |id: u32| crate::flag_sync::read_flag(id).map_or("?", |v| if v { "on" } else { "off" });
+            log::info!(
+                "scripted_loss: the load after the veto: map {:#x}, respawn point {}, flags 1020 {} 9021 {} 10010030 {} 10010800 {}{}",
+                own_block().unwrap_or(0),
+                respawn_point(),
+                flag(1020),
+                flag(9021),
+                flag(wipe::LOSS_EVENT),
+                flag(SCRIPTED_LOSS_STORY[0].1),
+                if spent { "; the boss is not beaten: the next Chapel fight this session keeps the game's floor (the loop guard)" } else { "" }
+            );
+        }
+    }
+    if LOSS_FLOOR_SEEN.load(Ordering::Relaxed) && !LOSS_PARAM_LOGGED.swap(true, Ordering::Relaxed) {
+        let row = crate::sdk::with_instance::<SoloParamRepository, _>(|repo| {
+            repo.get::<SpEffectParam>(wipe::LOSS_FLOOR_EFFECT as u32).map(|p| {
+                format!(
+                    "state info {}, change HP rate {}, change HP point {}, condition HP {}, condition HP rate {}, duration {}",
+                    p.state_info(),
+                    p.change_hp_rate(),
+                    p.change_hp_point(),
+                    p.condition_hp(),
+                    p.condition_hp_rate(),
+                    p.effect_endurance()
+                )
+            })
+        })
+        .flatten()
+        .unwrap_or_else(|| "row not read".to_string());
+        log::info!("scripted_loss: floor effect {} param (R1): {row}", wipe::LOSS_FLOOR_EFFECT);
+    }
 }
 
 /// Two map blocks are the same map: equal, or open-world tiles (areas 60, 61) of the same grid level.
@@ -2243,7 +2397,16 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
         // The world owner's death in a scripted loss plays the story on (review 2026-12-03, test 2's log: the Grafted
         // Scion's loss cutscene came only after the hold let go): never held. docs/plans/2026-12-08/13 decision 5: its
         // line once per death (build 24 wrote it on 8 frames in a row), with the reason line's budget.
-        if lobby() != Some(LobbyState::Client) && scripted_loss_here() {
+        // Spec 2026-12-09/06 (`scripted_loss_host_dies`): a host whose floor was vetoed dies like the guest: held.
+        if lobby() != Some(LobbyState::Client)
+            && scripted_loss_here()
+            && floor_vetoed()
+            && LOSS_DEATH_LOGGED.swap(crate::world_load::seq().wrapping_add(1), Ordering::Relaxed) != crate::world_load::seq().wrapping_add(1)
+            && loss_line()
+        {
+            log::info!("scripted_loss: the host's real death in the scripted loss (floor 4290 vetoed) - held like any boss death while a partner fights on");
+        }
+        if lobby() != Some(LobbyState::Client) && scripted_loss_here() && !floor_vetoed() {
             if skip_line(Skip::ScriptedLoss) {
                 log::info!("boss_rules: died in a scripted loss (map {:#x}) — the game's own story runs, not held", own_block().unwrap_or(0));
             }

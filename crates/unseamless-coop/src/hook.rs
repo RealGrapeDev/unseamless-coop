@@ -345,6 +345,8 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     // The float argument travels in xmm1 (forwarded as an f32 in the second position).
     ("spectate_hud: the HUD gauge fill", 4, 3),
     ("spirit_share: the spirit share create read", 4, 2),
+    // Spec 2026-12-09/03 (PORT item 160): the 0x4E reader's element check, rcx only (a probe: the answer is unchanged).
+    ("spirit_share: the 0x4E element check (log)", 1, 1),
     ("stay_connected: leave_session (site A)", 4, 1),
     ("travel: the follow dialog's text lookup", 2, 2),
     // The float argument travels in xmm2 (forwarded as an f32 in the third position); the game passes rcx, edx, xmm2.
@@ -415,6 +417,7 @@ mod tests {
             ("talk_sync: talk command 129 (dismiss)", crate::talk_sync::DISMISS_FORWARDS),
             ("sign_watch: the sign context", 4 + crate::sign_watch::CONTEXT_STACK_SLOTS),
             ("parry_sole: enemy slot 9 (parry test)", <crate::parry_sole::Slot9Fn as Arity>::ARGS),
+            ("spirit_share: the 0x4E element check (log)", <crate::spirit_share::BlockCheckFn as Arity>::ARGS),
             ("melina_mirror: grace talk character placement", crate::melina_mirror::PLACE_FORWARDS),
         ];
         for (name, body) in tied {

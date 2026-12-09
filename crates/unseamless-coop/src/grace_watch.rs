@@ -524,6 +524,13 @@ fn grace_here() -> Option<(u32, f32)> {
     .flatten()
 }
 
+/// The grace this game's player rests at (its respawn id, the distance in m), for solo_rules' guest-rest probe (spec
+/// 2026-12-09/01).
+pub(crate) fn rest_grace() -> Option<(u32, f32)> {
+    grace_here()
+}
+
+/// From solo_rules' rest hook: this game's player (a guest) rested at a grace in the host's world. The
 /// From solo_rules' rest hook: this game's player (a guest) rested at a grace in the host's world. The
 /// moment the rest's respawn point matters: written now if the game did not set it to this grace.
 pub fn on_guest_rest() {

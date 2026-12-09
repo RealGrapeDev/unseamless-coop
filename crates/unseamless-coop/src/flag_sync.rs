@@ -2204,7 +2204,10 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         | crate::sign_watch::KIND_SIGN_SUMMON
         | crate::sign_watch::KIND_SIGN_RESULT
         | crate::sign_watch::KIND_SIGN_PLACED
-        | crate::sign_watch::KIND_SIGN_GONE => crate::sign_watch::on_progress(e, lobby),
+        | crate::sign_watch::KIND_SIGN_GONE
+        // docs/plans/2026-12-09/07 (append-only, kinds 73-74): the host's sign availability, a guest's area word.
+        | crate::sign_watch::KIND_SIGN_AVAILABLE
+        | crate::sign_watch::KIND_REGION_IN => crate::sign_watch::on_progress(e, lobby),
         // Another game's combat hello (docs/plans/2026-12-07/02-combat-capabilities.md): what it can do.
         crate::combat_caps::KIND_COMBAT_HELLO => crate::combat_caps::on_hello(e.from, &e.who),
         // A parry claim word (or a riposte word) and an owner's answer word, log only
@@ -2223,6 +2226,8 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         crate::spirit_share::KIND_SPIRIT_ROOM => crate::spirit_share::on_room(e.id),
         // Spec 06 after its review (append-only, kind 69): the host's spirit slot for one guest.
         crate::features::summons::KIND_SPIRIT_SLOT => crate::features::summons::on_slot(e.id, &e.who),
+        // docs/plans/2026-12-09/02 (append-only, kind 72): a guest's distance start word, or the host's refusal of one.
+        crate::boss_start::KIND_DISTANCE_START => crate::boss_start::on_distance_word(e.from, e.id, &e.who),
         // Another game's own boss kill: its felled banner type for a player here that was not near (spec
         // 2026-12-08/09 decision 6).
         crate::game_banner::KIND_BOSS_BANNER => crate::game_banner::on_kill_word(e.from, e.id, &e.who),

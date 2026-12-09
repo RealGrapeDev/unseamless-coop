@@ -341,9 +341,116 @@ pub fn lua_event_full(head: &[u8]) -> Option<(u32, u32, u32, u32)> {
     Some((word(0)?, word(4)?, word(8)?, word(12)?))
 }
 
+/// docs/plans/2026-12-09/08 decision 3 (owner decision 8, PORT item 165): a near partner's discovery gets the game's
+/// banner, then our text "<who> discovered <place>" this long after it.
+pub const TEXT_AFTER_BANNER: Duration = Duration::from_secs(2);
+
+/// When our text follows a decision (pure): after [`TEXT_AFTER_BANNER`] for a banner, at once for the text alone,
+/// never for a skip.
+pub fn text_after(show: GraceShow) -> Option<Duration> {
+    match show {
+        GraceShow::Banner => Some(TEXT_AFTER_BANNER),
+        GraceShow::Text => Some(Duration::ZERO),
+        GraceShow::Skip(_) => None,
+    }
+}
+
+/// Same spec, decisions 1-2 (live switch `partner_touch_request`): partner touches waiting for their grace's block.
+pub const TOUCH_PENDING_MAX: usize = 16;
+/// A partner touch is tried this many times at most (a request the grace's own check did not take is tried again after
+/// its read-back).
+pub const TOUCH_TRIES: u8 = 3;
+/// The read-back of a requested grace's list entry this long after the request.
+pub const TOUCH_READBACK: Duration = Duration::from_secs(3);
+
+/// What this game does with a partner's grace touch now (decisions 1-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchStep {
+    /// Set the game's touch request for it this frame.
+    Request,
+    /// Keep it for a later frame (its block not loaded, the player not ready, another request this frame).
+    Wait(&'static str),
+    /// Forget it.
+    Drop(&'static str),
+}
+
+impl TouchStep {
+    pub fn text(self) -> &'static str {
+        match self {
+            TouchStep::Request => "request",
+            TouchStep::Wait(why) | TouchStep::Drop(why) => why,
+        }
+    }
+}
+
+/// The step for one partner touch (pure): the switch on, a session (host or guest), a grace (a BonfireWarpParam entity),
+/// not requested yet, the player ready, the grace's block loaded (the request lasts one frame: the game copies it to the
+/// latch its grace checks read and clears it; a grace whose check does not run that frame is not lit), and no other
+/// request pending this frame (`pending` = the request word is neither 0 nor -1 nor this entity).
+pub fn touch_step(switch: bool, session: bool, grace: bool, done: bool, ready: bool, block_loaded: Option<bool>, pending: bool) -> TouchStep {
+    if !switch {
+        TouchStep::Drop("partner_touch_request off")
+    } else if !session {
+        TouchStep::Drop("no session")
+    } else if !grace {
+        TouchStep::Drop("not a grace")
+    } else if done {
+        TouchStep::Drop("already requested")
+    } else if !ready {
+        TouchStep::Wait("the player is not ready")
+    } else if block_loaded != Some(true) {
+        TouchStep::Wait(if block_loaded.is_none() { "the loaded blocks are not read" } else { "its block is not loaded" })
+    } else if pending {
+        TouchStep::Wait("another request this frame")
+    } else {
+        TouchStep::Request
+    }
+}
+
+/// Whether a requested grace's list entry shows it lit the game's way (pure): in this game's list with the level talk
+/// env 38 reads (+0x12) above 0. None (the list not read) is not judged.
+pub fn entry_lit(item: Option<Option<[u8; 3]>>) -> Option<bool> {
+    match item {
+        Some(Some([_, _, level])) => Some(level as i8 > 0),
+        Some(None) => Some(false),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/plans/2026-12-09/08 decision 3: near -> the banner, then our text 2 s later; far -> our text at once; a skip
+    /// -> nothing.
+    #[test]
+    fn near_gives_banner_then_text() {
+        let near = grace_banner(false, false, false, false, Some(true));
+        assert_eq!(near, GraceShow::Banner);
+        assert_eq!(text_after(near), Some(Duration::from_secs(2)));
+        let far = grace_banner(false, false, false, false, Some(false));
+        assert_eq!(text_after(far), Some(Duration::ZERO));
+        assert_eq!(text_after(grace_banner(false, false, true, false, Some(true))), None, "lit before");
+        assert_eq!(text_after(grace_banner(true, false, false, false, Some(true))), None, "own touch");
+    }
+
+    /// Same spec, decisions 1-2: a partner's touch is requested once, only with its block loaded and the player ready.
+    #[test]
+    fn a_partner_touch_is_requested_once_its_block_is_loaded() {
+        assert_eq!(touch_step(true, true, true, false, true, Some(true), false), TouchStep::Request);
+        assert_eq!(touch_step(false, true, true, false, true, Some(true), false), TouchStep::Drop("partner_touch_request off"));
+        assert_eq!(touch_step(true, false, true, false, true, Some(true), false), TouchStep::Drop("no session"));
+        assert_eq!(touch_step(true, true, false, false, true, Some(true), false), TouchStep::Drop("not a grace"));
+        assert_eq!(touch_step(true, true, true, true, true, Some(true), false), TouchStep::Drop("already requested"));
+        assert_eq!(touch_step(true, true, true, false, false, Some(true), false), TouchStep::Wait("the player is not ready"));
+        assert_eq!(touch_step(true, true, true, false, true, Some(false), false), TouchStep::Wait("its block is not loaded"));
+        assert!(matches!(touch_step(true, true, true, false, true, None, false), TouchStep::Wait(_)));
+        assert_eq!(touch_step(true, true, true, false, true, Some(true), true), TouchStep::Wait("another request this frame"));
+        assert_eq!(entry_lit(Some(Some([0, 1, 2]))), Some(true));
+        assert_eq!(entry_lit(Some(Some([10, 1, 0]))), Some(false), "+0x12 at 0: the sit test reads 0");
+        assert_eq!(entry_lit(Some(None)), Some(false), "not in the list");
+        assert_eq!(entry_lit(None), None);
+    }
     use crate::nearby::{Near, NearWhy as Why};
 
     const NEAR: Near = Near { near: true, dist_m: Some(2.0), why: Why::Close };

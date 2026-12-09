@@ -1390,6 +1390,9 @@ pub struct RecordCounts {
     pub unknown_in_record: u32,
     pub not_in_record: u32,
     pub most_past_cap: u32,
+    /// Spec 2026-12-09/04: force parries this game left to a partner, and how many of them its claim followed.
+    pub force_left: u32,
+    pub force_claimed: u32,
 }
 
 impl RecordCounts {
@@ -1408,12 +1411,28 @@ impl RecordCounts {
         self.most_past_cap = self.most_past_cap.max(past_cap);
     }
 
-    /// The scope's summary line (`scope` = "fight" or "load"), or `None` when no claim was received in it.
+    /// Force parries left to a partner (spec 2026-12-09/04), and how many of them a claim followed.
+    pub fn force(&mut self, left: u32, claimed: u32) {
+        self.force_left = self.force_left.saturating_add(left);
+        self.force_claimed = self.force_claimed.saturating_add(claimed);
+    }
+
+    /// The scope's summary line (`scope` = "fight" or "load"), or `None` when no claim was received and no force parry
+    /// was left in it.
     pub fn summary(&self, scope: &str) -> Option<String> {
-        (self.claims > 0).then(|| {
+        (self.claims > 0 || self.force_left > 0).then(|| {
             format!(
-                "combat: claim record this {scope}: {} claims received; lead known {}, lead unknown with the enemy in the record {}, not in the record {}; most enemies near past the {RECORD_MAX} in one walk {}",
-                self.claims, self.lead_known, self.unknown_in_record, self.not_in_record, self.most_past_cap
+                "combat: claim record this {scope}: {} claims received; lead known {}, lead unknown with the enemy in the record {}, not in the record {}; most enemies near past the {RECORD_MAX} in one walk {}{}",
+                self.claims,
+                self.lead_known,
+                self.unknown_in_record,
+                self.not_in_record,
+                self.most_past_cap,
+                if self.force_left > 0 {
+                    format!("; force parries left to a partner {} (a claim followed {})", self.force_left, self.force_claimed)
+                } else {
+                    String::new()
+                }
             )
         })
     }
@@ -1655,11 +1674,37 @@ pub fn sole_check(s: &EnemyState, already: bool, scripted_now: bool) -> Result<(
     Ok(())
 }
 
+/// The hit test's two calls of the parry test (slot 9), by the return address `[rsp]` at the hook's entry
+/// (docs/plans/2026-12-09/04-force-parry-one-verdict.md, PORT item 161).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoleSite {
+    /// The parry block (base+0x44B53B).
+    Parry,
+    /// The defender's force-parry block (base+0x44B2E8).
+    ForceParry,
+}
+
+/// Which of the hit test's parry-test calls returns to `ret_rva` (pure; `sites` = the parry block's and the force-parry
+/// block's return addresses, image-relative, in that order); any other caller is `None` (vanilla).
+pub fn sole_return_site(ret_rva: usize, sites: &[usize; 2]) -> Option<SoleSite> {
+    if ret_rva == sites[0] {
+        Some(SoleSite::Parry)
+    } else if ret_rva == sites[1] {
+        Some(SoleSite::ForceParry)
+    } else {
+        None
+    }
+}
+
 /// What the slot-9 hook knows about one call (decision 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SoleGate {
     /// The call returns to the parry block (`[rsp]` = base+0x44B53B), not the force-parry block.
     pub at_parry_block: bool,
+    /// The call returns to the defender's force-parry block (`[rsp]` = base+0x44B2E8; spec 2026-12-09/04).
+    pub at_force_parry_block: bool,
+    /// Live switch `force_parry_sole` on (spec 2026-12-09/04): the force-parry block is a sole site too.
+    pub force_switch_on: bool,
     /// The parrier (rdx) is a player character that is not this game's main player.
     pub parrier_copy: bool,
     /// That copy's peer has a fresh hello offering `PARRY_SOLE` and this game offers it ([`pair`]).
@@ -1673,9 +1718,48 @@ pub struct SoleGate {
 }
 
 /// Whether the slot-9 hook returns the vanilla "no parry" without calling the game (pure): only for a fresh sole peer's
-/// copy at the parry block, on an enemy this game runs, with the switch on and the breaker not tripped.
+/// copy at the parry block (or, with `force_parry_sole` on, the defender's force-parry block: spec 2026-12-09/04, which
+/// reverses 2026-12-08/05 decision 5), on an enemy this game runs, with the switch on and the breaker not tripped.
 pub fn suppress(g: SoleGate) -> bool {
-    g.at_parry_block && g.parrier_copy && g.peer_sole && g.parried_enemy_here && g.switch_on && !g.tripped
+    let site = g.at_parry_block || (g.at_force_parry_block && g.force_switch_on);
+    site && g.parrier_copy && g.peer_sole && g.parried_enemy_here && g.switch_on && !g.tripped
+}
+
+/// How long the enemy's owner waits for a partner's claim after leaving a force parry to it, for its line (spec
+/// 2026-12-09/04).
+pub const FORCE_CLAIM_WAIT_MS: u64 = 1_500;
+/// A claim this long before the force parry was left still counts as its claim (the side channel can beat the hit test).
+pub const FORCE_CLAIM_EARLY_MS: u64 = 500;
+
+/// What became of a force parry left to a partner (pure, spec 2026-12-09/04): its claim arrived (ms after the left
+/// parry, 0 when it came first), none within [`FORCE_CLAIM_WAIT_MS`], or still waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForceClaim {
+    Waiting,
+    Arrived(u64),
+    None,
+}
+
+/// The outcome of one left force parry at `now` (monotonic ms): the first claim of the same peer for the same enemy at
+/// or after `left_at - FORCE_CLAIM_EARLY_MS` within the wait; `claims` are (peer, enemy, arrival).
+pub fn force_claim(left_at: u64, peer: u64, enemy: u64, claims: &[(u64, u64, u64)], now: u64) -> ForceClaim {
+    let from = left_at.saturating_sub(FORCE_CLAIM_EARLY_MS);
+    let until = left_at.saturating_add(FORCE_CLAIM_WAIT_MS);
+    let first = claims.iter().filter(|(p, e, at)| *p == peer && *e == enemy && *at >= from && *at <= until).map(|(_, _, at)| *at).min();
+    match first {
+        Some(at) => ForceClaim::Arrived(at.saturating_sub(left_at)),
+        None if now > until => ForceClaim::None,
+        None => ForceClaim::Waiting,
+    }
+}
+
+/// The force line's claim words (pure).
+pub fn force_claim_words(c: ForceClaim) -> String {
+    match c {
+        ForceClaim::Arrived(ms) => format!("claim arrived {ms} ms later"),
+        ForceClaim::None => format!("claim none in {FORCE_CLAIM_WAIT_MS} ms"),
+        ForceClaim::Waiting => "claim not yet".to_string(),
+    }
 }
 
 /// Why the breaker tripped.
@@ -1832,6 +1916,125 @@ pub fn sole_link_live(linked: bool, heard_ago_ms: Option<u64>) -> bool {
 /// [`LEAD_MATCH_MS`] after the start (the two clocks of one frame) and at most [`PARRY_START_NEAR_MS`] before it.
 pub fn parry_near_start(marks: &[u64], start_ms: u64) -> bool {
     marks.iter().any(|&m| m <= start_ms.saturating_add(u64::from(LEAD_MATCH_MS)) && m.saturating_add(PARRY_START_NEAR_MS) >= start_ms)
+}
+
+// ---- crit co-op: hits on a thrown enemy and its window (docs/plans/2026-12-09/05-crit-coop-hits-and-stance.md, PORT 162)
+
+/// One hit at the may-hit's invincibility test of the hit test's normal-hit call (the input of [`thrown_hit_allowed`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThrownHit {
+    /// Crit co-op opens hits now: the host-synced setting, `crit_every_enemy` and a session.
+    pub gate_on: bool,
+    /// Live switch `crit_thrown_hits`.
+    pub switch_on: bool,
+    /// The hit test's normal-hit call of the may-hit (not its parry, force-parry or bullet calls).
+    pub normal_hit: bool,
+    /// The attacker is a `PlayerIns` (this player or a partner's copy).
+    pub attacker_player: bool,
+    /// The attacker is the enemy's thrower (by its handle, or a player whose own throw node says thrower).
+    pub by_thrower: bool,
+    pub victim_player: bool,
+    pub victim_friendly: bool,
+    /// The enemy's throw node state (4/6: thrown).
+    pub throw: u8,
+}
+
+/// Whether the other player's hit goes past the may-hit's invincibility test of a thrown enemy (pure, decision 1): the
+/// gate_verdict case only, while the enemy is thrown (4/6); everything else keeps the game's answer.
+pub fn thrown_hit_allowed(v: ThrownHit) -> bool {
+    v.gate_on && v.switch_on && v.normal_hit && v.attacker_player && !v.by_thrower && !v.victim_player && !v.victim_friendly && matches!(v.throw, 4 | 6)
+}
+
+/// The crit window after a get-up is closed at the latest this long after the get-up (a guard: bit 3 is the crit's
+/// own TAE flag, so it normally drops well before).
+pub const CRIT_WINDOW_MAX_MS: u64 = 8_000;
+
+/// Whether an enemy's crit window is open this frame (pure, decision 3): while it is thrown (node 4/6), then while the
+/// crit flag (action-modifier bit 3, action 67) stays up after the get-up; a window once closed opens again only with a
+/// new throw (no fixed tail).
+pub fn crit_window_open(node: u8, bit3: bool, was_open: bool) -> bool {
+    matches!(node, 4 | 6) || (was_open && bit3)
+}
+
+/// The first of the game's tests that would refuse a hit on a thrown enemy, as the probe predicts it from the same
+/// fields (static, 2.7.2.0, PORT item 162: the hit test `0x14044AF50`'s early exits and the may-hit `0x1404449D0`'s
+/// invincibility test, the victim's vtable slot `+0x1D8`, `0x1403F3DC0` for enemies).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitExit {
+    /// The victim's `ChrIns+0x538` bit 3 (a debug flag word).
+    Debug,
+    /// The damage struct's `+0x54` reads 3.
+    Kind3,
+    /// The struct's kind (`+0x34`) is 0x40 or more: the parry block, not the normal hit.
+    Parry,
+    /// Action-modifier bit 0 (perfect invincibility), 1 (dodging), 5 (pve-only i-frames) or 4 (jump frames).
+    Invincible(u8),
+    /// `ChrIns+0x1C5` bit 4.
+    ChrFlag,
+    /// The action-flag module's `+0x210` bit 0.
+    Flag210,
+    /// None of these: the hit reaches the team test and slot 7.
+    None,
+}
+
+impl HitExit {
+    /// The probe's counter index (0..=8) and its words.
+    pub fn index(self) -> usize {
+        match self {
+            HitExit::Debug => 0,
+            HitExit::Kind3 => 1,
+            HitExit::Parry => 2,
+            HitExit::Invincible(0) => 3,
+            HitExit::Invincible(1) => 4,
+            HitExit::Invincible(5) => 5,
+            HitExit::Invincible(_) => 6,
+            HitExit::ChrFlag => 7,
+            HitExit::Flag210 => 8,
+            HitExit::None => 9,
+        }
+    }
+
+    pub const COUNT: usize = 10;
+
+    pub fn words_at(i: usize) -> &'static str {
+        ["debug flag", "kind 3", "parry kind", "bit 0 (perfect invincibility)", "bit 1 (dodging)", "bit 5 (pve-only i-frames)", "bit 4 (jump frames)", "chr flag 0x1C5", "flag 0x210", "none"]
+            .get(i)
+            .copied()
+            .unwrap_or("?")
+    }
+}
+
+/// The predicted exit (pure), in the game's order: the hit test's debug and kind tests, the parry kind, then the
+/// may-hit's invincibility test (bit 0, the chr flag, bit 1, bit 5, bit 4; bits 4 and 5 are conditional in the game, so
+/// they are "would refuse" at most), then the action-flag module's `+0x210` bit 0.
+pub fn hit_exit(debug_flags: u32, kind54: u32, kind34: i32, word: u64, chr_1c5: u8, flag210: u8) -> HitExit {
+    if debug_flags & 8 != 0 {
+        HitExit::Debug
+    } else if kind54 == 3 {
+        HitExit::Kind3
+    } else if kind34 >= 0x40 {
+        HitExit::Parry
+    } else if word & 1 != 0 {
+        HitExit::Invincible(0)
+    } else if chr_1c5 & 0x10 != 0 {
+        HitExit::ChrFlag
+    } else if word & 2 != 0 {
+        HitExit::Invincible(1)
+    } else if word & 0x20 != 0 {
+        HitExit::Invincible(5)
+    } else if word & 0x10 != 0 {
+        HitExit::Invincible(4)
+    } else if flag210 & 1 != 0 {
+        HitExit::Flag210
+    } else {
+        HitExit::None
+    }
+}
+
+/// The stance an opened hit leaves in (pure, decision 4): with `crit_stance_kept` on the stance damage is zeroed (the
+/// HP damage is untouched), so it takes 0; off, its own value.
+pub fn opened_stance(stance_damage: f32, kept: bool) -> f32 {
+    if kept { 0.0 } else { stance_damage.max(0.0) }
 }
 
 #[cfg(test)]
@@ -2752,7 +2955,61 @@ mod tests {
     // Plan 2026-12-08/05: one parry verdict.
 
     fn gate() -> SoleGate {
-        SoleGate { at_parry_block: true, parrier_copy: true, peer_sole: true, parried_enemy_here: true, switch_on: true, tripped: false }
+        SoleGate {
+            at_parry_block: true,
+            at_force_parry_block: false,
+            force_switch_on: true,
+            parrier_copy: true,
+            peer_sole: true,
+            parried_enemy_here: true,
+            switch_on: true,
+            tripped: false,
+        }
+    }
+
+    /// Spec 2026-12-09/04: the force-parry block's return is a sole site (the parry block's stays one); any other caller
+    /// of slot 9 is not.
+    #[test]
+    fn the_force_parry_return_is_a_sole_site() {
+        const SITES: [usize; 2] = [0x44_b53b, 0x44_b2e8];
+        assert_eq!(sole_return_site(0x44_b53b, &SITES), Some(SoleSite::Parry));
+        assert_eq!(sole_return_site(0x44_b2e8, &SITES), Some(SoleSite::ForceParry));
+        assert_eq!(sole_return_site(0x44_b2e9, &SITES), None);
+        assert_eq!(sole_return_site(0, &SITES), None);
+        let force = SoleGate { at_parry_block: false, at_force_parry_block: true, ..gate() };
+        assert!(suppress(force), "a sole copy's force parry is left to its game");
+        assert!(!suppress(SoleGate { force_switch_on: false, ..force }), "force_parry_sole off: build 25");
+        assert!(suppress(SoleGate { force_switch_on: false, ..gate() }), "the parry block does not need force_parry_sole");
+        assert!(!suppress(SoleGate { switch_on: false, ..force }), "parry_claims off: vanilla");
+        assert!(!suppress(SoleGate { tripped: true, ..force }));
+    }
+
+    /// Spec 2026-12-09/04: a defender that is not a sole partner's copy keeps the vanilla force parry (and parry).
+    #[test]
+    fn a_non_sole_defender_keeps_vanilla() {
+        let force = SoleGate { at_parry_block: false, at_force_parry_block: true, ..gate() };
+        for g in [
+            SoleGate { parrier_copy: false, ..force },
+            SoleGate { peer_sole: false, ..force },
+            SoleGate { parried_enemy_here: false, ..force },
+            SoleGate { at_force_parry_block: false, ..force },
+        ] {
+            assert!(!suppress(g), "{g:?}");
+        }
+    }
+
+    /// Spec 2026-12-09/04: the force line waits for the same peer's claim on the same enemy, up to 1500 ms.
+    #[test]
+    fn a_left_force_parry_waits_for_its_claim() {
+        const P: u64 = 7;
+        const E: u64 = 0x10;
+        assert_eq!(force_claim(10_000, P, E, &[], 10_100), ForceClaim::Waiting);
+        assert_eq!(force_claim(10_000, P, E, &[], 11_501), ForceClaim::None);
+        assert_eq!(force_claim(10_000, P, E, &[(P, E, 10_240)], 10_300), ForceClaim::Arrived(240));
+        assert_eq!(force_claim(10_000, P, E, &[(P, E, 9_700)], 10_000), ForceClaim::Arrived(0), "the claim came first");
+        assert_eq!(force_claim(10_000, P, E, &[(P, E, 9_400), (8, E, 10_100), (P, 0x11, 10_100)], 11_600), ForceClaim::None);
+        assert_eq!(force_claim_words(ForceClaim::Arrived(240)), "claim arrived 240 ms later");
+        assert_eq!(force_claim_words(ForceClaim::None), "claim none in 1500 ms");
     }
 
     /// Decision 1: the slot-9 hook returns "no parry" only at the parry block (never the force-parry block), for a
@@ -3018,5 +3275,79 @@ mod tests {
                 "combat: claim record this fight: 5 claims received; lead known 2, lead unknown with the enemy in the record 1, not in the record 2; most enemies near past the 16 in one walk 5"
             )
         );
+        // Spec 2026-12-09/04: force parries left to a partner join the line (and make one alone).
+        c.force(2, 1);
+        assert!(c.summary("fight").is_some_and(|l| l.ends_with("; force parries left to a partner 2 (a claim followed 1)")));
+        let mut f = RecordCounts::default();
+        f.force(1, 0);
+        assert!(f.summary("load").is_some_and(|l| l.contains("0 claims received") && l.ends_with("partner 1 (a claim followed 0)")));
+    }
+
+    /// docs/plans/2026-12-09/05 decision 1 (PORT item 162): the other player's hit on a thrown enemy goes past the
+    /// may-hit's invincibility test; anything else keeps the game's answer.
+    #[test]
+    fn a_non_thrower_hits_a_thrown_enemy() {
+        let hit = ThrownHit { gate_on: true, switch_on: true, normal_hit: true, attacker_player: true, throw: 4, ..ThrownHit::default() };
+        assert!(thrown_hit_allowed(hit));
+        assert!(thrown_hit_allowed(ThrownHit { throw: 6, ..hit }), "a death throw");
+        assert!(!thrown_hit_allowed(ThrownHit { throw: 0, ..hit }), "not thrown: the game's answer (the apply's gate keeps the window)");
+        assert!(!thrown_hit_allowed(ThrownHit { throw: 3, ..hit }), "the thrower itself");
+        assert!(!thrown_hit_allowed(ThrownHit { gate_on: false, ..hit }), "solo or crit co-op off");
+        assert!(!thrown_hit_allowed(ThrownHit { switch_on: false, ..hit }), "crit_thrown_hits off: build 25");
+        assert!(!thrown_hit_allowed(ThrownHit { normal_hit: false, ..hit }), "the parry, force-parry and bullet calls");
+        assert!(!thrown_hit_allowed(ThrownHit { attacker_player: false, ..hit }), "an enemy's hit");
+        assert!(!thrown_hit_allowed(ThrownHit { victim_player: true, ..hit }));
+        assert!(!thrown_hit_allowed(ThrownHit { victim_friendly: true, ..hit }));
+        // The probe's exits, in the game's order.
+        assert_eq!(hit_exit(8, 3, 0, 1, 0, 0), HitExit::Debug);
+        assert_eq!(hit_exit(0, 3, 0, 1, 0, 0), HitExit::Kind3);
+        assert_eq!(hit_exit(0, 0, 0x40, 1, 0, 0), HitExit::Parry);
+        assert_eq!(hit_exit(0, 0, 0, 0x21, 0x10, 1), HitExit::Invincible(0));
+        assert_eq!(hit_exit(0, 0, 0, 0x22, 0x10, 1), HitExit::ChrFlag);
+        assert_eq!(hit_exit(0, 0, 0, 0x22, 0, 1), HitExit::Invincible(1));
+        assert_eq!(hit_exit(0, 0, 0, 0x30, 0, 1), HitExit::Invincible(5));
+        assert_eq!(hit_exit(0, 0, 0, 0x18, 0, 1), HitExit::Invincible(4), "bit 3 (the crit flag) is not read by the hit test");
+        assert_eq!(hit_exit(0, 0, 0, 0x8, 0, 1), HitExit::Flag210);
+        assert_eq!(hit_exit(0, 0, 0, 0x8, 0, 0), HitExit::None);
+        let all = [HitExit::Debug, HitExit::Kind3, HitExit::Parry, HitExit::Invincible(0), HitExit::Invincible(1), HitExit::Invincible(5), HitExit::Invincible(4), HitExit::ChrFlag, HitExit::Flag210, HitExit::None];
+        for (i, e) in all.iter().enumerate() {
+            assert_eq!(e.index(), i);
+            assert_ne!(HitExit::words_at(i), "?");
+        }
+        assert_eq!(HitExit::COUNT, all.len());
+    }
+
+    /// Decision 2: the thrower's own hits stay vanilla, also when this game reads the thrower as a player copy whose
+    /// handle does not match the enemy's `counter_party` (the copy view: a player whose throw node says thrower).
+    #[test]
+    fn the_thrower_copy_stays_vanilla() {
+        let hit = ThrownHit { gate_on: true, switch_on: true, normal_hit: true, attacker_player: true, throw: 4, ..ThrownHit::default() };
+        assert!(!thrown_hit_allowed(ThrownHit { by_thrower: true, ..hit }));
+        assert!(thrown_hit_allowed(ThrownHit { by_thrower: false, ..hit }));
+    }
+
+    /// Decision 3: the window is the thrown phase plus while bit 3 stays up after it; no fixed tail, and a bit 3 seen
+    /// with no throw before it opens nothing. Decision 4: an opened hit takes no stance with `crit_stance_kept`.
+    #[test]
+    fn the_window_closes_with_bit_3() {
+        assert!(crit_window_open(4, false, false), "thrown");
+        assert!(crit_window_open(6, true, false), "a death throw");
+        assert!(crit_window_open(0, true, true), "the get-up with bit 3 up");
+        assert!(!crit_window_open(0, false, true), "bit 3 down: closed");
+        assert!(!crit_window_open(0, true, false), "bit 3 with no throw before it");
+        // A get-up: open while bit 3 lasts, then closed for good.
+        let mut open = false;
+        let frames = [(4, true), (4, true), (0, true), (0, true), (0, false), (0, true)];
+        let seen: Vec<bool> = frames
+            .iter()
+            .map(|&(n, b)| {
+                open = crit_window_open(n, b, open);
+                open
+            })
+            .collect();
+        assert_eq!(seen, vec![true, true, true, true, false, false]);
+        assert_eq!(opened_stance(12.5, true), 0.0);
+        assert_eq!(opened_stance(12.5, false), 12.5);
+        assert_eq!(opened_stance(-1.0, false), 0.0);
     }
 }

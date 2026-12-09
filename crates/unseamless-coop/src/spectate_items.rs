@@ -55,6 +55,18 @@
 //! watch begins and on a change, at most 4 a second ([`KIND_SKILL`]); the spectator hands that id to the game's own
 //! lookup on the same pair at the same site (or leaves a null row: no message yet, or a message with no row), so the
 //! game builds the icon and name itself, and writes the two bytes after the step. Nothing else in the step changes.
+//!
+//! The ammo element (docs/plans/2026-12-09/12-spectating-shows-ammo-and-swaps.md, PORT item 169, live switch
+//! `spectate_ammo`). Static analysis of 2.7.2.0 (read-only): the HUD step builds two ammo descriptors with
+//! `0x14076FE70` (the equipped weapons' ammo), sets the element's shown byte +0x748 to 1 when it found some (else 0, and
+//! the slots are not formatted), and formats the two slots (+0x750, stride 0x148) with the same slot formatter, select
+//! byte 0, its sixth argument the PlayerGameData it passes every slot. The watched player's game captures the shown byte
+//! and the two (id, count) pairs from its own step and sends them in version 2 of the items message; the spectator hands
+//! the formatter descriptors built from them (or formats the two slots itself after the step, with the PlayerGameData
+//! the step passed, when its own player shows no ammo), sets the shown byte, and hides the element for a watched player
+//! with none or a version 1 sender. The swap highlight (decision 2, `spectate_swap_highlight`) is reserved: no change
+//! animation start was found in the step or the formatter; each watched slot change is logged, and on the watched
+//! player's own game the bytes of a changed slot that move in the next second are logged (the probe for the trigger).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -64,7 +76,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
-use unseamless_core::spectate::{ShownSkill, Skill, shown_skill};
+use unseamless_core::spectate::{Ammo, AmmoShow, ItemsMsg, ShownSkill, Skill, ammo_show, shown_skill, slot_changed};
 
 /// Progress kind: this player's bottom-left items (four "id count" pairs: right, left, spell, quick item).
 pub const KIND_ITEMS: u8 = 28;
@@ -129,6 +141,22 @@ const SKILL_LINES: u32 = 50;
 const SLOTS: [(usize, &str); 4] = [(0x4B0, "right weapon"), (0x600, "left weapon"), (0xD0, "spell"), (0x2C0, "quick item")];
 /// A slot's "not in the inventory" byte.
 const MISSING: usize = 0x141;
+/// The HUD's ammo element (spec 2026-12-09/12): its shown byte and its two slots.
+const AMMO_SHOWN: usize = 0x748;
+const AMMO_SLOTS: [usize; 2] = [0x750, 0x750 + 0x148];
+/// The formatter's sixth argument (the PlayerGameData the step passes every slot), at its entry rsp+0x30.
+const FORMAT_PGD_ARG: usize = 0x30;
+/// The ammo and highlight lines of a session.
+const AMMO_LINES: u32 = 60;
+static AMMO_LOGS: AtomicU32 = AtomicU32::new(0);
+const HIGHLIGHT_LINES: u32 = 40;
+static HIGHLIGHT_LOGS: AtomicU32 = AtomicU32::new(0);
+/// The own-slot byte probe: a changed slot's bytes are watched this long, at most this many probe lines a session.
+const SLOT_PROBE_FOR: Duration = Duration::from_secs(1);
+const SLOT_PROBE_LINES: u32 = 20;
+static SLOT_PROBE_LOGS: AtomicU32 = AtomicU32::new(0);
+/// The bytes of a slot the probe compares (two weapon slots are 0x150 apart).
+const SLOT_BYTES: usize = 0x150;
 /// The "next" icons' shown bytes.
 const NEXT_ICONS: [usize; 4] = [0x408, 0x408 + 0x50, 0x218, 0x218 + 0x50];
 
@@ -193,6 +221,13 @@ thread_local! {
     static STEP: Cell<Option<Step>> = const { Cell::new(None) };
     /// The four slots' (id, count) as the HUD step formats them this frame (not spectating).
     static CAPTURE: Cell<[Option<(i32, i32)>; 4]> = const { Cell::new([None; 4]) };
+    /// The two ammo slots' (id, count) as the HUD step formats them this frame (not spectating).
+    static AMMO_CAPTURE: Cell<[Option<(i32, i32)>; 2]> = const { Cell::new([None; 2]) };
+    /// Swap: the PlayerGameData the step passed the formatter, and the ammo slots it handed our descriptors (bits).
+    static STEP_PGD: Cell<usize> = const { Cell::new(0) };
+    static AMMO_SWAPPED: Cell<u8> = const { Cell::new(0) };
+    /// The own-slot byte probe running (game thread).
+    static SLOT_PROBE: RefCell<Option<SlotProbe>> = const { RefCell::new(None) };
     static LAST_CAPTURE: Cell<Option<Items>> = const { Cell::new(None) };
     /// The spectator's built descriptors (game thread only).
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
@@ -203,8 +238,19 @@ thread_local! {
 enum Step {
     /// Not spectating: read this player's own four items.
     Capture { hud: usize },
-    /// Spectating: hand each slot the kept descriptor.
-    Swap { hud: usize, room: usize, fp: i32 },
+    /// Spectating: hand each slot the kept descriptor (`ammo`: what the ammo element shows).
+    Swap { hud: usize, room: usize, fp: i32, ammo: AmmoShow },
+}
+
+/// The own-slot byte probe (spec 2026-12-09/12 decision 2's research): a slot whose item changed, its bytes last frame,
+/// and the offsets that moved since (with how often).
+struct SlotProbe {
+    slot: usize,
+    name: &'static str,
+    change: ((i32, i32), (i32, i32)),
+    until: Instant,
+    last: Vec<u8>,
+    moved: Vec<(u16, u32)>,
 }
 
 /// What the skill site does inside the current HUD step.
@@ -216,10 +262,12 @@ enum SkillStep {
     Swap(ShownSkill),
 }
 
-/// A player's four bottom-left items, in [`SLOTS`] order: (item id as the HUD's descriptor holds it, count); id -1 = none.
+/// A player's four bottom-left items, in [`SLOTS`] order: (item id as the HUD's descriptor holds it, count); id -1 = none;
+/// and its HUD's ammo element (`None`: not read, or a version 1 message).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Items {
     slots: [(i32, i32); 4],
+    ammo: Option<Ammo>,
 }
 
 impl Items {
@@ -243,7 +291,7 @@ struct Cache {
     /// [`POLL_EVERY`]).
     from_here: bool,
     checked: Instant,
-    room: Box<[Desc; 4]>,
+    room: Box<[Desc; 6]>,
     built: usize,
 }
 
@@ -257,14 +305,22 @@ fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
+/// The items message: version 2 with the ammo element when it was read, else version 1 ([`ItemsMsg`]).
 fn encode(i: &Items) -> String {
-    i.slots.iter().map(|(id, n)| format!("{id} {n}")).collect::<Vec<_>>().join(" ")
+    ItemsMsg { slots: i.slots, ammo: i.ammo }.encode()
 }
 
 fn decode(text: &str) -> Option<Items> {
-    let p: Vec<i32> = text.split_whitespace().map(|v| v.parse().ok()).collect::<Option<_>>()?;
-    let p = <[i32; 8]>::try_from(p).ok()?;
-    Some(Items { slots: [(p[0], p[1]), (p[2], p[3]), (p[4], p[5]), (p[6], p[7])] })
+    ItemsMsg::decode(text).map(|m| Items { slots: m.slots, ammo: m.ammo })
+}
+
+/// The ammo part of a line: `shown (a x n, b x m)` or `hidden (why)`.
+fn ammo_text(ammo: Option<Ammo>) -> String {
+    match ammo {
+        None => "hidden (its game sends version 1 or none read)".to_string(),
+        Some(a) if !a.shown => "hidden (none)".to_string(),
+        Some(a) => format!("shown ({:#x} x{}, {:#x} x{})", a.slots[0].0, a.slots[0].1, a.slots[1].0, a.slots[1].1),
+    }
 }
 
 fn code_reads(site: usize, expected: &[u8]) -> bool {
@@ -377,7 +433,7 @@ fn polled(base: usize) -> Option<Items> {
     let pgd = crate::sdk::with_active_main_player(|p| p.player_game_data.as_ptr() as usize).unwrap_or(0);
     let (right, left, spell) = equipment(pgd)?;
     let spell = if spell >= 0 { ((spell & 0x0FFF_FFFF) | 0x4000_0000, 1) } else { (-1, 0) };
-    Some(Items { slots: [weapon(right), weapon(left), spell, own_quick(base, pgd)] })
+    Some(Items { slots: [weapon(right), weapon(left), spell, own_quick(base, pgd)], ammo: None })
 }
 
 /// This player's items now: as its HUD step last formatted them, else read once a second.
@@ -415,6 +471,9 @@ pub fn send_due(started: bool) {
         let Ok(mut last) = LAST_SENT.lock() else { return };
         if !started && *last == Some(items) {
             return;
+        }
+        if (started || last.map(|l| l.ammo) != Some(items.ammo)) && crate::door_watch::take_line(&AMMO_LOGS, AMMO_LINES, "spectate_items: ammo lines") {
+            log::info!("spectate_items: ammo sent to the watching player: {} (items message version {})", ammo_text(items.ammo), if items.ammo.is_some() { 2 } else { 1 });
         }
         *last = Some(items);
         drop(last);
@@ -717,7 +776,7 @@ fn pick_sender(senders: &[(u64, Items)], kept: Option<u64>, here: Option<(i32, i
 /// never empties a slot), else its weapons as this game holds them with no spell and no quick item (until its game's
 /// first message arrives).
 fn resolve(message: Option<Items>, last: Option<Items>, here: Option<(i32, i32)>) -> Option<Items> {
-    message.or(last).or_else(|| here.map(|(right, left)| Items { slots: [weapon(right), weapon(left), (-1, 0), (-1, 0)] }))
+    message.or(last).or_else(|| here.map(|(right, left)| Items { slots: [weapon(right), weapon(left), (-1, 0), (-1, 0)], ammo: None }))
 }
 
 /// The watched character's weapons as this game holds them (packet 0x0C keeps them current).
@@ -745,10 +804,13 @@ fn release_cache() {
     }
 }
 
-/// Builds the four descriptors for `items` into `room`; returns how many were built.
+/// Builds the four descriptors for `items` into `room`, then the two ammo slots' when the watched HUD shows ammo; returns
+/// how many were built.
 fn build(base: usize, items: &Items, room: usize) -> usize {
     let handle = 0u32;
-    for (i, &(id, count)) in items.slots.iter().enumerate() {
+    let ammo = items.ammo.filter(|a| a.shown).map(|a| a.slots);
+    let all: Vec<(i32, i32)> = items.slots.iter().copied().chain(ammo.into_iter().flatten()).collect();
+    for (i, &(id, count)) in all.iter().enumerate() {
         let d = room + i * DESC_SIZE;
         // SAFETY: byte-checked game builders, with the shapes the HUD step uses (descriptor room, item id, count,
         // gaitem handle 0 = no inventory lookup), on the game thread outside any HUD step.
@@ -765,12 +827,14 @@ fn build(base: usize, items: &Items, room: usize) -> usize {
             }
         }
     }
-    items.slots.len()
+    all.len()
 }
 
 /// The kept descriptors for the watched character (rebuilt only when its items or the character change) and the FP
 /// the spell slot is judged by.
-fn prepare(base: usize, hud: usize, chr: usize) -> Option<(usize, i32)> {
+fn prepare(base: usize, hud: usize, chr: usize) -> Option<(usize, i32, AmmoShow)> {
+    let ammo_on = crate::solo_rules::live_spectate_ammo();
+    let show = |items: &Items| ammo_show(ammo_on, items.ammo);
     let fp = match watched_fp(chr) {
         Some(fp) => fp,
         None => crate::sdk::with_active_main_player(|p| {
@@ -785,9 +849,9 @@ fn prepare(base: usize, hud: usize, chr: usize) -> Option<(usize, i32)> {
         && c.generation == generation
         && !(c.from_here && c.checked.elapsed() >= POLL_EVERY)
     {
-        let room = c.room();
+        let (room, ammo) = (c.room(), show(&c.items));
         CACHE.with(|cell| *cell.borrow_mut() = slot);
-        return Some((room, fp));
+        return Some((room, fp, ammo));
     }
     let (kept, last) = (same.and_then(|c| c.sender), same.map(|c| c.items));
     let senders: Vec<(u64, Items)> =
@@ -809,27 +873,50 @@ fn prepare(base: usize, hud: usize, chr: usize) -> Option<(usize, i32)> {
         c.sender = sender;
         c.from_here = from_here;
         c.checked = Instant::now();
-        let room = c.room();
+        let (room, ammo) = (c.room(), show(&c.items));
         CACHE.with(|cell| *cell.borrow_mut() = slot);
-        return Some((room, fp));
+        return Some((room, fp, ammo));
+    }
+    // Spec 2026-12-09/12 decision 2 (reserved): each watched slot that changed its item is logged.
+    if let Some(old) = last {
+        highlight_lines(&old, &items);
     }
     if let Some(old) = slot.take() {
         release(old);
     }
-    let room: Box<[Desc; 4]> = Box::new(std::array::from_fn(|_| Desc([0; DESC_SIZE])));
+    let room: Box<[Desc; 6]> = Box::new(std::array::from_fn(|_| Desc([0; DESC_SIZE])));
     let mut cache = Cache { chr, hud, generation, sender, items, from_here, checked: Instant::now(), room, built: 0 };
     cache.built = build(base, &items, cache.room());
     if LOGS.fetch_add(1, Ordering::Relaxed) < 100 {
         let list = SLOTS.iter().zip(items.slots).map(|((_, name), (id, n))| format!("{name} {id:#x} x{n}")).collect::<Vec<_>>();
         log::info!(
-            "spectate_items: the HUD shows the watched player's items ({}): {}",
+            "spectate_items: the HUD shows the watched player's items ({}): {}; ammo of the watched player {}",
             if from_here { "weapons as this game holds them; no message yet" } else { "its game's message" },
-            list.join(", ")
+            list.join(", "),
+            if ammo_on { ammo_text(items.ammo) } else { "not shown (spectate_ammo off: this player's own)".to_string() }
         );
     }
-    let room = cache.room();
+    let (room, ammo) = (cache.room(), show(&cache.items));
     CACHE.with(|cell| *cell.borrow_mut() = Some(cache));
-    Some((room, fp))
+    Some((room, fp, ammo))
+}
+
+/// The watched slots whose item changed (spec 2026-12-09/12 decision 2, reserved: no highlight is started).
+fn highlight_lines(old: &Items, new: &Items) {
+    let ammo = |i: &Items| i.ammo.filter(|a| a.shown).map(|a| a.slots);
+    let names = SLOTS.iter().map(|(_, n)| *n).chain(["ammo 1", "ammo 2"]);
+    let olds = old.slots.iter().map(|s| Some(*s)).chain(ammo(old).map_or([None, None], |a| [Some(a[0]), Some(a[1])]));
+    let news = new.slots.iter().map(|s| Some(*s)).chain(ammo(new).map_or([None, None], |a| [Some(a[0]), Some(a[1])]));
+    for ((name, o), n) in names.zip(olds).zip(news) {
+        let Some(n) = n else { continue };
+        if slot_changed(o, n) && crate::door_watch::take_line(&HIGHLIGHT_LOGS, HIGHLIGHT_LINES, "spectate_items: slot change lines") {
+            log::info!(
+                "spectate_items: watched slot {name} changed ({:#x} -> {:#x}) - no change highlight (spectate_swap_highlight is reserved, PORT item 169)",
+                o.map_or(-1, |o| o.0),
+                n.0
+            );
+        }
+    }
 }
 
 /// spectate_hud's HUD step hook. Spectating: the step runs with the kept descriptors handed to its four slot calls,
@@ -860,14 +947,22 @@ fn items_around_hud_step(hud: usize, watched: Option<usize>, step: impl FnOnce()
         let _ = catch_unwind(release_cache);
     }
     match swap {
-        Some((room, fp)) => STEP.with(|s| s.set(Some(Step::Swap { hud, room, fp }))),
+        Some((room, fp, ammo)) => {
+            STEP_PGD.with(|p| p.set(0));
+            AMMO_SWAPPED.with(|a| a.set(0));
+            STEP.with(|s| s.set(Some(Step::Swap { hud, room, fp, ammo })));
+        }
         None => {
             CAPTURE.with(|c| c.set([None; 4]));
+            AMMO_CAPTURE.with(|c| c.set([None; 2]));
             STEP.with(|s| s.set(Some(Step::Capture { hud })));
         }
     }
     let ret = step();
     STEP.with(|s| s.set(None));
+    if let Some((room, fp, ammo)) = swap {
+        let _ = catch_unwind(AssertUnwindSafe(|| ammo_after_step(base, hud, room, fp, ammo)));
+    }
     if swap.is_some() {
         for (slot, _) in SLOTS {
             // SAFETY: the HUD's own bytes, right after the HUD step wrote them, on the game thread; the HUD reads them
@@ -879,22 +974,78 @@ fn items_around_hud_step(hud: usize, watched: Option<usize>, step: impl FnOnce()
             unsafe { ((hud + off) as *mut u8).write_volatile(0) };
         }
     } else {
-        let _ = catch_unwind(finish_capture);
+        let _ = catch_unwind(AssertUnwindSafe(|| finish_capture(hud)));
+        let _ = catch_unwind(AssertUnwindSafe(|| slot_probe_step(hud)));
     }
     ret
 }
 
-/// After a HUD step that was not spectating: this player's four items as the game formatted them (OWN is locked only
-/// when they changed).
-fn finish_capture() {
+/// After a spectating HUD step (spec 2026-12-09/12 decision 1): the ammo element shows the watched player's two slots
+/// (formatted here with the step's own PlayerGameData when the step did not format them: this player shows no ammo of
+/// its own), or is hidden; with `spectate_ammo` off it stays the step's.
+fn ammo_after_step(base: usize, hud: usize, room: usize, fp: i32, ammo: AmmoShow) {
+    match ammo {
+        AmmoShow::Own => {}
+        AmmoShow::Hidden => {
+            // SAFETY: the HUD's own ammo shown byte, right after the step wrote it, on the game thread.
+            unsafe { ((hud + AMMO_SHOWN) as *mut u8).write_volatile(0) };
+        }
+        AmmoShow::Watched(_) => {
+            let swapped = AMMO_SWAPPED.with(Cell::get);
+            let pgd = STEP_PGD.with(Cell::get);
+            let mut done = swapped;
+            for (j, slot) in AMMO_SLOTS.iter().enumerate() {
+                if swapped & (1 << j) != 0 || pgd < 0x10000 {
+                    continue;
+                }
+                // SAFETY: the byte-checked slot formatter, called with the shapes the step's own ammo loop uses (the
+                // slot, select 0, usable, the descriptor, FP, the PlayerGameData the step passed it this frame), after
+                // the step on the same thread; the formatter keeps no state; our hook on it does nothing outside a step.
+                unsafe {
+                    std::mem::transmute::<usize, extern "win64" fn(usize, u8, u8, usize, i32, usize) -> u64>(base + FORMAT_OFFSET)(
+                        hud + slot,
+                        0,
+                        1,
+                        room + (4 + j) * DESC_SIZE,
+                        fp,
+                        pgd,
+                    )
+                };
+                done |= 1 << j;
+            }
+            // SAFETY: as above (the shown byte).
+            unsafe { ((hud + AMMO_SHOWN) as *mut u8).write_volatile(u8::from(done == 3)) };
+            if done == 3
+                && swapped != 3
+                && AMMO_FORMATTED_LOGGED.swap(1, Ordering::Relaxed) == 0
+                && crate::door_watch::take_line(&AMMO_LOGS, AMMO_LINES, "spectate_items: ammo lines")
+            {
+                log::info!("spectate_items: the watched player's ammo formatted after the HUD step (this player shows no ammo of its own)");
+            }
+        }
+    }
+}
+
+static AMMO_FORMATTED_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// After a HUD step that was not spectating: this player's four items (and its ammo element) as the game formatted
+/// them (OWN is locked only when they changed).
+fn finish_capture(hud: usize) {
     let seen = CAPTURE.with(Cell::get);
     let [Some(a), Some(b), Some(c), Some(d)] = seen else { return };
-    let items = Items { slots: [a, b, c, d] };
+    let ac = AMMO_CAPTURE.with(Cell::get);
+    let shown = crate::patch::field::<u8>(hud, AMMO_SHOWN) != 0;
+    let ammo = Ammo { shown: shown && ac.iter().all(Option::is_some), slots: [ac[0].unwrap_or((-1, 0)), ac[1].unwrap_or((-1, 0))] };
+    let items = Items { slots: [a, b, c, d], ammo: Some(ammo) };
     OWN_AT_MS.store(now_ms(), Ordering::Relaxed);
-    if LAST_CAPTURE.with(Cell::get) == Some(items) {
+    let before = LAST_CAPTURE.with(Cell::get);
+    if before == Some(items) {
         return;
     }
     LAST_CAPTURE.with(|l| l.set(Some(items)));
+    if let Some(old) = before {
+        slot_probe_start(hud, &old, &items);
+    }
     if let Ok(mut o) = OWN.lock() {
         *o = Some(items);
     }
@@ -903,9 +1054,61 @@ fn finish_capture() {
     }
 }
 
+/// The own-slot byte probe's start: the first slot whose item changed this frame (one probe at a time).
+fn slot_probe_start(hud: usize, old: &Items, new: &Items) {
+    if SLOT_PROBE_LOGS.load(Ordering::Relaxed) >= SLOT_PROBE_LINES || SLOT_PROBE.with(|p| p.try_borrow().map(|p| p.is_some()).unwrap_or(true)) {
+        return;
+    }
+    let Some(i) = (0..4).find(|&i| slot_changed(Some(old.slots[i]), new.slots[i])) else { return };
+    let (slot, name) = SLOTS[i];
+    let last = slot_bytes(hud, slot);
+    SLOT_PROBE.with(|p| {
+        *p.borrow_mut() = Some(SlotProbe { slot, name, change: (old.slots[i], new.slots[i]), until: Instant::now() + SLOT_PROBE_FOR, last, moved: Vec::new() })
+    });
+}
+
+fn slot_bytes(hud: usize, slot: usize) -> Vec<u8> {
+    (0..SLOT_BYTES).map(|o| crate::patch::field::<u8>(hud, slot + o)).collect()
+}
+
+/// After each own HUD step: the probed slot's bytes against last frame's; after a second, one line with the offsets
+/// that moved (how often).
+fn slot_probe_step(hud: usize) {
+    SLOT_PROBE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
+        let Some(p) = guard.as_mut() else { return };
+        let now = slot_bytes(hud, p.slot);
+        for (o, (a, b)) in p.last.iter().zip(&now).enumerate() {
+            if a != b {
+                match p.moved.iter().position(|(off, _)| usize::from(*off) == o) {
+                    Some(k) => p.moved[k].1 += 1,
+                    None if p.moved.len() < 32 => p.moved.push((o as u16, 1)),
+                    None => {}
+                }
+            }
+        }
+        p.last = now;
+        if Instant::now() < p.until {
+            return;
+        }
+        let Some(p) = guard.take() else { return };
+        if crate::door_watch::take_line(&SLOT_PROBE_LOGS, SLOT_PROBE_LINES, "spectate_items: own slot byte probe") {
+            let list: Vec<String> = p.moved.iter().map(|(o, n)| format!("+{o:#x} x{n}")).collect();
+            log::info!(
+                "spectate_items: own slot {} changed ({:#x} -> {:#x}): bytes that moved in the next {} ms: {}",
+                p.name,
+                p.change.0.0,
+                p.change.1.0,
+                SLOT_PROBE_FOR.as_millis(),
+                if list.is_empty() { "none".to_string() } else { list.join(", ") }
+            );
+        }
+    });
+}
+
 /// The slot formatter's entry, inside a HUD step on this thread: a capture reads the game's own descriptor for one of
-/// the four slots (item id and count); a swap gives that call the kept descriptor, "usable" and the watched FP. Every
-/// other call is left as it is.
+/// the four slots or the two ammo slots (item id and count); a swap gives that call the kept descriptor, "usable" and
+/// the watched FP (an ammo slot only when the watched player's ammo is shown). Every other call is left as it is.
 fn on_format(regs: *mut Registers) {
     let Some(step) = STEP.with(Cell::get) else { return };
     // SAFETY: ilhook's registers at the formatter's entry, ours to read or change before it runs.
@@ -913,7 +1116,17 @@ fn on_format(regs: *mut Registers) {
     let hud = match step {
         Step::Capture { hud } | Step::Swap { hud, .. } => hud,
     };
-    let Some(i) = SLOTS.iter().position(|(slot, _)| (r.rcx as usize).wrapping_sub(hud) == *slot) else { return };
+    if let Step::Swap { .. } = step
+        && r.rsp != 0
+    {
+        STEP_PGD.with(|p| p.set(crate::patch::field::<usize>(r.rsp as usize, FORMAT_PGD_ARG)));
+    }
+    let off = (r.rcx as usize).wrapping_sub(hud);
+    if let Some(j) = AMMO_SLOTS.iter().position(|s| *s == off) {
+        on_format_ammo(r, step, j);
+        return;
+    }
+    let Some(i) = SLOTS.iter().position(|(slot, _)| off == *slot) else { return };
     match step {
         Step::Capture { .. } => {
             let d = r.r9 as usize;
@@ -937,18 +1150,47 @@ fn on_format(regs: *mut Registers) {
     }
 }
 
+/// [`on_format`] for ammo slot `j`.
+fn on_format_ammo(r: &mut Registers, step: Step, j: usize) {
+    match step {
+        Step::Capture { .. } => {
+            let d = r.r9 as usize;
+            if d >= 0x10000 {
+                let item = (crate::patch::field::<i32>(d, 0x4c), crate::patch::field::<i32>(d, 0x54));
+                AMMO_CAPTURE.with(|c| {
+                    let mut seen = c.get();
+                    seen[j] = Some(item);
+                    c.set(seen);
+                });
+            }
+        }
+        Step::Swap { room, fp, ammo: AmmoShow::Watched(_), .. } => {
+            r.r9 = (room + (4 + j) * DESC_SIZE) as u64;
+            r.r8 = 1;
+            if r.rsp != 0 {
+                // SAFETY: as in on_format (the FP argument).
+                unsafe { ((r.rsp as usize + 0x28) as *mut i32).write_volatile(fp) };
+            }
+            AMMO_SWAPPED.with(|a| a.set(a.get() | (1 << j)));
+        }
+        Step::Swap { .. } => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn items(right: i32, spell: i32) -> Items {
-        Items { slots: [(right, 1), (7, 1), (spell, 1), (-1, 0)] }
+        Items { slots: [(right, 1), (7, 1), (spell, 1), (-1, 0)], ammo: None }
     }
 
     #[test]
     fn items_round_trip_as_text() {
-        let i = Items { slots: [(2_000_000, 1), (31_000_000, 1), (0x4000_0FA0, 1), (0x4000_03E8, 12)] };
+        let i = Items { slots: [(2_000_000, 1), (31_000_000, 1), (0x4000_0FA0, 1), (0x4000_03E8, 12)], ammo: None };
         assert_eq!(decode(&encode(&i)), Some(i));
+        let v2 = Items { ammo: Some(Ammo { shown: true, slots: [(50_000_000, 40), (-1, 0)] }), ..i };
+        assert_eq!(decode(&encode(&v2)), Some(v2));
         assert_eq!(decode("1 2 3 4 5"), None);
         assert_eq!(decode("1 2 3 4 5 6 7 8 9"), None);
         assert_eq!(decode("1 2 x 4 5 6 7 8"), None);
@@ -975,7 +1217,7 @@ mod tests {
         // A message replaces them.
         assert_eq!(resolve(Some(items(200, 6)), Some(last), Some((100, 7))), Some(items(200, 6)));
         // Before any message: the weapons as this game holds them, no spell or quick item.
-        let bare = Items { slots: [(100, 1), (7, 1), (-1, 0), (-1, 0)] };
+        let bare = Items { slots: [(100, 1), (7, 1), (-1, 0), (-1, 0)], ammo: None };
         assert_eq!(resolve(None, None, Some((100, 7))), Some(bare));
         // A failed read of this game's copy keeps the last items too.
         assert_eq!(resolve(None, Some(last), None), Some(last));
@@ -1089,6 +1331,18 @@ mod tests {
         assert_eq!(&SKILL_EMPTY_PROLOGUE[2..4], &[0x89, 0x01]);
         assert_eq!(&SKILL_EMPTY_PROLOGUE[4..8], &[0x48, 0x89, 0x41, 0x08]);
         assert_eq!(SKILL_EMPTY_ID, 0);
+    }
+
+    /// Spec 2026-12-09/12: the ammo element's slots follow the four item slots' pattern (the step's loop: +0x750, stride
+    /// 0x148) and lie past every other slot this module writes; the room holds the four items and the two ammo slots.
+    #[test]
+    fn the_ammo_slots_are_the_steps_loop() {
+        assert_eq!(AMMO_SLOTS, [0x750, 0x898]);
+        assert!(AMMO_SHOWN < AMMO_SLOTS[0] && SLOTS.iter().all(|(s, _)| *s < AMMO_SHOWN));
+        assert_eq!(std::mem::size_of::<[Desc; 6]>(), 6 * DESC_SIZE);
+        assert_eq!(ammo_text(None), "hidden (its game sends version 1 or none read)");
+        assert_eq!(ammo_text(Some(Ammo { shown: false, slots: [(-1, 0); 2] })), "hidden (none)");
+        assert_eq!(ammo_text(Some(Ammo { shown: true, slots: [(0x10, 5), (-1, 0)] })), "shown (0x10 x5, 0xffffffff x0)");
     }
 
     #[test]

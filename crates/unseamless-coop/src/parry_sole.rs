@@ -5,7 +5,8 @@
 //! - The damage modules' parry test (vtable slot 9, `0x140444E30`; the same function in the plain, enemy and player
 //!   damage modules' vtables) gets an ilhook `Retn` hook. It returns the game's own "no parry" (al = 0, the value every
 //!   false exit of the function returns) without calling the game only when the call returns to the parry block
-//!   (`[rsp]` = base+0x44B53B; the defender's force-parry block's call returns to 0x44B2E8 and stays vanilla), the parrier
+//!   (`[rsp]` = base+0x44B53B; the defender's force-parry block's call returns to 0x44B2E8: vanilla in build 25, a sole
+//!   site too since docs/plans/2026-12-09/04-force-parry-one-verdict.md with live switch `force_parry_sole`), the parrier
 //!   (rdx) is the copy of a partner whose game offers `PARRY_SOLE` in a fresh hello while this game offers it too, and the
 //!   parried (rcx's owner at +0x8) is a non-player character this game runs ([`unseamless_core::combat::suppress`]).
 //!   The partner's own game judged that press; its claim word (kind 49) is applied here.
@@ -28,7 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
-use unseamless_core::combat::{self, LineBudget, Refuse, SoleGate};
+use unseamless_core::combat::{self, ForceClaim, LineBudget, Refuse, SoleGate, SoleSite};
 use unseamless_core::diagnostics::peer_tag;
 use unseamless_core::motion::EventStep;
 
@@ -39,7 +40,9 @@ const SLOT9_OFFSET: usize = 0x1_4044_4e30 - 0x1_4000_0000;
 const SLOT9_PROLOGUE: [u8; 21] =
     [0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x56, 0x41, 0x56, 0x41, 0x57, 0x49, 0x8D, 0x6B, 0xA8, 0x48, 0x81, 0xEC, 0x30, 0x01, 0x00, 0x00];
 /// The return addresses of the hit test's two calls of slot 9 (`call [rax+48h]`): the parry block (suppressed for a
-/// sole partner) and the defender's force-parry block (vanilla, decision 5).
+/// sole partner) and the defender's force-parry block (vanilla by 2026-12-08/05 decision 5; suppressed the same way with
+/// `force_parry_sole` since spec 2026-12-09/04: static, 2.7.2.0, its "no parry" falls through to the destructor and the
+/// hit test's normal path, the latch and the counter call `0x1404455F0` run only after a "parry", PORT item 161).
 const PARRY_TEST_SITE_RVAS: [usize; 2] = [0x44_b53b, 0x44_b2e8];
 /// The 0x0F remote-hit receive (rcx = WorldChrMan), called every frame by WorldChrMan's ChrNetwork task: 18 bytes up to
 /// `lea rbp,[rax-278h]`, no relative operand.
@@ -136,7 +139,16 @@ struct Left {
     enemy: u64,
     anim: (i32, u32),
     copy_anim: (i32, u32),
+    /// At the defender's force-parry block (spec 2026-12-09/04).
+    force: bool,
 }
+
+/// Spec 2026-12-09/04: force parries left to a partner, waiting for its claim (the tick's monotonic ms when taken).
+static FORCE_WAIT: Mutex<Vec<(Left, u64)>> = Mutex::new(Vec::new());
+/// The sole claims claim_watch received lately (peer, enemy, arrival in monotonic ms), for the force line.
+static CLAIMS_SEEN: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+const CLAIMS_SEEN_MAX: usize = 16;
+const FORCE_WAIT_MAX: usize = 16;
 
 static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
 
@@ -259,10 +271,12 @@ fn left_to_partner(r: &Registers) -> bool {
     if base == 0 || r.rsp < 0x10000 || !ON.load(Ordering::Relaxed) {
         return false;
     }
-    let at_parry_block = peek::<usize>(r.rsp as usize) == base + PARRY_TEST_SITE_RVAS[0];
-    if !at_parry_block {
+    // Spec 2026-12-09/04: the parry block, or the defender's force-parry block (`force_parry_sole`).
+    let Some(site) = combat::sole_return_site(peek::<usize>(r.rsp as usize).wrapping_sub(base), &PARRY_TEST_SITE_RVAS) else {
         return false;
-    }
+    };
+    let at_parry_block = site == SoleSite::Parry;
+    let at_force_parry_block = site == SoleSite::ForceParry;
     let tid = crate::combat_watch::thread_id_now();
     let _ = THREAD_SLOT9.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
     let parrier = r.rdx as usize;
@@ -273,6 +287,8 @@ fn left_to_partner(r: &Registers) -> bool {
     let parried = peek::<usize>(r.rcx as usize + DAMAGE_OWNER);
     let gate = SoleGate {
         at_parry_block,
+        at_force_parry_block,
+        force_switch_on: crate::solo_rules::live_force_parry_sole(),
         parrier_copy: crate::combat_watch::is_player_chr(parrier) == Some(true) && parrier != crate::combat_watch::main_player_now(),
         peer_sole: peer != 0,
         parried_enemy_here: crate::combat_watch::is_player_chr(parried) == Some(false) && crate::combat_watch::runs_here_now(parried) == Some(true),
@@ -287,6 +303,7 @@ fn left_to_partner(r: &Registers) -> bool {
         enemy: peek::<u64>(parried + CHR_HANDLE),
         anim: crate::combat_watch::anim_now(parried),
         copy_anim: crate::combat_watch::anim_now(parrier),
+        force: at_force_parry_block,
     };
     match LEFT.try_lock() {
         Ok(mut l) if l.len() < QUEUE_MAX => l.push(left),
@@ -538,7 +555,7 @@ pub fn install(base: usize, on_at_start: bool) {
             std::mem::forget(h);
             SLOT9_HOOKED.store(true, Ordering::Relaxed);
             log::info!(
-                "parry_sole: the parry test hooked at {site:#x} (parry block {:#x}; force-parry block {:#x} vanilla)",
+                "parry_sole: the parry test hooked at {site:#x} (parry block {:#x}; force-parry block {:#x}: left to the partner too while force_parry_sole is on)",
                 base + PARRY_TEST_SITE_RVAS[0],
                 base + PARRY_TEST_SITE_RVAS[1]
             );
@@ -598,6 +615,13 @@ fn work() {
                 q.clear();
                 PENDING_COUNT.store(0, Ordering::Relaxed);
             }
+            // Spec 2026-12-09/04: nothing waits for a claim past the session.
+            if let Ok(mut w) = FORCE_WAIT.try_lock() {
+                w.clear();
+            }
+            if let Ok(mut c) = CLAIMS_SEEN.try_lock() {
+                c.clear();
+            }
             st.lines.new_scope();
             st.link_live = true;
         }
@@ -645,6 +669,17 @@ fn work() {
     let left = LEFT.try_lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
     let now = crate::net_watch::mono_ms();
     for l in left {
+        if l.force {
+            // Spec 2026-12-09/04: its line waits for the partner's claim (or 1500 ms without one).
+            if let Ok(mut w) = FORCE_WAIT.try_lock() {
+                if w.len() >= FORCE_WAIT_MAX {
+                    w.remove(0);
+                    LOST.fetch_add(1, Ordering::Relaxed);
+                }
+                w.push((l, now));
+            }
+            continue;
+        }
         if st.lines.take(now) == EventStep::Write {
             log::info!(
                 "combat: copy parry left to {} (enemy {:#x}, anim {} ({} ms in), copy parry anim {} age {} ms)",
@@ -657,9 +692,53 @@ fn work() {
             );
         }
     }
+    force_lines(st, now);
     let lost = LOST.swap(0, Ordering::Relaxed);
     if lost != 0 && st.lines.take(now) == EventStep::Write {
         log::info!("combat: one parry verdict: {lost} hook records or applies lost (a busy or full queue)");
+    }
+}
+
+/// Spec 2026-12-09/04: claim_watch received a sole claim from `peer` for `enemy` (game thread), for the force line.
+pub(crate) fn claim_seen(peer: u64, enemy: u64) {
+    let now = crate::net_watch::mono_ms();
+    if let Ok(mut c) = CLAIMS_SEEN.try_lock() {
+        c.retain(|(_, _, at)| now.saturating_sub(*at) <= combat::FORCE_CLAIM_WAIT_MS * 2);
+        if c.len() >= CLAIMS_SEEN_MAX {
+            c.remove(0);
+        }
+        c.push((peer, enemy, now));
+    }
+}
+
+/// Spec 2026-12-09/04: each force parry left to a partner gets its line once its claim arrived or 1500 ms passed
+/// (the LEFT budget), and is counted in claim_watch's record summary.
+fn force_lines(st: &mut State, now: u64) {
+    let claims = CLAIMS_SEEN.try_lock().map(|c| c.clone()).unwrap_or_default();
+    let Ok(mut w) = FORCE_WAIT.try_lock() else { return };
+    let mut done = Vec::new();
+    w.retain(|(l, at)| match combat::force_claim(*at, l.peer, l.enemy, &claims, now) {
+        ForceClaim::Waiting => true,
+        c => {
+            done.push((*l, c));
+            false
+        }
+    });
+    drop(w);
+    for (l, c) in done {
+        crate::claim_watch::note_force_left(matches!(c, ForceClaim::Arrived(_)));
+        if st.lines.take(now) == EventStep::Write {
+            log::info!(
+                "combat: force parry left to {} (enemy {:#x}, anim {} ({} ms in), copy parry anim {} age {} ms); {}",
+                peer_tag(l.peer),
+                l.enemy,
+                l.anim.0,
+                l.anim.1,
+                l.copy_anim.0,
+                l.copy_anim.1,
+                combat::force_claim_words(c)
+            );
+        }
     }
 }
 

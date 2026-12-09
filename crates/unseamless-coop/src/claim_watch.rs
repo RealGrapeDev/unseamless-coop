@@ -134,6 +134,17 @@ enum Input {
 }
 
 static INBOX: Mutex<Vec<Input>> = Mutex::new(Vec::new());
+/// Spec 2026-12-09/04: force parries parry_sole left to a partner, and how many a claim followed, since the last tick.
+static FORCE_LEFT: AtomicU32 = AtomicU32::new(0);
+static FORCE_CLAIMED: AtomicU32 = AtomicU32::new(0);
+
+/// Spec 2026-12-09/04: parry_sole's tick resolved one force parry left to a partner (counted in the record summary).
+pub(crate) fn note_force_left(claimed: bool) {
+    FORCE_LEFT.fetch_add(1, Ordering::Relaxed);
+    if claimed {
+        FORCE_CLAIMED.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 fn queue(input: Input) {
     match INBOX.try_lock() {
@@ -568,6 +579,7 @@ fn work() {
     }
     st.fight = fight;
     st.load_seq = load;
+    st.counts.force(FORCE_LEFT.swap(0, Ordering::Relaxed), FORCE_CLAIMED.swap(0, Ordering::Relaxed));
     let word_peer = crate::combat_caps::claim_log_peer();
     let fast_peer = crate::combat_caps::parry_apply_peer();
     // The record walks the character sets and reads characters: only with the main player active and no load of this
@@ -990,6 +1002,8 @@ fn received(st: &mut State, from: u64, claim: FastClaim, carrier: Carrier, at_mo
 /// apply point (its answer follows the result, [`sole_results`]).
 fn sole_received(st: &mut State, from: u64, claim: FastClaim, at_mono: u64) {
     let now = crate::net_watch::mono_ms();
+    // Spec 2026-12-09/04: the force line of a parry left to this peer waits for this.
+    crate::parry_sole::claim_seen(from, claim.handle);
     let (state, _, arrival) = read_state(from, claim.handle);
     let (now_shared, _) = crate::net_watch::shared_clock_ms();
     let ring = st.rings.get(&claim.handle);

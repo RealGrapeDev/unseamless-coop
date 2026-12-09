@@ -303,11 +303,148 @@ pub fn parse_blocks(who: &str) -> Option<Vec<u32>> {
     (blocks.len() <= 8).then_some(blocks)
 }
 
+// ---- the Chapel's scripted loss for a host (docs/plans/2026-12-09/06-chapel-loss-for-both.md, PORT item 163) ----------
+
+/// The SpEffect the Chapel's event applies at the fight's start (build 25: to entity 20000 on the host, about 26 s
+/// before the host was held at 1 HP); vetoed for a host whose partner fights on.
+pub const LOSS_FLOOR_EFFECT: i32 = 4290;
+/// The scripted loss's event and its cutscene (2002[12]: cutscene 10010000 to the Stranded Graveyard's 18002020).
+pub const LOSS_EVENT: u32 = 10_010_030;
+pub const LOSS_CUTSCENE: i32 = 10_010_000;
+
+/// What the scripted loss's rules read for this game (pure input).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LossView {
+    /// Live switch `scripted_loss_host_dies`.
+    pub switch_on: bool,
+    /// This game is the session's host (the world owner with the floor).
+    pub host: bool,
+    /// This player is in a scripted-loss map (the Chapel, 0xA010000).
+    pub loss_map: bool,
+    /// The loss's boss is beaten (10010800).
+    pub boss_beaten: bool,
+    /// Other players alive in this game's world.
+    pub others_alive: u32,
+    /// This player is alive.
+    pub own_alive: bool,
+    /// The floor effect was vetoed in this load.
+    pub vetoed: bool,
+    /// The floor was put back in this load (nobody else alive).
+    pub restored: bool,
+    /// A veto was already followed by a load with the boss not beaten in this session: the next fight is vanilla.
+    pub spent: bool,
+}
+
+/// What the held scripted-loss instruction (10010030's 2002[12]) does this step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LossEnd {
+    /// The boss is beaten: the game's own scene plays for everyone (the normal release).
+    Won,
+    /// Nobody is alive: the wipe's death restart loads, and the load drops the waiting instruction (still answered 0).
+    Wipe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// The game's own handler.
+    Vanilla,
+    /// Answered 0 (asked again next frame): the host is held and a partner fights on.
+    Hold,
+    /// The fight ended.
+    Release(LossEnd),
+}
+
+/// Whether the floor effect's apply is vetoed (pure, decision 1): a living host in the loss's map, boss not beaten,
+/// another player alive, the switch on and not spent. Alone (nobody else alive): vanilla.
+pub fn scripted_loss_veto(v: LossView) -> bool {
+    v.switch_on && v.host && v.loss_map && !v.boss_beaten && v.others_alive > 0 && v.own_alive && !v.spent
+}
+
+/// Whether the floor is put back (pure, decision 4): vetoed in this load, this host alive, nobody else alive, the boss
+/// not beaten: from here the loss is the game's own (the host at 1 HP plays the story move).
+pub fn scripted_loss_restore(v: LossView) -> bool {
+    v.switch_on && v.host && v.loss_map && v.vetoed && !v.restored && v.own_alive && v.others_alive == 0 && !v.boss_beaten
+}
+
+/// Whether this host's floor is off in this load (pure): vetoed and not put back. boss_rules then treats its death as
+/// any boss death (held, spectating) instead of the story's.
+pub fn floor_off(v: LossView) -> bool {
+    v.switch_on && v.host && v.loss_map && v.vetoed && !v.restored
+}
+
+/// The scripted loss instruction's step (pure, decisions 2-3): held while this host is down with the floor off and a
+/// partner fights on; the boss beaten releases it (the scene for everyone); nobody alive leaves it to the wipe's load.
+pub fn scripted_loss_held(v: LossView) -> Hold {
+    if !floor_off(v) {
+        return Hold::Vanilla;
+    }
+    if v.boss_beaten {
+        Hold::Release(LossEnd::Won)
+    } else if v.own_alive {
+        Hold::Vanilla
+    } else if v.others_alive == 0 {
+        Hold::Release(LossEnd::Wipe)
+    } else {
+        Hold::Hold
+    }
+}
+
+/// Whether a veto is spent (pure, the loop guard): a load came after a veto in this session with the boss not beaten
+/// (a wipe's restart, or leaving), so the next Chapel fight keeps the game's floor and its story move.
+pub fn veto_spent(vetoed_load: Option<u32>, load: u32, boss_beaten: bool) -> bool {
+    vetoed_load.is_some_and(|l| l != load) && !boss_beaten
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    /// Spec 2026-12-09/06: the host drops while the guest fights on: the floor is vetoed at the fight's start, the
+    /// host's death is a real one (floor off), and its scene waits while the guest is alive.
+    #[test]
+    fn the_host_dies_while_the_partner_fights() {
+        let start = LossView { switch_on: true, host: true, loss_map: true, others_alive: 1, own_alive: true, ..LossView::default() };
+        assert!(scripted_loss_veto(start));
+        let down = LossView { own_alive: false, vetoed: true, ..start };
+        assert!(floor_off(down));
+        assert_eq!(scripted_loss_held(down), Hold::Hold);
+        assert!(!scripted_loss_restore(down), "a dead host gets no floor back");
+        assert_eq!(scripted_loss_held(LossView { own_alive: true, ..down }), Hold::Vanilla, "alive: the game's own step");
+        assert_eq!(scripted_loss_held(LossView { boss_beaten: true, ..down }), Hold::Release(LossEnd::Won));
+        assert!(!scripted_loss_veto(LossView { switch_on: false, ..start }), "off: build 25");
+        assert!(!scripted_loss_veto(LossView { host: false, ..start }), "a guest has no floor");
+        assert!(!scripted_loss_veto(LossView { loss_map: false, ..start }));
+        assert!(!scripted_loss_veto(LossView { boss_beaten: true, ..start }));
+        assert!(!scripted_loss_veto(LossView { spent: true, ..start }), "the loop guard");
+    }
+
+    /// Alone, or once nobody else is alive, the loss is the game's: no veto, and a vetoed floor comes back.
+    #[test]
+    fn alone_the_loss_is_vanilla() {
+        let alone = LossView { switch_on: true, host: true, loss_map: true, own_alive: true, ..LossView::default() };
+        assert!(!scripted_loss_veto(alone));
+        assert_eq!(scripted_loss_held(alone), Hold::Vanilla);
+        let partner_down = LossView { vetoed: true, ..alone };
+        assert!(scripted_loss_restore(partner_down));
+        let restored = LossView { restored: true, ..partner_down };
+        assert!(!scripted_loss_restore(restored), "once");
+        assert!(!floor_off(restored));
+        assert_eq!(scripted_loss_held(LossView { own_alive: false, ..restored }), Hold::Vanilla, "the floor is back: the story's");
+    }
+
+    /// Nobody alive: the hold ends with the wipe (its load drops the instruction); a later load spends the veto.
+    #[test]
+    fn a_wipe_releases_the_hold() {
+        let wipe = LossView { switch_on: true, host: true, loss_map: true, vetoed: true, ..LossView::default() };
+        assert_eq!(scripted_loss_held(wipe), Hold::Release(LossEnd::Wipe));
+        assert!(veto_spent(Some(7), 8, false));
+        assert!(!veto_spent(Some(7), 7, false), "the same load");
+        assert!(!veto_spent(Some(7), 8, true), "won");
+        assert!(!veto_spent(None, 8, false));
+        assert_eq!(LOSS_FLOOR_EFFECT, 4290);
+    }
 
     #[test]
     fn wipe_owed_only_when_every_other_player_is_down() {

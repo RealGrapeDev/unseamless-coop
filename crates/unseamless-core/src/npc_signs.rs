@@ -26,6 +26,23 @@ pub const KIND_SIGN_RESULT: u8 = 59;
 pub const KIND_SIGN_PLACED: u8 = 60;
 /// A sign the host's scripts deleted (`id` = the NPC entity, `who` = the reason word).
 pub const KIND_SIGN_GONE: u8 = 61;
+/// docs/plans/2026-12-09/07 (live switch `npc_sign_anywhere`, PORT item 164) decision 3: the host's availability of
+/// its NPC signs for a guest (`id` = entries, `who` = [`encode_shown`] with the bool = [`available`]); sent instead of
+/// [`KIND_SIGN_SHOWN`] while the host's switch is on.
+pub const KIND_SIGN_AVAILABLE: u8 = 73;
+/// Same spec, decision 4: a guest's own verdict of a sign event's area test (`id` = the area entity the test measures
+/// from, `who` = [`region_word`]).
+pub const KIND_REGION_IN: u8 = 74;
+/// The common event that places the boss and story NPC signs (PlaceNPCSummonSign 2003[25] at its instruction [11]).
+/// Research R1 (both games' build 25 instruction dumps): its main condition is group 1 = 3[0] (a flag), 3[26] (own
+/// world), 4[7] (the NPC's character backread active) and 3[3] (entity 10000 within 10 m of the event's area entity).
+pub const SIGN_EVENT: u32 = 90005780;
+/// A guest's area word older than this no longer counts on the host (the guest resends while inside every
+/// [`REGION_KEEPALIVE`]).
+pub const REGION_FRESH: Duration = Duration::from_secs(2);
+pub const REGION_KEEPALIVE: Duration = Duration::from_secs(1);
+/// Area words the host keeps (an older entry is dropped first).
+pub const REGION_MAX: usize = 16;
 
 /// The `who` of a guest's ask for the host's whole list.
 pub const ASK: &str = "?";
@@ -144,21 +161,22 @@ impl Summon {
         }
     }
 
-    /// What the guest is told.
-    pub fn message(self) -> &'static str {
+    /// What the guest is told (spec 2026-12-09/07 decision 1, owner decision 7): nothing of ours for a summon (the
+    /// game's own "summoned as a cooperator" row shows), failure texts without "host".
+    pub fn message(self) -> Option<&'static str> {
         match self {
-            Summon::Summoned => "Summoned through the host's world",
-            Summon::PartyFull => "The host's party is full",
-            Summon::AlreadyAsked => "This summon is already answering",
-            Summon::NoSign => "The host no longer sees this sign",
-            Summon::Busy => "The host cannot summon right now",
+            Summon::Summoned => None,
+            Summon::PartyFull => Some("The party is full"),
+            Summon::AlreadyAsked => Some("This summon is already answering"),
+            Summon::NoSign => Some("The sign is gone"),
+            Summon::Busy => Some("Cannot summon right now"),
         }
     }
 }
 
-/// What the guest is told while its request travels, and when no answer came in [`ANSWER_WAIT`].
-pub const MSG_SUMMONING: &str = "Summoning...";
-pub const MSG_NO_ANSWER: &str = "The host did not answer";
+/// What the guest is told when no answer came in [`ANSWER_WAIT`] (no "Summoning..." of ours while the request
+/// travels: the game's own 4058 text shows).
+pub const MSG_NO_ANSWER: &str = "The summon got no answer";
 
 /// The host's answer before it calls the game's summon (pure; the game's own order: party first, then the asked list).
 /// `ready`: alive, loaded, no cutscene; `sign`: its own sign for that NPC is in its map; `shown`: its own game shows
@@ -166,10 +184,16 @@ pub const MSG_NO_ANSWER: &str = "The host did not answer";
 /// `npc_found`: the game's own character lookup the summon dereferences finds the NPC (the summon does not test it). A
 /// read that failed is busy. For an NPC sign the summon `0x1406F8DB0` has no other refusal after its party and asked
 /// tests (static, PORT item 135), so "summoned" here is what the game's call then does.
+///
+/// Spec 2026-12-09/07 decision 2 (`need_shown` false while `npc_sign_anywhere` is on): the host's own shown term is
+/// dropped for a guest's request (research R2: the summon reads no player position or range; its NPC path reads the
+/// party count, the session limit, the asked list and the NPC's lookup only).
+#[allow(clippy::too_many_arguments)]
 pub fn host_answer(
     ready: bool,
     sign: bool,
     shown: bool,
+    need_shown: bool,
     npc_found: bool,
     party: Option<u32>,
     limit: Option<u32>,
@@ -181,7 +205,7 @@ pub fn host_answer(
     if !sign {
         return Summon::NoSign;
     }
-    if !shown || !npc_found {
+    if (need_shown && !shown) || !npc_found {
         return Summon::Busy;
     }
     match (party, limit) {
@@ -193,6 +217,71 @@ pub fn host_answer(
         },
         _ => Summon::Busy,
     }
+}
+
+/// Spec 2026-12-09/07 decision 3: whether the host tells a guest its NPC sign is available (pure): the sign is in the
+/// host's map, the party has room (the session limit read) and the sign was not asked yet; any read that failed is no.
+pub fn available(sign: bool, party: Option<u32>, limit: Option<u32>, asked: Option<bool>) -> bool {
+    sign && matches!((party, limit), (Some(p), Some(l)) if (p as i32) < (l as i32)) && asked == Some(false)
+}
+
+/// A guest's area word (pure): `1:block` while its own test is true, `0:block` when it turned false.
+pub fn region_word(inside: bool, block: u32) -> String {
+    format!("{}:{block}", u8::from(inside))
+}
+
+/// [`region_word`] read back: (inside, the guest's block); None for anything malformed.
+pub fn parse_region_word(s: &str) -> Option<(bool, u32)> {
+    let (i, b) = s.split_once(':')?;
+    let inside = match i {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    Some((inside, b.parse().ok()?))
+}
+
+/// What a guest sends for its own area test this time (pure): an edge always (true or false), and a true verdict
+/// again once [`REGION_KEEPALIVE`] passed since the last word; None: nothing.
+pub fn region_send(last: Option<(bool, Duration)>, inside: bool) -> Option<bool> {
+    match last {
+        None => inside.then_some(true),
+        Some((was, _)) if was != inside => Some(inside),
+        Some((true, age)) if inside && age >= REGION_KEEPALIVE => Some(true),
+        _ => None,
+    }
+}
+
+/// The host's kept area words: (area entity, sender) -> (inside, the sender's block, when).
+#[derive(Clone, Debug, Default)]
+pub struct RegionWords {
+    words: Vec<(u32, u64, bool, u32, Instant)>,
+}
+
+impl RegionWords {
+    pub fn note(&mut self, area: u32, from: u64, inside: bool, block: u32, now: Instant) {
+        self.words.retain(|w| !(w.0 == area && w.1 == from));
+        if self.words.len() >= REGION_MAX {
+            self.words.remove(0);
+        }
+        self.words.push((area, from, inside, block, now));
+    }
+
+    /// A guest inside `area` by a fresh word: (sender, its block, the word's age); None: nobody.
+    pub fn inside(&self, area: u32, now: Instant) -> Option<(u64, u32, Duration)> {
+        self.words.iter().filter(|w| w.0 == area && w.2).map(|w| (w.1, w.3, now.saturating_duration_since(w.4))).find(|w| w.2 <= REGION_FRESH)
+    }
+
+    pub fn clear(&mut self) {
+        self.words.clear();
+    }
+}
+
+/// Whether the host's own area test of the sign event is answered true for a guest (pure): the host's own test was
+/// false (a true one is the game's own), the switch on, this game the session host, the event the sign event, and a
+/// guest inside that area by a fresh word.
+pub fn region_yes(vanilla: bool, switch: bool, host: bool, event: u32, guest_inside: bool) -> bool {
+    !vanilla && switch && host && event == SIGN_EVENT && guest_inside
 }
 
 /// Whether the guest's touch of a sign is sent to the host instead of running its own summon (pure): a session guest,
@@ -746,14 +835,14 @@ mod tests {
         assert!(!forward_touch(true, true, true, true, 0x6F_EF5E), "the add-time path");
         assert!(!forward_touch(true, true, true, true, 0x12_3456), "the host task's own call");
         // The host's answer, in the game's own order.
-        assert_eq!(host_answer(true, true, true, true, Some(2), Some(6), Some(false)), Summon::Summoned);
-        assert_eq!(host_answer(true, true, true, true, Some(6), Some(6), Some(false)), Summon::PartyFull);
-        assert_eq!(host_answer(true, true, true, true, Some(1), Some(6), Some(true)), Summon::AlreadyAsked);
-        assert_eq!(host_answer(true, false, true, true, Some(1), Some(6), Some(false)), Summon::NoSign);
-        assert_eq!(host_answer(false, true, true, true, Some(1), Some(6), Some(false)), Summon::Busy, "dead, loading or a cutscene");
-        assert_eq!(host_answer(true, true, true, false, Some(1), Some(6), Some(false)), Summon::Busy, "the NPC is not loaded");
-        assert_eq!(host_answer(true, true, true, true, None, Some(6), Some(false)), Summon::Busy);
-        assert_eq!(host_answer(true, true, true, true, Some(1), Some(6), None), Summon::Busy);
+        assert_eq!(host_answer(true, true, true, true, true, Some(2), Some(6), Some(false)), Summon::Summoned);
+        assert_eq!(host_answer(true, true, true, true, true, Some(6), Some(6), Some(false)), Summon::PartyFull);
+        assert_eq!(host_answer(true, true, true, true, true, Some(1), Some(6), Some(true)), Summon::AlreadyAsked);
+        assert_eq!(host_answer(true, false, true, true, true, Some(1), Some(6), Some(false)), Summon::NoSign);
+        assert_eq!(host_answer(false, true, true, true, true, Some(1), Some(6), Some(false)), Summon::Busy, "dead, loading or a cutscene");
+        assert_eq!(host_answer(true, true, true, true, false, Some(1), Some(6), Some(false)), Summon::Busy, "the NPC is not loaded");
+        assert_eq!(host_answer(true, true, true, true, true, None, Some(6), Some(false)), Summon::Busy);
+        assert_eq!(host_answer(true, true, true, true, true, Some(1), Some(6), None), Summon::Busy);
         // A request is overdue after ANSWER_WAIT and answered only by its own entity and nonce.
         let t0 = Instant::now();
         let a = Asking { entity: 7, nonce: 3, at: t0 };
@@ -851,9 +940,86 @@ mod tests {
     /// either).
     #[test]
     fn a_sign_the_host_hides_is_not_summoned() {
-        assert_eq!(host_answer(true, true, false, true, Some(1), Some(6), Some(false)), Summon::Busy);
-        assert_eq!(host_answer(true, false, false, true, Some(1), Some(6), Some(false)), Summon::NoSign, "no sign first");
-        assert_eq!(host_answer(false, true, false, true, Some(1), Some(6), Some(false)), Summon::Busy);
+        assert_eq!(host_answer(true, true, false, true, true, Some(1), Some(6), Some(false)), Summon::Busy);
+        assert_eq!(host_answer(true, false, false, true, true, Some(1), Some(6), Some(false)), Summon::NoSign, "no sign first");
+        assert_eq!(host_answer(false, true, false, true, true, Some(1), Some(6), Some(false)), Summon::Busy);
+    }
+
+    /// docs/plans/2026-12-09/07 decision 1: no text of ours for a summon (the game's own row shows); the failure texts
+    /// never name the host.
+    #[test]
+    fn summoned_shows_no_text() {
+        assert_eq!(Summon::Summoned.message(), None);
+        for s in [Summon::PartyFull, Summon::AlreadyAsked, Summon::NoSign, Summon::Busy] {
+            let m = s.message().expect("a failure has a text");
+            assert!(!m.to_lowercase().contains("host"), "{m}");
+        }
+        assert!(!MSG_NO_ANSWER.to_lowercase().contains("host"));
+        assert_eq!(Summon::PartyFull.message(), Some("The party is full"));
+        assert_eq!(Summon::NoSign.message(), Some("The sign is gone"));
+        assert_eq!(Summon::Busy.message(), Some("Cannot summon right now"));
+    }
+
+    /// Same spec, decision 2: with `npc_sign_anywhere` on, a guest's request needs no shown sign on the host (the host
+    /// may be far from it); everything else still decides, in the game's order.
+    #[test]
+    fn a_guest_request_needs_no_shown() {
+        assert_eq!(host_answer(true, true, false, false, true, Some(2), Some(6), Some(false)), Summon::Summoned);
+        assert_eq!(host_answer(true, true, false, true, true, Some(2), Some(6), Some(false)), Summon::Busy, "switch off: build 25");
+        assert_eq!(host_answer(true, true, false, false, false, Some(2), Some(6), Some(false)), Summon::Busy, "the NPC still must be found");
+        assert_eq!(host_answer(true, false, false, false, true, Some(2), Some(6), Some(false)), Summon::NoSign);
+        assert_eq!(host_answer(false, true, false, false, true, Some(2), Some(6), Some(false)), Summon::Busy);
+        assert_eq!(host_answer(true, true, false, false, true, Some(6), Some(6), Some(false)), Summon::PartyFull);
+        assert_eq!(host_answer(true, true, false, false, true, Some(2), Some(6), Some(true)), Summon::AlreadyAsked);
+    }
+
+    /// Same spec, decision 3: available = in the map, room in the party, not asked; a failed read is no.
+    #[test]
+    fn available_needs_room_and_no_ask() {
+        assert!(available(true, Some(2), Some(6), Some(false)));
+        assert!(!available(false, Some(2), Some(6), Some(false)), "no sign");
+        assert!(!available(true, Some(6), Some(6), Some(false)), "party full");
+        assert!(!available(true, Some(2), Some(6), Some(true)), "already asked");
+        assert!(!available(true, None, Some(6), Some(false)));
+        assert!(!available(true, Some(2), None, Some(false)));
+        assert!(!available(true, Some(2), Some(6), None));
+    }
+
+    /// Same spec, decision 4: the guest's area word (edges and a keepalive while inside) and the host's answer, only for
+    /// the sign event, only for a fresh word.
+    #[test]
+    fn a_guest_inside_the_sign_area_counts_on_the_host() {
+        assert_eq!(parse_region_word(&region_word(true, 0xa000000)), Some((true, 0xa000000)));
+        assert_eq!(parse_region_word(&region_word(false, 7)), Some((false, 7)));
+        assert_eq!(parse_region_word("2:7"), None);
+        assert_eq!(parse_region_word("1"), None);
+        let ms = Duration::from_millis;
+        assert_eq!(region_send(None, true), Some(true));
+        assert_eq!(region_send(None, false), None, "nothing to say before the first true");
+        assert_eq!(region_send(Some((true, ms(10))), true), None);
+        assert_eq!(region_send(Some((true, REGION_KEEPALIVE)), true), Some(true), "keepalive");
+        assert_eq!(region_send(Some((true, ms(10))), false), Some(false), "edge out");
+        assert_eq!(region_send(Some((false, ms(5000))), false), None);
+        assert_eq!(region_send(Some((false, ms(10))), true), Some(true), "edge in");
+        let t0 = Instant::now();
+        let mut w = RegionWords::default();
+        w.note(10002722, 5, true, 0xa000000, t0);
+        assert_eq!(w.inside(10002722, t0 + ms(500)), Some((5, 0xa000000, ms(500))));
+        assert_eq!(w.inside(10002722, t0 + REGION_FRESH + ms(1)), None, "stale");
+        assert_eq!(w.inside(10002723, t0), None, "another area");
+        w.note(10002722, 5, false, 0xa000000, t0);
+        assert_eq!(w.inside(10002722, t0), None, "the guest left the area");
+        for i in 0..(REGION_MAX as u32 + 2) {
+            w.note(i, 9, true, 0, t0);
+        }
+        assert_eq!(w.inside(0, t0), None, "oldest dropped");
+        assert!(w.inside(REGION_MAX as u32 + 1, t0).is_some());
+        assert!(region_yes(false, true, true, SIGN_EVENT, true));
+        assert!(!region_yes(true, true, true, SIGN_EVENT, true), "the host's own test was true: the game's own");
+        assert!(!region_yes(false, false, true, SIGN_EVENT, true), "switch off");
+        assert!(!region_yes(false, true, false, SIGN_EVENT, true), "not the host");
+        assert!(!region_yes(false, true, true, 10002860, true), "another event (a boss start is spec 02's)");
+        assert!(!region_yes(false, true, true, SIGN_EVENT, false), "no guest inside");
     }
 
     /// Review of build 24: a host stops sending once no build 24 guest asked for [`ASK_EXPIRE`]; a guest that stays

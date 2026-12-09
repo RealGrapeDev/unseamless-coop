@@ -54,6 +54,8 @@ impl SessionActionsTick {
         timed("cutscene_watch", crate::cutscene_watch::tick);
         // A boss intro by its walker: the host's hold and skip, the guest's phases (docs/plans/2026-12-08/04).
         timed("boss_intro", crate::boss_intro::tick);
+        // A guest's distance start word the host's test never reached is refused (docs/plans/2026-12-09/02).
+        timed("boss_start", crate::boss_start::tick);
         // Packets per player, Steam's link state, frame stalls (log only).
         timed("net_watch", crate::net_watch::tick);
         // Every session message by type (summary; each one while a load is near).

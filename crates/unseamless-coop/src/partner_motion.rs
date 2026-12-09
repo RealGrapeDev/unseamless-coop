@@ -26,6 +26,13 @@
 //! same two-frame floor is written on entry to the apply, for a copy updated every frame (update mode 0 or 1; a mode N of
 //! 2 or more already gives N frames). A log-only hook at the move's snap test (`0x1403D4056`, rdi = the manipulator)
 //! counts the jumps.
+//!
+//! 2026-12-09 (docs/plans/2026-12-09/11-a-riding-partner-looks-right.md decision 3, live switch `rider_no_snap`, PORT
+//! item 168): a rider copy snapped on about 2/3 of its updates while riding (the horse it is linked to moves at the
+//! horse copy's own pace, the rider's samples at ours). A second hook inside the chase's apply, where the error's length
+//! is computed and the time base is about to be read (`0x1403D659B`), gives a rider in the saddle of an active horse copy
+//! (`horse_watch` names them each frame) a time base of at least error / 18 m/s ([`motion::rider_time_base`]), so the
+//! implied speed stays under the game's snap speed. No position is written. A 5 s riding line says what it did.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -151,6 +158,14 @@ const CHASE_RETURN: usize = 0x3D_6A02;
 /// no relative operand; no jump of the image lands inside them (whole-image scan, 2.7.2.0). rdi = the manipulator.
 const CHASE_DONE_OFFSET: usize = 0x1_403d_6a02 - 0x1_4000_0000;
 const CHASE_DONE_PROLOGUE: [u8; 14] = [0x48, 0x8B, 0x87, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x88, 0x90, 0x01, 0x00, 0x00];
+/// docs/plans/2026-12-09/11 decision 3 (static, 2.7.2.0, PORT item 168): inside the chase's apply, reached only from the
+/// "error not tiny" branch, with the error's length in xmm2 (the square root just taken) and the time base +0x148 about
+/// to be read: `movss xmm0,[rbx+148h]`, `comiss xmm10,xmm0`, a short `jae` (14 bytes; ilhook relocates the short jump; no
+/// jump of the image lands inside them, whole-image scan). rbx = the manipulator; the apply's return address sits at
+/// rsp+0x128 there (three pushes and `sub rsp,110h`).
+const RIDER_CHASE_OFFSET: usize = 0x1_403d_659b - 0x1_4000_0000;
+const RIDER_CHASE_PROLOGUE: [u8; 14] = [0xF3, 0x0F, 0x10, 0x83, 0x48, 0x01, 0x00, 0x00, 0x44, 0x0F, 0x2F, 0xD0, 0x73, 0x4C];
+const RIDER_CHASE_RET_AT: usize = 0x128;
 /// The manipulator's owner (ChrIns), its time since the last applied sample, and its jump-to-target flag.
 const MANIP_OWNER: usize = 0xA8;
 const MANIP_TIME: usize = 0x148;
@@ -332,6 +347,7 @@ fn install_chase(base: usize) {
             return;
         }
     }
+    install_rider_chase(base);
     let done = base + CHASE_DONE_OFFSET;
     if !code_reads(done, &CHASE_DONE_PROLOGUE) {
         log::warn!("partner_motion: the chase's return site reads differently at {done:#x} — snaps not counted");
@@ -356,6 +372,163 @@ fn install_chase(base: usize) {
         }
         Err(e) => log::warn!("partner_motion: the chase's return site hook failed: {e:?} — snaps not counted"),
     }
+}
+
+/// Spec 2026-12-09/11 decision 3: the rider time base inside the chase's apply (byte-checked; `rider_no_snap` is read at
+/// every apply, so the live file turns it on and off; the counts run either way).
+fn install_rider_chase(base: usize) {
+    let site = base + RIDER_CHASE_OFFSET;
+    if !code_reads(site, &RIDER_CHASE_PROLOGUE) {
+        log::warn!("partner_motion: the chase's time base read reads differently at {site:#x} - not hooked (riders snap as in build 25)");
+        return;
+    }
+    // SAFETY: 14 byte-checked bytes inside the apply (a load, a compare and a short jump ilhook relocates) that no jump
+    // lands inside; the callback reads rbx's fields, xmm2 and the return address, and writes only the game's own time
+    // field of a remote rider's manipulator, right before the moved load reads it.
+    let hook = unsafe {
+        crate::hook::place_jmp_back(
+            "partner_motion: RIDER_CHASE_OFFSET",
+            site,
+            |regs: *mut ilhook::x64::Registers| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_rider_chase(regs)));
+            },
+            ilhook::x64::CallbackOption::None,
+            ilhook::x64::HookFlags::empty(),
+        )
+    };
+    match hook {
+        Ok(h) => {
+            std::mem::forget(h);
+            let on = if crate::solo_rules::live_rider_no_snap() { "on" } else { "off" };
+            log::info!("partner_motion: the chase's time base read hooked at {site:#x} (riders on an active horse never snap: {on})");
+        }
+        Err(e) => log::warn!("partner_motion: the chase's time base read hook failed: {e:?} - riders snap as in build 25"),
+    }
+}
+
+/// Remote riders in the saddle of an active horse copy (ChrIns) and their horses' handles, set each frame by
+/// `horse_watch` (spec 2026-12-09/11 decision 3).
+static RIDERS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static RIDER_HORSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// The rider chase's counts for the 5 s riding line (taken by it): applies, time bases raised, snaps, the largest error
+/// (f32 bits), the error and time base the last snap was left with (f32 bits).
+static RIDER_APPLIES: AtomicU32 = AtomicU32::new(0);
+static RIDER_RAISED: AtomicU32 = AtomicU32::new(0);
+static RIDER_SNAPS: AtomicU32 = AtomicU32::new(0);
+static RIDER_ERR_MAX: AtomicU32 = AtomicU32::new(0);
+static RIDER_SNAP_ERR: AtomicU32 = AtomicU32::new(0);
+static RIDER_SNAP_T: AtomicU32 = AtomicU32::new(0);
+/// The riding lines of a session.
+const RIDING_LINES_MAX: u32 = 120;
+static RIDING_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// `horse_watch`, each frame (game thread): this frame's remote riders on an active horse copy, (rider, horse handle).
+pub(crate) fn set_riders(riders: &[(usize, u64)]) {
+    for (i, (slot, horse)) in RIDERS.iter().zip(RIDER_HORSES.iter()).enumerate() {
+        let (r, h) = riders.get(i).copied().unwrap_or((0, 0));
+        slot.store(r, Ordering::Relaxed);
+        horse.store(h, Ordering::Relaxed);
+    }
+}
+
+fn is_rider(chr: usize) -> bool {
+    chr >= 0x10000 && RIDERS.iter().any(|r| r.load(Ordering::Relaxed) == chr)
+}
+
+/// Inside the chase's apply (decision 3): a rider in the saddle of an active horse copy, in the per-frame apply, gets a
+/// time base of at least error / 18 m/s. Cheap: atomics, a few reads, one write at most.
+fn on_rider_chase(regs: *mut ilhook::x64::Registers) {
+    // SAFETY: ilhook's saved registers at the site (read only).
+    let r = unsafe { &*regs };
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || r.rsp == 0 || !SESSION_OK.load(Ordering::Relaxed) {
+        return;
+    }
+    if peek::<usize>(r.rsp as usize + RIDER_CHASE_RET_AT) != base + CHASE_RETURN {
+        return;
+    }
+    let manip = r.rbx as usize;
+    if manip < 0x10000 || !is_rider(peek::<usize>(manip + MANIP_OWNER)) {
+        return;
+    }
+    let error = f32::from_bits(r.xmm2 as u32);
+    let field = manip + MANIP_TIME;
+    let t = peek::<f32>(field);
+    RIDER_APPLIES.fetch_add(1, Ordering::Relaxed);
+    if error.is_finite() && error >= 0.0 {
+        RIDER_ERR_MAX.fetch_max(error.to_bits(), Ordering::Relaxed);
+    }
+    let new = if crate::solo_rules::live_rider_no_snap() { motion::rider_time_base(error, t) } else { t };
+    if new.to_bits() != t.to_bits() {
+        // SAFETY: the time field of the manipulator in rbx, read just above; the moved load reads it next.
+        unsafe { (field as *mut f32).write_volatile(new) };
+        RIDER_RAISED.fetch_add(1, Ordering::Relaxed);
+    }
+    if !new.is_finite() || new <= 0.0 || new > motion::SNAP_TIME || error / new > motion::SNAP_SPEED {
+        RIDER_SNAP_ERR.store(error.to_bits(), Ordering::Relaxed);
+        RIDER_SNAP_T.store(new.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// The 5 s riding window (game thread): rider-to-horse distances sampled each frame.
+struct RideWindow {
+    started: Instant,
+    dist_sum: f32,
+    dist_n: u32,
+    dist_max: f32,
+    horse: u64,
+}
+
+static RIDE_WINDOW: Mutex<Option<RideWindow>> = Mutex::new(None);
+
+/// The riding line (pure).
+#[allow(clippy::too_many_arguments)]
+fn riding_text(secs: f32, applies: u32, raised: u32, snaps: u32, err_max: f32, last_snap: Option<(f32, f32)>, dist: Option<(f32, f32)>, horse_rate: Option<f32>, on: bool) -> String {
+    let snap = last_snap.map_or_else(String::new, |(e, t)| format!(" (last at error {e:.2} m, time base {t:.3} s)"));
+    let dist = dist.map_or_else(|| "?".to_string(), |(mean, max)| format!("mean {mean:.2} m max {max:.2} m"));
+    let rate = horse_rate.map_or_else(|| "?".to_string(), |r| format!("{r:.0}/s"));
+    format!(
+        "partner_motion: riding window {secs:.1} s: rider chase applies {applies} ({raised} time bases raised; rider_no_snap {}), snaps {snaps}{snap}, largest error {err_max:.2} m; rider-to-horse distance {dist}; horse 0x04 applies {rate}",
+        if on { "on" } else { "off" }
+    )
+}
+
+/// Each frame: while a remote rider rides an active horse copy, its distance to the horse; every 5 s a riding line.
+fn riding_tick() {
+    let rider = RIDERS[0].load(Ordering::Relaxed);
+    let horse_handle = RIDER_HORSES[0].load(Ordering::Relaxed);
+    let Ok(mut guard) = RIDE_WINDOW.try_lock() else { return };
+    if rider == 0 || !REMOTES.iter().any(|r| r.load(Ordering::Relaxed) == rider) {
+        if guard.take().is_some() {
+            let _ = (RIDER_APPLIES.swap(0, Ordering::Relaxed), RIDER_RAISED.swap(0, Ordering::Relaxed), RIDER_SNAPS.swap(0, Ordering::Relaxed));
+        }
+        return;
+    }
+    let w = guard.get_or_insert_with(|| RideWindow { started: Instant::now(), dist_sum: 0.0, dist_n: 0, dist_max: 0.0, horse: horse_handle });
+    w.horse = horse_handle;
+    if let (Some(a), Some(b)) = (chr_position(rider), crate::horse_watch::chr_by_handle(horse_handle).and_then(chr_position)) {
+        let d = dist(a, b);
+        if d.is_finite() {
+            w.dist_sum += d;
+            w.dist_n += 1;
+            w.dist_max = w.dist_max.max(d);
+        }
+    }
+    let secs = w.started.elapsed().as_secs_f32();
+    if secs < WINDOW {
+        return;
+    }
+    let applies = RIDER_APPLIES.swap(0, Ordering::Relaxed);
+    let raised = RIDER_RAISED.swap(0, Ordering::Relaxed);
+    let snaps = RIDER_SNAPS.swap(0, Ordering::Relaxed);
+    let err_max = f32::from_bits(RIDER_ERR_MAX.swap(0, Ordering::Relaxed));
+    let (se, st) = (RIDER_SNAP_ERR.swap(0, Ordering::Relaxed), RIDER_SNAP_T.swap(0, Ordering::Relaxed));
+    let last_snap = (se != 0 || st != 0).then(|| (f32::from_bits(se), f32::from_bits(st)));
+    let dist = (w.dist_n > 0).then(|| (w.dist_sum / w.dist_n as f32, w.dist_max));
+    if applies > 0 && crate::door_watch::take_line(&RIDING_LINES, RIDING_LINES_MAX, "partner_motion: riding lines") {
+        log::info!("{}", riding_text(secs, applies, raised, snaps, err_max, last_snap, dist, horse_apply_rate(w.horse), crate::solo_rules::live_rider_no_snap()));
+    }
+    *w = RideWindow { started: Instant::now(), dist_sum: 0.0, dist_n: 0, dist_max: 0.0, horse: horse_handle };
 }
 
 /// The enemy copy's record apply (its time base floor) and the move's snap test (the snap count), byte-checked. The
@@ -561,6 +734,14 @@ fn on_chase(regs: *mut ilhook::x64::Registers) {
 /// At the apply's return site (`net_watch`): the apply chose to jump to the target (flag +0x120) for the other player the
 /// window line follows.
 fn on_chase_done(regs: *mut ilhook::x64::Registers) {
+    // Spec 2026-12-09/11: a rider's snap (the riding line), whatever the other switches say.
+    if SESSION_OK.load(Ordering::Relaxed) {
+        // SAFETY: as below (read only).
+        let manip = unsafe { (*regs).rdi } as usize;
+        if manip >= 0x10000 && peek::<u8>(manip + MANIP_SNAP) != 0 && is_rider(peek::<usize>(manip + MANIP_OWNER)) {
+            RIDER_SNAPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let flips = crate::solo_rules::live_copy_flip_watch();
     if !(crate::solo_rules::live_net_watch() || flips) || !SESSION_OK.load(Ordering::Relaxed) {
         return;
@@ -738,6 +919,24 @@ fn chr_state(chr: &ChrIns) -> (i32, (i32, u32)) {
     let anim = &ta.anim_queue[slot];
     let elapsed = if anim.play_time.is_finite() && anim.play_time >= 0.0 { (anim.play_time * 1000.0) as u32 } else { 0 };
     (hp, (anim.anim_id, elapsed))
+}
+
+/// Spec 2026-12-09/11 (ride traces): an other player's current animation id (its TimeAct queue's read entry), or -1 when
+/// it is not one of this frame's active other players.
+pub(crate) fn anim_id(chr: usize) -> i32 {
+    if chr < 0x10000 || !REMOTES.iter().any(|r| r.load(Ordering::Relaxed) == chr) {
+        return -1;
+    }
+    // SAFETY: one of this frame's other players at load status 4 and active (its modules are wired), game thread.
+    chr_state(unsafe { &*(chr as *const ChrIns) }).1.0
+}
+
+/// [`anim_id`] as text (`?` when unknown).
+pub(crate) fn anim_text(chr: usize) -> String {
+    match anim_id(chr) {
+        -1 => "?".to_string(),
+        a => a.to_string(),
+    }
 }
 
 /// The kind of this player's and the other player's HP lines (pure): with `combat_watch` on their own allowance
@@ -1306,6 +1505,7 @@ pub fn tick() {
     let _ = std::panic::catch_unwind(refresh_chase_inputs);
     let _ = std::panic::catch_unwind(events_tick);
     let _ = std::panic::catch_unwind(flip_tick);
+    let _ = std::panic::catch_unwind(riding_tick);
     let _ = std::panic::catch_unwind(|| {
         let Ok(mut guard) = METER.try_lock() else { return };
         let Some((pos, omission)) = partner_position() else {
@@ -1401,6 +1601,22 @@ mod tests {
         assert_eq!(ENEMY_APPLY_RETURN_OFFSET, 0x3D_3D52);
         const { assert!(ENEMY_UPDATE_OFFSET < ENEMY_APPLY_RETURN_OFFSET && ENEMY_APPLY_RETURN_OFFSET < ENEMY_SNAP_OFFSET) };
         assert_eq!((ENEMY_TIME, ENEMY_SNAP), (0x104, 0x100));
+    }
+
+    /// Spec 2026-12-09/11 decision 3: the rider hook sits inside the chase's apply (`0x1403D62B0`..`0x1403D6711`), after
+    /// its entry hook and before its return site; its return address is three pushes and 0x110 bytes up.
+    #[test]
+    fn the_rider_hook_sits_inside_the_apply() {
+        const { assert!(CHASE_OFFSET < RIDER_CHASE_OFFSET && RIDER_CHASE_OFFSET < 0x3D_6711) };
+        assert_eq!(RIDER_CHASE_OFFSET, 0x3D_659B);
+        assert_eq!(RIDER_CHASE_RET_AT, 3 * 8 + 0x110);
+        assert_eq!(&RIDER_CHASE_PROLOGUE[..8], &[0xF3, 0x0F, 0x10, 0x83, 0x48, 0x01, 0x00, 0x00], "movss xmm0,[rbx+MANIP_TIME]");
+        assert_eq!(u32::from_le_bytes(RIDER_CHASE_PROLOGUE[4..8].try_into().unwrap()) as usize, MANIP_TIME);
+        let line = riding_text(5.0, 280, 190, 0, 1.4, None, Some((0.3, 0.9)), Some(60.0), true);
+        assert!(line.contains("applies 280 (190 time bases raised; rider_no_snap on), snaps 0, largest error 1.40 m"), "{line}");
+        assert!(line.contains("distance mean 0.30 m max 0.90 m; horse 0x04 applies 60/s"), "{line}");
+        let snapped = riding_text(5.0, 1, 0, 1, 40.0, Some((40.0, 0.016)), None, None, false);
+        assert!(snapped.contains("snaps 1 (last at error 40.00 m, time base 0.016 s)") && snapped.contains("distance ?"), "{snapped}");
     }
 
     #[test]

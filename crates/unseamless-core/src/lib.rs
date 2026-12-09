@@ -65,6 +65,7 @@ pub mod settings;
 pub mod spectate;
 pub mod spirits;
 pub mod stay_connected;
+pub mod talk_keys;
 pub mod transport;
 pub mod util;
 pub mod wipe;

@@ -532,6 +532,238 @@ impl LineBudget {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Distance starts by any player (docs/plans/2026-12-09/02-a-guest-walks-in-on-margit.md, PORT item 159, live switch
+// `boss_start_distance`, built in build 26 by decision A).
+//
+// Static (2.7.2.0, the dumps of 10002860 in the build 25 logs, both games): Margit's start waits on group 1 = "is my
+// world" (3[26]) AND 3[3] "entity 10000850 within 25.0 m of entity 10000" (instruction 20), OR'd with 3[23] on 10000850
+// (instruction 22), AND flag 10000850 off (3[0], instruction 24); the host/guest split 1003[12] comes after (instruction
+// 27). On a guest "is my world" is 0, so the guest's own game never starts it, but its 3[3] condition is still a
+// condition object with its own verdict (bit 0 of +0x18): the guest's game reports that verdict and the host's game
+// starts the fight on it.
+
+/// EMEVD 3[3] IfEntityInoutsideRadiusOfEntity.
+pub const IN_OUT_RADIUS: (u32, u32) = (3, 3);
+/// How long the host keeps a guest's distance word waiting for its own test (and for the host to be ready).
+pub const DISTANCE_WORD_KEEP: Duration = Duration::from_secs(30);
+/// Words kept by the host at most (one per event).
+pub const DISTANCE_WORDS_MAX: usize = 8;
+/// Event-and-load latches a guest keeps at most.
+pub const DISTANCE_LATCHES_MAX: usize = 64;
+
+/// Whether an event's instruction list is a boss start a distance test can start (pure): it shows a boss bar
+/// (2003[11]), turns a character's AI on (2004[1]) and tests an entity's distance (3[3]). Margit (10002860) is one; the
+/// fog gate 9005800 and the common enemy wake-ups are not (no bar).
+pub fn is_distance_start(ids: &[(u32, u32)]) -> bool {
+    ids.contains(&BOSS_BAR) && ids.contains(&AI_ON) && ids.contains(&IN_OUT_RADIUS)
+}
+
+/// One `EcTestDistance` condition that is this rule's shape: an inside test with 10000 (this game's player) as one
+/// entity, `other` the other entity, `radius` the start distance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DistanceRow {
+    pub other: u32,
+    pub radius: f32,
+}
+
+/// The rule's row of one distance test (pure): `inside` (+0x29 = 1), entity A (+0x2C), entity B (+0x30), the radius
+/// (+0x34). None: an outside test, neither entity 10000, both 10000, or a radius that is not a finite positive number.
+pub fn distance_row(inside: bool, a: u32, b: u32, radius: f32) -> Option<DistanceRow> {
+    if !inside || !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let other = match (a == LOCAL_PLAYER, b == LOCAL_PLAYER) {
+        (true, false) => b,
+        (false, true) => a,
+        _ => return None,
+    };
+    Some(DistanceRow { other, radius })
+}
+
+/// What one guest-side distance verdict is for the latch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// Not an edge (the same verdict as last time, or false).
+    None,
+    /// A false->true edge (`first` = the first verdict of this event in this load was already true: "load") that sends
+    /// the word (the first in this load for this event).
+    Send { first: bool },
+    /// A false->true edge after the word of this load went (logged, not sent again).
+    Again,
+}
+
+/// A guest's per event-and-load latch (pure apart from itself): one word per event per load, every edge seen.
+#[derive(Clone, Debug, Default)]
+pub struct DistanceLatch {
+    /// (event, load, the last verdict, the word sent).
+    seen: Vec<(u32, u32, bool, bool)>,
+}
+
+impl DistanceLatch {
+    pub const fn new() -> Self {
+        DistanceLatch { seen: Vec::new() }
+    }
+
+    /// One verdict of event `event`'s distance test in `load`.
+    pub fn step(&mut self, event: u32, load: u32, verdict: bool) -> Edge {
+        self.seen.retain(|s| s.1 == load);
+        let at = match self.seen.iter().position(|s| s.0 == event) {
+            Some(at) => at,
+            None => {
+                if self.seen.len() >= DISTANCE_LATCHES_MAX {
+                    self.seen.remove(0);
+                }
+                self.seen.push((event, load, false, false));
+                if verdict {
+                    let last = self.seen.len() - 1;
+                    self.seen[last].2 = true;
+                    self.seen[last].3 = true;
+                    return Edge::Send { first: true };
+                }
+                return Edge::None;
+            }
+        };
+        let s = &mut self.seen[at];
+        let was = s.2;
+        s.2 = verdict;
+        if !verdict || was {
+            return Edge::None;
+        }
+        if s.3 {
+            return Edge::Again;
+        }
+        s.3 = true;
+        Edge::Send { first: false }
+    }
+}
+
+/// The guest's distance word (kind 72's `who`): the other entity, the radius, this guest's map block.
+pub fn distance_word(other: u32, radius: f32, block: u32) -> String {
+    format!("{other} {radius:.1} {block:#x}")
+}
+
+/// The word read back (pure): (other entity, radius, block). None for anything else (the host's refusal starts with
+/// "refused").
+pub fn parse_distance_word(who: &str) -> Option<(u32, f32, u32)> {
+    let mut parts = who.split(' ');
+    let other = parts.next()?.parse().ok()?;
+    let radius: f32 = parts.next()?.parse().ok()?;
+    let block = u32::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok()?;
+    if parts.next().is_some() || !radius.is_finite() {
+        return None;
+    }
+    Some((other, radius, block))
+}
+
+/// The host's refusal word to one guest (kind 72's `who` from the host): `refused <steam> <why>`.
+pub fn refusal_word(steam: u64, why: DistanceRefusal) -> String {
+    format!("refused {steam} {}", why.code())
+}
+
+/// The refusal read back (pure): (the guest it is for, why).
+pub fn parse_refusal(who: &str) -> Option<(u64, DistanceRefusal)> {
+    let mut parts = who.split(' ');
+    if parts.next()? != "refused" {
+        return None;
+    }
+    let steam = parts.next()?.parse().ok()?;
+    let why = DistanceRefusal::from_code(parts.next()?)?;
+    Some((steam, why))
+}
+
+/// Why the host refuses a guest's distance start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistanceRefusal {
+    /// The event is not a boss start the host recognises (or its list could not be read).
+    NotABossStart,
+    /// The sender's copy is not a living session member in this game's world.
+    NotAlive,
+    /// The sender's copy stands in another map block than the host's running event.
+    OtherBlock,
+    /// The word waited longer than [`DISTANCE_WORD_KEEP`], or the host loaded since it came.
+    Stale,
+    /// The host waited for itself too long ([`HostWait`]).
+    HostBusy(HostWait),
+}
+
+impl DistanceRefusal {
+    pub fn text(self) -> &'static str {
+        match self {
+            DistanceRefusal::NotABossStart => "not a boss start here",
+            DistanceRefusal::NotAlive => "the walker's copy is not alive here",
+            DistanceRefusal::OtherBlock => "the walker's copy is in another map block",
+            DistanceRefusal::Stale => "the word is stale",
+            DistanceRefusal::HostBusy(w) => w.text(),
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            DistanceRefusal::NotABossStart => "start",
+            DistanceRefusal::NotAlive => "alive",
+            DistanceRefusal::OtherBlock => "block",
+            DistanceRefusal::Stale => "stale",
+            DistanceRefusal::HostBusy(HostWait::Loading) => "loading",
+            DistanceRefusal::HostBusy(HostWait::Joining) => "joining",
+            DistanceRefusal::HostBusy(HostWait::Cutscene) => "cutscene",
+            DistanceRefusal::HostBusy(HostWait::Dead) => "dead",
+            DistanceRefusal::HostBusy(HostWait::Held) => "held",
+            DistanceRefusal::HostBusy(HostWait::HoldUnknown) => "hold",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        Some(match code {
+            "start" => DistanceRefusal::NotABossStart,
+            "alive" => DistanceRefusal::NotAlive,
+            "block" => DistanceRefusal::OtherBlock,
+            "stale" => DistanceRefusal::Stale,
+            "loading" => DistanceRefusal::HostBusy(HostWait::Loading),
+            "joining" => DistanceRefusal::HostBusy(HostWait::Joining),
+            "cutscene" => DistanceRefusal::HostBusy(HostWait::Cutscene),
+            "dead" => DistanceRefusal::HostBusy(HostWait::Dead),
+            "held" => DistanceRefusal::HostBusy(HostWait::Held),
+            "hold" => DistanceRefusal::HostBusy(HostWait::HoldUnknown),
+            _ => return None,
+        })
+    }
+}
+
+/// The host's verdict on a guest's distance word at its own test of that event (pure), in this order: the word is fresh
+/// (`age` within [`DISTANCE_WORD_KEEP`], and no load since it came: `word_load == load`), the event is a recognised boss
+/// start (`recognised`: None = the list unreadable), the sender's copy is a living member (`alive`), it stands in the
+/// event's map block (`same_block`: None = unreadable, refused), and the host is ready (`ready`; a not-ready host waits
+/// while the word is fresh: `Ok(false)`). `Ok(true)` = start now.
+pub fn accept_distance_word(
+    age: Duration,
+    word_load: u32,
+    load: u32,
+    recognised: Option<bool>,
+    alive: bool,
+    same_block: Option<bool>,
+    ready: Result<(), HostWait>,
+) -> Result<bool, DistanceRefusal> {
+    if word_load != load {
+        return Err(DistanceRefusal::Stale);
+    }
+    if recognised != Some(true) {
+        return Err(DistanceRefusal::NotABossStart);
+    }
+    if !alive {
+        return Err(DistanceRefusal::NotAlive);
+    }
+    if same_block != Some(true) {
+        return Err(DistanceRefusal::OtherBlock);
+    }
+    match ready {
+        Ok(()) if age <= DISTANCE_WORD_KEEP => Ok(true),
+        Ok(()) => Err(DistanceRefusal::Stale),
+        Err(why) if age > DISTANCE_WORD_KEEP => Err(DistanceRefusal::HostBusy(why)),
+        Err(_) => Ok(false),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -885,5 +1117,62 @@ pub(crate) mod tests {
         }
         assert_eq!(b.take(6), Take::SessionCap);
         assert_eq!(b.take(7), Take::Quiet);
+    }
+
+    #[test]
+    fn a_distance_row_is_recognised() {
+        // Margit's 3[3]: entity A 10000850, entity B 10000, 25.0 m, inside.
+        assert_eq!(distance_row(true, 10000850, LOCAL_PLAYER, 25.0), Some(DistanceRow { other: 10000850, radius: 25.0 }));
+        assert_eq!(distance_row(true, LOCAL_PLAYER, 10000850, 25.0), Some(DistanceRow { other: 10000850, radius: 25.0 }));
+        assert_eq!(distance_row(false, 10000850, LOCAL_PLAYER, 25.0), None, "an outside test");
+        assert_eq!(distance_row(true, 10000850, 10000851, 25.0), None, "no 10000");
+        assert_eq!(distance_row(true, LOCAL_PLAYER, LOCAL_PLAYER, 25.0), None);
+        assert_eq!(distance_row(true, 10000850, LOCAL_PLAYER, f32::NAN), None);
+        assert_eq!(distance_row(true, 10000850, LOCAL_PLAYER, 0.0), None);
+        assert!(is_distance_start(&MARGIT_10002860));
+        assert!(!is_distance_start(&FOG_9005800));
+        assert!(!is_distance_start(&WAKE_90005250));
+        assert!(!is_distance_start(&CAVE_31032810), "a region start with no 3[3]");
+        // The word goes there and back.
+        let w = distance_word(10000850, 25.0, 0x0a00_0000);
+        assert_eq!(parse_distance_word(&w), Some((10000850, 25.0, 0x0a00_0000)));
+        assert_eq!(parse_distance_word("refused 5 dead"), None);
+        let r = refusal_word(77, DistanceRefusal::HostBusy(HostWait::Cutscene));
+        assert_eq!(parse_refusal(&r), Some((77, DistanceRefusal::HostBusy(HostWait::Cutscene))));
+        assert_eq!(parse_refusal(&w), None);
+    }
+
+    #[test]
+    fn one_word_per_edge_per_load() {
+        let mut l = DistanceLatch::new();
+        assert_eq!(l.step(10002860, 3, false), Edge::None);
+        assert_eq!(l.step(10002860, 3, false), Edge::None);
+        assert_eq!(l.step(10002860, 3, true), Edge::Send { first: false });
+        assert_eq!(l.step(10002860, 3, true), Edge::None, "still inside");
+        assert_eq!(l.step(10002860, 3, false), Edge::None);
+        assert_eq!(l.step(10002860, 3, true), Edge::Again, "a second edge in the load is logged, not sent");
+        // Another event has its own latch; a new load sends again, and a first verdict that is true already counts.
+        assert_eq!(l.step(10002800, 3, true), Edge::Send { first: true });
+        assert_eq!(l.step(10002860, 4, true), Edge::Send { first: true });
+        assert_eq!(l.step(10002860, 4, true), Edge::None);
+    }
+
+    #[test]
+    fn a_stale_load_is_refused() {
+        let ok = Ok(());
+        let s = Duration::from_secs(1);
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, Some(true), ok), Ok(true));
+        assert_eq!(accept_distance_word(s, 3, 4, Some(true), true, Some(true), ok), Err(DistanceRefusal::Stale), "the host loaded since");
+        assert_eq!(accept_distance_word(DISTANCE_WORD_KEEP + s, 3, 3, Some(true), true, Some(true), ok), Err(DistanceRefusal::Stale));
+        assert_eq!(accept_distance_word(s, 3, 3, None, true, Some(true), ok), Err(DistanceRefusal::NotABossStart));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), false, Some(true), ok), Err(DistanceRefusal::NotAlive));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, Some(false), ok), Err(DistanceRefusal::OtherBlock));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, None, ok), Err(DistanceRefusal::OtherBlock));
+        // A busy host waits while the word is fresh, then refuses with its reason.
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, Some(true), Err(HostWait::Cutscene)), Ok(false));
+        assert_eq!(
+            accept_distance_word(DISTANCE_WORD_KEEP + s, 3, 3, Some(true), true, Some(true), Err(HostWait::Cutscene)),
+            Err(DistanceRefusal::HostBusy(HostWait::Cutscene))
+        );
     }
 }

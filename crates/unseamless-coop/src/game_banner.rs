@@ -29,7 +29,7 @@
 //! `flag_sync::show_notice` (coop_messages::show), and only for a far grace; a boss never gets our text.
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use eldenring::cs::{BonfireWarpParam, CSSessionManager, FeTextEffectParam, LobbyState, SoloParamRepository, WorldChrMan};
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
-use unseamless_core::banners::{self, BossDrop, BossShow, GraceShow, LightSource};
+use unseamless_core::banners::{self, BossDrop, BossShow, GraceShow, LightSource, TouchStep};
 use unseamless_core::diagnostics::peer_tag;
 use unseamless_core::nearby;
 
@@ -79,6 +79,51 @@ const FE_REQUEST_FIELD: usize = 0x3760;
 /// no banner, which is why a far game gets nothing by itself (landmark, checked at install and by check-source).
 const BANNER_KILL_COPY_TEST_OFFSET: usize = 0x1_4059_8632 - 0x1_4000_0000;
 const BANNER_KILL_COPY_TEST_PROLOGUE: [u8; 6] = [0x41, 0x80, 0x38, 0x01, 0x0F, 0x84];
+
+/// docs/plans/2026-12-09/08 decisions 1-2 (live switch `partner_touch_request`, PORT item 165): the game's grace touch
+/// request. Research (static): a partner's 4079 reaches the remote touch handler `0x14059D570`, which sets the request
+/// only when `0x140593A90` passes (CSSessionManager +0xC lobby state == 6, Client: a host fails, r1) through the thunk
+/// `0x1405963D0` -> `0x1401C9C60`, which only writes the request word `[0x143D61EAC]` (r2: no send, no banner). Every
+/// frame the grace manager's update (`0x1401CDBF0` -> `0x1401C9C90`) copies that word to the latch `[0x143D61EB0]` and
+/// clears it; each grace's `CSLuaEventConditionBonfire::check_condition` (`0x1405AB070`) lights its own entity when the
+/// latch names it (`0x1401C9B30` -> `0x1401CA3E0`: the list entry, created when missing) and writes the entry's usable
+/// and level bytes (+0x11, +0x12) from its own reads (`0x1401CA490`) - the bytes env 37/38 return (r4). So the request
+/// lights a grace on any game the way a Client's game lights the host's discovery (r3, INFERRED from that branch: no
+/// second discovery later), but only while that grace's check runs (its block loaded).
+const GRACE_TOUCH_SET_OFFSET: usize = 0x1_401c_9c60 - 0x1_4000_0000;
+/// `mov eax,[rcx]; mov [rip+rel32],eax; ret` (the rel32 names the request word).
+const GRACE_TOUCH_SET_PROLOGUE: [u8; 9] = [0x8B, 0x01, 0x89, 0x05, 0x44, 0x82, 0xB9, 0x03, 0xC3];
+/// The game's thunk the remote touch handler calls (`mov rcx, rdx; jmp` the setter): a landmark that the setter is
+/// still the request's.
+const GRACE_TOUCH_THUNK_OFFSET: usize = 0x1_4059_63d0 - 0x1_4000_0000;
+const GRACE_TOUCH_THUNK_PROLOGUE: [u8; 8] = [0x48, 0x8B, 0xCA, 0xE9, 0x88, 0x38, 0xC3, 0xFF];
+/// The request word (0 when none this frame).
+const GRACE_TOUCH_WORD_OFFSET: usize = 0x1_43d6_1eac - 0x1_4000_0000;
+/// The grace touch lines' cap (per session).
+static TOUCH_REQ_LINES: AtomicU32 = AtomicU32::new(0);
+const TOUCH_REQ_LINES_MAX: u32 = 40;
+/// The touch request reads as charted.
+static TOUCH_CALLABLE: AtomicBool = AtomicBool::new(false);
+/// How often the pending partner touches look at the loaded blocks.
+const TOUCH_CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// A partner's grace touch waiting for its grace's block (decisions 1-2).
+#[derive(Clone, Copy, Debug)]
+struct PartnerTouch {
+    entity: u32,
+    tries: u8,
+    /// When its "waits" line was written (once per touch).
+    said_wait: bool,
+}
+
+/// A requested grace's list entry, read back after [`banners::TOUCH_READBACK`].
+#[derive(Clone, Copy, Debug)]
+struct TouchReadback {
+    entity: u32,
+    flag: u32,
+    at: Instant,
+    tries: u8,
+}
 
 /// Progress kind 68: this game's own boss kill (`id` = the boss flag, `who` = "type|entity|block"). A build 24 game
 /// logs it as an unknown kind (three lines) and ignores it.
@@ -190,6 +235,14 @@ struct State {
     announced: HashMap<u32, Instant>,
     lit_here: HashMap<u32, (Instant, LightSource)>,
     watch: Option<SlotWatch>,
+    /// Spec 2026-12-09/08 decision 3: our text after a near banner (when, flag, who).
+    texts_after: Vec<(Instant, u32, String)>,
+    /// Same spec, decisions 1-2: the partner touches seen up to this time, waiting ones, requested ones, read-backs.
+    touch_scan_at: Option<Instant>,
+    touch_pending: Vec<PartnerTouch>,
+    touch_done: HashSet<u32>,
+    touch_check_at: Option<Instant>,
+    touch_readbacks: Vec<TouchReadback>,
 }
 
 /// Our request's slot, watched for a few frames.
@@ -279,6 +332,14 @@ pub fn install(base: usize) {
         && call_target(popup_lookup, BANNER_POPUP_LOOKUP_CALL_OFFSET) == Some(BANNER_POPUP_LOOKUP_OFFSET)
         && reads_static(base, BANNER_POPUP_PARAMS_READ_OFFSET, BANNER_PARAMS_OFFSET);
     CALLABLE.store(request_ok && statics_ok, Ordering::Relaxed);
+    // Spec 2026-12-09/08: the touch request's setter and the game's own thunk to it.
+    let touch_ok = code_reads(base + GRACE_TOUCH_SET_OFFSET, &GRACE_TOUCH_SET_PROLOGUE) && code_reads(base + GRACE_TOUCH_THUNK_OFFSET, &GRACE_TOUCH_THUNK_PROLOGUE);
+    TOUCH_CALLABLE.store(touch_ok, Ordering::Relaxed);
+    log::info!(
+        "grace_touch: the game's touch request {} (partner_touch_request {})",
+        if touch_ok { "reads as charted" } else { "DOES NOT read as charted (a partner's touch is never requested here: build 25)" },
+        if crate::solo_rules::live_partner_touch_request() { "on" } else { "off" }
+    );
     NAME_CALLABLE.store(request_ok && statics_ok && name_ok && popup_statics_ok, Ordering::Relaxed);
     log::info!(
         "game_banner: the banner request {} at {site:#x}, its statics {}, the place-name popup {}, the kill copy's no-banner test {}",
@@ -594,7 +655,17 @@ fn graces_tick(now: Instant) {
         };
         match result {
             Ok(before) => {
-                let _ = with_state(|s| s.announced.insert(g.flag, now));
+                // Spec 2026-12-09/08 decision 3 (owner decision 8): our text follows the banner.
+                let after = banners::text_after(GraceShow::Banner).unwrap_or(banners::TEXT_AFTER_BANNER);
+                let _ = with_state(|s| {
+                    s.announced.insert(g.flag, now);
+                    if s.texts_after.len() < 16 {
+                        s.texts_after.push((now + after, g.flag, g.who.clone()));
+                    }
+                });
+                if crate::door_watch::take_line(&GRACE_LINES, LINES_MAX, "grace_banner lines") {
+                    log::info!("grace_banner: near -> banner + text {} ({} s later)", g.flag, after.as_secs());
+                }
                 if crate::door_watch::take_line(&GRACE_LINES, LINES_MAX, "grace_banner lines") {
                     log::info!(
                         "game_banner: request id {} by us (grace {}): fe slot +0x3760 = {before} before, after {:.2} s of tries",
@@ -932,9 +1003,176 @@ pub fn tick() {
         // one frame after our request, and "shown after N frames" counts the frames it really waited).
         watch_tick(now);
         graces_tick(now);
+        texts_after_tick(now);
+        touch_tick(now);
         own_flags_tick(now);
         boss_tick(now);
     }));
+}
+
+/// Spec 2026-12-09/08 decision 3: our "<who> discovered <place>" texts whose banner went out 2 s ago.
+fn texts_after_tick(now: Instant) {
+    let due: Vec<(Instant, u32, String)> = with_state(|s| {
+        if s.texts_after.is_empty() {
+            return Vec::new();
+        }
+        let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut s.texts_after).into_iter().partition(|t| now >= t.0);
+        s.texts_after = keep;
+        due
+    })
+    .unwrap_or_default();
+    for (_, flag, who) in due {
+        crate::flag_sync::show_notice(format!("{who} discovered {}", crate::flag_sync::grace_place(flag)));
+    }
+}
+
+/// Spec 2026-12-09/08 decisions 1-2 (live switch `partner_touch_request`): every partner touch (4079 in) is requested
+/// here once, the way a Client's game requests the host's, on the host too, once its grace's block is loaded; its list
+/// entry is read back 3 s later (tried again up to [`banners::TOUCH_TRIES`] times when the check did not take it).
+fn touch_tick(now: Instant) {
+    let switch = crate::solo_rules::live_partner_touch_request() && TOUCH_CALLABLE.load(Ordering::Relaxed);
+    // The partner touches recorded since the last scan (the hook only records; requests are made here, game thread).
+    let seen: Vec<(u32, Instant)> =
+        TOUCHES.try_lock().map(|q| q.iter().filter(|t| !t.own && t.entity != 0).map(|t| (t.entity, t.at)).collect()).unwrap_or_default();
+    let session = with_state(|s| {
+        let after = s.touch_scan_at;
+        if let Some(last) = seen.iter().map(|t| t.1).max() {
+            s.touch_scan_at = Some(after.map_or(last, |a| a.max(last)));
+        }
+        if switch && s.session {
+            for (entity, _) in seen.iter().filter(|(_, at)| after.is_none_or(|a| *at > a)) {
+                if !s.touch_done.contains(entity) && !s.touch_pending.iter().any(|p| p.entity == *entity) && s.touch_pending.len() < banners::TOUCH_PENDING_MAX {
+                    s.touch_pending.push(PartnerTouch { entity: *entity, tries: 1, said_wait: false });
+                }
+            }
+        }
+        s.session
+    })
+    .unwrap_or(false);
+    readback_tick(now);
+    let due = with_state(|s| {
+        let due = !s.touch_pending.is_empty() && s.touch_check_at.is_none_or(|t| now.saturating_duration_since(t) >= TOUCH_CHECK_EVERY);
+        if due {
+            s.touch_check_at = Some(now);
+        }
+        due
+    })
+    .unwrap_or(false);
+    if !due {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    let loading = crate::join_speed::in_load() || crate::join_speed::loading();
+    let ready = !loading && crate::sdk::with_active_main_player(|_| ()).is_some();
+    let blocks = if ready { crate::instant_join::blocks_now() } else { None };
+    let role = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state);
+    let who = if role == Some(LobbyState::Host) { "host" } else { "guest" };
+    let pending = with_state(|s| std::mem::take(&mut s.touch_pending)).unwrap_or_default();
+    let mut keep = Vec::new();
+    let mut requested = false;
+    for mut p in pending {
+        let row = grace_row_of_entity(p.entity);
+        let done = with_state(|s| s.touch_done.contains(&p.entity)).unwrap_or(false);
+        let word = peek::<u32>(base + GRACE_TOUCH_WORD_OFFSET);
+        let busy = requested || !(word == 0 || word == u32::MAX || word == p.entity);
+        let loaded = row.and_then(|(_, r)| blocks.as_ref().map(|b| b.contains(&r.block)));
+        let step = banners::touch_step(switch, session, row.is_some(), done, ready, loaded, busy);
+        match step {
+            TouchStep::Request => {
+                let Some((flag, r)) = row else { continue };
+                let id = p.entity;
+                // SAFETY: the byte-checked setter `0x1401C9C60(&entity)` (one u32 store into the request word), on the
+                // game thread, as the game's own thunk calls it for a Client.
+                unsafe { std::mem::transmute::<usize, extern "win64" fn(*const u32)>(base + GRACE_TOUCH_SET_OFFSET)(&id) };
+                requested = true;
+                // The light it causes is the partner's touch (flag_sync's setter reads the source: not reported back
+                // as this player's discovery; grace_map's "added" notice stays in the log).
+                if let Ok(mut q) = TOUCHES.try_lock() {
+                    if q.len() >= TOUCHES_MAX {
+                        q.pop_front();
+                    }
+                    q.push_back(Touch { own: false, entity: id, at: Instant::now() });
+                }
+                let _ = with_state(|s| {
+                    s.touch_done.insert(id);
+                    if s.touch_readbacks.len() < banners::TOUCH_PENDING_MAX {
+                        s.touch_readbacks.push(TouchReadback { entity: id, flag, at: now, tries: p.tries });
+                    }
+                });
+                if crate::door_watch::take_line(&TOUCH_REQ_LINES, TOUCH_REQ_LINES_MAX, "grace_touch lines") {
+                    log::info!(
+                        "grace_touch: partner touch {id} (grace {flag}, block {:#x}, try {}) -> {who} touch request set (was {word})",
+                        r.block,
+                        p.tries
+                    );
+                }
+            }
+            TouchStep::Wait(why) => {
+                if !p.said_wait && crate::door_watch::take_line(&TOUCH_REQ_LINES, TOUCH_REQ_LINES_MAX, "grace_touch lines") {
+                    log::info!(
+                        "grace_touch: partner touch {} (block {}) waits: {why}",
+                        p.entity,
+                        row.map_or("?".to_string(), |(_, r)| format!("{:#x}", r.block))
+                    );
+                }
+                p.said_wait = true;
+                keep.push(p);
+            }
+            TouchStep::Drop(why) => {
+                if why != "already requested" && crate::door_watch::take_line(&TOUCH_REQ_LINES, TOUCH_REQ_LINES_MAX, "grace_touch lines") {
+                    log::info!("grace_touch: partner touch {} not requested ({why})", p.entity);
+                }
+            }
+        }
+    }
+    let _ = with_state(|s| {
+        keep.extend(std::mem::take(&mut s.touch_pending));
+        keep.truncate(banners::TOUCH_PENDING_MAX);
+        s.touch_pending = keep;
+    });
+}
+
+/// Whether this game is the session's host (the read-back line's role).
+fn is_host() -> bool {
+    crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state) == Some(LobbyState::Host)
+}
+
+/// The requested graces' list entries 3 s after the request (not while loading): one line each; a grace the check did
+/// not take is requested again (at most [`banners::TOUCH_TRIES`] tries).
+fn readback_tick(now: Instant) {
+    if crate::join_speed::in_load() || crate::join_speed::loading() {
+        return;
+    }
+    let due: Vec<TouchReadback> = with_state(|s| {
+        if s.touch_readbacks.is_empty() {
+            return Vec::new();
+        }
+        let (due, keep): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut s.touch_readbacks).into_iter().partition(|r| now.saturating_duration_since(r.at) >= banners::TOUCH_READBACK);
+        s.touch_readbacks = keep;
+        due
+    })
+    .unwrap_or_default();
+    for r in due {
+        let item = crate::solo_rules::grace_entry(r.entity);
+        let lit = banners::entry_lit(item);
+        if crate::door_watch::take_line(&TOUCH_REQ_LINES, TOUCH_REQ_LINES_MAX, "grace_touch lines") {
+            let bytes = match item {
+                Some(Some([a, b, c])) => format!("+0x10 {a} +0x11 {b} +0x12 {}", c as i8),
+                Some(None) => "not in this game's list".to_string(),
+                None => "? (no grace list)".to_string(),
+            };
+            log::info!("grace_list: {} entry {} (grace {}) {bytes} after light by touch (try {})", if is_host() { "host" } else { "guest" }, r.entity, r.flag, r.tries);
+        }
+        if lit == Some(false) && r.tries < banners::TOUCH_TRIES {
+            let _ = with_state(|s| {
+                s.touch_done.remove(&r.entity);
+                if s.touch_pending.len() < banners::TOUCH_PENDING_MAX {
+                    s.touch_pending.push(PartnerTouch { entity: r.entity, tries: r.tries + 1, said_wait: false });
+                }
+            });
+        }
+    }
 }
 
 /// Entering or leaving a session: the session's records and line caps start over.
@@ -949,7 +1187,7 @@ fn session_edge() {
         let session = s.session;
         *s = State { session, ..State::default() };
     });
-    for c in [&GRACE_LINES, &BOSS_LINES, &REQ_LOGS, &KILL_EVENT_LINES] {
+    for c in [&GRACE_LINES, &BOSS_LINES, &REQ_LOGS, &KILL_EVENT_LINES, &TOUCH_REQ_LINES] {
         c.store(0, Ordering::Relaxed);
     }
     for f in &TOUCH_FIRST {

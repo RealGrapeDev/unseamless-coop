@@ -493,6 +493,11 @@ fn event_view(event: usize) -> Option<(u32, u32, u32, u32, i32)> {
 }
 
 fn step_for(event: usize) -> Step {
+    // Spec 2026-12-09/06 (`scripted_loss_host_dies`, whatever the intro switches say): the Chapel's loss scene waits on
+    // the host while it is held with its floor vetoed and a partner fights on.
+    if let Some(step) = scripted_loss_step(event) {
+        return step;
+    }
     if !rule_on() || event < 0x10000 {
         return Step::Original;
     }
@@ -501,6 +506,25 @@ fn step_for(event: usize) -> Step {
         Some(LobbyState::Client) => guest_step(event),
         _ => Step::Original,
     }
+}
+
+/// Spec 2026-12-09/06 (PORT item 163): the host's step of the scripted loss's scene instruction (10010030's 2002[12],
+/// cutscene 10010000): `Some(Answer(false))` holds it (no 0x68 goes out, so the guests' copies wait too); `None` leaves
+/// it to the rest of this hook (the game's own handler).
+fn scripted_loss_step(event: usize) -> Option<Step> {
+    if event < 0x10000 || lobby() != Some(LobbyState::Host) {
+        return None;
+    }
+    let (id, _, _, _, cutscene) = event_view(event)?;
+    if !loss_scene(id, cutscene) {
+        return None;
+    }
+    crate::boss_rules::scripted_loss_step().map(Step::Answer)
+}
+
+/// Whether an instruction is the scripted loss's scene (pure).
+fn loss_scene(event: u32, cutscene: i32) -> bool {
+    event == unseamless_core::wipe::LOSS_EVENT && cutscene == unseamless_core::wipe::LOSS_CUTSCENE
 }
 
 /// The guest's own 2002 step (decision 3's orphan guard): a 0x68 this game dropped for this event -> 1, no wait.
@@ -949,6 +973,16 @@ fn find_running(id: u32, key: u32) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether an event with this id and key is in this game's event system lists (solo_rules' guest-rest probe, spec
+/// 2026-12-09/01). None: the event system is not there.
+pub(crate) fn event_listed(id: u32, key: u32) -> Option<bool> {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || peek::<usize>(base + crate::cutscene_watch::CUTSCENE_WAIT_SYSTEM_OFFSET) < 0x10000 {
+        return None;
+    }
+    Some(find_running(id, key).is_some())
 }
 
 /// The stored cutscene wait names this event (event system +0xE0 id, +0xE8 key, +0xFC the instruction, -1 empty).
@@ -1648,6 +1682,14 @@ fn guest_work() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-09/06: only the Chapel's loss scene (10010030, cutscene 10010000) is the scripted loss's hold.
+    #[test]
+    fn only_the_chapel_loss_scene_is_held() {
+        assert!(loss_scene(10_010_030, 10_010_000));
+        assert!(!loss_scene(10_010_030, 10_010_001));
+        assert!(!loss_scene(10_000_800, 10_010_000));
+    }
 
     /// The prompt and skip guards are the moved run: three plain instructions, 18 bytes, no relative operand.
     #[test]

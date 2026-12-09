@@ -36,13 +36,25 @@
 //! game placed with its own block-local place ([`rules::Spot`]) and sends its first SHOW with it (1 s at most after its
 //! 128; each heartbeat carries her live spot). The receiver (the armed controller) overwrites its game's pick with
 //! [`rules::place_here`]: the block bridge, else the sender as drawn here, else the game's pick (logged).
+//!
+//! On time and moving (docs/plans/2026-12-09/10-melina-mirror-on-time-and-moving.md, PORT item 167). Build 25: the
+//! right grace script's 2 s try ran out with the watcher 26 m away (the controller steps only for a player in its talk
+//! range), so she came 22 s late. With `melina_rearm_in_range` (220) a pending SHOW arms a script only while this player
+//! is within the script's talk range (+0x84, default 17 m) of her spot, and an armed script waits while this player is
+//! out of range; in range a script whose controller never took the request (state None) is left after 10 frames, its
+//! request byte cleared (the asked byte after the clear is logged). Her gestures (`melina_anim_mirror`, 221) are
+//! reserved: what plays them is in her talk ESD, not found in the exe; her animation is logged on the sender and on the
+//! mirror (one line per change, 4 a second at most), and the facing lines give her yaw against the bearing to the
+//! sender and to this player.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use eldenring::cs::{CSSessionManager, ChrIns, LobbyState, PlayerIns, WorldChrMan};
+use eldenring::cs::{
+    CSChrTimeActModule, CSChrTimeActModuleAnim, CSSessionManager, ChrIns, ChrInsModuleContainer, LobbyState, PlayerIns, WorldChrMan,
+};
 use fromsoftware_shared::Subclass;
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::melina_mirror::{
@@ -118,6 +130,9 @@ static MIRROR_CTRL: AtomicUsize = AtomicUsize::new(0);
 static HER_TI: AtomicUsize = AtomicUsize::new(0);
 /// Her talk script is listen-only (a mirror created here).
 static LISTEN_ONLY: AtomicBool = AtomicBool::new(false);
+/// Spec 2026-12-09/09 decision 4: a SHOW is pending here, or a mirror is armed or created whose own talk script was not
+/// seen yet (a relayed Melina line waits for it).
+static COMING: AtomicBool = AtomicBool::new(false);
 /// The grace talk instance that has Melina now (sent or mirrored), for the talk start probe's line.
 static GRACE_TI: AtomicUsize = AtomicUsize::new(0);
 /// Set around this module's own calls of commands 128 and 129 (their hooks leave them alone).
@@ -134,6 +149,16 @@ const REARM_LINE_MAX: u32 = 40;
 static REARM_LINES: AtomicU32 = AtomicU32::new(0);
 const DRIFT_LINE_MAX: u32 = 60;
 static DRIFT_LINES: AtomicU32 = AtomicU32::new(0);
+/// Spec 2026-12-09/10: the range wait lines, her animation lines (sender and mirror) and the sender's facing lines, a
+/// session.
+const RANGE_LINE_MAX: u32 = 40;
+static RANGE_LINES: AtomicU32 = AtomicU32::new(0);
+const ANIM_LINE_MAX: u32 = 120;
+static ANIM_LINES: AtomicU32 = AtomicU32::new(0);
+const FACING_LINE_MAX: u32 = 30;
+static FACING_LINES: AtomicU32 = AtomicU32::new(0);
+/// The sender's facing line: at most this often while she stands.
+const FACING_EVERY: Duration = Duration::from_secs(5);
 
 /// The armed mirror's sender, for the placement: name, its Havok position with the spot, the spot.
 #[derive(Clone)]
@@ -171,6 +196,9 @@ struct Sent {
     /// [`rules::LIVE_LEAD`] before a heartbeat, taken by the heartbeat (review fix: the beat is sent from the frame tick,
     /// which runs before the talk scripts' update, so a read made only once the beat was due rarely reached it).
     live: Option<(Spot, [f32; 3], Instant)>,
+    /// Spec 2026-12-09/10: her last animation logged, and the last facing line.
+    anim: Option<(i32, Instant)>,
+    facing_at: Option<Instant>,
 }
 
 struct Pending {
@@ -183,6 +211,8 @@ struct Pending {
     seen: bool,
     /// Spec 2026-12-08/08 decision 4: the talk instances armed for it that did not create her (cleared by a heartbeat).
     tried: Vec<usize>,
+    /// Spec 2026-12-09/10: the range wait line was written for it.
+    range_logged: bool,
 }
 
 struct Mirror {
@@ -208,6 +238,10 @@ struct Mirror {
     beat_waiting: bool,
     drift_lines: u32,
     drift_first: bool,
+    /// Spec 2026-12-09/10: frames armed with this player in range, the range wait line written, her last animation logged.
+    in_range_frames: u32,
+    range_logged: bool,
+    anim: Option<(i32, Instant)>,
 }
 
 impl Mirror {
@@ -589,8 +623,66 @@ fn receiver_place(pos: usize, rot: usize, game_pos: [f32; 4], game_rot: [f32; 4]
     }
 }
 
+/// How far this player is from her spot in this game (the sender's spot bridged here), if it can be told.
+fn away_from(show: &Show) -> Option<f32> {
+    let at = expected_spot(show)?;
+    Some(rules::dist(own_place()?.0.havok, at))
+}
+
+fn range_line(text: &str) {
+    if crate::door_watch::take_line(&RANGE_LINES, RANGE_LINE_MAX, "melina_mirror: range lines") {
+        log::info!("{text}");
+    }
+}
+
+fn anim_line(text: &str) {
+    if crate::door_watch::take_line(&ANIM_LINES, ANIM_LINE_MAX, "melina_mirror: animation lines") {
+        log::info!("{text}");
+    }
+}
+
+/// Her current animation (spec 2026-12-09/10 decision 2's probe): the TimeAct module's current entry of the
+/// controller's character, only in WaitActivate / Active; every read guarded, nothing kept.
+fn her_anim(ctrl: usize) -> Option<i32> {
+    if ctrl < 0x10000 || !(2..=3).contains(&peek::<u32>(ctrl + CTRL_STATE)) {
+        return None;
+    }
+    let chr = peek::<usize>(ctrl + CTRL_SPAWNED);
+    let modules = peek::<usize>(chr + std::mem::offset_of!(ChrIns, modules));
+    let ta = peek::<usize>(modules + std::mem::offset_of!(ChrInsModuleContainer, time_act));
+    if chr < 0x10000 || modules < 0x10000 || ta < 0x10000 {
+        return None;
+    }
+    let slot = peek::<u32>(ta + std::mem::offset_of!(CSChrTimeActModule, read_idx)) as usize % 10;
+    let entry = ta + std::mem::offset_of!(CSChrTimeActModule, anim_queue) + slot * std::mem::size_of::<CSChrTimeActModuleAnim>();
+    Some(peek::<i32>(entry + std::mem::offset_of!(CSChrTimeActModuleAnim, anim_id)))
+}
+
+/// The sender's probes while she stands (spec 2026-12-09/10 decisions 2-3, inside her grace talk script's update): her
+/// animation on each change, and every 5 s her yaw against the bearing to this player (the sender).
+fn sender_probes(s: &mut Sent, ctrl: usize, now: Instant) {
+    if let Some(id) = her_anim(ctrl)
+        && rules::anim_due(s.anim, id, now)
+    {
+        s.anim = Some((id, now));
+        anim_line(&format!("melina_mirror: her animation now {id}"));
+    }
+    if s.facing_at.is_some_and(|t| now.saturating_duration_since(t) < FACING_EVERY) {
+        return;
+    }
+    s.facing_at = Some(now);
+    let Some((her, yaw)) = her_spot(ctrl) else { return };
+    let Some((own, _)) = own_place() else { return };
+    if let Some((y, bearing, off)) = rules::facing(her, yaw, own.havok)
+        && crate::door_watch::take_line(&FACING_LINES, FACING_LINE_MAX, "melina_mirror: facing lines")
+    {
+        log::info!("melina_mirror: facing here (sender): her yaw {y:.1} deg, toward this player {bearing:.1} deg ({off:+.1} off)");
+    }
+}
+
 fn busy_now(st: &St) {
     BUSY.store(st.sent.is_some() || !st.pending.is_empty() || st.mirror.is_some() || st.leftover.is_some(), Ordering::Relaxed);
+    COMING.store(!st.pending.is_empty() || st.mirror.as_ref().is_some_and(|m| m.her_script.is_none()), Ordering::Relaxed);
     let grace = st.mirror.as_ref().map(|m| m.ti).or(st.sent.as_ref().map(|s| s.ti)).unwrap_or(0);
     GRACE_TI.store(grace, Ordering::Relaxed);
 }
@@ -682,6 +774,9 @@ fn sender_update(st: &mut St, ti: usize, load: u32, now: Instant) {
     s.frames += 1;
     if ctrl == s.ctrl {
         sender_spot(s, ctrl, now);
+        if s.created {
+            sender_probes(s, ctrl, now);
+        }
     }
     let why = if ctrl != s.ctrl {
         Some("her controller changed")
@@ -791,7 +886,32 @@ fn mirror_update(st: &mut St, ctrl: usize, now: Instant) {
     }
     let (state, spawned, asked) = (peek::<u32>(ctrl + CTRL_STATE), peek::<usize>(ctrl + CTRL_SPAWNED), peek::<u8>(ctrl + CTRL_SPAWN_ASKED));
     if m.created.is_none() && m.hide.is_none() {
-        match rules::create_check(now.saturating_duration_since(m.armed_at), spawned != 0) {
+        let in_range_mode = crate::solo_rules::live_melina_rearm_in_range();
+        let check = if in_range_mode {
+            // Spec 2026-12-09/10 decision 1: out of this script's talk range nothing counts (the arm waits); in range a
+            // controller that never took the request is left after 10 frames.
+            let range = rules::talk_range(peek::<f32>(m.ti + TI_TALK_RANGE));
+            let away = away_from(&m.show);
+            let in_range = rules::may_try(away, range);
+            if in_range {
+                m.in_range_frames += 1;
+            } else {
+                m.in_range_frames = 0;
+                m.armed_at = now;
+                if !m.range_logged {
+                    m.range_logged = true;
+                    range_line(&format!(
+                        "melina_mirror: waiting: this player {} m > talk range {range:.1} m (armed script {:#x} kept)",
+                        away.map_or_else(|| "?".to_string(), |d| format!("{d:.1}")),
+                        m.ti
+                    ));
+                }
+            }
+            rules::try_check(spawned != 0, in_range, m.in_range_frames, state, now.saturating_duration_since(m.armed_at))
+        } else {
+            rules::create_check(now.saturating_duration_since(m.armed_at), spawned != 0)
+        };
+        match check {
             Create::Created => {
                 m.created = Some((m.frames, now));
                 ARMED_CTRL.store(0, Ordering::Relaxed);
@@ -800,6 +920,14 @@ fn mirror_update(st: &mut St, ctrl: usize, now: Instant) {
                 if state == 0 && asked != 0 {
                     // SAFETY: the controller's own spawn request byte (command 128 sets it), on the thread updating it.
                     unsafe { ((ctrl + CTRL_SPAWN_ASKED) as *mut u8).write_volatile(0) };
+                }
+                if in_range_mode {
+                    range_line(&format!(
+                        "melina_mirror: unarm: script {:#x} after {} frames in range (controller state {state}); its asked byte {asked} -> {} after the clear",
+                        m.ti,
+                        m.in_range_frames,
+                        peek::<u8>(ctrl + CTRL_SPAWN_ASKED)
+                    ));
                 }
                 if rules::unarmed(crate::solo_rules::live_melina_rearm()) == Unarmed::Pending {
                     unarm_to_pending(st, state, asked, now);
@@ -813,6 +941,13 @@ fn mirror_update(st: &mut St, ctrl: usize, now: Instant) {
         }
     }
     drift_check(m, ctrl, now);
+    if m.created.is_some()
+        && let Some(id) = her_anim(ctrl)
+        && rules::anim_due(m.anim, id, now)
+    {
+        m.anim = Some((id, now));
+        anim_line(&format!("melina_mirror: mirror animation now {id}"));
+    }
     if let Some((frames, at)) = m.created
         && !m.created_logged
         && (m.her_script.is_some() || now.saturating_duration_since(at) >= HER_SCRIPT_WAIT)
@@ -867,7 +1002,15 @@ fn unarm_to_pending(st: &mut St, state: u32, asked: u8, now: Instant) {
         );
     }
     if st.pending.len() < 8 {
-        st.pending.push(Pending { show: m.show, first: now, last_beat: m.last_beat, logged: Vec::new(), seen: true, tried });
+        st.pending.push(Pending {
+            show: m.show,
+            first: now,
+            last_beat: m.last_beat,
+            logged: Vec::new(),
+            seen: true,
+            tried,
+            range_logged: false,
+        });
     }
 }
 
@@ -906,6 +1049,19 @@ fn drift_check(m: &mut Mirror, ctrl: usize, now: Instant) {
             rules::yaw_diff_deg(yaw, spot.yaw)
         );
     }
+    // Spec 2026-12-09/10 decision 3 (probe only): her yaw against the bearing to the sender as drawn here and to this
+    // player.
+    let to = |target: Option<[f32; 3]>| {
+        target.and_then(|t| rules::facing(her, yaw, t)).map_or_else(|| "?".to_string(), |(_, b, o)| format!("{b:.1} deg ({o:+.1} off)"))
+    };
+    let (sender, me) = (to(sender_pos(m.show.steam)), to(own_place().map(|(o, _)| o.havok)));
+    if crate::door_watch::take_line(&DRIFT_LINES, DRIFT_LINE_MAX, "melina_mirror: drift lines") {
+        log::info!(
+            "melina_mirror: facing here (mirror): her yaw {:.1} deg, toward {} {sender}, toward this player {me}",
+            rules::wrap_pi(yaw).to_degrees(),
+            m.show.name
+        );
+    }
 }
 
 /// This game's own command 129 on the mirrored controller (through the hooked entry; the hook lets the own call go).
@@ -928,6 +1084,25 @@ fn arm_update(st: &mut St, ti: usize, ctrl: usize, key: (i32, u32), load: u32, n
     if !rules::arm_candidate(&st.pending[i].tried, ti) {
         st.pending[i].seen = true;
         return;
+    }
+    // Spec 2026-12-09/10 decision 1: a script is armed only with this player within its talk range of her spot (its
+    // controller steps only then); out of range the SHOW waits, no script is used up.
+    if crate::solo_rules::live_melina_rearm_in_range() {
+        let range = rules::talk_range(peek::<f32>(ti + TI_TALK_RANGE));
+        let away = away_from(&st.pending[i].show);
+        if !rules::may_try(away, range) {
+            let p = &mut st.pending[i];
+            p.seen = true;
+            if !p.range_logged {
+                p.range_logged = true;
+                range_line(&format!(
+                    "melina_mirror: waiting: this player {} m > talk range {range:.1} m ({} has Melina; script {ti:#x} not armed yet)",
+                    away.map_or_else(|| "?".to_string(), |d| format!("{d:.1}")),
+                    p.show.name
+                ));
+            }
+            return;
+        }
     }
     let own = st.sent.is_some();
     let seq_seen = st.done.contains(&(st.pending[i].show.origin, st.pending[i].show.seq));
@@ -1024,6 +1199,9 @@ fn arm_update(st: &mut St, ti: usize, ctrl: usize, key: (i32, u32), load: u32, n
                 beat_waiting: false,
                 drift_lines: 0,
                 drift_first: false,
+                in_range_frames: 0,
+                range_logged: false,
+                anim: None,
             });
         }
     }
@@ -1107,6 +1285,8 @@ pub(crate) fn on_128(rcx: usize, is_script_ctrl: bool, state: u32, script: usize
         last_update: now,
         told: !wait_spot,
         live: None,
+        anim: None,
+        facing_at: None,
     });
     busy_now(st);
 }
@@ -1149,6 +1329,14 @@ pub(crate) fn refuse_talk_start(ti: usize) -> bool {
 /// Whether a talk script's lines are listen-only here (her own talk script while she is a mirror).
 pub(crate) fn listen_only(key: (i32, u32)) -> bool {
     LISTEN_ONLY.load(Ordering::Relaxed) && crate::solo_rules::live_melina_mirror() && !rules::report_line(key.0, key.1, true)
+}
+
+/// Where a relayed Melina line may start (spec 2026-12-09/09 decision 4, talk_sync's update): her mirror's own talk
+/// instance once seen, and whether her mirror is coming.
+pub(crate) fn talk_target() -> (Option<usize>, bool) {
+    let her = HER_TI.load(Ordering::Relaxed);
+    let her = (her != 0 && LISTEN_ONLY.load(Ordering::Relaxed)).then_some(her);
+    (her, COMING.load(Ordering::Relaxed))
 }
 
 /// The grace talk instance that has Melina now (0: none), for the talk start probe.
@@ -1317,7 +1505,7 @@ fn receive(st: &mut St, kind: u8, from: u64, who: &str, lobby: Option<LobbyState
         }
         st.pending.retain(|p| p.show.origin != origin);
         if st.pending.len() < 8 {
-            st.pending.push(Pending { show, first: now, last_beat: now, logged: Vec::new(), seen: false, tried: Vec::new() });
+            st.pending.push(Pending { show, first: now, last_beat: now, logged: Vec::new(), seen: false, tried: Vec::new(), range_logged: false });
         }
         return;
     }
@@ -1481,6 +1669,8 @@ mod tests {
             last_update: now,
             told: false,
             live: None,
+            anim: None,
+            facing_at: None,
         };
         let mut st = St { sent: Some(sent), ..St::default() };
         SENT_CTRL.store(ctrl, Ordering::Relaxed);
@@ -1561,6 +1751,9 @@ mod tests {
             beat_waiting: false,
             drift_lines: 0,
             drift_first: false,
+            in_range_frames: 0,
+            range_logged: false,
+            anim: None,
         });
         let mut st = St { mirror, ..St::default() };
         let next = Show { seq: 2, ..show.clone() };

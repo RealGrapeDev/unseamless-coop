@@ -77,6 +77,22 @@ pub fn floor_frames(smooth: bool, more: bool) -> u8 {
     }
 }
 
+/// docs/plans/2026-12-09/11 decision 3 (`rider_no_snap`): the speed a rider copy's chase may need at most. The game's
+/// chase jumps a copy to its target when the implied speed (error / time base) is over [`SNAP_SPEED`]; a rider on an
+/// active horse copy gets a time base of at least error / this, so it never snaps.
+pub const RIDER_SPEED: f32 = 18.0;
+
+/// A rider copy's chase time base (pure): at least `error` / [`RIDER_SPEED`] (so the implied speed stays under
+/// [`SNAP_SPEED`]); an error that would need more than [`SNAP_TIME`] (a real jump), a time base of 0 or less, or a
+/// non-finite value is left to the game (its snap).
+pub fn rider_time_base(error: f32, t: f32) -> f32 {
+    if !t.is_finite() || t <= 0.0 || !error.is_finite() || error <= 0.0 {
+        return t;
+    }
+    let need = error / RIDER_SPEED;
+    if need > SNAP_TIME { t } else { t.max(need) }
+}
+
 /// A drop of a character's HP between two reads (pure): `Some(amount)` when both reads are real HP values and the second
 /// is lower.
 pub fn hp_drop(prev: i32, now: i32) -> Option<i32> {
@@ -631,6 +647,10 @@ pub mod flip {
     /// After a dismount start (kind 6, node 5 -> 7) the dismount animation runs on the copy: it is left this long.
     pub const DISMOUNT_SETTLE: Duration = Duration::from_secs(3);
     pub const RIDE_END_WINDOW: Duration = Duration::from_secs(10);
+    /// docs/plans/2026-12-09/11 decision 1 (`dismount_waits`): after a dismount start, disagreeing block words count only
+    /// this long after it (the copy's measured dismount, its node 7 -> 0, takes about a second), unless the flip watch
+    /// sees real flipping. Build 25 unlinked such a rider 75-84 ms in, cutting the jump-off.
+    pub const DISMOUNT_MIN: Duration = Duration::from_secs(1);
 
     /// Whether this frame counts as a flip (pure): the copy stepped more than [`STEP_M`] while this game's own player
     /// stepped less. A non-finite step never counts.
@@ -823,19 +843,63 @@ pub mod flip {
         pub pending_mount: bool,
         /// [`words_disagree`] against its horse's block.
         pub disagree: bool,
+        /// The flip watch counts this copy as flipping now ([`FlipWatch::flipping`]: steps over [`STEP_M`]).
+        pub flipping: bool,
+        /// Live switch `dismount_waits`: after a dismount start, disagreeing words wait for [`DISMOUNT_MIN`].
+        pub dismount_waits: bool,
     }
 
     /// Whether the rider is to be unlinked from its horse now (pure): still linked after a ride end, not in the saddle
     /// of an active horse copy, no mount since or pending, within [`RIDE_END_WINDOW`], and either settled
-    /// ([`RIDE_END_SETTLE`], [`DISMOUNT_SETTLE`] after a dismount start) or already flipping its words.
+    /// ([`RIDE_END_SETTLE`], [`DISMOUNT_SETTLE`] after a dismount start) or already flipping its words. With
+    /// `dismount_waits`, a dismount start's disagreeing words count only after [`DISMOUNT_MIN`] or while the flip watch
+    /// sees real flipping (spec 2026-12-09/11 decision 1 and its fallback), so the jump-off plays.
     pub fn ride_end_resync_due(v: &RideEndView) -> bool {
         let settle = if v.dismount { DISMOUNT_SETTLE } else { RIDE_END_SETTLE };
+        let disagree = v.disagree && (!v.dismount || !v.dismount_waits || v.since_end >= DISMOUNT_MIN || v.flipping);
         v.linked
             && !v.riding
             && !v.mounted_since
             && !v.pending_mount
             && v.since_end <= RIDE_END_WINDOW
-            && (v.since_end >= settle || v.disagree)
+            && (v.since_end >= settle || disagree)
+    }
+
+    /// docs/plans/2026-12-09/11 decision 2 (`mount_after_horse`): a remote rider's mount (kind 3) read while its horse
+    /// copy was parked waits this long at most for the horse to be active, then the game's own order is put back.
+    pub const MOUNT_WAIT_MAX: Duration = Duration::from_secs(1);
+
+    /// The next step for a kept mount (pure).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MountStep {
+        /// The horse copy is still parked: wait.
+        Wait,
+        /// The horse copy is active: run the kept mount through the game's own receive.
+        Replay,
+        /// [`MOUNT_WAIT_MAX`] ran out: the pending pair goes back (build 25's order).
+        GiveUp,
+        /// The rider or its horse is gone, or the rider is linked already (a new mount or the game's own): forget it.
+        Drop,
+    }
+
+    /// A kept mount after `since` (pure): `present` = the rider is still in this frame's player set with the same horse,
+    /// `linked` = its ride node is in a rider state already.
+    pub fn mount_wait_step(since: Duration, present: bool, linked: bool, horse_active: bool) -> MountStep {
+        if !present || linked {
+            MountStep::Drop
+        } else if horse_active {
+            MountStep::Replay
+        } else if since >= MOUNT_WAIT_MAX {
+            MountStep::GiveUp
+        } else {
+            MountStep::Wait
+        }
+    }
+
+    /// When a mount's finish (kind 5) read during the wait is run after the replayed mount: as long after it as it came
+    /// after the mount (`gap`), so the jump-on plays its length; never sooner than the next frame.
+    pub fn saddle_due(since_replay: Duration, gap: Duration) -> bool {
+        since_replay >= gap.max(Duration::from_millis(1))
     }
 
     /// Whether a raw ride node state is a rider's (the game's table `0x142A3F520`: 1, 3, 5 and 7 are the rider's, 2, 4, 6
@@ -852,6 +916,13 @@ pub mod flip {
     /// while its last record is younger than [`OWN_HORSE_EVERY`]; a horse never sent goes out.
     pub fn own_horse_skip(forced_pass: bool, since_sent: Option<Duration>) -> bool {
         forced_pass && since_sent.is_some_and(|d| d < OWN_HORSE_EVERY)
+    }
+
+    /// docs/plans/2026-12-09/11 decision 3 (`rider_no_snap`): while this game's own horse carries its player, the horse
+    /// goes out in every forced pass (every frame), so the other game's horse copy (and the rider linked to it) keeps
+    /// the receive side's floor; on foot, or with the switch off, F4's pacing ([`own_horse_skip`]) stays.
+    pub fn own_horse_paced(rider_no_snap: bool, carrying: bool) -> bool {
+        !(rider_no_snap && carrying)
     }
 
     /// F4 (receive side): another player's horse records come at the game's own pace when the previous one was applied
@@ -1473,6 +1544,8 @@ mod tests {
             mounted_since: false,
             pending_mount: false,
             disagree: false,
+            flipping: false,
+            dismount_waits: false,
         };
         assert!(flip::ride_end_resync_due(&v));
         assert!(!flip::ride_end_resync_due(&flip::RideEndView { since_end: ms(400), ..v }), "a normal dismount ends sooner");
@@ -1535,5 +1608,67 @@ mod tests {
         assert!(!flip::own_horse_skip(true, Some(ms(67))), "67 ms: the game's own pace");
         assert!(!flip::own_horse_skip(true, None), "never sent: it goes out");
         assert!(!flip::own_horse_skip(false, Some(ms(17))), "the game's own pass is never touched");
+    }
+
+    // docs/plans/2026-12-09/11-a-riding-partner-looks-right.md (PORT item 168).
+
+    /// Decision 1: a dismount start whose words disagree at once (build 25: unlinked 75-84 ms in) waits for DISMOUNT_MIN,
+    /// unless the flip watch sees real flipping; an end (kind 4) and the switch off keep build 25's rule.
+    #[test]
+    fn a_dismount_with_disagreeing_words_waits_for_its_animation() {
+        let d = flip::RideEndView {
+            linked: true,
+            riding: false,
+            dismount: true,
+            since_end: ms(84),
+            mounted_since: false,
+            pending_mount: false,
+            disagree: true,
+            flipping: false,
+            dismount_waits: true,
+        };
+        assert!(!flip::ride_end_resync_due(&d), "84 ms into the jump-off");
+        assert!(!flip::ride_end_resync_due(&flip::RideEndView { since_end: ms(999), ..d }));
+        assert!(flip::ride_end_resync_due(&flip::RideEndView { since_end: flip::DISMOUNT_MIN, ..d }));
+        assert!(flip::ride_end_resync_due(&flip::RideEndView { flipping: true, ..d }), "a real flip still unlinks at once");
+        assert!(flip::ride_end_resync_due(&flip::RideEndView { dismount_waits: false, ..d }), "switch off: build 25");
+        assert!(flip::ride_end_resync_due(&flip::RideEndView { dismount: false, ..d }), "an end is not a dismount");
+        assert!(!flip::ride_end_resync_due(&flip::RideEndView { disagree: false, since_end: ms(2000), ..d }), "settle 3 s");
+    }
+
+    /// Decision 3: a rider on an active horse copy gets a time base whose implied speed stays under the game's snap speed;
+    /// a real jump (over 2 s at 18 m/s), a zero time base and junk stay the game's.
+    #[test]
+    fn a_rider_on_an_active_horse_never_snaps() {
+        let frame = 1.0 / 60.0;
+        for error in [0.05_f32, 0.3, 1.2, 1.5, 10.0, 36.0] {
+            let t = rider_time_base(error, frame);
+            assert!(t >= frame, "never shorter than the floor");
+            assert!(error / t <= RIDER_SPEED + 1e-3, "error {error}: {} m/s", error / t);
+            const { assert!(RIDER_SPEED + 1e-3 < SNAP_SPEED) };
+            assert!(t <= SNAP_TIME);
+        }
+        assert_eq!(rider_time_base(0.1, 0.05), 0.05, "already slow enough: unchanged");
+        assert_eq!(rider_time_base(40.0, frame), frame, "a real jump: the game's snap");
+        assert_eq!(rider_time_base(1.0, 0.0), 0.0);
+        assert_eq!(rider_time_base(1.0, -1.0), -1.0);
+        assert_eq!(rider_time_base(f32::NAN, frame), frame);
+        assert!(flip::own_horse_paced(true, false) && flip::own_horse_paced(false, true));
+        assert!(!flip::own_horse_paced(true, true), "carrying with the switch on: every frame");
+    }
+
+    /// Decision 2: a kept mount waits for its horse (at most a second), is replayed once the horse is active, and is
+    /// dropped when the rider or horse is gone or the rider is linked already; its finish follows at its own gap.
+    #[test]
+    fn a_parked_horse_mount_waits_for_the_horse() {
+        use flip::MountStep::*;
+        assert_eq!(flip::mount_wait_step(ms(120), true, false, false), Wait);
+        assert_eq!(flip::mount_wait_step(ms(120), true, false, true), Replay);
+        assert_eq!(flip::mount_wait_step(flip::MOUNT_WAIT_MAX, true, false, false), GiveUp);
+        assert_eq!(flip::mount_wait_step(ms(10), false, false, true), Drop);
+        assert_eq!(flip::mount_wait_step(ms(10), true, true, true), Drop);
+        assert!(!flip::saddle_due(ms(500), ms(800)));
+        assert!(flip::saddle_due(ms(800), ms(800)));
+        assert!(!flip::saddle_due(ms(0), ms(0)) && flip::saddle_due(ms(1), ms(0)));
     }
 }

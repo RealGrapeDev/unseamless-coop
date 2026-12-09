@@ -322,6 +322,13 @@ const CALL_SITES = [
   // Review of PORT item 157: crit_coop names a hit's path by the damage apply's return address; the 0x0F receive's call
   // of the apply is the one network path.
   { name: 'CRIT_NETWORK_RETURN_OFFSET', target: 'CRIT_APPLY_OFFSET', fn: 'RECEIVE_OFFSET' },
+  // Spec 2026-12-09/03 (PORT item 160): the 0x4E reader's one call of its element check (the probe names other callers).
+  { name: 'SHARE_BLOCK_CHECK_RETURN_OFFSET', target: 'SHARE_BLOCK_CHECK_OFFSET', fn: 'SHARE_READER_OFFSET' },
+  // Spec 2026-12-09/05 (PORT item 162): crit_coop's invincibility hook acts only for the hit test's normal-hit call of
+  // the may-hit (its return address at rsp + 0x78 in the hook).
+  { name: 'CRIT_MAYHIT_NORMAL_RETURN_OFFSET', target: 'CRIT_MAYHIT_OFFSET', fn: 'CRIT_HIT_TEST_OFFSET' },
+  // Spec 2026-12-09/06 (PORT item 163): the event script's call of the SpEffect apply, the only caller solo_rules vetoes.
+  { name: 'SET_SPEFFECT_EVENT_RETURN_OFFSET', target: 'SET_SPEFFECT_OFFSET', fn: null },
 ];
 out.callSites = [];
 for (const s of CALL_SITES) {

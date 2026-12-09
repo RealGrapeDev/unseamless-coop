@@ -1201,11 +1201,72 @@ fn gate_press(now: Instant) {
     w.pressed = down;
 }
 
+/// docs/plans/2026-12-09/08 (the press probe, log only, with `grace_unloaded_unusable`): the last env 56 asked in a
+/// session (when, script, ESD id, answer), noted by solo_rules' talk dispatcher hook (game thread, no allocation).
+static LAST_ENV56: Mutex<Option<(Instant, usize, i32, i32)>> = Mutex::new(None);
+/// The press probe: the interact input on the last frame and a press waiting for its env 56 (when, grace, distance).
+static PROBE_DOWN: AtomicBool = AtomicBool::new(false);
+static PROBE_PRESS: Mutex<Option<(Instant, u32, f32)>> = Mutex::new(None);
+/// The press probe's lines (per session).
+static PROBE_LINES: AtomicU32 = AtomicU32::new(0);
+const PROBE_LINES_MAX: u32 = 60;
+
+pub(crate) fn note_env56(script: usize, esd: i32, answer: i32) {
+    if let Ok(mut g) = LAST_ENV56.try_lock() {
+        *g = Some((Instant::now(), script, esd, answer));
+    }
+}
+
+/// The press probe's line (pure): what asked env 56 after an interact press near a grace.
+fn press_probe_text(entity: u32, dist: f32, block: Option<u32>, asked: Option<(usize, i32, i32)>) -> String {
+    let block = block.map_or("?".to_string(), |b| format!("{b:#x}"));
+    match asked {
+        Some((script, esd, answer)) => format!(
+            "grace_gate: press -> env 56 asked by script {script:#x} ESD {esd} block {block} grace {entity} at {dist:.1} m (answer {answer}), ActionButtonParam row not read"
+        ),
+        None => format!("grace_gate: press -> no env 56 asked within 0.5 s; block {block} grace {entity} at {dist:.1} m, ActionButtonParam row not read"),
+    }
+}
+
+/// Every interact press within [`PRESS_NEAR`] of a grace in a session (no gate arm needed): one line 0.5 s later.
+fn press_probe(now: Instant, in_session: bool) {
+    if !in_session {
+        PROBE_LINES.store(0, Ordering::Relaxed);
+        PROBE_DOWN.store(false, Ordering::Relaxed);
+        return;
+    }
+    if !crate::solo_rules::live_grace_unloaded_unusable() || crate::join_speed::loading() || crate::join_speed::in_load() {
+        return;
+    }
+    let Ok(mut pending) = PROBE_PRESS.try_lock() else { return };
+    if let Some((at, entity, dist)) = *pending
+        && now.saturating_duration_since(at) >= PRESS_WAIT
+    {
+        *pending = None;
+        let asked = LAST_ENV56.try_lock().ok().and_then(|g| *g).filter(|(t, ..)| *t >= at).map(|(_, s, e, a)| (s, e, a));
+        if crate::door_watch::take_line(&PROBE_LINES, PROBE_LINES_MAX, "grace_gate press lines") {
+            let block = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| wcm.main_player.as_ref().map(|p| i32::from(p.current_block_id) as u32)).flatten();
+            log::info!("{}", press_probe_text(entity, dist, block, asked));
+        }
+    }
+    let down = crate::travel::use_button_down();
+    if down && !PROBE_DOWN.swap(true, Ordering::Relaxed) {
+        if pending.is_none()
+            && let Some((entity, dist)) = graces_near(PRESS_NEAR).first().copied()
+        {
+            *pending = Some((now, entity, dist));
+        }
+    } else if !down {
+        PROBE_DOWN.store(false, Ordering::Relaxed);
+    }
+}
+
 /// The gate arm's tick: the session-end edge, the arm's end, the press and the report.
 fn gate_tick(now: Instant, in_session: bool) {
     if WAS_IN_SESSION.swap(in_session, Ordering::Relaxed) && !in_session {
         gate_arm(Arm::SessionEnd);
     }
+    press_probe(now, in_session);
     if !gate_armed() {
         return;
     }

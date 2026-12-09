@@ -32,6 +32,35 @@ static OWN: AtomicBool = AtomicBool::new(false);
 static LOGS: AtomicU32 = AtomicU32::new(0);
 /// Steam ids of the guests already announced in this session.
 static ANNOUNCED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// docs/plans/2026-12-09/07 decision 1 (PORT item 164): the game's own NPC-summon texts a guest gets (the touch's 4058
+/// "Summoning another cooperator..." and the "summoned as a cooperator" row) go through the same queue entry as every
+/// other co-op message (research R4: caller rva 0x812331 for all of them in build 25's logs), so they are let through
+/// by a window sign_watch opens: (until, messages left, why).
+static LET_THROUGH: Mutex<Option<(std::time::Instant, u8, &'static str)>> = Mutex::new(None);
+
+/// Let the next game message through the filter (once) if it comes within `window` (game thread; sign_watch's guest
+/// touch and its "summoned" answer). A later call replaces an open window.
+pub(crate) fn let_next_through(window: std::time::Duration, why: &'static str) {
+    if let Ok(mut w) = LET_THROUGH.try_lock() {
+        *w = Some((std::time::Instant::now() + window, 1, why));
+    }
+}
+
+/// Whether a message that would be hidden is let through by an open window (pure): before its end, one left.
+fn window_passes(window: Option<(std::time::Instant, u8, &'static str)>, now: std::time::Instant) -> bool {
+    matches!(window, Some((until, left, _)) if now <= until && left > 0)
+}
+
+/// Spend the open window on this message, if it passes: why it was let through.
+fn take_window() -> Option<&'static str> {
+    let mut w = LET_THROUGH.try_lock().ok()?;
+    if !window_passes(*w, std::time::Instant::now()) {
+        return None;
+    }
+    let why = w.map(|(_, _, why)| why);
+    *w = None;
+    why
+}
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if addr < 0x10000 {
@@ -117,10 +146,14 @@ fn drop_it(r: &Registers, ms: usize, which: &str) -> bool {
         let just_ended = crate::solo_rules::live(crate::solo_rules::Live::SessionFlow)
             && crate::session_flow::ended_within(std::time::Duration::from_secs(10));
         let hide = (session || just_ended) && crate::solo_rules::live_hide_coop_messages();
+        // Spec 2026-12-09/07: a window sign_watch opened lets the game's own summon text through (once).
+        let through = if hide { take_window() } else { None };
+        let hide = hide && through.is_none();
         if LOGS.fetch_add(1, Ordering::Relaxed) < 500 {
             log::info!(
-                "coop message ({which}, caller rva {caller:#x}, in session {session}){}: {}",
+                "coop message ({which}, caller rva {caller:#x}, in session {session}){}{}: {}",
                 if hide { " — hidden" } else { "" },
+                through.map_or_else(String::new, |why| format!(" — let through ({why})")),
                 menu_string_text(ms)
             );
         }
@@ -257,4 +290,21 @@ pub fn tick() {
             );
         }
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// docs/plans/2026-12-09/07 decision 1: a window lets one hidden message through, only before its end.
+    #[test]
+    fn a_summon_window_lets_one_message_through_in_time() {
+        let t0 = std::time::Instant::now();
+        let until = t0 + std::time::Duration::from_secs(1);
+        assert!(window_passes(Some((until, 1, "x")), t0));
+        assert!(window_passes(Some((until, 1, "x")), until));
+        assert!(!window_passes(Some((until, 1, "x")), until + std::time::Duration::from_millis(1)), "too late");
+        assert!(!window_passes(Some((until, 0, "x")), t0), "spent");
+        assert!(!window_passes(None, t0));
+    }
 }

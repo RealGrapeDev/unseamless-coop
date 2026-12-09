@@ -167,7 +167,9 @@ fn install_own_horse_skip(base: usize) {
 }
 
 /// At the sender's per-character test: in a forced pass, this game's own horse is left out while its last record is
-/// younger than the game's own pace ([`unseamless_core::motion::flip::own_horse_skip`]).
+/// younger than the game's own pace ([`unseamless_core::motion::flip::own_horse_skip`]); while it carries this player
+/// with `rider_no_snap` on it goes out in every pass (spec 2026-12-09/11 decision 3,
+/// [`unseamless_core::motion::flip::own_horse_paced`]).
 fn on_own_horse(regs: *mut Registers) {
     if !LAST_CALL_FORCED.load(Ordering::Relaxed) || !crate::solo_rules::live_horse_copy_vanilla_sync() {
         return;
@@ -182,7 +184,8 @@ fn on_own_horse(regs: *mut Registers) {
     let now = crate::net_watch::mono_ms();
     let at = OWN_HORSE_SENT_MS.load(Ordering::Relaxed);
     let since = (at != 0).then(|| std::time::Duration::from_millis(now.saturating_sub(at - 1)));
-    if unseamless_core::motion::flip::own_horse_skip(true, since) {
+    let paced = unseamless_core::motion::flip::own_horse_paced(crate::solo_rules::live_rider_no_snap(), crate::horse_watch::own_horse_carries());
+    if paced && unseamless_core::motion::flip::own_horse_skip(true, since) {
         r.r15 = 0;
         OWN_HORSE_SKIPS.fetch_add(1, Ordering::Relaxed);
     } else {

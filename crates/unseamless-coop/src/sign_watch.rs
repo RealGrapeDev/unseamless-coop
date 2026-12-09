@@ -795,8 +795,10 @@ fn note_summon(r: &Registers, b: Before) {
 // game summons through its own `0x1406F8DB0` (party limit, asked list). Field signs the host's scripts place or delete
 // are mirrored onto the guest. Live switch `guest_npc_signs` (on); off: build 23.
 
-pub(crate) use unseamless_core::npc_signs::{KIND_SIGN_GONE, KIND_SIGN_PLACED, KIND_SIGN_RESULT, KIND_SIGN_SHOWN, KIND_SIGN_SUMMON};
-use unseamless_core::npc_signs::{self as ns, Asking, HostShown, Mirror, Placed as SignPlaced, Publisher, Site, Summon, ViewLog, Watched};
+pub(crate) use unseamless_core::npc_signs::{
+    KIND_REGION_IN, KIND_SIGN_AVAILABLE, KIND_SIGN_GONE, KIND_SIGN_PLACED, KIND_SIGN_RESULT, KIND_SIGN_SHOWN, KIND_SIGN_SUMMON,
+};
+use unseamless_core::npc_signs::{self as ns, Asking, HostShown, Mirror, Placed as SignPlaced, Publisher, RegionWords, Site, Summon, ViewLog, Watched};
 
 /// `0x1406F3440`, the sign context (rcx = the caller's context on its own stack, rdx = the sign manager, r8 = "an NPC
 /// sign", r9 = the sign's +0x32 byte, one stack argument at entry +0x28; returns the context): hooked (19 bytes moved,
@@ -1008,6 +1010,12 @@ struct Signs {
     requests: Vec<(u32, u32, u32)>,
     /// Host: its summons for a guest, waiting for the NPC to join (spec 07's follow-up line).
     joins: Vec<Join>,
+    /// Host (spec 2026-12-09/07 decision 4): the guests' area words of the sign event, and the (area, load) answers
+    /// already logged.
+    regions: RegionWords,
+    region_lines: Vec<(u32, u32)>,
+    /// Guest (same decision): its last area word per area entity (inside, when sent).
+    region_sent: HashMap<u32, (bool, Instant)>,
     /// Messages for the player (shown by the tick).
     messages: Vec<&'static str>,
 }
@@ -1367,12 +1375,16 @@ fn guest_touch(r: &Registers) -> Option<usize> {
         }
         s.nonce = next_nonce(s.nonce, std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()));
         s.asking = Some(Asking { entity, nonce: s.nonce, at: now });
-        s.messages.push(ns::MSG_SUMMONING);
-        crate::progress::report(KIND_SIGN_SUMMON, entity, ns::encode_request(0, s.nonce));
+        // Spec 2026-12-09/07 decision 1: no "Summoning..." of ours; the request names this player's block.
+        crate::progress::report(KIND_SIGN_SUMMON, entity, ns::encode_request(own_block().unwrap_or(0), s.nonce));
         true
     });
-    if sent == Some(true) && crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
-        log::info!("sign_summon: guest touch NPC {entity} -> request sent");
+    if sent == Some(true) {
+        // The game's own 4058 text comes right after this touch (build 25: 0.03 ms later); it is let through once.
+        crate::coop_messages::let_next_through(TOUCH_TEXT_WINDOW, "the game's summon text");
+        if crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
+            log::info!("sign_summon: guest touch NPC {entity} -> request sent");
+        }
     }
     Some(0)
 }
@@ -1436,7 +1448,7 @@ fn host_placed(r: &Registers, slots: &[u64; ADD_STACK_SLOTS]) {
     }
 }
 
-/// From flag_sync: kinds 57-61 (game thread).
+/// From flag_sync: kinds 57-61, 73 and 74 (game thread).
 pub(crate) fn on_progress(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
     let role = role_of(lobby);
     let now = Instant::now();
@@ -1448,6 +1460,25 @@ pub(crate) fn on_progress(e: &crate::progress::ProgressEvent, lobby: Option<Lobb
         KIND_SIGN_SHOWN if role == ROLE_GUEST => {
             for (entity, _, shown) in ns::decode_shown(&e.who).unwrap_or_default() {
                 s.shown.note(entity, shown, now);
+            }
+        }
+        // Spec 2026-12-09/07 decision 3: the host's availability stands for its verdict (same map, same force rule).
+        KIND_SIGN_AVAILABLE if role == ROLE_GUEST => {
+            for (entity, block, available) in ns::decode_shown(&e.who).unwrap_or_default() {
+                let was = ns::fresh_and_shown(s.shown.get(entity, now));
+                s.shown.note(entity, available, now);
+                if available && !was && crate::door_watch::take_line(&MIRROR_LOGS, MIRROR_LOG_MAX, "sign_watch: sign_available") {
+                    log::info!(
+                        "sign_watch: guest shows NPC {entity} sign: host says available (sign block {block:#x}; host {} from this player)",
+                        others_text()
+                    );
+                }
+            }
+        }
+        // Same spec, decision 4: a guest's own area test of the sign event.
+        KIND_REGION_IN if role == ROLE_HOST => {
+            if let Some((inside, block)) = ns::parse_region_word(&e.who) {
+                s.regions.note(e.id, e.from, inside, block, now);
             }
         }
         KIND_SIGN_SUMMON if role == ROLE_HOST => {
@@ -1469,7 +1500,14 @@ pub(crate) fn on_progress(e: &crate::progress::ProgressEvent, lobby: Option<Lobb
                 && a.answered_by(e.id, nonce)
             {
                 s.asking = None;
-                s.messages.push(r.message());
+                // Spec 2026-12-09/07 decision 1: a summon gets no text of ours; the game's own "summoned as a
+                // cooperator" row (build 25: 10 s later, as the NPC arrived) is let through once.
+                if let Some(m) = r.message() {
+                    s.messages.push(m);
+                }
+                if r == Summon::Summoned {
+                    crate::coop_messages::let_next_through(JOINED_TEXT_WINDOW, "the game's summoned text");
+                }
                 if crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
                     log::info!("sign_summon: result {} after {} ms (NPC {})", r.text(), now.saturating_duration_since(a.at).as_millis(), e.id);
                 }
@@ -1805,7 +1843,22 @@ fn host_frame(base: usize, switch: bool, active: bool, now: Instant, load: u32) 
     if !due {
         return;
     }
-    let Some(list) = sign_manager(base).and_then(walk_signs) else { return };
+    let Some(man) = sign_manager(base) else { return };
+    let Some(list) = walk_signs(man) else { return };
+    // Spec 2026-12-09/07 decision 3 (`npc_sign_anywhere`): each sign's verdict for a guest is its availability (in the
+    // map, room in the party, not asked), read as the summon reads them; off: the host's own shown byte (build 25).
+    let anywhere = crate::solo_rules::live_npc_sign_anywhere();
+    let (party_now, limit_now) = if anywhere { (party_count(true), party_limit(true)) } else { (None, None) };
+    let verdicts: Vec<bool> = list
+        .iter()
+        .map(|(_, shown, sign)| {
+            if !anywhere {
+                return *shown;
+            }
+            let asked = if walks_asked(party_now, limit_now) { get::<u32>(true, *sign).and_then(|id| asked_before(true, man, id)) } else { None };
+            ns::available(true, party_now, limit_now, asked)
+        })
+        .collect();
     let (changes, send, placed, gone) = with_signs(|s| {
         // A placement of the host's script that is no longer in the host's map (a world reset or a load cleared it, a
         // summon took it): the guest's copy goes too (Part A of the review of build 24; the host's script sends it
@@ -1816,7 +1869,7 @@ fn host_frame(base: usize, switch: bool, active: bool, now: Instant, load: u32) 
             s.placed_here.remove(e);
         }
         let current: Vec<(u32, u32, bool)> =
-            list.iter().map(|(e, shown, _)| (*e, s.placed_here.get(e).map_or(0, |p| p.block), *shown)).collect();
+            list.iter().zip(&verdicts).map(|((e, _, _), v)| (*e, s.placed_here.get(e).map_or(0, |p| p.block), *v)).collect();
         let changes = s.publisher.changes(&current);
         let full = s.full_due || s.host_load != load;
         let send = s.publisher.to_send(&current, &changes, full, now);
@@ -1832,12 +1885,17 @@ fn host_frame(base: usize, switch: bool, active: bool, now: Instant, load: u32) 
         let (party, limit) = (party_count(true), party_limit(true));
         for (e, _, shown) in &changes {
             if crate::door_watch::take_line(&HOST_LOGS, HOST_LOG_MAX, "sign_watch: host sign_view") {
-                log::info!("{}", ns::host_line(*e, *shown, party, limit));
+                if anywhere {
+                    log::info!("sign_watch: host NPC {e} sign available {} for a guest (party {}/{})", yn(Some(*shown)), opt_text(party), opt_text(limit));
+                } else {
+                    log::info!("{}", ns::host_line(*e, *shown, party, limit));
+                }
             }
         }
     }
+    let kind = if anywhere { KIND_SIGN_AVAILABLE } else { KIND_SIGN_SHOWN };
     for (n, text) in ns::shown_messages(&send) {
-        crate::progress::report(KIND_SIGN_SHOWN, n, text);
+        crate::progress::report(kind, n, text);
     }
     for (e, p) in placed {
         crate::progress::report(KIND_SIGN_PLACED, e, p.encode());
@@ -1865,9 +1923,12 @@ fn answer_request(base: usize, entity: u32, nonce: u32, block: u32, active: bool
     let walked = man.and_then(walk_signs);
     let found = walked.as_ref().and_then(|list| list.iter().find(|(e, _, _)| *e == entity).map(|(_, shown, s)| (*shown, *s)));
     let sign = found.map(|(_, s)| s);
-    // Its own game must show the sign now (review of build 24: its own player could not touch a hidden one either).
+    // Its own game must show the sign now (review of build 24: its own player could not touch a hidden one either);
+    // spec 2026-12-09/07 decision 2 (`npc_sign_anywhere`): not for a guest's request (research R2: the summon reads no
+    // player position or range).
     let shown = found.is_some_and(|(shown, _)| shown);
-    let npc = ready && shown && npc_found(base, entity);
+    let anywhere = crate::solo_rules::live_npc_sign_anywhere();
+    let npc = ready && (shown || anywhere) && found.is_some() && npc_found(base, entity);
     // The summon's own reads, read as it reads them (module note): GameMan's PartyMemberInfo, the session limit, the
     // asked list of the manager just walked (below the limit), the id of a sign of its map.
     let (party, limit) = (party_count(true), party_limit(true));
@@ -1875,7 +1936,7 @@ fn answer_request(base: usize, entity: u32, nonce: u32, block: u32, active: bool
         (Some(m), Some(s)) if walks_asked(party, limit) => get::<u32>(true, s).and_then(|id| asked_before(true, m, id)),
         _ => None,
     };
-    let answer = ns::host_answer(ready && walked.is_some(), sign.is_some(), shown, npc, party, limit, asked);
+    let answer = ns::host_answer(ready && walked.is_some(), sign.is_some(), shown, !anywhere, npc, party, limit, asked);
     let mut summoned = false;
     if answer == Summon::Summoned
         && let (Some(m), Some(s)) = (man, sign)
@@ -1917,11 +1978,158 @@ fn answer_request(base: usize, entity: u32, nonce: u32, block: u32, active: bool
             calls: CALLS_OK.load(Ordering::Relaxed),
             block: host_block,
             loaded,
+            need_shown: !anywhere,
+            apart: others_text(),
         };
         log::info!("{}", request_line(&facts));
         if summoned {
             log::info!("sign_summon: summoned NPC {entity} for a guest (party {}/{})", opt_text(party), opt_text(limit));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A guest's NPC sign without the host near (docs/plans/2026-12-09/07-guest-signs-without-the-host.md, PORT item 164,
+// live switch `npc_sign_anywhere`, decision 4). Research R1: the sign event 90005780 places its sign once its group 1
+// holds: a flag (3[0]), own world (3[26]), the NPC's backread (4[7]) and 3[3] "entity 10000 within 10 m of the event's
+// area entity". A guest's copy of the event runs its own tests (build 25: its 3[26] answered 0 at every load), so its
+// own 3[3] verdict says whether the guest stands at the sign; the host's test of the same area turns true on a fresh
+// guest word (spec 2026-12-09/02's distance pattern, keyed by the area entity because one event id places every sign).
+
+/// A guest's touch opens the filter for the game's 4058 text this long (build 25: queued 0.03 ms after the touch).
+const TOUCH_TEXT_WINDOW: Duration = Duration::from_secs(1);
+/// A "summoned" answer opens it for the game's "summoned as a cooperator" row this long (build 25: 10 s after).
+const JOINED_TEXT_WINDOW: Duration = Duration::from_secs(30);
+/// The host's area answer lines kept per session (with their (area, load) memory).
+const REGION_LINES_MAX: usize = 32;
+
+/// From solo_rules' distance test hook (`STORY_DISTANCE_TEST`, game thread, after the game's own test; `this` the
+/// condition, `event` the asking event): only the sign event's 3[3] rows with entity 10000. On a guest its verdict's
+/// edges (and a keepalive while inside) go to the host; on the host a false test turns true while a guest is inside
+/// that area by a fresh word.
+pub(crate) fn region_test(this: usize, event: usize) {
+    if this < 0x10000 || event < 0x10000 || !crate::solo_rules::live_npc_sign_anywhere() || !crate::solo_rules::live_guest_npc_signs() {
+        return;
+    }
+    // Nothing of the gold signs is hooked (guest_npc_signs off at start, or a landmark differed): build 25.
+    if !CONTEXT_HOOKED.load(Ordering::Relaxed) {
+        return;
+    }
+    let role = ROLE.load(Ordering::Relaxed);
+    if role == ROLE_NONE {
+        return;
+    }
+    let Some((id, _)) = crate::door_watch::event_of(event) else { return };
+    if id != ns::SIGN_EVENT {
+        return;
+    }
+    let Some(row) =
+        unseamless_core::boss_start::distance_row(peek::<u8>(this + 0x29) != 0, peek::<u32>(this + 0x2c), peek::<u32>(this + 0x30), peek::<f32>(this + 0x34))
+    else {
+        return;
+    };
+    let verdict = peek::<u8>(this + 0x18) & 1 != 0;
+    let now = Instant::now();
+    let load = crate::world_load::seq();
+    if role == ROLE_GUEST {
+        let send = try_signs(|s| {
+            let last = s.region_sent.get(&row.other).map(|(v, at)| (*v, now.saturating_duration_since(*at)));
+            let send = ns::region_send(last, verdict);
+            if let Some(v) = send {
+                s.region_sent.insert(row.other, (v, now));
+            }
+            (send, last.map(|l| l.0))
+        });
+        let Some((Some(inside), was)) = send else { return };
+        let block = own_block().unwrap_or(0);
+        crate::progress::report(KIND_REGION_IN, row.other, ns::region_word(inside, block));
+        // Edges only (a keepalive is not logged).
+        if was != Some(inside) && crate::door_watch::take_line(&MIRROR_LOGS, MIRROR_LOG_MAX, "sign_watch: sign_area") {
+            log::info!(
+                "sign_watch: guest area test of event {id} entity {} r {:.1} -> {} at L{load} (block {block:#x}) - sent to the host",
+                row.other,
+                row.radius,
+                if inside { "inside" } else { "outside" }
+            );
+        }
+        return;
+    }
+    if role != ROLE_HOST {
+        return;
+    }
+    let Some((found, first)) = try_signs(|s| {
+        let found = s.regions.inside(row.other, now);
+        let yes = ns::region_yes(verdict, true, true, id, found.is_some());
+        let first = yes && !s.region_lines.contains(&(row.other, load));
+        if first {
+            if s.region_lines.len() >= REGION_LINES_MAX {
+                s.region_lines.remove(0);
+            }
+            s.region_lines.push((row.other, load));
+        }
+        (found.filter(|_| yes), first)
+    }) else {
+        return;
+    };
+    let Some((from, block, age)) = found else { return };
+    let flags = (this + 0x18) as *mut u8;
+    // SAFETY: the live condition object the game's own test just evaluated (its flags byte, bit 0 the verdict), as
+    // boss_start's distance start writes it.
+    unsafe { flags.write_volatile(flags.read_volatile() | 1) };
+    if first && crate::door_watch::take_line(&MIRROR_LOGS, MIRROR_LOG_MAX, "sign_watch: sign_area") {
+        log::info!(
+            "sign_watch: region {} tested yes for a guest (event {id}, r {:.1}; {} in block {block:#x}, word {} ms old) at L{load}",
+            row.other,
+            row.radius,
+            unseamless_core::diagnostics::peer_tag(from),
+            age.as_millis()
+        );
+    }
+}
+
+/// This player's map block (the main player's current block).
+fn own_block() -> Option<u32> {
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| wcm.main_player.as_ref().map(|p| i32::from(p.current_block_id) as u32))
+        .flatten()
+        .filter(|b| *b != 0 && *b != u32::MAX)
+}
+
+/// How far the other players stand from this one (their copies in this game's player set): `3.2 m`, `another chunk`,
+/// `?`, several joined by `, `; `nobody` when there is no other player.
+fn others_text() -> String {
+    let texts = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        let me = wcm.main_player.as_ref()?;
+        let mine = (i32::from(me.current_block_id) as u32, Some([me.block_position.x, me.block_position.y, me.block_position.z]));
+        let main = me.as_ptr() as usize;
+        let set = &wcm.player_chr_set;
+        let mut out = Vec::new();
+        for i in 0..set.capacity as usize {
+            // SAFETY: an index inside the set's entry array; plain reads of its pointer and raw status byte.
+            let (chr, status) = unsafe {
+                let entry = set.entries.as_ptr().add(i);
+                (std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)), std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status).cast::<u8>()))
+            };
+            let Some(chr) = chr else { continue };
+            if chr.as_ptr() as usize == main || status != 4 {
+                continue;
+            }
+            // SAFETY: a PlayerIns of the set at the in-world status; its block and block position are part of it.
+            let p = unsafe { chr.as_ref() };
+            let theirs = (i32::from(p.current_block_id) as u32, Some([p.block_position.x, p.block_position.y, p.block_position.z]));
+            let n = unseamless_core::nearby::near(theirs, mine);
+            out.push(match (n.dist_m, n.why) {
+                (Some(d), _) => format!("{d:.1} m"),
+                (None, unseamless_core::nearby::NearWhy::OtherChunk) => "another chunk".to_string(),
+                _ => "?".to_string(),
+            });
+        }
+        Some(out)
+    })
+    .flatten();
+    match texts {
+        Some(t) if !t.is_empty() => t.join(", "),
+        Some(_) => "nobody".to_string(),
+        None => "?".to_string(),
     }
 }
 
@@ -1941,6 +2149,10 @@ struct RequestFacts {
     calls: bool,
     block: Option<u32>,
     loaded: Option<bool>,
+    /// Spec 2026-12-09/07: whether the host's shown byte was needed (`npc_sign_anywhere` off), and how far the host
+    /// stands from the guest (the guest's own area test said it is at the sign).
+    need_shown: bool,
+    apart: String,
 }
 
 /// `y`, `n` or `?` (pure).
@@ -1956,7 +2168,7 @@ fn yn(v: Option<bool>) -> &'static str {
 fn request_line(f: &RequestFacts) -> String {
     let ready = f.active && f.alive == Some(true) && !f.scene;
     format!(
-        "sign_summon: request NPC {} from a guest -> {} (party {}/{}; ready {} [alive {}, active {}, scene {}], walked {}, sign {}, shown {}, npc {}, calls {}, host block {} loaded {})",
+        "sign_summon: request NPC {} from a guest -> {} (party {}/{}; ready {} [alive {}, active {}, scene {}], walked {}, sign {}, shown {}{}, npc {}, calls {}, host block {} loaded {}; host {} from the guest)",
         f.entity,
         f.answer,
         opt_text(f.party),
@@ -1968,10 +2180,12 @@ fn request_line(f: &RequestFacts) -> String {
         yn(Some(f.walked)),
         yn(Some(f.sign)),
         yn(Some(f.shown)),
+        if f.need_shown { "" } else { " (not needed)" },
         yn(Some(f.npc)),
         if f.calls { "on" } else { "off" },
         f.block.map_or_else(|| "?".to_string(), |b| format!("{b:#x}")),
         yn(f.loaded),
+        f.apart,
     )
 }
 
@@ -2027,7 +2241,7 @@ fn follow_joins(base: usize, now: Instant) {
             JoinStep::Joined(secs) => {
                 if crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
                     log::info!(
-                        "sign_summon: NPC {} joined for a guest after {secs:.1} s (party {}/{}, summon flag {} {})",
+                        "sign_summon: NPC {} joined for a guest after {secs:.1} s (party {}/{}, summon flag {} {}; host {} from the guest)",
                         j.entity,
                         opt_text(party),
                         opt_text(limit),
@@ -2036,7 +2250,8 @@ fn follow_joins(base: usize, now: Instant) {
                             Some(true) => "on",
                             Some(false) => "off",
                             None => "?",
-                        }
+                        },
+                        others_text()
                     );
                 }
             }
@@ -2124,10 +2339,12 @@ mod tests {
             calls: false,
             block: Some(0x1f2a_0000),
             loaded: Some(true),
+            need_shown: true,
+            apart: "3.2 m".to_string(),
         };
         assert_eq!(
             request_line(&f),
-            "sign_summon: request NPC 10000716 from a guest -> busy (party 2/6; ready y [alive y, active y, scene n], walked y, sign y, shown y, npc n, calls off, host block 0x1f2a0000 loaded y)"
+            "sign_summon: request NPC 10000716 from a guest -> busy (party 2/6; ready y [alive y, active y, scene n], walked y, sign y, shown y, npc n, calls off, host block 0x1f2a0000 loaded y; host 3.2 m from the guest)"
         );
         f.answer = "summoned";
         f.npc = true;
@@ -2136,9 +2353,12 @@ mod tests {
         f.party = None;
         f.block = None;
         f.loaded = None;
+        f.shown = false;
+        f.need_shown = false;
+        f.apart = "another chunk".to_string();
         assert_eq!(
             request_line(&f),
-            "sign_summon: request NPC 10000716 from a guest -> summoned (party ?/6; ready n [alive ?, active y, scene n], walked y, sign y, shown y, npc y, calls on, host block ? loaded ?)"
+            "sign_summon: request NPC 10000716 from a guest -> summoned (party ?/6; ready n [alive ?, active y, scene n], walked y, sign y, shown n (not needed), npc y, calls on, host block ? loaded ?; host another chunk from the guest)"
         );
     }
 

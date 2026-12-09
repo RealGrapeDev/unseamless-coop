@@ -182,9 +182,57 @@ pub fn waits_for_room(entry: EntryKind) -> bool {
     matches!(entry, EntryKind::OwnSpirit | EntryKind::OtherOwnerCopy)
 }
 
+// Spec docs/plans/2026-12-09/03-spirits-seen-on-both-games.md (PORT item 160; switch `spirit_create_any_block`
+// reserved): the 0x4E reader's per-element check, as the game decides it (static, 2.7.2.0, read-only, in our own words).
+// The element's +4 is the summoner's block (the sender fills it from its own player's block, override first); the check
+// refuses -1 and the three Colosseum blocks (m45_00, m45_01, m45_02) and accepts every other block. The plan read it the
+// other way round; the probe lines say what really refuses a create.
+
+/// The Colosseum blocks the game's element check refuses (area 45, blocks 0-2).
+pub const COLOSSEUM_BLOCKS: [i32; 3] = [0x2D00_0000, 0x2D01_0000, 0x2D02_0000];
+
+/// The game's own verdict on a 0x4E element's block (pure): -1 and the Colosseum blocks refused.
+pub fn game_accepts_create_block(block: i32) -> bool {
+    block != -1 && !COLOSSEUM_BLOCKS.contains(&block)
+}
+
+/// The probe's words for one element check: what the game answered and, for a refusal, the rule that refused it.
+pub fn create_block_words(block: i32, verdict: bool) -> &'static str {
+    match (verdict, game_accepts_create_block(block)) {
+        (true, true) => "passes",
+        (false, false) if block == -1 => "refuses it (no block: -1)",
+        (false, false) => "refuses it (a Colosseum block)",
+        (true, false) => "passes (not the charted rule: research again)",
+        (false, true) => "refuses it (not the charted rule: research again)",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 2026-12-09/03 research (PORT item 160): the element check refuses only -1 and the Colosseum blocks; the
+    /// plan's dungeon (m31_03) and the open world pass it.
+    #[test]
+    fn the_game_refuses_only_minus_one_and_the_colosseum() {
+        assert!(!game_accepts_create_block(-1));
+        for b in COLOSSEUM_BLOCKS {
+            assert!(!game_accepts_create_block(b), "{b:#x}");
+        }
+        for b in [0x1F03_0000, 0x3C2A_2400, 0x0A00_0000, 0x0B0A_0000, 0x2D03_0000, 0] {
+            assert!(game_accepts_create_block(b), "{b:#x}");
+        }
+    }
+
+    /// The probe names the refusal, and says when the game answered against the charted rule.
+    #[test]
+    fn the_check_probe_names_the_refusal() {
+        assert_eq!(create_block_words(0x1F03_0000, true), "passes");
+        assert_eq!(create_block_words(-1, false), "refuses it (no block: -1)");
+        assert_eq!(create_block_words(0x2D01_0000, false), "refuses it (a Colosseum block)");
+        assert!(create_block_words(0x1F03_0000, false).contains("research again"));
+        assert!(create_block_words(-1, true).contains("research again"));
+    }
 
     #[test]
     fn stone_esds_are_learned_from_206_207_214() {
