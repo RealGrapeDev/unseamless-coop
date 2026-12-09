@@ -49,6 +49,12 @@ pub const BOSS_OWN_WINDOW: Duration = Duration::from_secs(10);
 /// A game request with a boss row counts as a felled banner only this close to an own or peer kill event of the same
 /// boss entity ([`kill_gap`]; research R-f: other Lua handlers reach the same request function).
 pub const BOSS_REQ_NEAR_KILL: Duration = Duration::from_secs(3);
+/// docs/plans/2026-12-09b/09 decision 2 (PORT item 178): an own press at a grace this long before (or any time after)
+/// the partner's report of that grace makes the decision wait for this game's own touch.
+pub const OWN_PRESS_BEFORE: Duration = Duration::from_secs(2);
+/// ... for at most this long after the report (logs of builds 25-26: an own touch event leaves 0.9-1.7 s after the
+/// press).
+pub const OWN_PRESS_WAIT: Duration = Duration::from_millis(2500);
 /// One banner per boss entity within this time, whichever channel (0x0e or kind 68) brought it.
 pub const KILL_DEDUPE: Duration = Duration::from_secs(60);
 /// The boss setter arm sends kind 68 only for an own kill event this fresh.
@@ -75,6 +81,9 @@ pub enum GraceShow {
     /// Our text "<who> discovered <place>".
     Text,
     Skip(GraceSkip),
+    /// docs/plans/2026-12-09b/09: this player pressed at the grace just before (or after) the report; wait for its own
+    /// touch (decided again on the next frame).
+    Wait,
 }
 
 impl GraceSkip {
@@ -88,10 +97,18 @@ impl GraceSkip {
     }
 }
 
-/// The decision for a partner's grace discovery (decision 3, then decision 2): the skips first; then near -> the banner,
-/// far or not judged (`None`) -> our text.
+/// Spec 2026-12-09b/09 decision 2 (pure): whether a partner's report waits for this game's own touch. `press_age`: the
+/// age of this player's last press at the report's grace (None: none kept); `report_age`: the report's age. A press up
+/// to [`OWN_PRESS_BEFORE`] before the report, or after it, waits until the report is [`OWN_PRESS_WAIT`] old.
+pub fn own_press_pending(press_age: Option<Duration>, report_age: Duration) -> bool {
+    press_age.is_some_and(|p| p.saturating_sub(report_age) <= OWN_PRESS_BEFORE) && report_age < OWN_PRESS_WAIT
+}
+
+/// The decision for a partner's grace discovery (decision 3, then decision 2): the skips first; then a pending own press
+/// (spec 2026-12-09b/09) waits; then near -> the banner, far or not judged (`None`) -> our text.
 pub fn grace_banner(
     own_touch_within_3s: bool,
+    own_press_pending: bool,
     own_row11_within_3s: bool,
     lit_before: bool,
     announced: bool,
@@ -105,6 +122,8 @@ pub fn grace_banner(
         GraceShow::Skip(GraceSkip::LitBefore)
     } else if announced {
         GraceShow::Skip(GraceSkip::Announced)
+    } else if own_press_pending {
+        GraceShow::Wait
     } else if near == Some(true) {
         GraceShow::Banner
     } else {
@@ -351,7 +370,7 @@ pub fn text_after(show: GraceShow) -> Option<Duration> {
     match show {
         GraceShow::Banner => Some(TEXT_AFTER_BANNER),
         GraceShow::Text => Some(Duration::ZERO),
-        GraceShow::Skip(_) => None,
+        GraceShow::Skip(_) | GraceShow::Wait => None,
     }
 }
 
@@ -425,13 +444,13 @@ mod tests {
     /// -> nothing.
     #[test]
     fn near_gives_banner_then_text() {
-        let near = grace_banner(false, false, false, false, Some(true));
+        let near = grace_banner(false, false, false, false, false, Some(true));
         assert_eq!(near, GraceShow::Banner);
         assert_eq!(text_after(near), Some(Duration::from_secs(2)));
-        let far = grace_banner(false, false, false, false, Some(false));
+        let far = grace_banner(false, false, false, false, false, Some(false));
         assert_eq!(text_after(far), Some(Duration::ZERO));
-        assert_eq!(text_after(grace_banner(false, false, true, false, Some(true))), None, "lit before");
-        assert_eq!(text_after(grace_banner(true, false, false, false, Some(true))), None, "own touch");
+        assert_eq!(text_after(grace_banner(false, false, false, true, false, Some(true))), None, "lit before");
+        assert_eq!(text_after(grace_banner(true, false, false, false, false, Some(true))), None, "own touch");
     }
 
     /// Same spec, decisions 1-2: a partner's touch is requested once, only with its block loaded and the player ready.
@@ -459,7 +478,7 @@ mod tests {
     #[test]
     fn grace_near_shows_the_banner() {
         assert!(grace_near(NEAR, true, true, false, false));
-        assert_eq!(grace_banner(false, false, false, false, Some(grace_near(NEAR, true, true, false, false))), GraceShow::Banner);
+        assert_eq!(grace_banner(false, false, false, false, false, Some(grace_near(NEAR, true, true, false, false))), GraceShow::Banner);
         // Near but dead, loading, inactive or held as a spectator: not near.
         assert!(!grace_near(NEAR, false, true, false, false));
         assert!(!grace_near(NEAR, true, false, false, false));
@@ -470,20 +489,58 @@ mod tests {
     #[test]
     fn grace_far_shows_the_text() {
         assert!(!grace_near(FAR, true, true, false, false));
-        assert_eq!(grace_banner(false, false, false, false, Some(false)), GraceShow::Text);
+        assert_eq!(grace_banner(false, false, false, false, false, Some(false)), GraceShow::Text);
         // Not judged (no reading of the grace or the player): our text, never nothing.
-        assert_eq!(grace_banner(false, false, false, false, None), GraceShow::Text);
+        assert_eq!(grace_banner(false, false, false, false, false, None), GraceShow::Text);
     }
 
     #[test]
     fn own_touch_or_own_banner_skips() {
-        assert_eq!(grace_banner(true, false, false, false, Some(true)), GraceShow::Skip(GraceSkip::OwnTouch));
-        assert_eq!(grace_banner(false, true, false, false, Some(false)), GraceShow::Skip(GraceSkip::OwnBanner));
+        assert_eq!(grace_banner(true, false, false, false, false, Some(true)), GraceShow::Skip(GraceSkip::OwnTouch));
+        assert_eq!(grace_banner(false, false, true, false, false, Some(false)), GraceShow::Skip(GraceSkip::OwnBanner));
+    }
+
+    #[test]
+    fn a_press_just_before_the_report_waits_for_the_own_touch() {
+        let ms = Duration::from_millis;
+        // Build 26's Stranded Graveyard: the press 0.55 s before the report, decided 0.5 s after it -> wait.
+        assert!(own_press_pending(Some(ms(1050)), ms(500)));
+        let pending = own_press_pending(Some(ms(1050)), ms(500));
+        assert_eq!(grace_banner(false, pending, false, false, false, Some(true)), GraceShow::Wait);
+        assert_eq!(text_after(GraceShow::Wait), None);
+        // A press after the report waits too.
+        assert!(own_press_pending(Some(ms(200)), ms(600)));
+        // The own touch 1.4 s after the press arrives in the wait: the touch skip wins over the wait.
+        assert_eq!(grace_banner(true, true, false, false, false, Some(true)), GraceShow::Skip(GraceSkip::OwnTouch));
+        // ... and so does the game's own row-11 banner, a light from before, an announcement.
+        assert_eq!(grace_banner(false, true, true, false, false, Some(true)), GraceShow::Skip(GraceSkip::OwnBanner));
+        assert_eq!(grace_banner(false, true, false, true, false, Some(true)), GraceShow::Skip(GraceSkip::LitBefore));
+        assert_eq!(grace_banner(false, true, false, false, true, Some(true)), GraceShow::Skip(GraceSkip::Announced));
+    }
+
+    #[test]
+    fn a_press_without_a_touch_decides_after_the_wait() {
+        let ms = Duration::from_millis;
+        assert!(own_press_pending(Some(ms(2700)), ms(2400)));
+        // 2.5 s after the report with no own touch: decided as today.
+        assert!(!own_press_pending(Some(ms(2800)), OWN_PRESS_WAIT));
+        assert_eq!(grace_banner(false, false, false, false, false, Some(true)), GraceShow::Banner);
+        assert_eq!(grace_banner(false, false, false, false, false, Some(false)), GraceShow::Text);
+    }
+
+    #[test]
+    fn an_old_press_does_not_wait() {
+        let ms = Duration::from_millis;
+        // Pressed 2.5 s before the report: not this touch.
+        assert!(!own_press_pending(Some(ms(3000)), ms(500)));
+        // Exactly 2 s before still waits; no press kept never waits.
+        assert!(own_press_pending(Some(ms(2500)), ms(500)));
+        assert!(!own_press_pending(None, ms(500)));
     }
 
     #[test]
     fn lit_before_skips() {
-        assert_eq!(grace_banner(false, false, true, false, Some(true)), GraceShow::Skip(GraceSkip::LitBefore));
+        assert_eq!(grace_banner(false, false, false, true, false, Some(true)), GraceShow::Skip(GraceSkip::LitBefore));
         // On at receipt, never lit here this session: lit before.
         assert!(lit_before(true, None));
         // Lit here 16 ms ago by the partner's touch (the guest's game lights it silently): not lit before.
@@ -505,11 +562,11 @@ mod tests {
         // receives the other's report with the flag on and its own light 'Other' under a second old.
         let lit = lit_before(true, Some((Duration::from_millis(800), LightSource::Other)));
         assert!(lit);
-        assert_eq!(grace_banner(false, false, lit, false, Some(true)), GraceShow::Skip(GraceSkip::LitBefore));
-        assert_eq!(grace_banner(false, false, lit, false, Some(false)), GraceShow::Skip(GraceSkip::LitBefore));
+        assert_eq!(grace_banner(false, false, false, lit, false, Some(true)), GraceShow::Skip(GraceSkip::LitBefore));
+        assert_eq!(grace_banner(false, false, false, lit, false, Some(false)), GraceShow::Skip(GraceSkip::LitBefore));
         // The partner's discovery lit here silently: still a banner for a near player.
         let lit = lit_before(true, Some((Duration::from_millis(16), LightSource::PartnerTouch)));
-        assert_eq!(grace_banner(false, false, lit, false, Some(true)), GraceShow::Banner);
+        assert_eq!(grace_banner(false, false, false, lit, false, Some(true)), GraceShow::Banner);
     }
 
     #[test]
@@ -523,8 +580,8 @@ mod tests {
 
     #[test]
     fn announced_once() {
-        assert_eq!(grace_banner(false, false, false, true, Some(true)), GraceShow::Skip(GraceSkip::Announced));
-        assert_eq!(grace_banner(false, false, false, true, Some(false)), GraceShow::Skip(GraceSkip::Announced));
+        assert_eq!(grace_banner(false, false, false, false, true, Some(true)), GraceShow::Skip(GraceSkip::Announced));
+        assert_eq!(grace_banner(false, false, false, false, true, Some(false)), GraceShow::Skip(GraceSkip::Announced));
     }
 
     #[test]

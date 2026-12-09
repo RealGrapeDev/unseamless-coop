@@ -19,6 +19,10 @@
 //!   slot 7 with this game's copy of the claimer as the attacker, the parried latch |= 0x10, the destructor
 //!   `0x140529660` behind a drop guard. This is the force-parry block's own sequence (static, 2.7.2.0) without slot 9,
 //!   the may-hit test or `0x1404455F0`.
+//! - docs/plans/2026-12-09b/05 (live switch `parry_two_requests`, PORT item 174): a `claim2` word carries the reaction
+//!   the parrier's own parry block asked for on its copy; after slot 7 the apply writes it over this game's pending
+//!   reaction when both are parried ids and differ (`unseamless_core::combat::reaction_pick`). Slot 9's request is not
+//!   added: both vanilla requests compute the same id and the second overwrites the first (research R1).
 //!
 //! Threads: the slot-9 hook runs on the hit test's threads and reads atomics and character fields only; the apply hook
 //! runs on the ChrNetwork task's thread. The tick (game thread) refreshes the copy snapshot, writes the lines and hands
@@ -77,6 +81,8 @@ const DAMAGE_OWNER: usize = 0x8;
 const ACTION_FLAG_LATCH: usize = 0x214;
 const LATCH_BIT: u32 = 0x10;
 const ACTION_FLAG_REACTION: usize = 0x34;
+/// docs/plans/2026-12-09b/05: the byte the enemy damage module's slot +0x50 reads for its parried reaction.
+const ACTION_FLAG_PARRY_STATE: usize = 0x1d0;
 /// The damage struct: its size, kind (+0x34) and the parry bytes (+0x25E/+0x25F), as the parry blocks write them.
 const DAMAGE_SIZE: usize = 0x270;
 const DAMAGE_KIND: usize = 0x34;
@@ -116,6 +122,8 @@ pub(crate) struct Pending {
     pub enemy: u64,
     /// The claimer's copy here, by its FieldInsHandle.
     pub copy: u64,
+    /// docs/plans/2026-12-09b/05: the parried copy's pending reaction on the claimer's game (a `claim2` word).
+    pub reaction: Option<i32>,
     pub queued_mono: u64,
     /// The parry window's start on the monotonic clock (marks at or after it refuse).
     pub window_from_mono: u64,
@@ -124,7 +132,9 @@ pub(crate) struct Pending {
 /// What the apply point did with one pending claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Done {
-    Applied { at_mono: u64, play: (i32, u32), reaction: i32 },
+    /// `reaction` the pending reaction left; `own` the one this game's slot-7 request wrote, `state` the enemy's parry
+    /// state byte (+0x1D0) then, `picked` what docs/plans/2026-12-09b/05's pick did.
+    Applied { at_mono: u64, play: (i32, u32), reaction: i32, own: i32, state: u8, picked: combat::ReactionPick },
     Refused(Refuse),
 }
 
@@ -479,6 +489,20 @@ fn apply_one(base: usize, p: &Pending, now: u64) -> Done {
     let applying = Applying;
     slot7(module, copy, at);
     drop(applying);
+    // docs/plans/2026-12-09b/05 (B, switch `parry_two_requests`): the parried copy's reaction over this game's own when
+    // both are parried ids and differ (the game's own pending-reaction slot, before the per-frame consume reads it).
+    let own = peek::<i32>(flags + ACTION_FLAG_REACTION);
+    let state = peek::<u8>(flags + ACTION_FLAG_PARRY_STATE);
+    let steps = combat::apply_steps(crate::solo_rules::live_parry_two_requests(), p.reaction);
+    let picked = if steps.contains(&combat::ApplyStep::ClaimedReaction) {
+        combat::reaction_pick(true, own, p.reaction)
+    } else {
+        combat::ReactionPick::Own
+    };
+    if let combat::ReactionPick::Claimed(id) = picked {
+        // SAFETY: the enemy's action-flag module (checked non-null above); the slot the game's own request writes.
+        unsafe { ((flags + ACTION_FLAG_REACTION) as *mut i32).write_volatile(id) };
+    }
     // SAFETY: the enemy's action-flag module (checked non-null); the parry block sets the same bit right after slot 7.
     unsafe {
         let latch = (flags + ACTION_FLAG_LATCH) as *mut u32;
@@ -487,7 +511,7 @@ fn apply_one(base: usize, p: &Pending, now: u64) -> Done {
     let reaction = peek::<i32>(flags + ACTION_FLAG_REACTION);
     drop(guard);
     crate::combat_watch::note_mark(p.enemy, now, true);
-    Done::Applied { at_mono: now, play, reaction }
+    Done::Applied { at_mono: now, play, reaction, own, state, picked }
 }
 
 /// Hook the parry test and the apply point, unless `parry_claims` is off in the switch file at start (then neither is
@@ -812,7 +836,7 @@ mod tests {
     /// Review of plan 2026-12-08/05: only a full queue refuses (its own words); our apply's thread flag is per thread.
     #[test]
     fn a_claim_is_refused_only_by_a_full_queue() {
-        let p = Pending { peer: 1, boot: 2, seq: 3, enemy: 4, copy: 5, queued_mono: 6, window_from_mono: 7 };
+        let p = Pending { peer: 1, boot: 2, seq: 3, enemy: 4, copy: 5, reaction: None, queued_mono: 6, window_from_mono: 7 };
         let mut q = Vec::new();
         for _ in 0..QUEUE_MAX {
             assert_eq!(push_pending(&mut q, p), Ok(()));

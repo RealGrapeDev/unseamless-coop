@@ -9,7 +9,7 @@
 //! handle (inside the owner's block), so two games with different slots never share an entry.
 
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The rebirth monument's talk ESD (seen in every build 24 log).
 pub const STONE_ESD_SEED: u32 = 2000;
@@ -207,6 +207,136 @@ pub fn create_block_words(block: i32, verdict: bool) -> &'static str {
     }
 }
 
+// Spec docs/plans/2026-12-09b/12-spirits-created-from-the-kept-record.md (PORT item 181; switch
+// `spirit_create_any_block` built): when this game's 0x4E reader refuses a create, or no create read came for a handle
+// within 1 s of the owner's own copy of the record (sent over our side channel, kind 78), this game calls the create read
+// itself with that record. Static (2.7.2.0, read-only, our own words): the sender's record and the reader's parsed
+// element are the same 0x48-byte type (both are appended to the message's list by the same element copy), and the
+// create read takes `(BuddyMan, &element)` with BuddyMan = WorldChrMan+0x1E538, read in the same per-frame step.
+
+/// The record's length (the create read's element).
+pub const RECORD_LEN: usize = 0x48;
+/// A refusal by the reader this recent makes a kept record due at once.
+pub const REFUSAL_FRESH: Duration = Duration::from_secs(1);
+/// A kept record with no game create for its handle is due after this long.
+pub const FALLBACK_WAIT: Duration = Duration::from_secs(1);
+/// A kept record older than this is never used (the spirit may be gone on its owner's game by now).
+pub const FALLBACK_KEEP: Duration = Duration::from_secs(5);
+/// A handle the game created here is remembered this long (a record arriving after the game's own create, or after
+/// that spirit was already removed again, creates nothing).
+pub const GAME_CREATE_MEMORY: Duration = Duration::from_secs(30);
+/// Records kept at once.
+pub const FALLBACK_MAX: usize = 16;
+
+/// Whether a kept record is due for the fallback create (pure): never once the game created its handle; never after
+/// [`FALLBACK_KEEP`]; at once after a reader refusal within [`REFUSAL_FRESH`]; else after [`FALLBACK_WAIT`].
+pub fn fallback_create_due(refused_ago: Option<Duration>, record_age: Duration, created: bool) -> bool {
+    if created || record_age > FALLBACK_KEEP {
+        return false;
+    }
+    refused_ago.is_some_and(|d| d <= REFUSAL_FRESH) || record_age >= FALLBACK_WAIT
+}
+
+/// The records this game keeps for the fallback, by handle, and the handles the game created itself (pure book).
+#[derive(Clone, Debug, Default)]
+pub struct Fallbacks {
+    kept: Vec<(u64, Instant)>,
+    created: Vec<(u64, Instant)>,
+}
+
+impl Fallbacks {
+    /// A record for `handle` arrived (a newer one replaces the older). False when the game already created that handle
+    /// recently (nothing kept).
+    pub fn keep(&mut self, handle: u64, now: Instant) -> bool {
+        self.forget_old(now);
+        if self.created.iter().any(|(h, _)| *h == handle) {
+            return false;
+        }
+        self.kept.retain(|(h, _)| *h != handle);
+        if self.kept.len() >= FALLBACK_MAX {
+            self.kept.remove(0);
+        }
+        self.kept.push((handle, now));
+        true
+    }
+
+    /// The game's own create read ran for `handle`: its kept record is dropped, and a later one creates nothing.
+    pub fn game_created(&mut self, handle: u64, now: Instant) {
+        self.kept.retain(|(h, _)| *h != handle);
+        self.created.retain(|(h, _)| *h != handle);
+        self.created.push((handle, now));
+        if self.created.len() > FALLBACK_MAX * 2 {
+            self.created.remove(0);
+        }
+    }
+
+    /// The handles due now, taken out of the book (each falls back once); stale ones are dropped.
+    pub fn take_due(&mut self, now: Instant, refused_at: Option<Instant>) -> Vec<u64> {
+        self.forget_old(now);
+        let refused_ago = refused_at.map(|t| now.saturating_duration_since(t));
+        let mut due = Vec::new();
+        self.kept.retain(|(h, at)| {
+            let age = now.saturating_duration_since(*at);
+            if fallback_create_due(refused_ago, age, false) {
+                due.push(*h);
+                false
+            } else {
+                age <= FALLBACK_KEEP
+            }
+        });
+        due
+    }
+
+    /// Whether a record waits for `handle`.
+    pub fn waiting(&self, handle: u64) -> bool {
+        self.kept.iter().any(|(h, _)| *h == handle)
+    }
+
+    /// The kept handles (the caller checks each against its characters).
+    pub fn handles(&self) -> Vec<u64> {
+        self.kept.iter().map(|(h, _)| *h).collect()
+    }
+
+    fn forget_old(&mut self, now: Instant) {
+        self.created.retain(|(_, at)| now.saturating_duration_since(*at) <= GAME_CREATE_MEMORY);
+    }
+}
+
+/// Kind 78's `who`: the record as hex (144 characters; the id carries the handle folded).
+pub fn record_word(record: &[u8; RECORD_LEN]) -> String {
+    record.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Kind 78's `who` read back (None: not a whole record).
+pub fn parse_record_word(who: &str) -> Option<[u8; RECORD_LEN]> {
+    if who.len() != RECORD_LEN * 2 || !who.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; RECORD_LEN];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&who[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// A record's handle (+8) and owner (+0x10) and block (+4).
+pub fn record_fields(record: &[u8; RECORD_LEN]) -> (u64, u64, i32) {
+    let u64_at = |o: usize| u64::from_le_bytes(record[o..o + 8].try_into().unwrap_or_default());
+    let block = i32::from_le_bytes(record[4..8].try_into().unwrap_or([0xFF; 4]));
+    (u64_at(8), u64_at(0x10), block)
+}
+
+/// The reader's verdict words for its probe line (pure): what refused the message, from the hooks' counts.
+pub fn reader_words(accepted: bool, parses: u32, parse_failed: bool, checks_failed: u32, left: i32) -> &'static str {
+    match (accepted, parse_failed, checks_failed, left) {
+        (true, ..) => "accepted",
+        (false, true, ..) => "refused (a parse)",
+        (false, false, c, _) if c > 0 => "refused (the element check)",
+        (false, false, 0, l) if l != 0 && parses > 0 => "refused (bytes left over)",
+        _ => "refused (step unknown)",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +468,64 @@ mod tests {
         assert!(!drop_create(entry_kind(true, false, false, true, true)), "the same owner's ghost is replaced");
         assert!(waits_for_room(EntryKind::OwnSpirit) && waits_for_room(EntryKind::OtherOwnerCopy));
         assert!(!waits_for_room(EntryKind::NotACopy) && !waits_for_room(EntryKind::MainPlayer));
+    }
+
+    /// Spec 2026-12-09b/12 decision 2: a refused 0x4E makes the kept record due at once, and it falls back once; with no
+    /// refusal the record waits 1 s for the game's own create; a stale record is dropped.
+    #[test]
+    fn a_refused_create_falls_back_once() {
+        let t0 = Instant::now();
+        let mut book = Fallbacks::default();
+        assert!(book.keep(7, t0));
+        assert_eq!(book.take_due(t0 + Duration::from_millis(100), None), Vec::<u64>::new(), "waits for the game");
+        assert_eq!(book.take_due(t0 + Duration::from_millis(200), Some(t0 + Duration::from_millis(150))), vec![7]);
+        assert!(book.take_due(t0 + Duration::from_millis(300), Some(t0 + Duration::from_millis(150))).is_empty(), "once");
+        assert!(book.keep(8, t0));
+        assert_eq!(book.take_due(t0 + Duration::from_millis(1100), None), vec![8], "no game create within 1 s");
+        assert!(book.keep(9, t0));
+        assert!(book.take_due(t0 + Duration::from_secs(6), None).is_empty(), "too old");
+        assert!(!book.waiting(9));
+        assert!(fallback_create_due(Some(Duration::from_millis(900)), Duration::from_millis(10), false));
+        assert!(!fallback_create_due(Some(Duration::from_millis(1100)), Duration::from_millis(10), false));
+        assert!(!fallback_create_due(Some(Duration::ZERO), Duration::from_secs(6), false));
+    }
+
+    /// Spec 2026-12-09b/12: the game's own create read for a handle cancels its record, also one that arrives later.
+    #[test]
+    fn a_game_create_cancels_the_fallback() {
+        let t0 = Instant::now();
+        let mut book = Fallbacks::default();
+        assert!(book.keep(7, t0));
+        book.game_created(7, t0 + Duration::from_millis(300));
+        assert!(!book.waiting(7));
+        assert!(book.take_due(t0 + Duration::from_secs(2), Some(t0 + Duration::from_secs(2))).is_empty());
+        assert!(!book.keep(7, t0 + Duration::from_secs(3)), "a late record after the game's create");
+        assert!(book.keep(7, t0 + Duration::from_secs(40)), "a later summon at the same handle");
+        assert!(!fallback_create_due(Some(Duration::ZERO), Duration::from_secs(2), true));
+        assert_eq!(reader_words(true, 1, false, 0, 0), "accepted");
+        assert_eq!(reader_words(false, 1, true, 0, 0), "refused (a parse)");
+        assert_eq!(reader_words(false, 1, false, 1, 0), "refused (the element check)");
+        assert_eq!(reader_words(false, 1, false, 0, 3), "refused (bytes left over)");
+        assert_eq!(reader_words(false, 0, false, 0, 0), "refused (step unknown)");
+    }
+
+    /// Spec 2026-12-09b/12: the record's wire form (kind 78) round-trips whole, and only a whole record reads back.
+    #[test]
+    fn the_record_round_trips() {
+        let mut rec = [0u8; RECORD_LEN];
+        for (i, b) in rec.iter_mut().enumerate() {
+            *b = (i * 7) as u8;
+        }
+        rec[4..8].copy_from_slice(&0x1F02_0000i32.to_le_bytes());
+        rec[8..16].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        let word = record_word(&rec);
+        assert_eq!(word.len(), RECORD_LEN * 2);
+        assert!(word.len() <= crate::protocol::MAX_PROGRESS_NAME);
+        assert_eq!(parse_record_word(&word), Some(rec));
+        assert_eq!(parse_record_word(&word[2..]), None);
+        assert_eq!(parse_record_word(&word.replace('0', "g")), None);
+        let (handle, _, block) = record_fields(&rec);
+        assert_eq!(handle, 0x1234_5678_9abc_def0);
+        assert_eq!(block, 0x1F02_0000);
     }
 }

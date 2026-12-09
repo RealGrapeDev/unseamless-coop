@@ -1184,7 +1184,7 @@ fn before_sync_send() {
 // the decision is logged only. `horse_copy_vanilla_sync` (F4): the other players' horses follow the game's own enemy
 // chase (no floor), and this game's own horse goes out at the game's own pace (`enemy_sync`).
 
-use unseamless_core::motion::flip::{self, FlipAction, FlipNote, FlipWatch};
+use unseamless_core::motion::flip::{self, AltNote, AltWatch, FlipAction, FlipNote, FlipWatch};
 
 /// Flip lines a session (start, progress, correction, decision, end, the ride-end lines of `horse_watch`).
 const FLIP_LINES_MAX: u32 = 60;
@@ -1312,6 +1312,81 @@ struct CopyFlip {
     progress_at: Duration,
     /// The correction's one-second look: (when it was asked, looked yet).
     checked: bool,
+    /// Spec 2026-12-09b/07 decision 2: the alternating watch, the copy's positions over the last [`flip::WINDOW`], the
+    /// two spots of a running episode (the frame before and the frame of its start) and its last progress line.
+    alt: AltWatch,
+    points: std::collections::VecDeque<(Duration, [f32; 3])>,
+    spots: [Snap; 2],
+    alt_progress: Duration,
+}
+
+/// Spec 2026-12-09b/07 decision 2 (PORT item 176): alternating-flip lines a session (their own budget, so the build 25
+/// watch's lines do not starve them), and how often a running one says it is still going.
+const ALT_LINES_MAX: u32 = 40;
+static ALT_LINES: AtomicU32 = AtomicU32::new(0);
+const ALT_PROGRESS: Duration = Duration::from_secs(5);
+
+fn alt_line() -> bool {
+    crate::door_watch::take_line(&ALT_LINES, ALT_LINES_MAX, "partner_motion: alternating copy flip lines")
+}
+
+/// One frame of a copy's alternating watch (log only). R4 (static) found no writer of the second spot, so
+/// `copy_flip_rebuild` (191) stays reserved and the snap pause is a logged test: the line says what would pause.
+fn alt_tick(chr: usize, i: usize, c: &mut CopyFlip, before: Snap, snap: Snap, now: Duration) {
+    c.points.push_back((now, snap.pos));
+    while c.points.front().is_some_and(|(t, _)| now.saturating_sub(*t) > flip::WINDOW) || c.points.len() > 64 {
+        c.points.pop_front();
+    }
+    let points: Vec<[f32; 3]> = c.points.iter().map(|(_, p)| *p).collect();
+    let found = flip::alternating_flip(&points);
+    let step = dist(snap.pos, before.pos);
+    match c.alt.note(found.is_some(), step, now) {
+        AltNote::Started => {
+            c.spots = [before, snap];
+            c.alt_progress = now;
+            if alt_line() {
+                let f = found.unwrap_or(flip::Flip { steps: 0, step_m: step, spread_m: 0.0 });
+                log::info!(
+                    "partner_motion: copy flip (alternating) of {chr:#x}: spots A / B {:.2} m apart ({} steps of {:.2} m, spread {:.3} m in {} ms): A {}; B {}; {}; last 0x12 {}; {}; the chase's snaps on this copy would pause for 1 s (a logged test only: copy_flip_rebuild is reserved: not built in build 27 (see PORT item 176)); still going",
+                    dist(before.pos, snap.pos),
+                    f.steps,
+                    f.step_m,
+                    f.spread_m,
+                    flip::WINDOW.as_millis(),
+                    before.text(),
+                    snap.text(),
+                    crate::horse_watch::ride_link_text(chr),
+                    crate::horse_watch::last_ride_text(chr),
+                    chase_info(i)
+                );
+            }
+        }
+        AltNote::Going if now.saturating_sub(c.alt_progress) >= ALT_PROGRESS => {
+            c.alt_progress = now;
+            if alt_line() {
+                log::info!(
+                    "partner_motion: copy flip (alternating) of {chr:#x}: {} flip frames in {} ms, step {step:.2} m; spots A {} / B {}; now {}; {}; still going",
+                    c.alt.frames,
+                    c.alt.from.map_or(0, |s| now.saturating_sub(s).as_millis()),
+                    c.spots[0].text(),
+                    c.spots[1].text(),
+                    snap.text(),
+                    chase_info(i)
+                );
+            }
+        }
+        AltNote::Ended { lasted } if alt_line() => {
+            log::info!(
+                "partner_motion: copy flip (alternating) of {chr:#x} ended (steps < {} m for {} s) after {} ms: {}; {}",
+                flip::ALT_QUIET_M,
+                flip::ALT_QUIET.as_secs(),
+                lasted.as_millis(),
+                snap.text(),
+                crate::horse_watch::ride_link_text(chr)
+            );
+        }
+        _ => {}
+    }
 }
 
 struct Flips {
@@ -1364,6 +1439,7 @@ fn flip_tick() {
         if g.is_some() {
             *g = None;
             FLIP_LINES.store(0, Ordering::Relaxed);
+            ALT_LINES.store(0, Ordering::Relaxed);
         }
         return;
     }
@@ -1397,12 +1473,25 @@ fn flip_tick() {
         let Some(pos) = chr_position(chr) else { continue };
         let snap = Snap::of(chr, pos);
         let Some(c) = f.copies.get_mut(&chr) else {
-            f.copies.insert(chr, CopyFlip { watch: FlipWatch::default(), last: snap, progress_at: now, checked: true });
+            f.copies.insert(
+                chr,
+                CopyFlip {
+                    watch: FlipWatch::default(),
+                    last: snap,
+                    progress_at: now,
+                    checked: true,
+                    alt: AltWatch::default(),
+                    points: std::collections::VecDeque::new(),
+                    spots: [snap; 2],
+                    alt_progress: now,
+                },
+            );
             continue;
         };
         let counted = flip::flip_frame(dist(pos, c.last.pos), own_step);
         let before = c.last;
         c.last = snap;
+        alt_tick(chr, i, c, before, snap, now);
         match c.watch.note(counted, now) {
             FlipNote::Started => {
                 c.progress_at = now;
@@ -1469,7 +1558,7 @@ fn flip_tick() {
                 f.session_used += 1;
                 if flip_line() {
                     log::info!(
-                        "partner_motion: copy flip of {chr:#x} still flipping {} s after its correction - a re-sync would be next ({} this session); copy_flip_rebuild is reserved: not built in build 25 (see PORT item 145)",
+                        "partner_motion: copy flip of {chr:#x} still flipping {} s after its correction - a re-sync would be next ({} this session); copy_flip_rebuild is reserved: not built in build 27 (see PORT item 176)",
                         flip::RECHECK.as_secs(),
                         f.session_used
                     );

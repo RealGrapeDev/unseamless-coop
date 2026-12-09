@@ -318,8 +318,19 @@ pub(crate) enum Rank {
     High,
 }
 
-/// The modules whose lines go first (the last part of the record's target).
-const HIGH_MODULES: [&str; 10] = [
+/// Our own networking and forwarding modules, whose lines stay in the guest's own log (pure). docs/plans/2026-12-09b/04:
+/// `coop_messages` (the game's co-op texts, "hidden" / "let through") is not one of them: build 26's prefix test caught
+/// it with `coop`, so the host never saw the guest's text lines.
+pub(crate) fn own_network_target(target: &str) -> bool {
+    (target.starts_with("unseamless_coop::coop") && !target.starts_with("unseamless_coop::coop_messages"))
+        || target.starts_with("unseamless_coop::steam")
+        || target.starts_with("unseamless_coop::forward")
+}
+
+/// The modules whose lines go first (the last part of the record's target). docs/plans/2026-12-09b/04: `coop_messages`
+/// (rare: the game's co-op texts in a session).
+const HIGH_MODULES: [&str; 11] = [
+    "coop_messages",
     "boss_rules",
     "session_flow",
     "cutscene_watch",
@@ -517,10 +528,7 @@ impl Log for ForwardLogger {
         // Noise reduction (not the loop guard above): don't forward our own networking/forwarding
         // lines — the host doesn't need a client's view of its own side-channel chatter.
         let target = record.target();
-        if target.starts_with("unseamless_coop::coop")
-            || target.starts_with("unseamless_coop::steam")
-            || target.starts_with("unseamless_coop::forward")
-        {
+        if own_network_target(target) {
             return;
         }
         let level = LogLevel::from_log_level(record.level());
@@ -754,5 +762,15 @@ mod tests {
         assert_eq!(utc_clock_text(d(1_796_531_811_313)), "04:36:51.313");
         assert_eq!(utc_clock_text(d(86_399_999)), "23:59:59.999");
         assert_eq!(utc_clock_text(d(86_400_000)), "00:00:00.000");
+    }
+
+    /// docs/plans/2026-12-09b/04: the guest's co-op text lines reach the host; the side channel's own lines stay home.
+    #[test]
+    fn coop_message_lines_are_forwarded() {
+        assert!(!own_network_target("unseamless_coop::coop_messages"));
+        assert!(own_network_target("unseamless_coop::coop"));
+        assert!(own_network_target("unseamless_coop::steam"));
+        assert!(own_network_target("unseamless_coop::forward"));
+        assert!(!own_network_target("unseamless_coop::sign_watch"));
     }
 }

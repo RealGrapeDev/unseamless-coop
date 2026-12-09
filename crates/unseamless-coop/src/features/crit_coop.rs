@@ -79,6 +79,17 @@
 //!   hit's struct (HP damage untouched), only in the apply that runs. R-b2: the stance (`CSChrSuperArmorModule`
 //!   `sa_durability`) at thrown, get-up and the window's end, one line per crit.
 //!
+//! ## Build 27: an opened hit keeps the throw (docs/plans/2026-12-09b/08-crit-hit-keeps-the-throw.md, PORT 177)
+//! Static, 2.7.2.0 (read-only): the apply `0x140444BD0` writes the damage struct's byte +0x24 (`0x1406914D0`'s answer)
+//! just before the gate's loads; the real apply `0x140449E10` (one caller, `0x140444D1A`, its stack byte 0 on the opened
+//! path) then reads it once: a hit whose +0xD9 starts no throw and whose +0x70 is negative hands the victim's throw
+//! module (+0x88) to `0x140481180` when +0x24 is above 0, which ends the throw node's state (4 / 6 -> 0) unless it is 1
+//! or 2. Nothing else after the gate reads +0x24. Decision 1 (live switch `crit_hit_no_release`): the gate writes 0 to
+//! +0x24 of an opened hit while the enemy is thrown (`combat::release_byte_kept`); HP damage, +0x70 and the rest stay.
+//! The throw-module checks before the apply (`0x140480CF0` / `0x140480D30`, both true: no apply) ask the throw node's
+//! own state queries (`0x140482C60` == 1, `0x140482CB0`). Each opened hit gets a line (first 40 a session): the three
+//! bytes, the throw state at the hit and a frame later, the enemy's animation over the next two frames.
+//!
 //! ## Which enemies (live switch `crit_every_enemy`)
 //! Build 23 and the upstream port cleared the flag on every character of `open_field_chr_set` only, every frame, crit
 //! or not. With `crit_every_enemy` on (default) the frame walk reads every map character set (the open field and the
@@ -176,6 +187,12 @@ const ACTION_WORD: usize = 0x40;
 /// The damage struct's byte the apply compares with 2 when bit 3 is set (2: the throw's own hit, let through).
 const DAMAGE_THROW_KIND: usize = 0xd9;
 const THROW_HIT: u8 = 2;
+/// Spec 2026-12-09b/08: the damage struct's release byte (+0x24, above 0: the real apply ends the victim's throw when
+/// +0x70 is negative) and that int (+0x70).
+const DAMAGE_RELEASE: usize = 0x24;
+const DAMAGE_RELEASE_TEST: usize = 0x70;
+/// The opened-hit lines a session.
+const HIT_NOTE_LINES_MAX: u32 = 40;
 /// No game pointer is below this (a guard for every raw read in the hook).
 const LOW: usize = 0x10000;
 
@@ -249,6 +266,9 @@ static THROWERS: [AtomicUsize; THROWER_SLOTS] = [const { AtomicUsize::new(0) }; 
 static THROWER_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Decision 4: opened hits whose stance damage was zeroed.
 static STANCE_ZEROED: AtomicU64 = AtomicU64::new(0);
+/// Spec 2026-12-09b/08: live switch `crit_hit_no_release` (the tick's), and opened hits whose release byte was set to 0.
+static NO_RELEASE_ON: AtomicBool = AtomicBool::new(false);
+static RELEASE_KEPT: AtomicU64 = AtomicU64::new(0);
 /// The per-crit probe (decision 1's lines): a slot per enemy in a crit (claimed by a hook with a compare-exchange,
 /// freed by the tick at the window's end), its hit-test calls by a non-thrower player, their predicted exits, the
 /// invincibility tests the hook answered, the slot-7 hits while thrown, the hits opened, and the stance damage those
@@ -318,12 +338,32 @@ struct Event {
     network: bool,
     own: bool,
     opened: bool,
+    /// Spec 2026-12-09b/08: the damage struct's bytes the real apply's release path reads.
+    hit: HitBytes,
 }
 
-/// An event's two words (pure): the ids (cid, chr type) and the bits (throw state, network, own, opened).
+/// The damage struct's +0x24 (the release byte), +0x70 and +0xD9 as the gate read them, and whether the release byte is
+/// kept at 0 for this hit (`crit_hit_no_release`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct HitBytes {
+    b24: i8,
+    k70: i32,
+    d9: u8,
+    kept: bool,
+}
+
+/// An event's two words (pure): the ids (cid, chr type) and the bits (throw state, network, own, opened, release kept;
+/// +0x24 at 16, +0xD9 at 24, +0x70 at 32).
 fn pack_event(e: &Event) -> (u64, u64) {
     let ids = u64::from(e.cid) | (u64::from(e.chr_type as u32) << 32);
-    let bits = u64::from(e.throw) | (u64::from(e.network) << 8) | (u64::from(e.own) << 9) | (u64::from(e.opened) << 10);
+    let bits = u64::from(e.throw)
+        | (u64::from(e.network) << 8)
+        | (u64::from(e.own) << 9)
+        | (u64::from(e.opened) << 10)
+        | (u64::from(e.hit.kept) << 11)
+        | (u64::from(e.hit.b24 as u8) << 16)
+        | (u64::from(e.hit.d9) << 24)
+        | (u64::from(e.hit.k70 as u32) << 32);
     (ids, bits)
 }
 
@@ -337,6 +377,7 @@ fn unpack_event(victim: usize, ids: u64, bits: u64) -> Event {
         network: bits & (1 << 8) != 0,
         own: bits & (1 << 9) != 0,
         opened: bits & (1 << 10) != 0,
+        hit: HitBytes { b24: (bits >> 16) as u8 as i8, k70: (bits >> 32) as u32 as i32, d9: (bits >> 24) as u8, kept: bits & (1 << 11) != 0 },
     }
 }
 
@@ -582,6 +623,15 @@ fn gate(r: &mut Registers, ori: usize) -> usize {
     }
     let ret = if r.rsp != 0 { peek::<usize>(r.rsp as usize + APPLY_RETURN_AT).wrapping_sub(base) } else { 0 };
     let network = network_call(ret);
+    let dmg = r.rbx as usize;
+    // Spec 2026-12-09b/08 decision 1: an opened hit on a thrown enemy keeps the release byte at 0.
+    let release_kept = unseamless_core::combat::release_byte_kept(NO_RELEASE_ON.load(Ordering::Relaxed), verdict == Gate::Open, throw);
+    let hit = HitBytes {
+        b24: peek::<i8>(dmg + DAMAGE_RELEASE),
+        k70: peek::<i32>(dmg + DAMAGE_RELEASE_TEST),
+        d9: peek::<u8>(dmg + DAMAGE_THROW_KIND),
+        kept: release_kept,
+    };
     let event = Event {
         victim,
         cid: peek::<u32>(victim + CHR_ID),
@@ -590,6 +640,7 @@ fn gate(r: &mut Registers, ori: usize) -> usize {
         network,
         own: attacker == MAIN.load(Ordering::Relaxed),
         opened: verdict == Gate::Open,
+        hit,
     };
     record(&event);
     if verdict == Gate::Refuse {
@@ -600,7 +651,6 @@ fn gate(r: &mut Registers, ori: usize) -> usize {
     opened.fetch_add(1, Ordering::Relaxed);
     // Spec 2026-12-09/05 decision 4: the opened hit's stance damage (struct +0x100, which the stance and toughness
     // damage multiply by +0x244) is zeroed in this apply's struct; its HP damage is untouched.
-    let dmg = r.rbx as usize;
     let carried = peek::<f32>(dmg + DAMAGE_STANCE) * peek::<f32>(dmg + DAMAGE_STANCE_RATE);
     let kept = STANCE_ON.load(Ordering::Relaxed) && dmg >= LOW;
     if kept {
@@ -608,6 +658,11 @@ fn gate(r: &mut Registers, ori: usize) -> usize {
         // plain f32 store into it before the apply reads it.
         unsafe { ((dmg + DAMAGE_STANCE) as *mut f32).write_unaligned(0.0) };
         STANCE_ZEROED.fetch_add(1, Ordering::Relaxed);
+    }
+    if release_kept && dmg >= LOW && hit.b24 > 0 {
+        // SAFETY: the same damage struct (guarded above); a one-byte store the real apply reads after this gate.
+        unsafe { ((dmg + DAMAGE_RELEASE) as *mut u8).write_volatile(0) };
+        RELEASE_KEPT.fetch_add(1, Ordering::Relaxed);
     }
     if let Some(i) = probe_slot(victim, true) {
         PROBE_OPENED[i].fetch_add(1, Ordering::Relaxed);
@@ -850,10 +905,47 @@ fn crit_hits_text(cid: u32, thrown_ms: Option<u64>, c: &CritCounts) -> String {
     let exits: Vec<String> = c.exits.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, n)| format!("{} {n}", HitExit::words_at(i))).collect();
     let exits = if exits.is_empty() { "-".to_string() } else { exits.join(", ") };
     let thrown = thrown_ms.map_or_else(|| "?".to_string(), |ms| ms.to_string());
-    let filter = if c.calls == 0 { " (none reached the hit test: the filter is before it)" } else { "" };
+    // Spec 2026-12-09b/08 decision 3: n = 0 means nobody else swung (build 26 showed every swing reaches the hit test).
+    let filter = if c.calls == 0 { " (nobody else swung)" } else { "" };
     format!(
-        "crit co-op: enemy cid {cid} thrown {thrown} ms: hit-test calls by non-thrower {}{filter}, exits by {exits}, invincibility test answered {}, slot-7 hits {}",
+        "crit co-op: enemy cid {cid} get-up after {thrown} ms: hit-test calls by non-thrower {}{filter}, exits by {exits}, invincibility test answered {}, slot-7 hits {}",
         c.calls, c.passed, c.slot7
+    )
+}
+
+/// Spec 2026-12-09b/08: one opened hit, followed over the next two frames of the tick's walk.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HitNote {
+    victim: usize,
+    cid: u32,
+    hit: HitBytes,
+    /// The throw state at the hit, a frame later, and the enemy's animation then and the frame after.
+    throw: u8,
+    throw_after: Option<u8>,
+    anim: Option<i32>,
+    anim_after: Option<i32>,
+    /// Frames the note has waited.
+    age: u8,
+}
+
+/// The opened-hit line (pure).
+fn hit_note_text(n: &HitNote) -> String {
+    let opt = |v: Option<i32>| v.map_or_else(|| "?".to_string(), |v| v.to_string());
+    let release = match (n.hit.kept, n.hit.b24 > 0) {
+        (true, true) => "kept 0".to_string(),
+        (true, false) => format!("kept 0 (it read {}: nothing written)", n.hit.b24),
+        (false, _) => "left".to_string(),
+    };
+    format!(
+        "crit co-op: opened hit on cid {}: struct +0x24 {} +0x70 {} +0xD9 {}; throw state {} -> {} one frame later, animation {} -> {}; release byte {release}",
+        n.cid,
+        n.hit.b24,
+        n.hit.k70,
+        n.hit.d9,
+        n.throw,
+        n.throw_after.map_or_else(|| "?".to_string(), |s| s.to_string()),
+        opt(n.anim),
+        opt(n.anim_after)
     )
 }
 
@@ -1054,6 +1146,9 @@ pub struct CritCoop {
     crit_lines: u32,
     slot_stray: [u32; PROBE_SLOTS],
     closed: Vec<(usize, Option<f32>)>,
+    /// Spec 2026-12-09b/08: opened hits followed for their line, and the lines written this session.
+    hit_notes: Vec<HitNote>,
+    hit_note_lines: u32,
 }
 
 impl CritCoop {
@@ -1127,6 +1222,18 @@ impl CritCoop {
         let word = unsafe { std::ptr::from_ref(flags).cast::<u64>().read_unaligned() };
         let node = crate::claim_watch::throw_of(addr);
         let thrown_now = matches!(node, 4 | 6);
+        if self.hit_notes.iter().any(|n| n.victim == addr) {
+            let ta = &chr.modules.time_act;
+            let anim = ta.anim_queue[(ta.read_idx as usize) % ta.anim_queue.len()].anim_id;
+            for n in self.hit_notes.iter_mut().filter(|n| n.victim == addr) {
+                if n.throw_after.is_none() {
+                    n.throw_after = Some(node);
+                    n.anim = Some(anim);
+                } else if n.anim_after.is_none() {
+                    n.anim_after = Some(anim);
+                }
+            }
+        }
         // Spec 2026-12-09/05 decision 3: the window (thrown, then while bit 3 stays up after the get-up) and R-b2's stance.
         if thrown_now || self.seen.get(&addr).is_some_and(|s| s.window) {
             let stance = chr.modules.super_armor.sa_durability;
@@ -1192,6 +1299,13 @@ impl CritCoop {
                 self.lost += 1;
                 continue;
             };
+            if e.opened && self.hit_note_lines < HIT_NOTE_LINES_MAX && self.hit_notes.len() < EVENTS {
+                self.hit_note_lines += 1;
+                self.hit_notes.push(HitNote { victim: e.victim, cid: e.cid, hit: e.hit, throw: e.throw, ..HitNote::default() });
+                if self.hit_note_lines == HIT_NOTE_LINES_MAX {
+                    log::info!("{}", cap_line("crit co-op opened-hit lines", HIT_NOTE_LINES_MAX, Per::Session));
+                }
+            }
             let seen = self.seen.entry(e.victim).or_default();
             seen.last_ms = now;
             let text = if e.opened {
@@ -1233,11 +1347,12 @@ impl CritCoop {
         self.totals_at = total;
         // Spec 2026-12-09/05: the thrower check (decision 2) and the zeroed stance (decision 4), since start.
         let more = format!(
-            "; thrower check since start: {} handle match, {} copy view match, {} no match; {} opened hits' stance zeroed",
+            "; thrower check since start: {} handle match, {} copy view match, {} no match; {} opened hits' stance zeroed; {} release bytes kept 0 (crit_hit_no_release)",
             THROWER_COUNTS[0].load(Ordering::Relaxed),
             THROWER_COUNTS[1].load(Ordering::Relaxed),
             THROWER_COUNTS[2].load(Ordering::Relaxed),
-            STANCE_ZEROED.load(Ordering::Relaxed)
+            STANCE_ZEROED.load(Ordering::Relaxed),
+            RELEASE_KEPT.load(Ordering::Relaxed)
         );
         if let Some(text) = totals_text(window, total, self.lost).map(|t| t + &more) {
             if self.totals_lines < TOTALS_LINES_MAX {
@@ -1282,6 +1397,21 @@ impl CritCoop {
             self.crit_lines += 1;
             log::info!("{}", cap_line("crit co-op per-crit lines", CRIT_PROBE_LINES_MAX, Per::Session));
         }
+    }
+
+    /// Spec 2026-12-09b/08: the opened-hit lines whose two frames were seen, or that waited four frames (the enemy no
+    /// longer walked: `?` for what was not seen).
+    fn flush_hit_notes(&mut self) {
+        let mut keep = Vec::new();
+        for mut n in std::mem::take(&mut self.hit_notes) {
+            n.age = n.age.saturating_add(1);
+            if n.anim_after.is_some() || n.age >= 4 {
+                log::info!("{}", hit_note_text(&n));
+            } else {
+                keep.push(n);
+            }
+        }
+        self.hit_notes = keep;
     }
 
     /// Spec 2026-12-09/05: the windows that closed this frame get their two lines and free their probe slots; a slot a
@@ -1368,6 +1498,7 @@ impl Feature for CritCoop {
         self.stance_on = crate::solo_rules::live_crit_stance_kept();
         THROWN_ON.store(self.thrown_on, Ordering::Relaxed);
         STANCE_ON.store(self.stance_on, Ordering::Relaxed);
+        NO_RELEASE_ON.store(crate::solo_rules::live_crit_hit_no_release(), Ordering::Relaxed);
         if self.latch.changed(&enabled) {
             log::info!(
                 "crit co-op {} ({})",
@@ -1472,6 +1603,7 @@ impl Feature for CritCoop {
         }
         self.tail = slots;
         self.close_crits(now);
+        self.flush_hit_notes();
         self.drain(now);
         self.totals(now);
         if let Some((live, other)) = counts {
@@ -1536,10 +1668,10 @@ mod tests {
         c.exits[HitExit::Invincible(0).index()] = 3;
         c.exits[HitExit::None.index()] = 2;
         let t = crit_hits_text(2130, Some(3565), &c);
-        assert!(t.starts_with("crit co-op: enemy cid 2130 thrown 3565 ms: hit-test calls by non-thrower 5, exits by bit 0 (perfect invincibility) 3, none 2"));
+        assert!(t.starts_with("crit co-op: enemy cid 2130 get-up after 3565 ms: hit-test calls by non-thrower 5, exits by bit 0 (perfect invincibility) 3, none 2"));
         assert!(t.ends_with("invincibility test answered 3, slot-7 hits 3"));
         let none = crit_hits_text(2130, None, &CritCounts::default());
-        assert!(none.contains("thrown ? ms") && none.contains("the filter is before it") && none.contains("exits by -"));
+        assert!(none.contains("get-up after ? ms") && none.contains("nobody else swung") && none.contains("exits by -"));
         let s = crit_stance_text(2130, [Some(80.0), Some(80.0), None], &c, true);
         assert_eq!(s, "crit co-op: enemy cid 2130 stance 80.0 -> 80.0 -> ?; 4 opened hits took 0.0 (carried 40.0, zeroed: crit_stance_kept)");
         assert!(crit_stance_text(1, [None; 3], &c, false).ends_with("kept: crit_stance_kept off)"));
@@ -1634,19 +1766,59 @@ mod tests {
     /// The ring's words carry every field, a negative chr type included.
     #[test]
     fn an_event_survives_its_words() {
-        let e = Event { victim: 0x7ff6_1234_5670, cid: 10_000_700, chr_type: -1, throw: 6, network: true, own: false, opened: true };
+        let hit = HitBytes { b24: -3, k70: -1, d9: 0xff, kept: true };
+        let e = Event { victim: 0x7ff6_1234_5670, cid: 10_000_700, chr_type: -1, throw: 6, network: true, own: false, opened: true, hit };
         let (ids, bits) = pack_event(&e);
         assert_eq!(unpack_event(e.victim, ids, bits), e);
-        let f = Event { victim: 1, cid: u32::MAX, chr_type: 5, throw: 0, network: false, own: true, opened: false };
+        let hit = HitBytes { b24: 127, k70: i32::MAX, d9: 2, kept: false };
+        let f = Event { victim: 1, cid: u32::MAX, chr_type: 5, throw: 0, network: false, own: true, opened: false, hit };
         let (ids, bits) = pack_event(&f);
         assert_eq!(unpack_event(1, ids, bits), f);
+        let g = Event { victim: 2, hit: HitBytes { k70: i32::MIN, ..HitBytes::default() }, ..Event::default() };
+        let (ids, bits) = pack_event(&g);
+        assert_eq!(unpack_event(2, ids, bits), g);
+    }
+
+    /// Spec 2026-12-09b/08 decision 3: a crit nobody else swung at says so; one with swings does not.
+    #[test]
+    fn the_per_crit_line_says_nobody_swung() {
+        let none = crit_hits_text(2130, Some(5667), &CritCounts::default());
+        assert!(none.starts_with("crit co-op: enemy cid 2130 get-up after 5667 ms: hit-test calls by non-thrower 0 (nobody else swung),"));
+        let two = crit_hits_text(2130, Some(5017), &CritCounts { calls: 2, ..CritCounts::default() });
+        assert!(!two.contains("nobody else swung") && !two.contains("filter"));
+    }
+
+    /// Spec 2026-12-09b/08: the opened-hit line names the bytes, the throw state a frame later, the two animations and
+    /// what happened to the release byte.
+    #[test]
+    fn the_opened_hit_line_names_the_release_byte() {
+        let mut n = HitNote {
+            victim: 1,
+            cid: 2130,
+            hit: HitBytes { b24: 1, k70: -1, d9: 0, kept: true },
+            throw: 4,
+            throw_after: Some(4),
+            anim: Some(2011010),
+            anim_after: Some(2011010),
+            age: 2,
+        };
+        assert_eq!(
+            hit_note_text(&n),
+            "crit co-op: opened hit on cid 2130: struct +0x24 1 +0x70 -1 +0xD9 0; throw state 4 -> 4 one frame later, animation 2011010 -> 2011010; release byte kept 0"
+        );
+        n.hit.kept = false;
+        n.throw_after = Some(0);
+        n.anim_after = None;
+        assert!(hit_note_text(&n).ends_with("throw state 4 -> 0 one frame later, animation 2011010 -> ?; release byte left"));
+        n.hit = HitBytes { b24: 0, kept: true, ..n.hit };
+        assert!(hit_note_text(&n).ends_with("release byte kept 0 (it read 0: nothing written)"));
     }
 
     /// The hook's ring hands each event to the tick once; an event overwritten before the tick reads it is gone.
     #[test]
     fn the_ring_hands_events_to_the_tick() {
         let first = EVENT_NEXT.load(Ordering::Relaxed);
-        let e = Event { victim: 0x1234_0000, cid: 7, chr_type: 5, throw: 4, network: false, own: true, opened: true };
+        let e = Event { victim: 0x1234_0000, cid: 7, chr_type: 5, throw: 4, network: false, own: true, opened: true, ..Event::default() };
         record(&e);
         assert_eq!(read_event(first), Some(e));
         assert_eq!(read_event(first + 1), None, "not written yet");
@@ -1690,7 +1862,7 @@ mod tests {
     /// The lines of an opened hit, a refusal, a load and the totals.
     #[test]
     fn the_lines_name_the_hit() {
-        let e = Event { victim: 1, cid: 21_000_850, chr_type: 5, throw: 4, network: true, own: false, opened: true };
+        let e = Event { victim: 1, cid: 21_000_850, chr_type: 5, throw: 4, network: true, own: false, opened: true, ..Event::default() };
         assert_eq!(
             opened_text(&e, How::Throw(4), 3),
             "crit co-op: enemy cid 21000850 (chr type 5) took a hit from player copy during its crit (network apply; throw state 4; 3 hits opened)"

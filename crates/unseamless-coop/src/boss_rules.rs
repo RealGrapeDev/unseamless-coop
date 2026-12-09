@@ -1639,14 +1639,16 @@ fn place_view() -> Option<wipe::PlaceView> {
 }
 
 /// Spec 04 decision 9: whether the first living other player's copy stands in this fight's chunk (core
-/// `nearby::same_chunk`, no distance). `None`: no living copy, its block unreadable, or no fight block.
+/// `nearby::same_place` since docs/plans/2026-12-09b/03: one chunk, or a large tile holding it; no distance). `None`: no living copy, its block unreadable, or no fight block.
 fn copy_in_fight_chunk() -> Option<bool> {
     let fight = this_fight_map()?;
     let block = partner_copy_block()?;
-    Some(unseamless_core::nearby::same_chunk(block, fight))
+    Some(unseamless_core::nearby::same_place(block, fight))
 }
 
-/// The map block of the first other player's living copy at the normal active status (as [`partner_alive`]).
+/// The map block of the first other player's living copy at the normal active status (as [`partner_alive`]), by the one
+/// copy-block helper (docs/plans/2026-12-09b/03 decision 3: `current_block_id` is kept for the main player only, so a
+/// copy read 0xFFFFFFFF there and the hold check said "copy chunk ?"; a large-tile id counts as the tile it holds).
 fn partner_copy_block() -> Option<u32> {
     crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
         let main = wcm.main_player.as_ref().map(|p| p.as_ptr() as usize);
@@ -1667,11 +1669,10 @@ fn partner_copy_block() -> Option<u32> {
             }
             // SAFETY: a remote player at the normal active status.
             let chr = unsafe { chr.as_ref() };
-            remote_alive(chr).then(|| i32::from(chr.current_block_id) as u32)
+            if remote_alive(chr) { crate::boss_start::copy_block(chr) } else { None }
         })
     })
     .flatten()
-    .filter(|b| *b != 0 && *b != u32::MAX)
 }
 
 /// Spec 04's hold-check line, written here (decision 7), once per own death sequence, in spec 04's format:
@@ -1720,6 +1721,8 @@ pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     // 2026-12-08 (spec 01): the guest death chain's stop-byte reads (landmarks, no hook).
     check_stop_reads(base);
+    // Spec 2026-12-09b/02: the immortality write (landmark, no hook).
+    check_immortal_write(base);
     // Spec 2026-12-07c/05: the game's bar-off (called by the load-end guard only; never hooked).
     let bar_off_ok = code_reads(base + BAR_OFF_OFFSET, &BAR_OFF_PROLOGUE);
     BAR_OFF_OK.store(bar_off_ok, Ordering::Relaxed);
@@ -2107,6 +2110,11 @@ fn scripted_loss_here() -> bool {
     own_block().is_some_and(|b| SCRIPTED_LOSS_BLOCKS.contains(&b))
 }
 
+/// Whether this player is in a scripted-loss map now (draw_watch's 2004[12] reads only there).
+pub(crate) fn scripted_loss_map_now() -> bool {
+    scripted_loss_here()
+}
+
 /// How long every other player is down before a held death is let go: longer in a scripted loss, where the host's
 /// death is the story's and its move to the next map follows (follow_host then respawns this player there quietly).
 fn partner_gone_after() -> Duration {
@@ -2116,9 +2124,9 @@ fn partner_gone_after() -> Duration {
 
 // ---- the Chapel's scripted loss for a host (docs/plans/2026-12-09/06-chapel-loss-for-both.md, PORT item 163) ----------
 
-/// The tick's answer for the next floor-effect apply (solo_rules' SpEffect hook reads it): veto it.
+/// The tick's answer for the next immortality instruction (draw_watch's bank-2004 hook reads it): skip it.
 static LOSS_VETO_OK: AtomicBool = AtomicBool::new(false);
-/// The load (seq + 1) in which the floor was vetoed, and in which it was put back (0: none).
+/// The load (seq + 1) in which the floor (the host's immortality) was skipped, and in which it was put back (0: none).
 static LOSS_VETOED_LOAD: AtomicU32 = AtomicU32::new(0);
 static LOSS_RESTORED_LOAD: AtomicU32 = AtomicU32::new(0);
 /// A veto was followed by a load with the boss not beaten (the loop guard, this session).
@@ -2175,12 +2183,107 @@ fn floor_vetoed() -> bool {
     wipe::floor_off(loss_view(false))
 }
 
-/// solo_rules' SpEffect hook: a floor-effect apply by the event script (its param line is due).
+/// solo_rules' SpEffect hook: an apply of 4290 by the event script (R1's param line is due; it is no longer vetoed).
 pub(crate) fn note_loss_floor_seen() {
     LOSS_FLOOR_SEEN.store(true, Ordering::Relaxed);
 }
 
-/// solo_rules' SpEffect hook: whether the floor-effect apply now is vetoed (the tick's answer), and if so, notes it.
+// docs/plans/2026-12-09b/02-chapel-immortality-skipped.md (PORT item 171). R b (static, read-only): 2004[12]'s setter
+// `0x1405E2BD0` takes the instruction's resolved target and the enabled byte; for one character it jumps to
+// `0x1405F5EF0`, which sets bit 7 of byte +0x19A of the character's first module (`[[ChrIns+0x190]+0]`, the data
+// module; the SDK leaves the byte unnamed) and nothing else. The guard below is that write's bytes; the read line and
+// the put-back read and write that bit on this game's player only.
+
+/// `mov rax,[rax+0x190]; shl bl,7; mov rcx,[rax]; and byte [rcx+0x19A],0x7F; or [rcx+0x19A],bl` (the setter's
+/// single-character write).
+const IMMORTAL_WRITE_OFFSET: usize = 0x1_405f_5f08 - 0x1_4000_0000;
+const IMMORTAL_WRITE_PROLOGUE: [u8; 26] = [
+    0x48, 0x8B, 0x80, 0x90, 0x01, 0x00, 0x00, 0xC0, 0xE3, 0x07, 0x48, 0x8B, 0x08, 0x80, 0xA1, 0x9A, 0x01, 0x00, 0x00, 0x7F, 0x08, 0x99,
+    0x9A, 0x01, 0x00, 0x00,
+];
+/// The immortality bit's byte in the data module, and the bit.
+const IMMORTAL_BYTE: usize = 0x19a;
+const IMMORTAL_BIT: u8 = 0x80;
+/// The write reads as charted (install): the bit is read and put back.
+static IMMORTAL_OK: AtomicBool = AtomicBool::new(false);
+/// The last immortality state written in a line (0 none, 1 off, 2 on).
+static IMMORTAL_SHOWN: AtomicU32 = AtomicU32::new(0);
+/// 2004[12] lines this load: (load seq + 1) << 8 | count.
+static IMMORTAL_LINES: AtomicU32 = AtomicU32::new(0);
+const IMMORTAL_LINES_PER_LOAD: u32 = 10;
+/// The load (seq + 1) whose skip line and whose 10010030 "fired by" line were written.
+static IMMORTAL_SKIP_LOGGED: AtomicU32 = AtomicU32::new(0);
+static LOSS_FIRED_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// This game's player's data module, the byte holding the immortality bit (None: no active player or the write is
+/// not charted).
+fn immortal_byte() -> Option<usize> {
+    if !IMMORTAL_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let chr = crate::sdk::with_active_main_player(|p| p as *mut _ as usize)?;
+    let modules = peek::<usize>(chr + 0x190);
+    let data = peek::<usize>(modules);
+    (data >= 0x10000).then_some(data + IMMORTAL_BYTE)
+}
+
+/// Whether this game's player is immortal now (the event's 2004[12]).
+fn host_immortal() -> Option<bool> {
+    immortal_byte().map(|b| peek::<u8>(b) & IMMORTAL_BIT != 0)
+}
+
+/// Decision 4's put-back: the same bit the setter writes, on this game's player (game thread).
+fn put_immortality_back() -> bool {
+    let Some(b) = immortal_byte() else { return false };
+    // SAFETY: the data module of this game's active player (read just above), one byte the event's setter writes.
+    unsafe {
+        let p = b as *mut u8;
+        p.write_volatile(p.read_volatile() | IMMORTAL_BIT);
+    }
+    true
+}
+
+/// Install: the immortality write's guard (no hook).
+fn check_immortal_write(base: usize) {
+    let ok = code_reads(base + IMMORTAL_WRITE_OFFSET, &IMMORTAL_WRITE_PROLOGUE);
+    IMMORTAL_OK.store(ok, Ordering::Relaxed);
+    if !ok {
+        log::warn!("boss_rules: the immortality write at {:#x} does not read as expected; scripted_loss puts nothing back", base + IMMORTAL_WRITE_OFFSET);
+    }
+}
+
+/// draw_watch's bank-2004 hook, a 2004[12] (SetCharacterImmortality) about to run in this game (game thread): its line
+/// in the Chapel (first [`IMMORTAL_LINES_PER_LOAD`] a load), and whether it is skipped
+/// ([`wipe::chapel_immortality_skip`], decision 1): then the caller answers "done" without the game's handler.
+pub(crate) fn immortality_instruction(event: u32, entity: u32, enabled: u8) -> bool {
+    if !scripted_loss_here() {
+        return false;
+    }
+    let host = lobby() == Some(LobbyState::Host);
+    let skip = wipe::chapel_immortality_skip(event, wipe::IMMORTALITY_BANK, wipe::IMMORTALITY_INDEX, (entity, enabled), host, loss_view(true))
+        && take_loss_veto();
+    let load = crate::world_load::seq().wrapping_add(1);
+    if skip && IMMORTAL_SKIP_LOGGED.swap(load, Ordering::Relaxed) != load {
+        log::info!(
+            "scripted_loss: immortality 2004[12] on the host skipped (event {event}, entity {entity}; partner alive in the fight, boss not beaten)"
+        );
+    }
+    let key = (load & 0xff_ffff) << 8;
+    let seen = IMMORTAL_LINES.load(Ordering::Relaxed);
+    let count = if seen & !0xff == key { seen & 0xff } else { 0 };
+    if count < IMMORTAL_LINES_PER_LOAD {
+        IMMORTAL_LINES.store(key | (count + 1), Ordering::Relaxed);
+        log::info!(
+            "scripted_loss: 2004[12] event {event} entity {entity} {} -> {}",
+            if enabled != 0 { "on" } else { "off" },
+            if skip { "skipped" } else { "ran" }
+        );
+    }
+    skip
+}
+
+/// draw_watch's 2004[12] skip: whether the immortality instruction now is skipped (the tick's answer), and if so,
+/// notes it.
 pub(crate) fn take_loss_veto() -> bool {
     if !LOSS_VETO_OK.load(Ordering::Relaxed) {
         return false;
@@ -2193,7 +2296,18 @@ pub(crate) fn take_loss_veto() -> bool {
 /// boss_intro's bank-2002 hook, for 10010030's scene instruction on the host: `Some(false)` holds it (answered 0, asked
 /// again next frame), `None` runs the game's own handler (decisions 2-3).
 pub(crate) fn scripted_loss_step() -> Option<bool> {
-    let step = wipe::scripted_loss_held(loss_view(true));
+    let view = loss_view(true);
+    let load = crate::world_load::seq().wrapping_add(1);
+    if view.loss_map && LOSS_FIRED_LOGGED.swap(load, Ordering::Relaxed) != load && loss_line() {
+        let by = match crate::solo_rules::own_hp() {
+            Some(h) if h <= 0 => "dead".to_string(),
+            Some(1) => "hp==1".to_string(),
+            Some(h) => format!("neither (hp {h})"),
+            None => "dead (no active player)".to_string(),
+        };
+        log::info!("scripted_loss: {} fired by {by}", wipe::LOSS_EVENT);
+    }
+    let step = wipe::scripted_loss_held(view);
     let (code, text, answer) = match step {
         wipe::Hold::Vanilla => return None,
         wipe::Hold::Hold => (1, "held (host held, partner alive)", Some(false)),
@@ -2215,10 +2329,27 @@ fn loss_tick() {
     let view = loss_view(true);
     LOSS_VETO_OK.store(wipe::scripted_loss_veto(view), Ordering::Relaxed);
     let load = crate::world_load::seq().wrapping_add(1);
-    if wipe::scripted_loss_restore(view) && crate::sdk::apply_speffect_to_main_player(wipe::LOSS_FLOOR_EFFECT, true) {
+    // Spec 2026-12-09b/02 decision 4: the host's immortality put back (the setter's own bit); without the charted write,
+    // no put-back (fallback): the host dies later, 10010030 fires by death, the game's scene to the graveyard.
+    if wipe::scripted_loss_restore(view) {
         LOSS_RESTORED_LOAD.store(load, Ordering::Relaxed);
+        let back = put_immortality_back();
         if loss_line() {
-            log::info!("scripted_loss: floor effect {} put back for the host (nobody else alive in the fight): the loss is the game's again", wipe::LOSS_FLOOR_EFFECT);
+            if back {
+                log::info!("scripted_loss: the host's immortality put back (nobody else alive in the fight): the loss is the game's again");
+            } else {
+                log::info!("scripted_loss: nobody else alive in the fight; the host's immortality not put back (its write not charted): the loss is the game's again at the host's death");
+            }
+        }
+    }
+    if view.loss_map && view.host {
+        let shown = match host_immortal() {
+            Some(true) => 2,
+            Some(false) => 1,
+            None => 0,
+        };
+        if shown != 0 && IMMORTAL_SHOWN.swap(shown, Ordering::Relaxed) != shown && loss_line() {
+            log::info!("scripted_loss: host immortality {}", if shown == 2 { "on" } else { "off" });
         }
     }
     let vetoed = LOSS_VETOED_LOAD.load(Ordering::Relaxed);

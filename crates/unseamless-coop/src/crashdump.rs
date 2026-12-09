@@ -391,12 +391,16 @@ fn module_at(addr: usize) -> String {
 /// slot pointing into the exe, so a reader disassembles each to confirm it's a real return site (the
 /// byte before a return address is a `call`). Bounded to a small window so it can't fault on unmapped
 /// stack. The decisive datum for chasing a null-deref: which create/session function called in.
-fn log_stack_backtrace(rsp: usize) {
+///
+/// docs/plans/2026-12-09b/01 (PORT item 170): returns the stack slots whose value is a verified return site (the bytes
+/// before it are a `call`), for [`log_stack_modules`]'s stale marks.
+fn log_stack_backtrace(rsp: usize) -> Vec<usize> {
+    let mut sites = Vec::new();
     let base = unsafe { GetModuleHandleW(None) }
         .map(|h| h.0 as usize)
         .unwrap_or(0);
     if base == 0 {
-        return;
+        return sites;
     }
     // The exe image spans a few tens of MB from its base; return addresses live in its two `.text`
     // sections. Filter to [base+0x1000, base+0x7000000) — wide enough to cover both, tight enough to
@@ -407,6 +411,11 @@ fn log_stack_backtrace(rsp: usize) {
     for i in 0..256usize {
         let v = unsafe { ((rsp + i * 8) as *const usize).read_volatile() };
         if v >= base + 0x1000 && v < hi {
+            // SAFETY: the six bytes before an address inside the exe image (at least 0x1000 past its base).
+            let before: [u8; 6] = unsafe { ((v - 6) as *const [u8; 6]).read_unaligned() };
+            if follows_call(before) {
+                sites.push(rsp + i * 8);
+            }
             log::error!(
                 "crashdump:   bt[{printed}] eldenring.exe+{:#x}  (stack {:#018x})",
                 v - base,
@@ -421,6 +430,21 @@ fn log_stack_backtrace(rsp: usize) {
     if printed == 0 {
         log::error!("crashdump:   bt: no in-image return addresses found in the scanned window");
     }
+    sites
+}
+
+/// Whether the six bytes before an address end in a `call` (pure): `E8 rel32`, `FF /2` with a disp32 (rip or reg), a
+/// disp8, or a register.
+fn follows_call(b: [u8; 6]) -> bool {
+    let ff2 = |op: u8, modrm: u8| op == 0xFF && (modrm >> 3) & 7 == 2;
+    b[1] == 0xE8 || (ff2(b[0], b[1]) && (b[1] >> 6 == 2 || b[1] & 0xC7 == 0x05)) || (ff2(b[3], b[4]) && b[4] >> 6 == 1) || (ff2(b[4], b[5]) && b[5] >> 6 == 3)
+}
+
+/// Whether a stack slot lies inside a game frame's locals (pure): a verified game return site sits below it and another
+/// above it, so a value there is residue of an earlier call on this thread, not a live frame (build 26's crash: our
+/// MEMBER-RESET hook's Steam call had returned 130 ms before, its values still in the game frames' locals).
+fn inside_game_frame(slot: usize, game_sites: &[usize]) -> bool {
+    game_sites.iter().any(|&s| s < slot) && game_sites.iter().any(|&s| s > slot)
 }
 
 /// The handle of the module that owns `addr` (0 = none).
@@ -439,7 +463,7 @@ fn module_handle_of(addr: usize) -> usize {
 
 /// Spec 2026-12-07c/01: the same stack window as [`log_stack_backtrace`], for the values that fall in this mod's own
 /// module, `steam_api64.dll` or `steamclient64.dll` (the exe's are the `bt` lines), each labelled `st[n]`.
-fn log_stack_modules(rsp: usize) {
+fn log_stack_modules(rsp: usize, game_sites: &[usize]) {
     let ours = module_handle_of(handler as *const () as usize);
     // SAFETY: plain lookups of already-loaded modules by name (0 when not loaded).
     let api = unsafe { GetModuleHandleW(windows::core::w!("steam_api64.dll")) }.map_or(0, |h| h.0 as usize);
@@ -456,7 +480,8 @@ fn log_stack_modules(rsp: usize) {
             continue;
         }
         let label = if owner == ours { format!("ours ({})", module_at(v)) } else { module_at(v) };
-        log::error!("crashdump:   st[{printed}] {label}  (stack {:#018x})", rsp + i * 8);
+        let stale = if inside_game_frame(rsp + i * 8, game_sites) { " - stale (inside a game frame's locals)" } else { "" };
+        log::error!("crashdump:   st[{printed}] {label}  (stack {:#018x}){stale}", rsp + i * 8);
         printed += 1;
         if printed >= 24 {
             break;
@@ -554,8 +579,8 @@ unsafe extern "system" fn handler(info: *const EXCEPTION_POINTERS) -> i32 {
                 let ret = unsafe { (ctx.Rsp as *const usize).read_volatile() };
                 log::error!("crashdump: called from {}", value_label(ret, &objects, module_of));
             }
-            log_stack_backtrace(ctx.Rsp as usize);
-            log_stack_modules(ctx.Rsp as usize);
+            let sites = log_stack_backtrace(ctx.Rsp as usize);
+            log_stack_modules(ctx.Rsp as usize, &sites);
         }
         // SAFETY: a plain query of the calling (faulting) thread's id.
         let thread = unsafe { GetCurrentThreadId() };
@@ -615,6 +640,20 @@ mod tests {
     }
 
     /// The breadcrumb names the call, its frame and how long ago, and whether it returned.
+    #[test]
+    fn stale_slots_lie_between_game_return_sites() {
+        assert!(super::follows_call([0, 0xE8, 1, 2, 3, 4]), "call rel32");
+        assert!(super::follows_call([0xFF, 0x15, 1, 2, 3, 4]), "call [rip+disp32]");
+        assert!(super::follows_call([0, 0, 0, 0xFF, 0x50, 0x10]), "call [rax+disp8]");
+        assert!(super::follows_call([0, 0, 0, 0, 0xFF, 0xD0]), "call rax");
+        assert!(!super::follows_call([0, 0, 0, 0, 0x90, 0xC3]));
+        let sites = [0x100, 0x400];
+        assert!(super::inside_game_frame(0x200, &sites));
+        assert!(!super::inside_game_frame(0x80, &sites), "below every game frame: a live frame of ours");
+        assert!(!super::inside_game_frame(0x500, &sites));
+        assert!(!super::inside_game_frame(0x200, &[]));
+    }
+
     #[test]
     fn breadcrumb_age() {
         assert_eq!(super::breadcrumb_age(100, 130), 30);

@@ -280,6 +280,8 @@ pub fn tick() {
         crate::spectate_items::send_due(started);
         // The skill box (docs/plans/2026-12-06/11-spectate-skill-box.md): the same rule, at most 4 a second.
         crate::spectate_items::send_skill_due(started);
+        // The pouch (docs/plans/2026-12-09b/16-spectate-pouch.md): on a new watch, a change, and once a second while held.
+        crate::spectate_items::send_pouch_due(started);
         let since = LAST_SENT.lock().ok().and_then(|t| t.map(|t| t.elapsed()));
         let Some(own) = OWN.lock().ok().and_then(|o| *o) else { return };
         let changed = LAST_VALUES.lock().ok().is_none_or(|l| *l != Some(own));

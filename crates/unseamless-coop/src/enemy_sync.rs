@@ -459,12 +459,16 @@ fn work() {
         st.last_load = Some((now, who));
     }
     let near = combat::load_near(loader.is_some(), st.last_load.map(|(at, _)| at), now);
-    let every = timer && crate::solo_rules::live_fast_enemy_sync() && crate::combat_caps::fast_enemy_ok();
+    // docs/plans/2026-12-09b/06 decision 3 (live switch `scene_busy_pause`): a guest's scene is still busy after the
+    // host's ended; its game reads none of our messages meanwhile, so the forced 0x04 stops (the game's own rate stays).
+    let paused = crate::cutscene_watch::sends_paused();
+    let every = timer && crate::solo_rules::live_fast_enemy_sync() && crate::combat_caps::fast_enemy_ok() && !paused;
     LOAD_NEAR.store(near, Ordering::Relaxed);
     EVERY_OK.store(every, Ordering::Relaxed);
     if timer {
         let near_who = near.then(|| st.last_load.map(|(_, w)| w)).flatten();
-        let words = status_text(every, &crate::combat_caps::fast_words(), near_who, peer_tag);
+        let caps_words = if paused { "off (paused: a guest's scene is busy)".to_string() } else { crate::combat_caps::fast_words() };
+        let words = status_text(every, &caps_words, near_who, peer_tag);
         if st.words.as_deref() != Some(words.as_str()) {
             line(|| format!("enemy_sync: {words}"));
             st.words = Some(words);

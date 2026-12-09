@@ -35,31 +35,57 @@ static ANNOUNCED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// docs/plans/2026-12-09/07 decision 1 (PORT item 164): the game's own NPC-summon texts a guest gets (the touch's 4058
 /// "Summoning another cooperator..." and the "summoned as a cooperator" row) go through the same queue entry as every
 /// other co-op message (research R4: caller rva 0x812331 for all of them in build 25's logs), so they are let through
-/// by a window sign_watch opens: (until, messages left, why).
-static LET_THROUGH: Mutex<Option<(std::time::Instant, u8, &'static str)>> = Mutex::new(None);
+/// by a window sign_watch opens.
+///
+/// docs/plans/2026-12-09b/04 (PORT item 173): build 26 kept one window and only the guest opened it, so the host hid both
+/// texts of a guest's NPC summon (and a later window replaced an open one). Now up to [`WINDOWS_MAX`] windows are open at
+/// once, (until, why) each, opened on both games (net_trace's 4058 on the host, sign_watch's summons and a summoned
+/// NPC's death); a hidden message spends the open window that ends soonest. Research (static, 2.7.2.0): every co-op
+/// message reaches the queue from `0x1408122D0`, which passes the menu manager (rcx), the priority (rdx), the force byte
+/// (r8), the MenuString (r9) and a constant flag on the stack: no FMG row id reaches the hook (stop rule: the
+/// soonest-ending list, no row keys). The priority is logged with each row message.
+static LET_THROUGH: Mutex<Vec<(std::time::Instant, &'static str)>> = Mutex::new(Vec::new());
+/// Windows open at once at most (a fifth replaces the one that ends soonest).
+pub(crate) const WINDOWS_MAX: usize = 4;
+/// "window opened" lines this session.
+static WINDOW_LINES: AtomicU32 = AtomicU32::new(0);
+const WINDOW_LINES_MAX: u32 = 200;
 
-/// Let the next game message through the filter (once) if it comes within `window` (game thread; sign_watch's guest
-/// touch and its "summoned" answer). A later call replaces an open window.
+/// Let one more game message through the filter if it comes within `window` (game thread; sign_watch's guest touch, its
+/// "summoned" answer, the host's summon for a guest, a summoned NPC's death; net_trace's 4058 on the host).
 pub(crate) fn let_next_through(window: std::time::Duration, why: &'static str) {
-    if let Ok(mut w) = LET_THROUGH.try_lock() {
-        *w = Some((std::time::Instant::now() + window, 1, why));
+    let now = std::time::Instant::now();
+    let Some(open) = LET_THROUGH.try_lock().ok().map(|mut w| open_window(&mut w, now, now + window, why)) else { return };
+    if WINDOW_LINES.fetch_add(1, Ordering::Relaxed) < WINDOW_LINES_MAX {
+        log::info!("coop_messages: window opened {why} ({open} open)");
     }
 }
 
-/// Whether a message that would be hidden is let through by an open window (pure): before its end, one left.
-fn window_passes(window: Option<(std::time::Instant, u8, &'static str)>, now: std::time::Instant) -> bool {
-    matches!(window, Some((until, left, _)) if now <= until && left > 0)
+/// Open one window (pure): expired windows go first; a full list drops the one that ends soonest. Returns how many are
+/// open now.
+fn open_window(windows: &mut Vec<(std::time::Instant, &'static str)>, now: std::time::Instant, until: std::time::Instant, why: &'static str) -> usize {
+    windows.retain(|(end, _)| now <= *end);
+    if windows.len() >= WINDOWS_MAX
+        && let Some(at) = windows.iter().enumerate().min_by_key(|(_, (end, _))| *end).map(|(at, _)| at)
+    {
+        windows.remove(at);
+    }
+    windows.push((until, why));
+    windows.len()
 }
 
-/// Spend the open window on this message, if it passes: why it was let through.
+/// Spend a window on one message that would be hidden (pure): the open window that ends soonest; why it was let
+/// through. None: no window open.
+fn spend_window(windows: &mut Vec<(std::time::Instant, &'static str)>, now: std::time::Instant) -> Option<&'static str> {
+    windows.retain(|(end, _)| now <= *end);
+    let at = windows.iter().enumerate().min_by_key(|(_, (end, _))| *end).map(|(at, _)| at)?;
+    Some(windows.remove(at).1)
+}
+
+/// Spend an open window on this message, if one is open: why it was let through.
 fn take_window() -> Option<&'static str> {
     let mut w = LET_THROUGH.try_lock().ok()?;
-    if !window_passes(*w, std::time::Instant::now()) {
-        return None;
-    }
-    let why = w.map(|(_, _, why)| why);
-    *w = None;
-    why
+    spend_window(&mut w, std::time::Instant::now())
 }
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
@@ -132,8 +158,8 @@ pub fn install(base: usize) {
     ARMED.store(ok, Ordering::Relaxed);
 }
 
-/// Log the message, and decide whether to drop it.
-fn drop_it(r: &Registers, ms: usize, which: &str) -> bool {
+/// Log the message, and decide whether to drop it (`prio`: the row queue's priority, rdx; None for the fixed queue).
+fn drop_it(r: &Registers, ms: usize, which: &str, prio: Option<u16>) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         if OWN.load(Ordering::Relaxed) {
             return false;
@@ -146,14 +172,16 @@ fn drop_it(r: &Registers, ms: usize, which: &str) -> bool {
         let just_ended = crate::solo_rules::live(crate::solo_rules::Live::SessionFlow)
             && crate::session_flow::ended_within(std::time::Duration::from_secs(10));
         let hide = (session || just_ended) && crate::solo_rules::live_hide_coop_messages();
-        // Spec 2026-12-09/07: a window sign_watch opened lets the game's own summon text through (once).
+        // Spec 2026-12-09/07, 2026-12-09b/04: an open window lets one game text through (the soonest-ending window).
         let through = if hide { take_window() } else { None };
         let hide = hide && through.is_none();
         if LOGS.fetch_add(1, Ordering::Relaxed) < 500 {
             log::info!(
-                "coop message ({which}, caller rva {caller:#x}, in session {session}){}{}: {}",
+                "coop message ({which}{}, caller rva {caller:#x}, in session {session}){}{}: {}",
+                prio.map_or_else(String::new, |p| format!(" prio {p:#x}")),
                 if hide { " — hidden" } else { "" },
-                through.map_or_else(String::new, |why| format!(" — let through ({why})")),
+                // No row id reaches the queue (research, PORT item 173): `row ?`.
+                through.map_or_else(String::new, |why| format!(" — let through ({why}) row ?")),
                 menu_string_text(ms)
             );
         }
@@ -178,7 +206,7 @@ fn call_original(r: &Registers, ori: usize) -> u64 {
 fn gate_queue_prio(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
-    if drop_it(r, r.r9 as usize, "row") {
+    if drop_it(r, r.r9 as usize, "row", Some(r.rdx as u16)) {
         return 0;
     }
     call_original(r, ori) as usize
@@ -187,7 +215,7 @@ fn gate_queue_prio(regs: *mut Registers, ori: usize) -> usize {
 fn gate_queue_fixed(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
-    if drop_it(r, r.rdx as usize, "fixed") {
+    if drop_it(r, r.rdx as usize, "fixed", None) {
         return 0;
     }
     call_original(r, ori) as usize
@@ -301,10 +329,40 @@ mod tests {
     fn a_summon_window_lets_one_message_through_in_time() {
         let t0 = std::time::Instant::now();
         let until = t0 + std::time::Duration::from_secs(1);
-        assert!(window_passes(Some((until, 1, "x")), t0));
-        assert!(window_passes(Some((until, 1, "x")), until));
-        assert!(!window_passes(Some((until, 1, "x")), until + std::time::Duration::from_millis(1)), "too late");
-        assert!(!window_passes(Some((until, 0, "x")), t0), "spent");
-        assert!(!window_passes(None, t0));
+        let mut w = Vec::new();
+        assert_eq!(open_window(&mut w, t0, until, "x"), 1);
+        assert_eq!(spend_window(&mut w.clone(), until), Some("x"), "at its end");
+        assert_eq!(spend_window(&mut w.clone(), until + std::time::Duration::from_millis(1)), None, "too late");
+        assert_eq!(spend_window(&mut w, t0), Some("x"));
+        assert_eq!(spend_window(&mut w, t0), None, "spent");
+    }
+
+    /// docs/plans/2026-12-09b/04 decision 1 (build 26 live: the host's 4058 came 15 ms before the summon request once and
+    /// 35 ms after it once): two windows opened in either order let two messages through, the soonest-ending first, and
+    /// a third is hidden; a window expires; a fifth replaces the soonest-ending.
+    #[test]
+    fn two_windows_let_two_messages_through_in_either_order() {
+        let ms = std::time::Duration::from_millis;
+        let t0 = std::time::Instant::now();
+        for order in [[("touch", ms(1000)), ("summoned", ms(30_000))], [("summoned", ms(30_000)), ("touch", ms(1000))]] {
+            let mut w = Vec::new();
+            for (why, len) in order {
+                open_window(&mut w, t0, t0 + len, why);
+            }
+            assert_eq!(spend_window(&mut w, t0 + ms(10)), Some("touch"), "the soonest-ending first");
+            assert_eq!(spend_window(&mut w, t0 + ms(10_000)), Some("summoned"));
+            assert_eq!(spend_window(&mut w, t0 + ms(10_000)), None, "a third is hidden");
+        }
+        let mut w = Vec::new();
+        open_window(&mut w, t0, t0 + ms(1000), "touch");
+        open_window(&mut w, t0, t0 + ms(30_000), "summoned");
+        assert_eq!(spend_window(&mut w, t0 + ms(2000)), Some("summoned"), "the touch window expired");
+        let mut w = Vec::new();
+        for k in 0..WINDOWS_MAX as u64 {
+            open_window(&mut w, t0, t0 + ms(1000 + k), "old");
+        }
+        assert_eq!(open_window(&mut w, t0, t0 + ms(5000), "new"), WINDOWS_MAX);
+        assert!(!w.iter().any(|(end, _)| *end == t0 + ms(1000)), "the soonest-ending went");
+        assert!(w.iter().any(|(_, why)| *why == "new"));
     }
 }

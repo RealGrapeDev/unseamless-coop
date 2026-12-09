@@ -1229,13 +1229,18 @@ fn press_probe_text(entity: u32, dist: f32, block: Option<u32>, asked: Option<(u
 }
 
 /// Every interact press within [`PRESS_NEAR`] of a grace in a session (no gate arm needed): one line 0.5 s later.
+/// docs/plans/2026-12-09b/09 decision 1 (under `partner_touch_request`): each such press is also handed to game_banner
+/// at once, whatever env 56 answers (research, PORT item 178: The First Step's own touch followed an answer 0 asked by
+/// another talk script).
 fn press_probe(now: Instant, in_session: bool) {
     if !in_session {
         PROBE_LINES.store(0, Ordering::Relaxed);
         PROBE_DOWN.store(false, Ordering::Relaxed);
         return;
     }
-    if !crate::solo_rules::live_grace_unloaded_unusable() || crate::join_speed::loading() || crate::join_speed::in_load() {
+    let probe = crate::solo_rules::live_grace_unloaded_unusable();
+    let hand = crate::solo_rules::live_partner_touch_request();
+    if !(probe || hand) || crate::join_speed::loading() || crate::join_speed::in_load() {
         return;
     }
     let Ok(mut pending) = PROBE_PRESS.try_lock() else { return };
@@ -1251,10 +1256,15 @@ fn press_probe(now: Instant, in_session: bool) {
     }
     let down = crate::travel::use_button_down();
     if down && !PROBE_DOWN.swap(true, Ordering::Relaxed) {
-        if pending.is_none()
+        if (hand || (probe && pending.is_none()))
             && let Some((entity, dist)) = graces_near(PRESS_NEAR).first().copied()
         {
-            *pending = Some((now, entity, dist));
+            if hand {
+                crate::game_banner::note_press(entity, now);
+            }
+            if probe && pending.is_none() {
+                *pending = Some((now, entity, dist));
+            }
         }
     } else if !down {
         PROBE_DOWN.store(false, Ordering::Relaxed);

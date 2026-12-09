@@ -34,6 +34,25 @@ pub fn same_chunk(a: u32, b: u32) -> bool {
     }
 }
 
+/// Whether two blocks are one place for a copy's block (docs/plans/2026-12-09b/03 decision 1, PORT item 172): one chunk
+/// ([`same_chunk`]), or open-world tiles of one area at different scales where the larger tile holds the smaller one or
+/// one of its neighbours (a copy's `ChrIns.block_id` in the open world can hold the large-tile id, `0x3C0A0902` for the
+/// small tile `0x3C2A2500`: the small grid shifted right by the scale difference is the large grid). Legacy dungeons and
+/// other maps: the same block only.
+pub fn same_place(a: u32, b: u32) -> bool {
+    if same_chunk(a, b) {
+        return true;
+    }
+    match (tile(a), tile(b)) {
+        (Some((aa, sa, xa, za)), Some((ab, sb, xb, zb))) if aa == ab && sa != sb => {
+            // Both grids at the coarser scale.
+            let (shift_a, shift_b) = if sa < sb { (sb - sa, 0) } else { (0, sa - sb) };
+            ((xa >> shift_a) - (xb >> shift_b)).abs() <= 1 && ((za >> shift_a) - (zb >> shift_b)).abs() <= 1
+        }
+        _ => false,
+    }
+}
+
 /// How two blocks relate, for the log lines: "same", "neighbour" or the other block in hex.
 pub fn block_text(this: u32, anchor: u32) -> String {
     if this == anchor {
@@ -189,6 +208,21 @@ mod tests {
         assert_eq!(in_one_frame((LEGACY, [0.0; 3]), (LEGACY, [4.0, 5.0, 6.0])), Some([4.0, 5.0, 6.0]));
         assert_eq!(in_one_frame((LEGACY, [0.0; 3]), (TILE, [0.0; 3])), None);
         assert!((distance([0.0; 3], [3.0, 4.0, 0.0]) - 5.0).abs() < 1e-6);
+    }
+
+    /// docs/plans/2026-12-09b/03: a copy's large-tile id is the same place as the small tile it holds (live: a remote
+    /// rider read 0x3C0A0902 for 0x3C2A2500); another large tile, another area or a dungeon block is not.
+    #[test]
+    fn a_large_tile_holds_its_small_tiles() {
+        assert!(same_place(0x3C0A_0902, 0x3C2A_2500));
+        assert!(same_place(0x3C2A_2500, 0x3C0A_0902), "either order");
+        assert!(same_place(0x3C15_1201, 0x3C2A_2500), "the scale-1 tile holding it");
+        assert!(same_place(TILE, TILE) && same_place(TILE, EAST), "one chunk is one place");
+        assert!(!same_place(0x3C0C_0902, 0x3C2A_2500), "two large tiles away");
+        assert!(!same_place(0x3D0A_0902, 0x3C2A_2500), "another area");
+        assert!(!same_place(LEGACY, 0x3C0A_0902));
+        assert!(same_place(LEGACY, LEGACY));
+        assert!(!same_place(0x0A01_0000, LEGACY), "another dungeon block");
     }
 
     /// Spec 09's copy of the rule (merged here): a position that is not a number in the same chunk reads as unread.

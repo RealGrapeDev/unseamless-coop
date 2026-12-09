@@ -121,6 +121,9 @@ pub(crate) struct ParrySeen {
     pub parried_runs_here: Option<bool>,
     /// The parried character's animation and time into it (ms), read in the hook.
     pub parried_anim: (i32, u32),
+    /// docs/plans/2026-12-09b/05: the parried's pending reaction at the parry block's slot-7 entry (slot 9's request;
+    /// 99999 when unread).
+    pub parried_reaction: i32,
 }
 
 enum Input {
@@ -841,6 +844,12 @@ fn parried(st: &mut State, p: ParrySeen, fast_peer: Option<u64>, word_peer: Opti
         at_ms: t,
         anim: p.parried_anim.0,
         into_ms: p.parried_anim.1,
+        // docs/plans/2026-12-09b/05 (B): the copy's reaction rides along only when every other game reads `claim2`.
+        reaction: claim_reaction(
+            crate::solo_rules::live_parry_two_requests(),
+            crate::combat_caps::every_peer_offers(combat::caps::PARRY_REACTION),
+            p.parried_reaction,
+        ),
     };
     st.next_seq = st.next_seq.wrapping_add(1).max(1);
     let (carrier, peer) = combat::carrier(fast_peer, word_peer);
@@ -876,6 +885,12 @@ fn parried(st: &mut State, p: ParrySeen, fast_peer: Option<u64>, word_peer: Opti
         applied_at: None,
         hits_done: false,
     });
+}
+
+/// The reaction a claim carries (pure; docs/plans/2026-12-09b/05): the copy's pending reaction with the switch on, every
+/// other game reading `claim2` and a reaction read; else none (a `claim1` word, build 26's).
+fn claim_reaction(switch_on: bool, every_peer_reads: bool, read: i32) -> Option<i32> {
+    (switch_on && every_peer_reads && read != combat::NO_REACTION).then_some(read)
 }
 
 /// The owner's state reads for a claim word (no game call but the guarded handle lookup), with the reads this build
@@ -1036,6 +1051,7 @@ fn sole_received(st: &mut State, from: u64, claim: FastClaim, at_mono: u64) {
             seq: claim.seq,
             enemy: claim.handle,
             copy: copy.unwrap_or(0),
+            reaction: claim.reaction,
             queued_mono: now,
             window_from_mono: now.saturating_sub(now_shared.saturating_sub(window)),
         };
@@ -1097,8 +1113,11 @@ fn sole_results(st: &mut State, now: u64) {
         };
         let o = st.sole_open.remove(i);
         match done {
-            crate::parry_sole::Done::Applied { at_mono, play, reaction } => {
+            crate::parry_sole::Done::Applied { at_mono, play, reaction, own, state, picked } => {
                 answer(o.claim, Outcome::Applied, o.lead_ms);
+                // docs/plans/2026-12-09b/05: the reaction requests of this apply.
+                let fight = st.fight;
+                budget_line(&mut st.claims, "claim", fight, now, || reaction_text(o.claim.seq, own, state, o.claim.reaction, picked));
                 if st.watches.len() >= OPEN_MAX {
                     st.watches.remove(0);
                 }
@@ -1152,6 +1171,18 @@ fn sole_results(st: &mut State, now: u64) {
             format!("combat: claim {} from {} refused (not applied in time): the apply point did not run", o.claim.seq, peer_tag(o.from))
         });
     }
+}
+
+/// The owner's reaction line of one applied claim (pure; docs/plans/2026-12-09b/05).
+fn reaction_text(seq: u32, own: i32, state: u8, claimed: Option<i32>, picked: combat::ReactionPick) -> String {
+    let claimed_words = claimed.map_or_else(|| "none (a claim1 word)".to_string(), |c| c.to_string());
+    let used = match picked {
+        combat::ReactionPick::Claimed(c) => format!("used the claimed {c}"),
+        combat::ReactionPick::Own => "kept its own".to_string(),
+    };
+    format!(
+        "combat: parry claim {seq} reaction requests: before bytes none (one request, research R1), after slot7 {own} (parry state {state}); claimed {claimed_words} -> {used}"
+    )
 }
 
 /// Whether the enemy started a new play since the apply (pure): another animation that is not an overlay, or the same
@@ -1458,6 +1489,7 @@ mod tests {
             parried_player: false,
             parried_runs_here: Some(false),
             parried_anim: (3030, 352),
+            parried_reaction: 5,
         };
         let count = |what: fn(&Input) -> bool| INBOX.lock().map(|q| q.iter().filter(|i| what(i)).count()).unwrap_or(0);
         let parries = count(|i| matches!(i, Input::Parry(p) if p.parried_handle == 0x11));
@@ -1605,6 +1637,19 @@ mod tests {
     }
 
     /// Plan 2026-12-08/05's refusal lines name the play, whether it was ever parryable and the cutscene, or the mark.
+    /// docs/plans/2026-12-09b/05: the reaction rides along only with the switch on, every other game reading claim2 and
+    /// a reaction read; the owner's line names what it did.
+    #[test]
+    fn a_claim_carries_the_copys_reaction_only_when_every_game_reads_it() {
+        assert_eq!(claim_reaction(true, true, 0x3F3), Some(0x3F3));
+        assert_eq!(claim_reaction(true, false, 0x3F3), None, "a build 26 game in the session");
+        assert_eq!(claim_reaction(false, true, 5), None, "switch off");
+        assert_eq!(claim_reaction(true, true, combat::NO_REACTION), None);
+        let t = reaction_text(4, 5, 6, Some(0x3F3), combat::ReactionPick::Claimed(0x3F3));
+        assert!(t.contains("claim 4 reaction requests: before bytes none") && t.contains("after slot7 5 (parry state 6); claimed 1011 -> used the claimed 1011"), "{t}");
+        assert!(reaction_text(4, 5, 0, None, combat::ReactionPick::Own).ends_with("claimed none (a claim1 word) -> kept its own"));
+    }
+
     #[test]
     fn a_sole_refusal_names_its_reason() {
         assert_eq!(
@@ -1661,6 +1706,7 @@ mod tests {
                 parried_player: false,
                 parried_runs_here: Some(false),
                 parried_anim: (3000, 100),
+                parried_reaction: 5,
             })
         };
         let mut q = Vec::new();

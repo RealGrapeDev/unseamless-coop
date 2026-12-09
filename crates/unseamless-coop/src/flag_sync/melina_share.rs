@@ -124,6 +124,61 @@ static FILE_LOAD: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The sender and time of the last bundle this game took (its gift copy that follows is skipped).
 static BUNDLE_TAKEN: Mutex<Option<(PeerId, Instant)>> = Mutex::new(None);
 
+// ---- docs/plans/2026-12-09b/07-riding-copies-in-place.md decision 3 (live switch `whistle_after_share`, PORT item 176)
+//
+// Research R3 (static, read-only): the whistle's horse call is the PlayerIns update's own summon (`0x140661030`): a
+// special-effect state (0x150 on the player's +0x178 list, its last value kept in PlayerIns +0x69C bit 5) rising, then the
+// game's character lookup of PlayerGameData +0x950 (this player's own horse character) and the summon pair
+// `0x14065ED90` / `0x14065ACB0`. What a load supplies that a whistle given in the world lacks (the horse character
+// behind +0x950, or a flag the special effect needs) was not found. So the switch gates a message only; horse_watch logs
+// every whistle use with its outcome, for the next session's answer.
+
+/// When this game was given the whistle in the world (`world_load::seq` then), for horse_watch's whistle line.
+static WHISTLE_GIVEN_AT: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+/// The whistle message was shown this run.
+static WHISTLE_TOLD: AtomicBool = AtomicBool::new(false);
+/// The whistle message (owner decision 8 of the 2026-12-09b plan).
+pub(crate) const WHISTLE_TEXT: &str = "Torrent will answer your whistle after your next rest or travel.";
+
+/// The whistle was given here in the world: kept for the whistle line, and (with `whistle_after_share`) the player is
+/// told once a run.
+fn whistle_given_here() {
+    if let Ok(mut g) = WHISTLE_GIVEN_AT.lock() {
+        *g = Some((Instant::now(), crate::world_load::seq()));
+    }
+    if crate::solo_rules::live_whistle_after_share() {
+        if !WHISTLE_TOLD.swap(true, Ordering::Relaxed) {
+            let shown = crate::coop_messages::show(WHISTLE_TEXT);
+            log::info!("flag_sync: the whistle was given in the world - the player was told it answers after the next rest or travel (shown {shown}; whistle_after_share)");
+        }
+    } else {
+        log::info!("flag_sync: the whistle was given in the world - nothing said (whistle_after_share is off)");
+    }
+}
+
+/// For horse_watch's whistle line: whether the whistle was given here in the world, how long ago, and whether this game
+/// loaded since (`None`: not given in the world this run).
+pub(crate) fn whistle_given_text() -> String {
+    match WHISTLE_GIVEN_AT.lock().ok().and_then(|g| *g) {
+        Some((at, load)) => format!(
+            "given in the world {:.0} s ago, this game loaded since: {}",
+            at.elapsed().as_secs_f32(),
+            if crate::world_load::seq() != load { "yes" } else { "no" }
+        ),
+        None => "not given in the world this run".to_string(),
+    }
+}
+
+/// The acceptance flags 4680 / 4681 as this game reads them now (`?` unreadable), for horse_watch's whistle line.
+pub(crate) fn whistle_flags_text() -> String {
+    let v = |id: u32| match flag_value(id) {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "?",
+    };
+    format!("flags 4680 {} / 4681 {}", v(4680), v(ACCEPTED))
+}
+
 fn share_on() -> bool {
     crate::solo_rules::live_melina_share()
 }
@@ -831,6 +886,7 @@ pub(super) fn tick() {
         Take::NeedWhistle => {
             award_lot(MELINA_LOT);
             log::info!("flag_sync: Melina's acceptance from {} — the whistle given", bundle.name);
+            whistle_given_here();
             // A guest's message as before (at home too); a guest's acceptance the host took shows the host's message when
             // the take is done, below.
             if melina::whistle_item_notice(guest_first, from_guest) {

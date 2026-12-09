@@ -142,6 +142,8 @@ fn offers() -> Offers {
         sole_hook: crate::parry_sole::hooked(),
         sole_apply: crate::parry_sole::apply_hooked(),
         sole_tripped: crate::parry_sole::tripped(),
+        // docs/plans/2026-12-09b/05: the owner uses a claim2 word's reaction.
+        parry_reaction: crate::solo_rules::live_parry_two_requests(),
         ..Offers::default()
     }
 }

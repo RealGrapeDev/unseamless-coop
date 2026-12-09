@@ -9,7 +9,8 @@
 //!   the HUD with `0x140775E40(slot, select byte, usable, desc, FP, PlayerGameData)`;
 //! - that formatter has 8 callers, all in the HUD step (each slot with an item, or empty), keeps no state (it rewrites
 //!   the slot and returns), and only reads the descriptor (its helpers take it as input and write elsewhere);
-//! - slots (HUD offset): right weapon +0x4B0, left weapon +0x600, spell +0xD0, quick item +0x2C0; +0x141 of a slot is
+//! - slots (HUD offset): +0x4B0 and +0x600 (the weapons; the view names +0x4B0 "LeftWep" and +0x600 "RightWep", spec
+//!   2026-12-09b/15; the items message keeps build 26's order, +0x4B0 first), spell +0xD0, quick item +0x2C0; +0x141 of a slot is
 //!   "not in the inventory" (cleared here); the "next" icons of the quick items (+0x408, stride 0x50) and spells
 //!   (+0x218, stride 0x50) are shown by their first byte (hidden here while spectating);
 //! - `0x140848B70(desc, &item id, count, &gaitem handle)` builds a descriptor from an item id with no inventory lookup
@@ -34,7 +35,15 @@
 //!   step; the HUD reads them later in the same frame on the same thread (`0x14076FAF0`: `0x140772F00`, then its
 //!   readers).
 //!
-//! The pouch shows only while its button is held; it keeps this player's own items.
+//! The pouch (docs/plans/2026-12-09b/16-spectate-pouch.md, PORT item 185, live switch `spectate_pouch`). Static analysis
+//! of 2.7.2.0 (read-only): the panel is one 0/1 byte, `hud + 0xC0`, the HUD step's pouch block writes every frame from
+//! this game's own pouch button (a hold timer at `hud + 0x59A0`, `0x1407750F0`); the view shows "ItemPanel2" while it
+//! is 1. Its four slots (`hud + 0x9E8`, stride 0x150; pouch slots 0-3, equipment index 0x20 + i) go through the same slot
+//! formatter (select byte 0). The step skips the whole block when its own gate (`0x140E581D0`, not readable) says no.
+//! The watched game sends its four pouch pairs and the byte as progress kind 76 (the items family's version 3; kind 28
+//! is unchanged); the spectator hands the four pouch calls our descriptors and writes the byte after the step (the
+//! watched hold, or 0: its own pouch button opens nothing while it spectates). The only other functions that name the
+//! panel's view fields are its set-up and constructors (research 1: no reader that changes play).
 //!
 //! The skill (Ash of War) box (docs/plans/2026-12-06/11-spectate-skill-box.md, PORT item 117; owner, build 21: "the Ash
 //! of War / Skill still shows at their own, and not the player they are spectating"). Live switch `spectate_skill` (on).
@@ -64,9 +73,16 @@
 //! and the two (id, count) pairs from its own step and sends them in version 2 of the items message; the spectator hands
 //! the formatter descriptors built from them (or formats the two slots itself after the step, with the PlayerGameData
 //! the step passed, when its own player shows no ammo), sets the shown byte, and hides the element for a watched player
-//! with none or a version 1 sender. The swap highlight (decision 2, `spectate_swap_highlight`) is reserved: no change
-//! animation start was found in the step or the formatter; each watched slot change is logged, and on the watched
-//! player's own game the bytes of a changed slot that move in the next second are logged (the probe for the trigger).
+//! with none or a version 1 sender.
+//!
+//! The swap flash (docs/plans/2026-12-09b/15-spectate-swap-cue.md, PORT item 184, live switch `spectate_swap_highlight`).
+//! Static analysis of 2.7.2.0 (read-only): the slot formatter stores its second argument (the "select byte") at slot
+//! +0x143, and the view plays the slot's "Flash" clip ("Normal") on 1. The HUD step passes a one-frame pulse the HUD's
+//! own d-pad component (`hud + 0x4E68..0x4E6D`) sets from this game's own presses, so on a spectator the watched
+//! player's swaps only replaced the item. The spectator's swapped call of a slot whose kept item changed (the same
+//! watch) gets select 1 once; every other swapped call of the four slots gets 0 (the spectator's own presses no longer
+//! flash the watched slots). The byte is read back after the step; anything but 1 -> our cue (the slot empty for 6
+//! frames, then the new item).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -76,7 +92,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
-use unseamless_core::spectate::{Ammo, AmmoShow, ItemsMsg, ShownSkill, Skill, ammo_show, shown_skill, slot_changed};
+use unseamless_core::spectate::{
+    Ammo, AmmoShow, CueState, FlashState, ItemsMsg, PouchMsg, PouchShow, ShownSkill, Skill, ammo_show, pouch_send, pouch_show, shown_skill,
+    slot_changed, swap_cue, swap_flash,
+};
 
 /// Progress kind: this player's bottom-left items (four "id count" pairs: right, left, spell, quick item).
 pub const KIND_ITEMS: u8 = 28;
@@ -137,8 +156,16 @@ const SKILL_SEND_EVERY: Duration = Duration::from_millis(250);
 /// The skill lines of a session (one cap line after them).
 const SKILL_LINES: u32 = 50;
 
-/// The four HUD slots (offset in the HUD, name), in the order of [`Items::slots`].
-const SLOTS: [(usize, &str); 4] = [(0x4B0, "right weapon"), (0x600, "left weapon"), (0xD0, "spell"), (0x2C0, "quick item")];
+/// The four HUD slots (offset in the HUD, name), in the order of [`Items::slots`]. The names follow the view (spec
+/// 2026-12-09b/15: +0x4B0 is "LeftWep", +0x600 "RightWep"); log names only, the message order is build 26's.
+const SLOTS: [(usize, &str); 4] = [(0x4B0, "left weapon"), (0x600, "right weapon"), (0xD0, "spell"), (0x2C0, "quick item")];
+/// A slot's select byte: the formatter stores its second argument here unchanged; the view plays the slot's flash on 1
+/// (spec 2026-12-09b/15).
+const SELECT_AT: usize = 0x143;
+/// The select byte of the game's own flash ("Normal" on the slot's Flash clip).
+const FLASH_SELECT: u8 = 1;
+/// The room's empty descriptor (the fallback cue's), after the four items and the two ammo slots.
+const EMPTY_DESC: usize = 6;
 /// A slot's "not in the inventory" byte.
 const MISSING: usize = 0x141;
 /// The HUD's ammo element (spec 2026-12-09/12): its shown byte and its two slots.
@@ -151,12 +178,51 @@ const AMMO_LINES: u32 = 60;
 static AMMO_LOGS: AtomicU32 = AtomicU32::new(0);
 const HIGHLIGHT_LINES: u32 = 40;
 static HIGHLIGHT_LOGS: AtomicU32 = AtomicU32::new(0);
-/// The own-slot byte probe: a changed slot's bytes are watched this long, at most this many probe lines a session.
-const SLOT_PROBE_FOR: Duration = Duration::from_secs(1);
-const SLOT_PROBE_LINES: u32 = 20;
-static SLOT_PROBE_LOGS: AtomicU32 = AtomicU32::new(0);
-/// The bytes of a slot the probe compares (two weapon slots are 0x150 apart).
-const SLOT_BYTES: usize = 0x150;
+/// The "own d-pad flash masked" line was written (once a session).
+static MASK_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// Progress kind 76: this player's pouch, "3 held id n id n id n id n" (the items family's version 3; spec
+/// 2026-12-09b/16). Kind 28 stays byte-identical (build 26 reads only 8 or 14 integers there). A build 26 game logs
+/// `unknown progress kind 76` at most 3 lines a session and ignores it.
+pub const KIND_POUCH: u8 = 76;
+/// The pouch panel's shown byte in the HUD (the view's model + 0x40, model = `hud + 0x80`).
+const POUCH_SHOWN: usize = 0xC0;
+/// The four pouch slots (the step's loop: `hud + 0xB29` - 0x141, stride 0x150).
+const POUCH_SLOTS: [usize; 4] = [0x9E8, 0xB38, 0xC88, 0xDD8];
+/// The pouch slots' equipment index base for the slot-item helper (EquipItemData pouch slots 0-3).
+const POUCH_INDEX: i32 = 0x20;
+/// The HUD step's pouch block (read-only landmark, not hooked): the timer read (+0x59A0), the compare, the store of the
+/// shown byte at +0xC0, r14 = +0xB29 (the first pouch slot + 0x141) and the first index 0x20.
+const STEP_POUCH_LANDMARK_OFFSET: usize = 0x1_4077_50f0 - 0x1_4000_0000;
+const STEP_POUCH_LANDMARK_PROLOGUE: [u8; 32] = [
+    0xF3, 0x0F, 0x10, 0x86, 0xA0, 0x59, 0x00, 0x00, 0x0F, 0x2F, 0xC7, 0x0F, 0x97, 0xC0, 0x88, 0x86, 0xC0, 0x00, 0x00, 0x00, 0x4C, 0x8D,
+    0xB6, 0x29, 0x0B, 0x00, 0x00, 0xBE, 0x20, 0x00, 0x00, 0x00,
+];
+/// The HUD view's pouch test (read-only landmark): model + 0x40 == 1 -> the "ItemPanel2" panel at view + 0x4800.
+const VIEW_POUCH_LANDMARK_OFFSET: usize = 0x1_408d_2332 - 0x1_4000_0000;
+const VIEW_POUCH_LANDMARK_PROLOGUE: [u8; 11] = [0x80, 0x7F, 0x40, 0x01, 0x48, 0x8D, 0x8E, 0x00, 0x48, 0x00, 0x00];
+/// Fallback B (the view landmark mismatches): pouch item k shows in the normal slot of the same d-pad direction, as an
+/// index of [`SLOTS`]. Research 3 did not find the mapping; the guess is up, right, down, left = spell, right weapon
+/// (+0x600), quick item, left weapon (+0x4B0).
+const POUCH_TO_SLOT: [usize; 4] = [2, 1, 3, 0];
+/// Pouch modes (set at install): none (the step landmark mismatches), the game's panel, fallback B.
+const POUCH_NONE: u32 = 0;
+const POUCH_PANEL: u32 = 1;
+const POUCH_FALLBACK_B: u32 = 2;
+static POUCH_MODE: AtomicU32 = AtomicU32::new(POUCH_NONE);
+/// The pouch lines of a session.
+const POUCH_LINES: u32 = 40;
+static POUCH_LOGS: AtomicU32 = AtomicU32::new(0);
+static POUCH_MASK_LOGGED: AtomicU32 = AtomicU32::new(0);
+static POUCH_SKIP_LOGGED: AtomicU32 = AtomicU32::new(0);
+/// This player's pouch as its HUD step last showed it, and when (ms since [`START`], 0 = never).
+static OWN_POUCH: Mutex<Option<PouchMsg>> = Mutex::new(None);
+static OWN_POUCH_AT_MS: AtomicU64 = AtomicU64::new(0);
+static POUCH_POLLED: Mutex<Option<(Instant, PouchMsg)>> = Mutex::new(None);
+/// The last pouch message sent and when (ms since [`START`]), and whether a watch began with nothing sent since.
+static POUCH_SENT: Mutex<(Option<(PouchMsg, u64)>, bool)> = Mutex::new((None, false));
+/// Each other game's latest pouch message, by sender, and when it arrived (ms since [`START`]).
+static POUCH_RECEIVED: Mutex<Option<HashMap<u64, (PouchMsg, u64)>>> = Mutex::new(None);
 /// The "next" icons' shown bytes.
 const NEXT_ICONS: [usize; 4] = [0x408, 0x408 + 0x50, 0x218, 0x218 + 0x50];
 
@@ -226,31 +292,52 @@ thread_local! {
     /// Swap: the PlayerGameData the step passed the formatter, and the ammo slots it handed our descriptors (bits).
     static STEP_PGD: Cell<usize> = const { Cell::new(0) };
     static AMMO_SWAPPED: Cell<u8> = const { Cell::new(0) };
-    /// The own-slot byte probe running (game thread).
-    static SLOT_PROBE: RefCell<Option<SlotProbe>> = const { RefCell::new(None) };
     static LAST_CAPTURE: Cell<Option<Items>> = const { Cell::new(None) };
+    /// Swap: the four slots whose call was handed the flash this step (bits), and whether a call's own select byte
+    /// (the spectator's d-pad pulse) was masked.
+    static FLASHED: Cell<u8> = const { Cell::new(0) };
+    static MASKED: Cell<bool> = const { Cell::new(false) };
+    /// The spectating HUD steps counted (the fallback cue's clock).
+    static SWAP_FRAME: Cell<u32> = const { Cell::new(0) };
+    /// Capture: the four pouch slots' (id, count) as the HUD step formats them this frame (none when its gate skipped).
+    static POUCH_CAPTURE: Cell<[Option<(i32, i32)>; 4]> = const { Cell::new([None; 4]) };
+    /// Swap: the pouch slots the step handed our descriptors (bits).
+    static POUCH_SWAPPED: Cell<u8> = const { Cell::new(0) };
+    /// The spectator's pouch descriptors (game thread only).
+    static POUCH_CACHE: RefCell<Option<PouchCache>> = const { RefCell::new(None) };
+    /// The pouch state last logged (a line per change).
+    static POUCH_LOGGED: Cell<Option<PouchLogged>> = const { Cell::new(None) };
+    /// This watch's frames the watched pouch was shown, and those the step skipped the pouch block on (formatted after
+    /// the step).
+    static POUCH_FRAMES: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
     /// The spectator's built descriptors (game thread only).
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
 }
+
+/// A pouch line's state (0 no message, 1 shown, 2 released, 3 stale) and the four pairs it named.
+type PouchLogged = (u8, [(i32, i32); 4]);
 
 /// What the formatter hook does inside the current HUD step.
 #[derive(Clone, Copy)]
 enum Step {
     /// Not spectating: read this player's own four items.
     Capture { hud: usize },
-    /// Spectating: hand each slot the kept descriptor (`ammo`: what the ammo element shows).
-    Swap { hud: usize, room: usize, fp: i32, ammo: AmmoShow },
+    /// Spectating: hand each slot the kept descriptor (`ammo`: what the ammo element shows). `select`: the four slots'
+    /// select byte is ours (`spectate_swap_highlight` on): 1 for the slots in `flash`, else 0; the slots in `cue` get
+    /// the empty descriptor (the fallback cue). `pouch`: what the four pouch calls get.
+    Swap { hud: usize, room: usize, fp: i32, ammo: AmmoShow, select: bool, flash: u8, cue: u8, pouch: PouchStep },
 }
 
-/// The own-slot byte probe (spec 2026-12-09/12 decision 2's research): a slot whose item changed, its bytes last frame,
-/// and the offsets that moved since (with how often).
-struct SlotProbe {
-    slot: usize,
-    name: &'static str,
-    change: ((i32, i32), (i32, i32)),
-    until: Instant,
-    last: Vec<u8>,
-    moved: Vec<(u16, u32)>,
+/// What a spectating HUD step does with the pouch (spec 2026-12-09b/16).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PouchStep {
+    /// Leave it as the game's (`spectate_pouch` off, no pouch mode, or fallback B with no message).
+    Own,
+    /// No pouch message from the watched game: the panel byte 0 after the step, the slots untouched.
+    Hidden,
+    /// The watched player's pouch: its four descriptors at `room`; open while `held`; `b`: fallback B (no byte write,
+    /// the four normal slots show it while held).
+    Watched { room: usize, held: bool, b: bool },
 }
 
 /// What the skill site does inside the current HUD step.
@@ -291,7 +378,22 @@ struct Cache {
     /// [`POLL_EVERY`]).
     from_here: bool,
     checked: Instant,
-    room: Box<[Desc; 6]>,
+    /// The four items, the two ammo slots and the empty descriptor ([`EMPTY_DESC`]).
+    room: Box<[Desc; 7]>,
+    built: usize,
+    empty_built: bool,
+    /// Spec 2026-12-09b/15: a flash pending per slot (old id, new id), and the frame a slot's fallback cue starts.
+    flash: [Option<(i32, i32)>; 4],
+    cue: [Option<u32>; 4],
+}
+
+/// The spectator's four pouch descriptors for one watched character's pouch from one game (destroyed by
+/// [`release_pouch`], on the game thread).
+struct PouchCache {
+    chr: usize,
+    sender: u64,
+    slots: [(i32, i32); 4],
+    room: Box<[Desc; 4]>,
     built: usize,
 }
 
@@ -354,9 +456,34 @@ pub fn install(base: usize) {
             std::mem::forget(h);
             FORMAT_HOOKED.store(1, Ordering::Relaxed);
             log::info!("spectate_items: the HUD slot formatter hooked at {site:#x}");
+            install_pouch(base);
         }
         Err(e) => log::warn!("spectate_items: hooking the HUD slot formatter failed: {e:?}; items stay this player's own"),
     }
+}
+
+/// The pouch's read-only landmarks (spec 2026-12-09b/16 guards): the step's pouch block decides whether there is a
+/// pouch at all, the view's shown test whether the game's panel is used or fallback B.
+fn install_pouch(base: usize) {
+    let step = code_reads(base + STEP_POUCH_LANDMARK_OFFSET, &STEP_POUCH_LANDMARK_PROLOGUE);
+    let view = code_reads(base + VIEW_POUCH_LANDMARK_OFFSET, &VIEW_POUCH_LANDMARK_PROLOGUE);
+    let mode = match (step, view) {
+        (false, _) => POUCH_NONE,
+        (true, true) => POUCH_PANEL,
+        (true, false) => POUCH_FALLBACK_B,
+    };
+    POUCH_MODE.store(mode, Ordering::Relaxed);
+    let ok = |b: bool| if b { "ok" } else { "mismatch" };
+    log::info!(
+        "spectate_items: pouch landmarks step {}, view {} -> {}",
+        ok(step),
+        ok(view),
+        match mode {
+            POUCH_PANEL => "pouch panel",
+            POUCH_FALLBACK_B => "pouch in the four slots (fallback B)",
+            _ => "no pouch",
+        }
+    );
 }
 
 fn ready() -> usize {
@@ -408,13 +535,19 @@ fn own_quick(base: usize, pgd: usize) -> (i32, i32) {
     if !(0..10).contains(&idx) {
         return (-1, 0);
     }
+    slot_item(base, idx + 0x16)
+}
+
+/// One of this player's equipment slots through the HUD's own descriptor builder (the quick slots are 0x16..0x1F, the
+/// pouch 0x20..0x23): (item id, count).
+fn slot_item(base: usize, index: i32) -> (i32, i32) {
     let mut desc = Desc([0; DESC_SIZE]);
     let d = desc.0.as_mut_ptr() as usize;
     // SAFETY: byte-checked game functions with the HUD step's own arguments (view, descriptor room, slot), on the game
     // thread; the descriptor is destroyed with the game's destructor after reading two integers.
     unsafe {
         let view = std::mem::transmute::<usize, extern "win64" fn() -> usize>(base + VIEW_OFFSET)();
-        std::mem::transmute::<usize, extern "win64" fn(usize, usize, i32) -> usize>(base + SLOT_ITEM_OFFSET)(view, d, idx + 0x16);
+        std::mem::transmute::<usize, extern "win64" fn(usize, usize, i32) -> usize>(base + SLOT_ITEM_OFFSET)(view, d, index);
         let id = ((d + 0x4c) as *const i32).read();
         let count = ((d + 0x54) as *const i32).read();
         std::mem::transmute::<usize, extern "win64" fn(usize)>(base + DESTROY_OFFSET)(d);
@@ -491,6 +624,79 @@ pub fn on_items(from: u64, text: &str) {
         r.get_or_insert_with(HashMap::new).insert(from, items);
     }
     RECEIVED_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `id x n, ...` for four (id, count) pairs.
+fn pairs_text(slots: &[(i32, i32); 4]) -> String {
+    slots.iter().map(|(id, n)| format!("{id:#x} x{n}")).collect::<Vec<_>>().join(", ")
+}
+
+/// This player's pouch now (spec 2026-12-09b/16 decision 1): as its HUD step last showed it, else its four pouch slots
+/// through the game's slot-item helper once a second, held 0.
+fn own_pouch(base: usize) -> Option<PouchMsg> {
+    let at = OWN_POUCH_AT_MS.load(Ordering::Relaxed);
+    if at != 0 && now_ms().saturating_sub(at) <= CAPTURE_FRESH.as_millis() as u64 {
+        return OWN_POUCH.lock().ok().and_then(|o| *o);
+    }
+    let mut p = POUCH_POLLED.lock().ok()?;
+    if let Some((t, m)) = *p
+        && t.elapsed() < POLL_EVERY
+    {
+        return Some(m);
+    }
+    crate::sdk::with_active_main_player(|_| ())?;
+    let m = PouchMsg { held: false, slots: std::array::from_fn(|i| slot_item(base, POUCH_INDEX + i as i32)) };
+    *p = Some((Instant::now(), m));
+    Some(m)
+}
+
+/// spectate_hud's tick, while another player watches this one (next to [`send_due`]): this player's pouch (kind 76)
+/// when the watch begins, on a change of the hold or the four pairs, at most 10 a second, and once a second while held.
+pub fn send_pouch_due(started: bool) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let base = ready();
+        if base == 0
+            || POUCH_MODE.load(Ordering::Relaxed) == POUCH_NONE
+            || !crate::solo_rules::live_spectate_items()
+            || !crate::solo_rules::live_spectate_pouch()
+        {
+            return;
+        }
+        if started && let Ok(mut s) = POUCH_SENT.lock() {
+            s.1 = true;
+        }
+        let Some(msg) = own_pouch(base) else { return };
+        let Ok(mut sent) = POUCH_SENT.lock() else { return };
+        let now = now_ms();
+        if !pouch_send(sent.1, now, sent.0, msg) {
+            return;
+        }
+        // A line on a new watch and on a change (not on the once-a-second refreshes).
+        let line = sent.1 || sent.0.is_none_or(|(last, _)| last != msg);
+        *sent = (Some((msg, now)), false);
+        drop(sent);
+        if line && crate::door_watch::take_line(&POUCH_LOGS, POUCH_LINES, "spectate_items: pouch lines") {
+            log::info!(
+                "spectate_items: pouch sent to the watching player: held {}, {} (kind {KIND_POUCH}, items version 3)",
+                u8::from(msg.held),
+                pairs_text(&msg.slots)
+            );
+        }
+        crate::progress::report(KIND_POUCH, SEQ.fetch_add(1, Ordering::Relaxed), msg.encode());
+    }));
+}
+
+/// Another game's pouch (flag_sync's progress dispatch), kept by sender with its arrival time.
+pub fn on_pouch(from: u64, text: &str) {
+    let Some(msg) = PouchMsg::decode(text) else {
+        if crate::door_watch::take_line(&POUCH_LOGS, POUCH_LINES, "spectate_items: pouch lines") {
+            log::warn!("spectate_items: unreadable pouch from another game: {text:?}");
+        }
+        return;
+    };
+    if let Ok(mut r) = POUCH_RECEIVED.lock() {
+        r.get_or_insert_with(HashMap::new).insert(from, (msg, now_ms()));
+    }
 }
 
 /// The skill box site's hook (its own byte checks: a mismatch leaves the box this player's own, as in build 21).
@@ -791,7 +997,8 @@ fn release(cache: Cache) {
     if base == 0 {
         return;
     }
-    for i in 0..cache.built {
+    let empty = cache.empty_built.then_some(EMPTY_DESC);
+    for i in (0..cache.built).chain(empty) {
         // SAFETY: a descriptor the game's builder made in our room, destroyed once by the game's destructor, outside
         // any HUD step.
         unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(base + DESTROY_OFFSET)(cache.room() + i * DESC_SIZE) };
@@ -802,32 +1009,59 @@ fn release_cache() {
     if let Some(c) = CACHE.with(|c| c.borrow_mut().take()) {
         release(c);
     }
+    release_pouch();
+    // The watch ended: its pouch line state and frame counts (a count line when the step skipped the pouch block).
+    POUCH_LOGGED.with(|l| l.set(None));
+    let (shown, skipped) = POUCH_FRAMES.with(|f| f.replace((0, 0)));
+    if skipped > 0 && crate::door_watch::take_line(&POUCH_LOGS, POUCH_LINES, "spectate_items: pouch lines") {
+        log::info!(
+            "spectate_items: watch end: the HUD step skipped the pouch slots on {skipped} of {shown} shown frames (formatted after the step)"
+        );
+    }
+}
+
+/// Destroys the pouch descriptors (game thread, outside any HUD step).
+fn release_pouch() {
+    let Some(p) = POUCH_CACHE.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.take())) else { return };
+    let base = ready();
+    if base == 0 {
+        return;
+    }
+    let room = p.room.as_ptr() as usize;
+    for i in 0..p.built {
+        // SAFETY: as in release (a pouch descriptor our build made).
+        unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(base + DESTROY_OFFSET)(room + i * DESC_SIZE) };
+    }
 }
 
 /// Builds the four descriptors for `items` into `room`, then the two ammo slots' when the watched HUD shows ammo; returns
 /// how many were built.
 fn build(base: usize, items: &Items, room: usize) -> usize {
-    let handle = 0u32;
     let ammo = items.ammo.filter(|a| a.shown).map(|a| a.slots);
     let all: Vec<(i32, i32)> = items.slots.iter().copied().chain(ammo.into_iter().flatten()).collect();
     for (i, &(id, count)) in all.iter().enumerate() {
-        let d = room + i * DESC_SIZE;
-        // SAFETY: byte-checked game builders, with the shapes the HUD step uses (descriptor room, item id, count,
-        // gaitem handle 0 = no inventory lookup), on the game thread outside any HUD step.
-        unsafe {
-            if id != -1 {
-                std::mem::transmute::<usize, extern "win64" fn(usize, *const i32, i32, *const u32) -> usize>(base + BUILD_OFFSET)(
-                    d,
-                    &id,
-                    count.max(0),
-                    &handle,
-                );
-            } else {
-                std::mem::transmute::<usize, extern "win64" fn(usize) -> usize>(base + EMPTY_OFFSET)(d);
-            }
-        }
+        build_one(base, room + i * DESC_SIZE, id, count);
     }
     all.len()
+}
+
+/// One descriptor in `d`: the game's builder for an item, its empty one for id -1.
+fn build_one(base: usize, d: usize, id: i32, count: i32) {
+    let handle = 0u32;
+    // SAFETY: byte-checked game builders, with the shapes the HUD step uses (descriptor room, item id, count, gaitem
+    // handle 0 = no inventory lookup), on the game thread outside any HUD step.
+    unsafe {
+        if id != -1 {
+            std::mem::transmute::<usize, extern "win64" fn(usize, *const i32, i32, *const u32) -> usize>(base + BUILD_OFFSET)(
+                d,
+                &id,
+                count.max(0),
+                &handle,
+            );
+        } else {
+            std::mem::transmute::<usize, extern "win64" fn(usize) -> usize>(base + EMPTY_OFFSET)(d);
+        }
+    }
 }
 
 /// The kept descriptors for the watched character (rebuilt only when its items or the character change) and the FP
@@ -861,6 +1095,8 @@ fn prepare(base: usize, hud: usize, chr: usize) -> Option<(usize, i32, AmmoShow)
     let message = sender.and_then(|s| senders.iter().find(|(id, _)| *id == s)).map(|(_, i)| *i);
     // The last items from a message are kept; items from this game's copy are looked at again.
     let last_kept = same.filter(|c| !c.from_here).map(|c| c.items);
+    // What the flash needs of the kept cache (spec 2026-12-09b/15), read before it is changed or released.
+    let same_info = same.map(|c| (c.from_here, c.sender, c.flash, c.cue));
     let from_here = message.is_none() && last_kept.is_none();
     let Some(items) = resolve(message, last_kept, here_now).or(last) else {
         if let Some(old) = slot.take() {
@@ -877,16 +1113,32 @@ fn prepare(base: usize, hud: usize, chr: usize) -> Option<(usize, i32, AmmoShow)
         CACHE.with(|cell| *cell.borrow_mut() = slot);
         return Some((room, fp, ammo));
     }
-    // Spec 2026-12-09/12 decision 2 (reserved): each watched slot that changed its item is logged.
+    // Spec 2026-12-09b/15 decision 1: a slot flashes once when its kept item is rebuilt for a change of the same watch
+    // (the same character and sending game, items from its message before and after); a flash or cue still pending
+    // for this character stays.
+    let same_watch = same_info.is_some_and(|(here, from, _, _)| !here && from == sender) && !from_here;
+    let (mut flash, cue) = same_info.map_or(([None; 4], [None; 4]), |(_, _, f, c)| (f, c));
+    for (i, pending) in flash.iter_mut().enumerate() {
+        let old = last.map(|o| o.slots[i]);
+        let changed = slot_changed(old, items.slots[i]);
+        let fresh = (same_watch && changed).then(|| (old.map_or(-1, |o| o.0), items.slots[i].0));
+        *pending = match swap_flash(same_watch, changed, pending.is_some()) {
+            FlashState::Flash => fresh.or(*pending),
+            FlashState::Quiet => None,
+        };
+    }
     if let Some(old) = last {
-        highlight_lines(&old, &items);
+        highlight_lines(&old, &items, same_watch);
     }
     if let Some(old) = slot.take() {
         release(old);
     }
-    let room: Box<[Desc; 6]> = Box::new(std::array::from_fn(|_| Desc([0; DESC_SIZE])));
-    let mut cache = Cache { chr, hud, generation, sender, items, from_here, checked: Instant::now(), room, built: 0 };
+    let room: Box<[Desc; 7]> = Box::new(std::array::from_fn(|_| Desc([0; DESC_SIZE])));
+    let mut cache =
+        Cache { chr, hud, generation, sender, items, from_here, checked: Instant::now(), room, built: 0, empty_built: false, flash, cue };
     cache.built = build(base, &items, cache.room());
+    build_one(base, cache.room() + EMPTY_DESC * DESC_SIZE, -1, 0);
+    cache.empty_built = true;
     if LOGS.fetch_add(1, Ordering::Relaxed) < 100 {
         let list = SLOTS.iter().zip(items.slots).map(|((_, name), (id, n))| format!("{name} {id:#x} x{n}")).collect::<Vec<_>>();
         log::info!(
@@ -901,22 +1153,243 @@ fn prepare(base: usize, hud: usize, chr: usize) -> Option<(usize, i32, AmmoShow)
     Some((room, fp, ammo))
 }
 
-/// The watched slots whose item changed (spec 2026-12-09/12 decision 2, reserved: no highlight is started).
-fn highlight_lines(old: &Items, new: &Items) {
+/// The watched slots whose item changed and get no flash: the ammo slots (the game passes them select 0), and the four
+/// slots with `spectate_swap_highlight` off or outside the same watch. A flashed slot's line comes after its read-back
+/// ([`flash_after_step`]).
+fn highlight_lines(old: &Items, new: &Items, same_watch: bool) {
+    let flash_on = crate::solo_rules::live_spectate_swap_highlight();
     let ammo = |i: &Items| i.ammo.filter(|a| a.shown).map(|a| a.slots);
     let names = SLOTS.iter().map(|(_, n)| *n).chain(["ammo 1", "ammo 2"]);
     let olds = old.slots.iter().map(|s| Some(*s)).chain(ammo(old).map_or([None, None], |a| [Some(a[0]), Some(a[1])]));
     let news = new.slots.iter().map(|s| Some(*s)).chain(ammo(new).map_or([None, None], |a| [Some(a[0]), Some(a[1])]));
-    for ((name, o), n) in names.zip(olds).zip(news) {
+    for (i, ((name, o), n)) in names.zip(olds).zip(news).enumerate() {
         let Some(n) = n else { continue };
+        let why = match (i < 4, flash_on, same_watch) {
+            (false, _, _) => "an ammo slot has no flash",
+            (true, false, _) => "spectate_swap_highlight off",
+            (true, true, false) => "not the same watch's message",
+            (true, true, true) => continue,
+        };
         if slot_changed(o, n) && crate::door_watch::take_line(&HIGHLIGHT_LOGS, HIGHLIGHT_LINES, "spectate_items: slot change lines") {
+            log::info!("spectate_items: watched slot {name} changed ({:#x} -> {:#x}) - no flash ({why})", o.map_or(-1, |o| o.0), n.0);
+        }
+    }
+}
+
+/// Before a spectating HUD step (spec 2026-12-09b/15): the slots handed the flash (a pending flash) and those that show
+/// the fallback cue's empty descriptor this frame (bits). With `spectate_swap_highlight` off: none, and nothing kept.
+fn flash_plan(on: bool) -> (u8, u8) {
+    let frame = SWAP_FRAME.with(|f| {
+        let n = f.get().wrapping_add(1);
+        f.set(n);
+        n
+    });
+    CACHE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else { return (0, 0) };
+        let Some(c) = guard.as_mut() else { return (0, 0) };
+        if !on {
+            c.flash = [None; 4];
+            c.cue = [None; 4];
+            return (0, 0);
+        }
+        let (mut flash, mut cue) = (0u8, 0u8);
+        for i in 0..4 {
+            if c.flash[i].is_some() {
+                // A new change flashes; a cue still running for that slot ends.
+                flash |= 1 << i;
+                c.cue[i] = None;
+                continue;
+            }
+            match swap_cue(frame, c.cue[i]) {
+                CueState::Empty if c.empty_built => cue |= 1 << i,
+                CueState::Empty => {}
+                CueState::Item => {
+                    if c.cue[i].is_some_and(|at| frame >= at) {
+                        c.cue[i] = None;
+                    }
+                }
+            }
+        }
+        (flash, cue)
+    })
+}
+
+/// After a spectating HUD step that handed flashes: each slot's select byte read back; 1 -> the game's flash, logged;
+/// anything else (another call formatted the slot after ours, or the step did not format it) -> our cue from the next
+/// frame, logged.
+fn flash_after_step(hud: usize, planned: u8) {
+    let handed = FLASHED.with(Cell::get);
+    if MASKED.with(Cell::get)
+        && MASK_LOGGED.swap(1, Ordering::Relaxed) == 0
+        && crate::door_watch::take_line(&HIGHLIGHT_LOGS, HIGHLIGHT_LINES, "spectate_items: slot change lines")
+    {
+        log::info!("spectate_items: own d-pad flash masked on the watched slots");
+    }
+    if planned == 0 {
+        return;
+    }
+    let frame = SWAP_FRAME.with(Cell::get);
+    let mut lines: Vec<(usize, (i32, i32), bool, u8)> = Vec::new();
+    CACHE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
+        let Some(c) = guard.as_mut() else { return };
+        for i in (0..4).filter(|i| planned & (1 << i) != 0) {
+            let Some(change) = c.flash[i].take() else { continue };
+            let back = crate::patch::field::<u8>(hud, SLOTS[i].0 + SELECT_AT);
+            let game = handed & (1 << i) != 0 && back == FLASH_SELECT;
+            if !game {
+                c.cue[i] = Some(frame.wrapping_add(1));
+            }
+            lines.push((i, change, game, back));
+        }
+    });
+    for (i, (a, b), game, back) in lines {
+        if !crate::door_watch::take_line(&HIGHLIGHT_LOGS, HIGHLIGHT_LINES, "spectate_items: slot change lines") {
+            break;
+        }
+        let how = if game {
+            format!("game flash (select {FLASH_SELECT} handed over, read back {back})")
+        } else {
+            format!("our cue ({} frames, read back {back})", unseamless_core::spectate::CUE_FRAMES)
+        };
+        log::info!("spectate_items: watched slot {} changed ({a:#x} -> {b:#x}) -> {how}", SLOTS[i].1);
+    }
+}
+
+/// Before a spectating HUD step (spec 2026-12-09b/16 decisions 3 and 5): the pouch of the game the items picked for the
+/// watched character (none for items from this game's copy), its descriptors built once per change of the four pairs.
+fn pouch_plan(base: usize, chr: usize) -> PouchStep {
+    let mode = POUCH_MODE.load(Ordering::Relaxed);
+    if mode == POUCH_NONE || !crate::solo_rules::live_spectate_pouch() {
+        release_pouch();
+        return PouchStep::Own;
+    }
+    let sender = CACHE.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().filter(|c| c.chr == chr && !c.from_here).and_then(|c| c.sender)));
+    let kept = POUCH_CACHE.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|p| (p.chr, p.sender))));
+    if kept.is_some_and(|k| Some(k) != sender.map(|s| (chr, s))) {
+        // Another watched character or another sender forgets the pouch.
+        release_pouch();
+    }
+    // on_pouch fills it on this same thread (flag_sync's dispatch): never busy here.
+    let received = sender.and_then(|s| POUCH_RECEIVED.lock().ok().and_then(|r| r.as_ref().and_then(|m| m.get(&s).copied())));
+    let now = now_ms();
+    let show = pouch_show(true, received.map(|(m, at)| (m, now.saturating_sub(at))));
+    let (state, slots) = match show {
+        PouchShow::Own => return PouchStep::Own,
+        PouchShow::Hidden => (0u8, [(-1, 0); 4]),
+        PouchShow::Watched { held: true, slots } => (1, slots),
+        PouchShow::Watched { held: false, slots } => (if received.is_some_and(|(m, _)| m.held) { 3 } else { 2 }, slots),
+    };
+    if POUCH_LOGGED.with(Cell::get) != Some((state, slots)) {
+        POUCH_LOGGED.with(|l| l.set(Some((state, slots))));
+        if crate::door_watch::take_line(&POUCH_LOGS, POUCH_LINES, "spectate_items: pouch lines") {
+            let age = received.map_or(0, |(_, at)| now.saturating_sub(at));
+            let why = match state {
+                0 => "no pouch message: its game sends none (build 26 or 236 off)".to_string(),
+                1 => format!("held, message {age} ms old"),
+                2 => "released".to_string(),
+                _ => "stale after 2.5 s".to_string(),
+            };
             log::info!(
-                "spectate_items: watched slot {name} changed ({:#x} -> {:#x}) - no change highlight (spectate_swap_highlight is reserved, PORT item 169)",
-                o.map_or(-1, |o| o.0),
-                n.0
+                "spectate_items: the watched player's pouch {} ({why}): {}{}",
+                if state == 1 { "shown" } else { "hidden" },
+                pairs_text(&slots),
+                if mode == POUCH_FALLBACK_B { " (fallback B: in the four slots)" } else { "" }
             );
         }
     }
+    let (PouchShow::Watched { held, slots }, Some(sender)) = (show, sender) else {
+        // No message: the panel stays closed (fallback B writes no byte).
+        return if mode == POUCH_FALLBACK_B { PouchStep::Own } else { PouchStep::Hidden };
+    };
+    let fits = POUCH_CACHE.with(|c| c.try_borrow().ok().is_some_and(|c| c.as_ref().is_some_and(|p| p.slots == slots)));
+    if !fits {
+        release_pouch();
+        let room: Box<[Desc; 4]> = Box::new(std::array::from_fn(|_| Desc([0; DESC_SIZE])));
+        let at = room.as_ptr() as usize;
+        for (i, &(id, count)) in slots.iter().enumerate() {
+            build_one(base, at + i * DESC_SIZE, id, count);
+        }
+        let cache = PouchCache { chr, sender, slots, room, built: 4 };
+        if let Err(_busy) = POUCH_CACHE.with(|c| c.try_borrow_mut().map(|mut c| *c = Some(cache))) {
+            return PouchStep::Hidden;
+        }
+    }
+    let Some(room) = POUCH_CACHE.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|p| p.room.as_ptr() as usize))) else {
+        return PouchStep::Hidden;
+    };
+    PouchStep::Watched { room, held, b: mode == POUCH_FALLBACK_B }
+}
+
+/// After a spectating HUD step (spec 2026-12-09b/16 decisions 3-5): the pouch slots' "not in the inventory" bytes
+/// cleared, the four slots formatted here when the step's own gate skipped them on a held frame (with the step's
+/// PlayerGameData; none this frame -> not shown), and the shown byte written (0 or 1). Fallback B writes nothing.
+fn pouch_after_step(base: usize, hud: usize, fp: i32, pouch: PouchStep) {
+    let shown = match pouch {
+        PouchStep::Own | PouchStep::Watched { b: true, .. } => return,
+        PouchStep::Hidden => false,
+        PouchStep::Watched { room, held, b: false } => pouch_slots_after_step(base, hud, fp, room, held),
+    };
+    let own = crate::patch::field::<u8>(hud, POUCH_SHOWN);
+    // SAFETY: the HUD's own pouch shown byte, right after the step wrote it, on the game thread; the HUD view reads it
+    // later in the same frame and the step rewrites it next frame.
+    unsafe { ((hud + POUCH_SHOWN) as *mut u8).write_volatile(u8::from(shown)) };
+    if own == 1
+        && !shown
+        && POUCH_MASK_LOGGED.swap(1, Ordering::Relaxed) == 0
+        && crate::door_watch::take_line(&POUCH_LOGS, POUCH_LINES, "spectate_items: pouch lines")
+    {
+        log::info!("spectate_items: own pouch button masked while spectating");
+    }
+}
+
+/// [`pouch_after_step`] for the watched pouch in the game's panel: whether the panel shows this frame.
+fn pouch_slots_after_step(base: usize, hud: usize, fp: i32, room: usize, held: bool) -> bool {
+    let swapped = POUCH_SWAPPED.with(Cell::get);
+    let pgd = STEP_PGD.with(Cell::get);
+    let skipped = held && swapped != 0xF;
+    if skipped && pgd >= 0x10000 {
+        for (i, slot) in POUCH_SLOTS.iter().enumerate().filter(|(i, _)| swapped & (1 << i) == 0) {
+            // SAFETY: the byte-checked slot formatter with the shapes the step's own pouch loop uses (the slot, select 0,
+            // usable, the descriptor, FP, the PlayerGameData the step passed this frame), after the step on the same
+            // thread; it keeps no state; our hook on it does nothing outside a step.
+            unsafe {
+                std::mem::transmute::<usize, extern "win64" fn(usize, u8, u8, usize, i32, usize) -> u64>(base + FORMAT_OFFSET)(
+                    hud + slot,
+                    0,
+                    1,
+                    room + i * DESC_SIZE,
+                    fp,
+                    pgd,
+                )
+            };
+        }
+    }
+    for slot in POUCH_SLOTS {
+        // SAFETY: the HUD's own pouch slot byte, right after the step (or our call) wrote it, on the game thread.
+        unsafe { ((hud + slot + MISSING) as *mut u8).write_volatile(0) };
+    }
+    // No PlayerGameData this frame for the slots the step skipped: nothing shown this frame.
+    let shown = held && (!skipped || pgd >= 0x10000);
+    if !held {
+        return false;
+    }
+    let (m, n) = POUCH_FRAMES.with(|f| {
+        let (a, b) = f.get();
+        let next = (a + u32::from(shown), b + u32::from(skipped && shown));
+        f.set(next);
+        next
+    });
+    if skipped
+        && shown
+        && POUCH_SKIP_LOGGED.swap(1, Ordering::Relaxed) == 0
+        && crate::door_watch::take_line(&POUCH_LOGS, POUCH_LINES, "spectate_items: pouch lines")
+    {
+        log::info!(
+            "spectate_items: the HUD step skipped the pouch slots (its own gate); the watched pouch formatted after the step ({n} of {m} shown frames so far)"
+        );
+    }
+    shown
 }
 
 /// spectate_hud's HUD step hook. Spectating: the step runs with the kept descriptors handed to its four slot calls,
@@ -946,15 +1419,29 @@ fn items_around_hud_step(hud: usize, watched: Option<usize>, step: impl FnOnce()
     if swap.is_none() {
         let _ = catch_unwind(release_cache);
     }
+    let mut plan = None;
     match swap {
         Some((room, fp, ammo)) => {
+            let chr = watched.unwrap_or(0);
+            let pouch = catch_unwind(AssertUnwindSafe(|| pouch_plan(base, chr))).unwrap_or(PouchStep::Own);
+            let select = crate::solo_rules::live_spectate_swap_highlight();
+            let (mut flash, mut cue) = catch_unwind(AssertUnwindSafe(|| flash_plan(select))).unwrap_or((0, 0));
+            if let PouchStep::Watched { held: true, b: true, .. } = pouch {
+                // Fallback B shows the pouch in the four slots: no flash or cue there (a pending flash waits).
+                (flash, cue) = (0, 0);
+            }
             STEP_PGD.with(|p| p.set(0));
             AMMO_SWAPPED.with(|a| a.set(0));
-            STEP.with(|s| s.set(Some(Step::Swap { hud, room, fp, ammo })));
+            POUCH_SWAPPED.with(|a| a.set(0));
+            FLASHED.with(|f| f.set(0));
+            MASKED.with(|m| m.set(false));
+            plan = Some((flash, pouch));
+            STEP.with(|s| s.set(Some(Step::Swap { hud, room, fp, ammo, select, flash, cue, pouch })));
         }
         None => {
             CAPTURE.with(|c| c.set([None; 4]));
             AMMO_CAPTURE.with(|c| c.set([None; 2]));
+            POUCH_CAPTURE.with(|c| c.set([None; 4]));
             STEP.with(|s| s.set(Some(Step::Capture { hud })));
         }
     }
@@ -962,6 +1449,10 @@ fn items_around_hud_step(hud: usize, watched: Option<usize>, step: impl FnOnce()
     STEP.with(|s| s.set(None));
     if let Some((room, fp, ammo)) = swap {
         let _ = catch_unwind(AssertUnwindSafe(|| ammo_after_step(base, hud, room, fp, ammo)));
+    }
+    if let (Some((_, fp, _)), Some((flash, pouch))) = (swap, plan) {
+        let _ = catch_unwind(AssertUnwindSafe(|| flash_after_step(hud, flash)));
+        let _ = catch_unwind(AssertUnwindSafe(|| pouch_after_step(base, hud, fp, pouch)));
     }
     if swap.is_some() {
         for (slot, _) in SLOTS {
@@ -975,7 +1466,7 @@ fn items_around_hud_step(hud: usize, watched: Option<usize>, step: impl FnOnce()
         }
     } else {
         let _ = catch_unwind(AssertUnwindSafe(|| finish_capture(hud)));
-        let _ = catch_unwind(AssertUnwindSafe(|| slot_probe_step(hud)));
+        let _ = catch_unwind(AssertUnwindSafe(|| finish_pouch_capture(hud)));
     }
     ret
 }
@@ -1043,9 +1534,6 @@ fn finish_capture(hud: usize) {
         return;
     }
     LAST_CAPTURE.with(|l| l.set(Some(items)));
-    if let Some(old) = before {
-        slot_probe_start(hud, &old, &items);
-    }
     if let Ok(mut o) = OWN.lock() {
         *o = Some(items);
     }
@@ -1054,56 +1542,28 @@ fn finish_capture(hud: usize) {
     }
 }
 
-/// The own-slot byte probe's start: the first slot whose item changed this frame (one probe at a time).
-fn slot_probe_start(hud: usize, old: &Items, new: &Items) {
-    if SLOT_PROBE_LOGS.load(Ordering::Relaxed) >= SLOT_PROBE_LINES || SLOT_PROBE.with(|p| p.try_borrow().map(|p| p.is_some()).unwrap_or(true)) {
+/// After a HUD step that was not spectating (spec 2026-12-09b/16 decision 1): this player's pouch as the step showed
+/// it: the shown byte and the four pouch slots (when the step's gate skipped the block, the byte is 0 and the last
+/// slots are kept).
+fn finish_pouch_capture(hud: usize) {
+    if POUCH_MODE.load(Ordering::Relaxed) == POUCH_NONE || !crate::solo_rules::live_spectate_pouch() {
         return;
     }
-    let Some(i) = (0..4).find(|&i| slot_changed(Some(old.slots[i]), new.slots[i])) else { return };
-    let (slot, name) = SLOTS[i];
-    let last = slot_bytes(hud, slot);
-    SLOT_PROBE.with(|p| {
-        *p.borrow_mut() = Some(SlotProbe { slot, name, change: (old.slots[i], new.slots[i]), until: Instant::now() + SLOT_PROBE_FOR, last, moved: Vec::new() })
-    });
-}
-
-fn slot_bytes(hud: usize, slot: usize) -> Vec<u8> {
-    (0..SLOT_BYTES).map(|o| crate::patch::field::<u8>(hud, slot + o)).collect()
-}
-
-/// After each own HUD step: the probed slot's bytes against last frame's; after a second, one line with the offsets
-/// that moved (how often).
-fn slot_probe_step(hud: usize) {
-    SLOT_PROBE.with(|cell| {
-        let Ok(mut guard) = cell.try_borrow_mut() else { return };
-        let Some(p) = guard.as_mut() else { return };
-        let now = slot_bytes(hud, p.slot);
-        for (o, (a, b)) in p.last.iter().zip(&now).enumerate() {
-            if a != b {
-                match p.moved.iter().position(|(off, _)| usize::from(*off) == o) {
-                    Some(k) => p.moved[k].1 += 1,
-                    None if p.moved.len() < 32 => p.moved.push((o as u16, 1)),
-                    None => {}
-                }
-            }
-        }
-        p.last = now;
-        if Instant::now() < p.until {
-            return;
-        }
-        let Some(p) = guard.take() else { return };
-        if crate::door_watch::take_line(&SLOT_PROBE_LOGS, SLOT_PROBE_LINES, "spectate_items: own slot byte probe") {
-            let list: Vec<String> = p.moved.iter().map(|(o, n)| format!("+{o:#x} x{n}")).collect();
-            log::info!(
-                "spectate_items: own slot {} changed ({:#x} -> {:#x}): bytes that moved in the next {} ms: {}",
-                p.name,
-                p.change.0.0,
-                p.change.1.0,
-                SLOT_PROBE_FOR.as_millis(),
-                if list.is_empty() { "none".to_string() } else { list.join(", ") }
-            );
-        }
-    });
+    let held = crate::patch::field::<u8>(hud, POUCH_SHOWN) == 1;
+    let seen = POUCH_CAPTURE.with(Cell::get);
+    let Ok(mut own) = OWN_POUCH.lock() else { return };
+    let slots = match seen {
+        [Some(a), Some(b), Some(c), Some(d)] => [a, b, c, d],
+        _ => match *own {
+            Some(m) => m.slots,
+            None => return,
+        },
+    };
+    *own = Some(PouchMsg { held, slots });
+    drop(own);
+    if seen.iter().all(Option::is_some) {
+        OWN_POUCH_AT_MS.store(now_ms(), Ordering::Relaxed);
+    }
 }
 
 /// The slot formatter's entry, inside a HUD step on this thread: a capture reads the game's own descriptor for one of
@@ -1126,6 +1586,10 @@ fn on_format(regs: *mut Registers) {
         on_format_ammo(r, step, j);
         return;
     }
+    if let Some(k) = POUCH_SLOTS.iter().position(|s| *s == off) {
+        on_format_pouch(r, step, k);
+        return;
+    }
     let Some(i) = SLOTS.iter().position(|(slot, _)| off == *slot) else { return };
     match step {
         Step::Capture { .. } => {
@@ -1139,14 +1603,63 @@ fn on_format(regs: *mut Registers) {
                 });
             }
         }
-        Step::Swap { room, fp, .. } => {
-            r.r9 = (room + i * DESC_SIZE) as u64;
+        Step::Swap { room, fp, select, flash, cue, pouch, .. } => {
+            // Fallback B while the watched pouch is held: pouch item k in the slot of its d-pad direction.
+            let b_pouch = match pouch {
+                PouchStep::Watched { room: pr, held: true, b: true } => POUCH_TO_SLOT.iter().position(|s| *s == i).map(|k| pr + k * DESC_SIZE),
+                _ => None,
+            };
+            let desc = match b_pouch {
+                Some(d) => d,
+                None if cue & (1 << i) != 0 => room + EMPTY_DESC * DESC_SIZE,
+                None => room + i * DESC_SIZE,
+            };
+            r.r9 = desc as u64;
             r.r8 = 1;
             if r.rsp != 0 {
                 // SAFETY: the formatter's fifth argument (FP, a dword) in its own argument area at entry rsp+0x28.
                 unsafe { ((r.rsp as usize + 0x28) as *mut i32).write_volatile(fp) };
             }
+            if select || b_pouch.is_some() {
+                // Spec 2026-12-09b/15: only the low byte of rdx (the select byte) changes.
+                let value = if b_pouch.is_none() && flash & (1 << i) != 0 { FLASH_SELECT } else { 0 };
+                if r.rdx & 0xFF != 0 && value == 0 {
+                    MASKED.with(|m| m.set(true));
+                }
+                r.rdx = (r.rdx & !0xFF) | u64::from(value);
+                if value == FLASH_SELECT {
+                    FLASHED.with(|f| f.set(f.get() | (1 << i)));
+                }
+            }
         }
+    }
+}
+
+/// [`on_format`] for pouch slot `k` (spec 2026-12-09b/16): a capture reads the game's own descriptor; a swap with the
+/// watched pouch in the game's panel hands the call our descriptor, "usable" and the watched FP (select stays 0).
+fn on_format_pouch(r: &mut Registers, step: Step, k: usize) {
+    match step {
+        Step::Capture { .. } => {
+            let d = r.r9 as usize;
+            if d >= 0x10000 {
+                let item = (crate::patch::field::<i32>(d, 0x4c), crate::patch::field::<i32>(d, 0x54));
+                POUCH_CAPTURE.with(|c| {
+                    let mut seen = c.get();
+                    seen[k] = Some(item);
+                    c.set(seen);
+                });
+            }
+        }
+        Step::Swap { fp, pouch: PouchStep::Watched { room, b: false, .. }, .. } => {
+            r.r9 = (room + k * DESC_SIZE) as u64;
+            r.r8 = 1;
+            if r.rsp != 0 {
+                // SAFETY: as in on_format (the FP argument).
+                unsafe { ((r.rsp as usize + 0x28) as *mut i32).write_volatile(fp) };
+            }
+            POUCH_SWAPPED.with(|a| a.set(a.get() | (1 << k)));
+        }
+        Step::Swap { .. } => {}
     }
 }
 
@@ -1343,6 +1856,82 @@ mod tests {
         assert_eq!(ammo_text(None), "hidden (its game sends version 1 or none read)");
         assert_eq!(ammo_text(Some(Ammo { shown: false, slots: [(-1, 0); 2] })), "hidden (none)");
         assert_eq!(ammo_text(Some(Ammo { shown: true, slots: [(0x10, 5), (-1, 0)] })), "shown (0x10 x5, 0xffffffff x0)");
+    }
+
+    /// Spec 2026-12-09b/15: the formatter stores its second argument at slot +0x143 (it keeps dl in r15b from its entry
+    /// and stores it there), next to +0x140 (usable) and +0x142 (FP short), for each of the four slots; the empty
+    /// descriptor sits after the six others in the room.
+    #[test]
+    fn the_select_byte_sits_at_0x143() {
+        assert_eq!(SELECT_AT, 0x143);
+        assert_eq!(FLASH_SELECT, 1);
+        assert_eq!(SLOTS.map(|(s, _)| s), [0x4B0, 0x600, 0xD0, 0x2C0]);
+        assert_eq!(SLOTS[0].1, "left weapon");
+        assert_eq!(SLOTS[1].1, "right weapon");
+        // The select byte lies inside each slot, before the next slot.
+        assert!(SLOTS.iter().all(|(s, _)| SLOTS.iter().all(|(t, _)| t <= s || s + SELECT_AT < *t)));
+        assert_eq!(SELECT_AT - MISSING, 2, "after +0x141 (missing) and +0x142 (FP short)");
+        assert_eq!(EMPTY_DESC, 6);
+        assert_eq!(std::mem::size_of::<[Desc; 7]>(), 7 * DESC_SIZE);
+    }
+
+    /// Spec 2026-12-09b/16: the four pouch slots are the step's loop (`hud + 0xB29` - 0x141 = 0x9E8, stride 0x150), the
+    /// view's Item_i reads model + 0x960 + i * 0x150 with model = `hud + 0x80` (+8 to the slot), and the shown byte is
+    /// model + 0x40.
+    #[test]
+    fn the_pouch_slots_are_the_steps_loop() {
+        assert_eq!(0xB29 - MISSING, POUCH_SLOTS[0]);
+        assert!(POUCH_SLOTS.windows(2).all(|w| w[1] - w[0] == 0x150));
+        assert!(POUCH_SLOTS.iter().enumerate().all(|(i, s)| 0x80 + 0x960 + 8 + i * 0x150 == *s));
+        assert_eq!(0x80 + 0x40, POUCH_SHOWN);
+        assert_eq!(POUCH_INDEX, 0x20);
+        // Past the ammo element and its slots.
+        assert!(POUCH_SLOTS[0] > AMMO_SLOTS[1] + 0x148);
+        // Fallback B's guess maps each pouch item to a distinct normal slot.
+        let mut seen = POUCH_TO_SLOT;
+        seen.sort_unstable();
+        assert_eq!(seen, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn the_pouch_progress_kind_is_free() {
+        let others = [
+            KIND_ITEMS,
+            KIND_SKILL,
+            crate::spectate_hud::KIND_VITALS,
+            crate::spectate_hud::KIND_WATCHING,
+            crate::sign_watch::KIND_SIGN_AVAILABLE,
+            crate::sign_watch::KIND_REGION_IN,
+            crate::melina_mirror::KIND_MELINA_ANIM,
+            crate::cutscene_watch::KIND_SCENE_BUSY,
+            crate::spirit_share::KIND_SPIRIT_RECORD,
+            crate::solo_rules::KIND_REST_STORY,
+            crate::solo_rules::KIND_REST_STORY_ANSWER,
+            crate::boss_start::KIND_DISTANCE_START,
+        ];
+        assert_eq!(KIND_POUCH, 76);
+        assert!(!others.contains(&KIND_POUCH));
+        assert_eq!(crate::sign_watch::KIND_SIGN_AVAILABLE, 73);
+        assert_eq!(crate::sign_watch::KIND_REGION_IN, 74);
+        assert_eq!(crate::melina_mirror::KIND_MELINA_ANIM, 75);
+        // flag_sync's own kinds lie in 2..=31 and 40..=47.
+        assert!(!(2..=33).contains(&KIND_POUCH) && !(40..=47).contains(&KIND_POUCH));
+    }
+
+    /// The two read-only landmarks cover the shown byte: the step's store of al at +0xC0 after the timer compare, r14 =
+    /// +0xB29 and index 0x20; the view's compare of model + 0x40 with 1 and the panel at +0x4800.
+    #[test]
+    fn the_pouch_landmarks_cover_the_shown_byte() {
+        let step = &STEP_POUCH_LANDMARK_PROLOGUE;
+        assert_eq!(u32::from_le_bytes(step[4..8].try_into().unwrap()), 0x59A0, "the hold timer");
+        assert_eq!(&step[14..16], &[0x88, 0x86], "the byte store");
+        assert_eq!(u32::from_le_bytes(step[16..20].try_into().unwrap()) as usize, POUCH_SHOWN);
+        assert_eq!(u32::from_le_bytes(step[23..27].try_into().unwrap()) as usize, POUCH_SLOTS[0] + MISSING);
+        assert_eq!(i32::from_le_bytes(step[28..32].try_into().unwrap()), POUCH_INDEX);
+        let view = &VIEW_POUCH_LANDMARK_PROLOGUE;
+        assert_eq!(0x80 + usize::from(view[2]), POUCH_SHOWN);
+        assert_eq!(view[3], 1);
+        assert_eq!(u32::from_le_bytes(view[7..11].try_into().unwrap()), 0x4800);
     }
 
     #[test]

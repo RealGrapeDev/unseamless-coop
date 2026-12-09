@@ -724,9 +724,283 @@ impl Hide {
     }
 }
 
+// ---- her gestures (docs/plans/2026-12-09b/13-melina-gestures-mirrored.md, PORT item 182) --------------------------------
+//
+// Build 26's probes: on the game that has her, her animation changes at each line start (30000, then 20004 0.25 s later,
+// and so on); her mirror stayed on 20000 / 30000. Static (PORT item 182): the line's gesture is bank 2003's
+// ForceAnimationPlayback (case 18), which resolves the character and ends in the event module's request `0x14043B020`
+// (module, &id): it stores the id for the module's own step to play on the next frame. The sender sends each change
+// (kind 75, at most one each [`ANIM_GAP`]); the mirror plays ids of her talk set through the same request.
+
+/// Her idle talk animation (a hide puts it back first).
+pub const ANIM_IDLE: i32 = 30_000;
+/// An id received this late is not played.
+pub const ANIM_LATE: Duration = Duration::from_secs(1);
+
+/// Her talk set (pure): the 2000x and 3000x ranges her lines use (20000-20099, 30000-30099).
+pub fn her_talk_set(id: i32) -> bool {
+    (20_000..=20_099).contains(&id) || (30_000..=30_099).contains(&id)
+}
+
+/// Whether the sender sends her animation `anim` now (pure): the same rule as the probe line ([`anim_due`]): a new id,
+/// at most one each [`ANIM_GAP`] (4 a second), a held-back change once the gap is over.
+pub fn anim_send_due(last_sent: Option<(i32, Instant)>, anim: i32, now: Instant) -> bool {
+    anim_due(last_sent, anim, now)
+}
+
+/// Why a received animation is not played.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimDrop {
+    Late,
+    NotHerSet,
+    NoMirror,
+}
+
+impl AnimDrop {
+    pub fn word(self) -> &'static str {
+        match self {
+            AnimDrop::Late => "late",
+            AnimDrop::NotHerSet => "not her set",
+            AnimDrop::NoMirror => "no mirror",
+        }
+    }
+}
+
+/// The receiver's verdict on a received animation (pure): no mirror standing -> dropped; an id outside her talk set ->
+/// dropped; more than [`ANIM_LATE`] late -> dropped; an unknown age plays.
+pub fn anim_apply(id: i32, age: Option<Duration>, mirror: bool) -> Result<i32, AnimDrop> {
+    if !mirror {
+        Err(AnimDrop::NoMirror)
+    } else if !her_talk_set(id) {
+        Err(AnimDrop::NotHerSet)
+    } else if age.is_some_and(|a| a > ANIM_LATE) {
+        Err(AnimDrop::Late)
+    } else {
+        Ok(id)
+    }
+}
+
+/// How late a received animation is (pure): both games on the shared clock -> this game's shared time minus the
+/// sender's stamp; else, with this game's mirror on the same line, the time since that line started here minus the
+/// sender's time into it; else unknown.
+pub fn anim_age(sent: (u64, bool), here: (u64, bool), line_here: Option<Duration>, ms_into: u32) -> Option<Duration> {
+    if sent.1 && here.1 {
+        return Some(Duration::from_millis(here.0.saturating_sub(sent.0)));
+    }
+    line_here.map(|d| d.saturating_sub(Duration::from_millis(u64::from(ms_into))))
+}
+
+/// The animation a hide plays first (pure): her idle when the mirror last played a gesture (anything but the idle).
+pub fn hide_idle(last_played: Option<i32>) -> Option<i32> {
+    last_played.filter(|id| *id != ANIM_IDLE).map(|_| ANIM_IDLE)
+}
+
+/// One animation change of hers (kind 75): the sender's token and SHOW sequence, a running number (the relay's key),
+/// the id, her talk (base talk id, line) and the ms since that line started on the sender's game, and the sender's
+/// shared clock (ms) with whether it was the host's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimMsg {
+    pub origin: u64,
+    pub seq: u32,
+    pub n: u32,
+    pub id: i32,
+    pub talk: i32,
+    pub line: i32,
+    pub ms: u32,
+    pub clock: u64,
+    pub shared: bool,
+}
+
+impl AnimMsg {
+    pub fn encode(&self) -> String {
+        format!(
+            "{:x}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.origin,
+            self.seq,
+            self.n,
+            self.id,
+            self.talk,
+            self.line,
+            self.ms,
+            self.clock,
+            u8::from(self.shared)
+        )
+    }
+
+    pub fn decode(who: &str) -> Option<AnimMsg> {
+        let mut p = who.split('|');
+        let msg = AnimMsg {
+            origin: u64::from_str_radix(p.next()?, 16).ok()?,
+            seq: p.next()?.parse().ok()?,
+            n: p.next()?.parse().ok()?,
+            id: p.next()?.parse().ok()?,
+            talk: p.next()?.parse().ok()?,
+            line: p.next()?.parse().ok()?,
+            ms: p.next()?.parse().ok()?,
+            clock: p.next()?.parse().ok()?,
+            shared: p.next()? == "1",
+        };
+        // Later fields (a newer build) are ignored.
+        Some(msg)
+    }
+}
+
+// ---- her facing (docs/plans/2026-12-09b/14-melina-faces-this-player.md, PORT item 183) --------------------------------
+//
+// Build 26's facing lines: on the game that has her, her yaw = the bearing from her to the resting player - 180 deg
+// (three live samples, the game's own pick among them). The mirror copied the sender's yaw, so she faced the other
+// player. With `melina_face_here` the mirror keeps the sender's spot and faces this game's player.
+
+/// This player closer than this (horizontally) to her spot: the game's own pick's yaw.
+pub const FACE_NEAR: f32 = 0.6;
+
+/// Whether this player stands too close to her spot for a bearing (pure; horizontal distance).
+pub fn face_near(spot: [f32; 3], player: [f32; 3]) -> bool {
+    let (dx, dz) = (player[0] - spot[0], player[2] - spot[2]);
+    let d = (dx * dx + dz * dz).sqrt();
+    !d.is_finite() || d < FACE_NEAR
+}
+
+/// Her yaw facing this game's player from `spot` (pure): the bearing (`atan2(dx, dz)`) minus 180 deg, wrapped; this
+/// player under [`FACE_NEAR`] from her: `pick_yaw` (the game's own pick, which faces this player too).
+pub fn face_here(spot: [f32; 3], player: [f32; 3], pick_yaw: f32) -> f32 {
+    if face_near(spot, player) {
+        return wrap_pi(pick_yaw);
+    }
+    let bearing = (player[0] - spot[0]).atan2(player[2] - spot[2]);
+    wrap_pi(bearing - std::f32::consts::PI)
+}
+
+/// The yaw the receiver writes (pure): switch on and this player's place known -> [`face_here`]; else the sender's
+/// (build 26).
+pub fn placed_yaw(face: bool, sender_yaw: f32, spot: [f32; 3], player: Option<[f32; 3]>, pick_yaw: f32) -> f32 {
+    match player {
+        Some(p) if face => face_here(spot, p, pick_yaw),
+        _ => sender_yaw,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/plans/2026-12-09b/13: four changes in a second at most; a held-back change goes once the gap is over.
+    #[test]
+    fn changes_are_sent_at_most_four_a_second() {
+        let t = Instant::now();
+        let mut last: Option<(i32, Instant)> = None;
+        let mut sent = 0;
+        // A new id every 50 ms for one second.
+        for i in 0..20u32 {
+            let now = t + Duration::from_millis(50 * u64::from(i));
+            let id = 20_000 + i as i32;
+            if anim_send_due(last, id, now) {
+                last = Some((id, now));
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 4);
+        assert!(!anim_send_due(Some((30_000, t)), 30_000, t + Duration::from_secs(3)), "no change, nothing sent");
+        assert!(anim_send_due(Some((30_000, t)), 20_004, t + ANIM_GAP));
+    }
+
+    /// Same spec decision 2: more than 1 s late is dropped; the age from the shared clock, else the line, else unknown
+    /// (played).
+    #[test]
+    fn late_ids_are_dropped() {
+        assert_eq!(anim_apply(20_004, Some(Duration::from_millis(300)), true), Ok(20_004));
+        assert_eq!(anim_apply(20_004, Some(Duration::from_millis(1_001)), true), Err(AnimDrop::Late));
+        assert_eq!(anim_apply(20_004, None, true), Ok(20_004));
+        assert_eq!(anim_age((10_000, true), (10_250, true), None, 0), Some(Duration::from_millis(250)));
+        assert_eq!(anim_age((10_000, true), (9_900, true), None, 0), Some(Duration::ZERO), "a clock behind: not late");
+        assert_eq!(anim_age((10_000, false), (12_000, true), Some(Duration::from_millis(900)), 250), Some(Duration::from_millis(650)));
+        assert_eq!(anim_age((10_000, true), (12_000, false), Some(Duration::from_millis(100)), 250), Some(Duration::ZERO));
+        assert_eq!(anim_age((10_000, false), (12_000, false), None, 250), None);
+        assert_eq!(anim_apply(20_004, None, false), Err(AnimDrop::NoMirror));
+    }
+
+    /// Same spec decision 2: only her talk set plays.
+    #[test]
+    fn only_her_talk_set_plays() {
+        for id in [20_000, 20_004, 20_014, 20_099, 30_000, 30_004, 30_099] {
+            assert_eq!(anim_apply(id, None, true), Ok(id), "{id}");
+        }
+        for id in [0, -1, 19_999, 20_100, 29_999, 30_100, 90_000, 20_010_000] {
+            assert_eq!(anim_apply(id, None, true), Err(AnimDrop::NotHerSet), "{id}");
+        }
+        assert_eq!(AnimDrop::NotHerSet.word(), "not her set");
+    }
+
+    /// Same spec decision 2: a hide puts her idle back after a gesture, nothing after the idle or nothing played.
+    #[test]
+    fn hide_returns_to_idle() {
+        assert_eq!(hide_idle(Some(20_004)), Some(ANIM_IDLE));
+        assert_eq!(hide_idle(Some(30_004)), Some(ANIM_IDLE));
+        assert_eq!(hide_idle(Some(ANIM_IDLE)), None);
+        assert_eq!(hide_idle(None), None);
+    }
+
+    /// Kind 75's words round-trip; a newer build's extra field is ignored; a short one is refused.
+    #[test]
+    fn an_animation_message_round_trips() {
+        let m = AnimMsg { origin: 0xabc1, seq: 3, n: 17, id: 20_004, talk: 10_001_300, line: 0, ms: 250, clock: 1_796_791_251_000, shared: true };
+        assert_eq!(AnimMsg::decode(&m.encode()), Some(m));
+        assert_eq!(AnimMsg::decode(&format!("{}|x", m.encode())), Some(m));
+        assert_eq!(AnimMsg::decode("abc1|3|17|20004"), None);
+    }
+
+    /// docs/plans/2026-12-09b/14 decision 1: her yaw = the bearing to this player - 180 deg (build 26: her yaw -127.9
+    /// with the player at 52.1).
+    #[test]
+    fn she_faces_this_player() {
+        let spot = [10.0, 2.0, 10.0];
+        let b = 52.1f32.to_radians();
+        let player = [spot[0] + 3.0 * b.sin(), 5.0, spot[2] + 3.0 * b.cos()];
+        let yaw = face_here(spot, player, 0.0);
+        assert!((yaw.to_degrees() + 127.9).abs() < 0.01, "{}", yaw.to_degrees());
+        // Her facing line then reads +180 off toward this player (the game's convention), i.e. she faces it.
+        let (_, bearing, off) = facing(spot, yaw, player).unwrap();
+        assert!((bearing - 52.1).abs() < 0.01 && (off.abs() - 180.0).abs() < 0.01);
+    }
+
+    /// Same decision: under 0.6 m the game's own pick's yaw.
+    #[test]
+    fn too_close_uses_the_games_pick() {
+        let spot = [1.0, 0.0, 1.0];
+        assert_eq!(face_here(spot, [1.3, 4.0, 1.3], 0.8), 0.8);
+        assert!(face_near(spot, [1.59, 0.0, 1.0]));
+        assert!(!face_near(spot, [1.61, 0.0, 1.0]));
+        assert_ne!(face_here(spot, [3.0, 0.0, 1.0], 0.8), 0.8);
+    }
+
+    /// Same decision: the yaw stays in (-pi, pi].
+    #[test]
+    fn the_yaw_wraps() {
+        let spot = [0.0; 3];
+        // Player straight ahead (+z): bearing 0 -> yaw -180 deg -> pi.
+        let y = face_here(spot, [0.0, 0.0, 5.0], 0.0);
+        assert!((y - std::f32::consts::PI).abs() < 1e-5, "{y}");
+        // Bearing -90 deg -> -270 deg -> +90 deg.
+        let y = face_here(spot, [-5.0, 0.0, 0.0], 0.0);
+        assert!((y.to_degrees() - 90.0).abs() < 1e-3, "{}", y.to_degrees());
+        for i in 0..36 {
+            let a = (i as f32 * 10.0).to_radians();
+            let y = face_here(spot, [5.0 * a.sin(), 0.0, 5.0 * a.cos()], 0.0);
+            assert!(y > -std::f32::consts::PI && y <= std::f32::consts::PI);
+        }
+        assert_eq!(face_here(spot, [0.1, 0.0, 0.0], 7.0), wrap_pi(7.0));
+    }
+
+    /// Same decision: off (or this player's place unknown) keeps the sender's yaw (build 26).
+    #[test]
+    fn switch_off_keeps_the_senders_yaw() {
+        let spot = [0.0; 3];
+        let player = Some([5.0, 0.0, 0.0]);
+        assert_eq!(placed_yaw(false, 2.9, spot, player, 0.4), 2.9);
+        assert_eq!(placed_yaw(true, 2.9, spot, None, 0.4), 2.9);
+        let on = placed_yaw(true, 2.9, spot, player, 0.4);
+        assert!((on.to_degrees() + 90.0).abs() < 1e-3, "{}", on.to_degrees());
+    }
 
     /// Spec 2026-12-09/10 decision 1: out of range the try is kept (no unarm, nothing counts); an unknown distance
     /// counts as in range; a negative range field is the default 17 m.

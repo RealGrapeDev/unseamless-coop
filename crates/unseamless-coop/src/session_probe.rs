@@ -3280,8 +3280,12 @@ fn log_member_reset(_name: &'static str, regs: *mut Registers) {
             (0, 0, 0, 0)
         };
         let (rva, trail) = caller_of(r);
+        // docs/plans/2026-12-09b/01 (PORT item 170): the thread it runs on and whether the member was still sending.
+        // SAFETY: a plain query of the calling thread's id.
+        let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        let live = crate::net_watch::last_in_age(identity).map_or("never or unknown".to_string(), |d| format!("{:.2} s ago", d.as_secs_f64()));
         log::info!(
-            "session-probe: ★ MEMBER-RESET — member={member:#x} state(+0x68)={state} host member(+0x150)={owner} identity(+0x80)={} authed(+0x168)={authed} caller rva={rva:#x} stack code rvas:{trail}",
+            "session-probe: ★ MEMBER-RESET — member={member:#x} state(+0x68)={state} host member(+0x150)={owner} identity(+0x80)={} authed(+0x168)={authed} caller rva={rva:#x} stack code rvas:{trail}; thread {thread}, live peer: last packet {live}",
             identity_text(identity)
         );
         crate::net_watch::log_links_now("a session member's connection was reset");
@@ -3545,6 +3549,8 @@ fn log_move_fire(_name: &'static str, regs: *mut Registers) {
 }
 
 fn log_move_run(_name: &'static str, regs: *mut Registers) {
+    // SAFETY: ilhook entry registers (read only); the trip-home watch's probe lines read this object.
+    crate::join_speed::note_move_run(unsafe { (*regs).rcx } as usize);
     log_move_state("0x1409fc150 (run)", &MOVE_RUN_LAST, regs);
 }
 
@@ -10707,6 +10713,28 @@ fn create_backoff(fails: u32) -> u64 {
         4 => 1800,
         _ => 3600,
     }
+}
+
+/// docs/plans/2026-12-09b/01 (`title_leave`'s fallback): `CloseP2PSessionWithUser(peer)` (+0x20) on the game's own
+/// ISteamNetworking006, so no packet of a player this game is leaving reaches the session the title tears down. Only
+/// from that fallback (game thread); false when the interface is not resolved.
+const ISTEAM_CLOSE_SESSION_SLOT: usize = 0x20;
+pub(crate) fn close_game_p2p(peer: u64) -> bool {
+    let iface = GAME_P2P_IFACE.load(Ordering::Relaxed);
+    if iface == 0 || peer == 0 {
+        return false;
+    }
+    // SAFETY: `iface` is the resolved ISteamNetworking006; slot +0x20 is `bool CloseP2PSessionWithUser(CSteamID)`.
+    std::panic::catch_unwind(|| unsafe {
+        let vtable = (iface as *const usize).read_volatile();
+        let close: extern "win64" fn(usize, u64) -> bool =
+            std::mem::transmute(((vtable + ISTEAM_CLOSE_SESSION_SLOT) as *const usize).read_volatile());
+        crate::crashdump::call_begin(crate::crashdump::call::STEAM_CLOSE);
+        let closed = close(iface, peer);
+        crate::crashdump::call_end();
+        closed
+    })
+    .unwrap_or(false)
 }
 
 /// The game's legacy Steam P2P session with `peer` in words, for the side channel's "before the first send" line

@@ -119,9 +119,13 @@ const END_PROLOGUE: [u8; 10] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 
 const SCRIPT_ESD: usize = 0x20;
 const SCRIPT_TI: usize = 0x28;
 const SCRIPT_BLOCK: usize = 0x58;
-const TI_BASE: usize = 0x04;
-const TI_LINE: usize = 0x08;
-const TI_ACTIVE: usize = 0x2D;
+pub(crate) const TI_BASE: usize = 0x04;
+pub(crate) const TI_LINE: usize = 0x08;
+pub(crate) const TI_ACTIVE: usize = 0x2D;
+/// Spec 2026-12-09b/14 research 1 (PORT item 183, static): the line start stores the line's TalkParam voice id at +0x34
+/// (-1: none) and sets +0x2E; the instance's next update hands +0x34 to the voice start and clears +0x2E.
+const TI_VOICE: usize = 0x34;
+const TI_VOICE_PENDING: usize = 0x2E;
 const TI_ELAPSED: usize = 0x54;
 const TI_DURATION: usize = 0x58;
 /// Spec 2026-12-06/07: the talk instance's owner handle (static: `0x140E9CDB0` passes the address of +0x40 to the
@@ -179,6 +183,12 @@ static QUESTION_LINES: AtomicU32 = AtomicU32::new(0);
 const CLASS_LOGGED_MAX: usize = 64;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Spec 2026-12-09b/14 decision 2: one listener line 0.5 s after a relayed line starts (the started instance, its load,
+/// when), at most [`VOICE_LINES_MAX`] a session.
+static VOICE_CHECK: Mutex<Option<(usize, u32, Instant)>> = Mutex::new(None);
+const VOICE_AFTER: Duration = Duration::from_millis(500);
+const VOICE_LINES_MAX: u32 = 40;
+static VOICE_LINES: AtomicU32 = AtomicU32::new(0);
 
 /// A talk script's key: (talk ESD id, map block, owner tag; 0 = none, build 25's key).
 type Key = (i32, u32, u32);
@@ -651,8 +661,9 @@ fn on_update(script: usize) {
     // Spec 2026-12-06/07: the instance's owner handle (a field of the same live instance the reads above use).
     let owner = peek::<u64>(ti + TI_OWNER);
     let load = crate::world_load::seq();
+    let frame = crate::door_watch::frame_seq();
     // Spec 2026-12-09/09 decision 1: the key's owner tag (0 with the switch off, and for Melina's ESD 3000).
-    let (tag, owner_chr) = owner_of(npc, script, owner, load, sw);
+    let (tag, owner_chr) = owner_of(npc, script, owner, load, frame, sw);
     let ctrl = peek::<usize>(ti + TI_CONTROLLER);
     let speaker = owner_chr || (ctrl >= 0x10000 && peek::<usize>(ctrl + CTRL_SPAWNED) >= 0x10000);
     let (her, coming) = if sw.on_mirror && npc.0 == unseamless_core::melina_mirror::MELINA_TALK_ESD {
@@ -670,11 +681,12 @@ fn on_update(script: usize) {
         owner,
         load,
         listen_only: crate::melina_mirror::listen_only(npc),
-        frame: crate::door_watch::frame_seq(),
+        frame,
         speaker,
         her,
         coming,
     };
+    voice_check(&u, now);
     // The Roundtable invitation probe (spec 2026-12-07c/07): its lines' first update, once per talk.
     if u.active && matches!(u.base, 10_010_500 | 10_010_600) {
         crate::melina_mirror::invitation_line(u.ti, u.base);
@@ -775,6 +787,9 @@ trait Env {
     fn owner_here(&mut self, npc: Npc, load: u32, tag: u32) -> bool;
     /// The first talk script of `npc` seen in `load`.
     fn first_script(&mut self, npc: Npc, load: u32) -> Option<usize>;
+    /// Spec 2026-12-09b/10 decision 1: whether another talk script than `script` of `npc` with the owner `tag` (0: any)
+    /// is still in the registry at `frame`.
+    fn others_live(&mut self, npc: Npc, load: u32, tag: u32, script: usize, frame: u32) -> bool;
 }
 
 /// The game's answers (boss_rules' reads).
@@ -801,6 +816,11 @@ impl Env for GameEnv {
     fn first_script(&mut self, npc: Npc, load: u32) -> Option<usize> {
         REGISTRY.try_lock().ok().and_then(|r| r.first(load, npc))
     }
+
+    fn others_live(&mut self, npc: Npc, load: u32, tag: u32, script: usize, frame: u32) -> bool {
+        // Unknown (the registry busy): yes, the END is held as before.
+        REGISTRY.try_lock().map(|r| r.others_live(load, npc, tag, script, frame)).unwrap_or(true)
+    }
 }
 
 /// Spec 2026-12-09/09: the talk scripts seen per (ESD, block) in this load and their owners (game thread only).
@@ -808,13 +828,52 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
 /// The "key has n scripts" research lines (PORT item 166 research 1), a session.
 const OWNERS_LINE_MAX: u32 = 60;
 static OWNERS_LINES: AtomicU32 = AtomicU32::new(0);
+/// docs/plans/2026-12-09b/10 (PORT item 179): the live-by-owner probe lines (first per key and load, and the first time
+/// two scripts of one owner are live together), and the dropped-script lines, a session.
+const LIVE_LINE_MAX: u32 = 40;
+static LIVE_LINES: AtomicU32 = AtomicU32::new(0);
+const DROP_LINE_MAX: u32 = 20;
+static DROP_LINES: AtomicU32 = AtomicU32::new(0);
+/// The probe lines said in this load: (load, [(key, two of one owner)]) (game thread only).
+static LIVE_SAID: Mutex<(u32, Vec<(Npc, bool)>)> = Mutex::new((0, Vec::new()));
+
+/// Whether the probe line of `npc` is due (`two`: two scripts of one owner live now): the first per key and load, then
+/// the first with two of one owner.
+fn live_line_due(load: u32, npc: Npc, two: bool) -> bool {
+    let Ok(mut said) = LIVE_SAID.try_lock() else { return false };
+    if said.0 != load {
+        *said = (load, Vec::new());
+    }
+    let first = !said.1.iter().any(|(k, _)| *k == npc);
+    let first_two = two && !said.1.iter().any(|(k, t)| *k == npc && *t);
+    if (first || first_two) && said.1.len() < 2 * talk_keys::REGISTRY_KEYS_MAX {
+        said.1.push((npc, two));
+    }
+    first || first_two
+}
+
+/// The probe line's text (pure).
+fn live_text(npc: Npc, scripts: usize, live: &[(u32, usize)], two: bool) -> String {
+    let owners: Vec<String> = live.iter().map(|(t, k)| format!("{} x{k}", talk_keys::owner_word(*t))).collect();
+    format!(
+        "talk_sync: key {}/{:#x}: {scripts} scripts, live in {} frames by owner [{}]{}",
+        npc.0,
+        npc.1,
+        talk_keys::LIVE_FRAMES,
+        owners.join(" "),
+        if two { "; two live of one owner" } else { "" }
+    )
+}
 
 /// A talk script's owner tag and whether it has a speaker (spec 2026-12-09/09 decision 1): the entity id of the
 /// character its instance's owner handle names (the game's lookup, once per (script, handle) a load), else its order
 /// among its (ESD, block)'s scripts. 0 (build 25's key) with `talk_key_owner` off and for Melina's ESD 3000 (her
 /// lines are placed by decision 4). The first time two or more scripts share an (ESD, block) in a load, their owners
 /// are logged (research 1).
-fn owner_of(npc: Npc, script: usize, handle: u64, load: u32, sw: Switches) -> (u32, bool) {
+///
+/// Spec 2026-12-09b/10: under `talk_key_owner` the scripts not updated for 120 frames leave the registry first (logged);
+/// a key with two or more scripts gets the live-by-owner probe line.
+fn owner_of(npc: Npc, script: usize, handle: u64, load: u32, frame: u32, sw: Switches) -> (u32, bool) {
     if !sw.key_owner && !sw.on_mirror {
         return (0, false);
     }
@@ -830,8 +889,22 @@ fn owner_of(npc: Npc, script: usize, handle: u64, load: u32, sw: Switches) -> (u
             None => (0, false, true),
         },
     };
-    let noted = reg.note(load, npc, Script { script, handle: if cache { handle } else { 0 }, entity, chr });
+    let dropped = if sw.key_owner { reg.prune(load, frame) } else { Vec::new() };
+    let noted = reg.note(load, npc, Script { script, handle: if cache { handle } else { 0 }, entity, chr, seen_frame: frame });
+    let scripts = reg.scripts(load, npc);
+    let live = if scripts >= 2 { reg.live_by_owner(load, npc, frame, talk_keys::LIVE_FRAMES) } else { Vec::new() };
     drop(reg);
+    for (key, s, idle) in dropped {
+        if crate::door_watch::take_line(&DROP_LINES, DROP_LINE_MAX, "talk_sync: dropped script lines") {
+            log::info!("talk_sync: key {}/{:#x}: script {s:#x} dropped (no update for {idle} frames)", key.0, key.1);
+        }
+    }
+    if scripts >= 2 {
+        let two = live.iter().any(|(_, k)| *k >= 2);
+        if live_line_due(load, npc, two) && crate::door_watch::take_line(&LIVE_LINES, LIVE_LINE_MAX, "talk_sync: live-by-owner lines") {
+            log::info!("{}", live_text(npc, scripts, &live, two));
+        }
+    }
     if let Some(owners) = noted.shared
         && crate::door_watch::take_line(&OWNERS_LINES, OWNERS_LINE_MAX, "talk_sync: shared key lines")
     {
@@ -1379,7 +1452,11 @@ fn talker(state: &mut State, u: &Update, sw: Switches, now: Instant, env: &mut i
             // Spec 2026-12-09/09 decision 2: the key's END waits until none of its scripts was active for 2 frames (or
             // 0.25 s, should the frame count stand still).
             let idle = u.frame.wrapping_sub(o.last_active);
-            let held = sw.key_owner && !talk_keys::end_due(idle) && now.saturating_duration_since(o.last_active_at) < END_IDLE_MAX;
+            // Spec 2026-12-09b/10 decision 1: only another script still in the registry holds it.
+            let held = sw.key_owner
+                && !talk_keys::end_due(idle)
+                && now.saturating_duration_since(o.last_active_at) < END_IDLE_MAX
+                && env.others_live((u.key.0, u.key.1), u.load, u.key.2, u.script, u.frame);
             if held {
                 if talk_keys::key_playing(&[u.active, idle == 0]) && o.reported && !o.end_held {
                     o.end_held = true;
@@ -1603,6 +1680,10 @@ fn apply(u: &Update, out: Actions, sw: Switches) {
                 u.ti, base, -1, -1, 1, 0,
             )
         };
+        // Spec 2026-12-09b/14 decision 2: the listener line 0.5 s in.
+        if let Ok(mut c) = VOICE_CHECK.try_lock() {
+            *c = Some((u.ti, u.load, began));
+        }
         // Probe 5 (sweep point 9): the time the relayed start takes.
         let took = began.elapsed();
         if sw.watch && took > SLOW_START && crate::door_watch::take_line(&SLOW_LINES, SLOW_LINES_MAX, "talk_sync: slow talk starts") {
@@ -1638,6 +1719,49 @@ fn apply(u: &Update, out: Actions, sw: Switches) {
     {
         boss_put(&mut list, u.ti, crate::world_load::seq(), esd);
     }
+}
+
+/// Spec 2026-12-09b/14 decision 2 (inside the update of the instance a relayed line was started on, 0.5 s after the
+/// start): whether its voice started, from the instance's own fields (log only).
+fn voice_check(u: &Update, now: Instant) {
+    let Ok(mut c) = VOICE_CHECK.try_lock() else { return };
+    let Some((ti, load, at)) = *c else { return };
+    if load != u.load {
+        *c = None;
+        return;
+    }
+    if ti != u.ti || now.saturating_duration_since(at) < VOICE_AFTER {
+        return;
+    }
+    *c = None;
+    drop(c);
+    let text = voice_text(
+        (u.base, u.line),
+        peek::<i32>(u.ti + TI_VOICE),
+        peek::<u8>(u.ti + TI_VOICE_PENDING) != 0,
+        u.active,
+        (peek::<f32>(u.ti + TI_ELAPSED), peek::<f32>(u.ti + TI_DURATION)),
+        u.speaker,
+    );
+    if crate::door_watch::take_line(&VOICE_LINES, VOICE_LINES_MAX, "talk_sync: relayed line voice lines") {
+        log::info!("{text}");
+    }
+}
+
+/// The listener line (pure): the line, its TalkParam voice id (none: -1), whether the voice start is still pending (the
+/// line start's +0x2E not yet cleared by an update), and the talk state.
+fn voice_text(talk: (i32, i32), voice: i32, pending: bool, active: bool, time: (f32, f32), speaker: bool) -> String {
+    let voice = if voice < 0 { "none".to_string() } else { voice.to_string() };
+    format!(
+        "talk_sync: relayed line {}/{} 0.5 s in: voice {voice} lip-sync {} (talk state {}, {:.1} of {:.1} s, speaker {})",
+        talk.0,
+        talk.1,
+        if pending { "pending" } else { "started" },
+        if active { "active" } else { "not active" },
+        time.0,
+        time.1,
+        if speaker { "present" } else { "absent" }
+    )
 }
 
 /// One log line under its cap.
@@ -2142,6 +2266,16 @@ fn on_talk_start(regs: *mut Registers) {
 mod talk_once_tests {
     use super::*;
 
+    /// Spec 2026-12-09b/14 decision 2: the listener line's words.
+    #[test]
+    fn the_voice_line_reads_as_specified() {
+        assert_eq!(
+            voice_text((10_001_300, 0), 10_001_300, false, true, (0.5, 3.0), true),
+            "talk_sync: relayed line 10001300/0 0.5 s in: voice 10001300 lip-sync started (talk state active, 0.5 of 3.0 s, speaker present)"
+        );
+        assert!(voice_text((1, 2), -1, true, false, (0.0, 0.0), false).contains("voice none lip-sync pending (talk state not active"));
+    }
+
     const TI1: usize = 0x7ff6_1000_0000;
     const TI2: usize = 0x7ff6_2000_0000;
 
@@ -2418,6 +2552,10 @@ mod echo_tests {
 
         fn first_script(&mut self, _npc: Npc, _load: u32) -> Option<usize> {
             Some(SCRIPT)
+        }
+
+        fn others_live(&mut self, _npc: Npc, _load: u32, _tag: u32, _script: usize, _frame: u32) -> bool {
+            true
         }
     }
 
@@ -3186,5 +3324,33 @@ mod echo_tests {
         step(&mut state, &Update { script: 0xb0, ti: 0xb000, ..her }, OWNER_ON, now, &mut env, &mut out);
         assert_eq!(out.start, Some(10_003_000));
         assert!(out.logs.iter().any(|(_, t)| t.contains("speaker present yes")));
+    }
+}
+
+#[cfg(test)]
+mod key_probe_tests {
+    use super::*;
+
+    #[test]
+    fn the_live_line_names_owners_and_two_of_one() {
+        let npc: Npc = (2000, 0x3c2a_2500);
+        let live = [(1_042_370_100, 2), (talk_keys::ORDER_TAG | 3, 1)];
+        assert_eq!(
+            live_text(npc, 5, &live, true),
+            "talk_sync: key 2000/0x3c2a2500: 5 scripts, live in 30 frames by owner [e1042370100 x2 o3 x1]; two live of one owner"
+        );
+        assert!(live_text(npc, 2, &live[1..], false).ends_with("[o3 x1]"));
+    }
+
+    #[test]
+    fn the_live_line_comes_once_per_key_and_load_then_once_for_two() {
+        let npc: Npc = (223_006_000, 0x3c2b_2500);
+        assert!(live_line_due(41, npc, false));
+        assert!(!live_line_due(41, npc, false));
+        assert!(live_line_due(41, npc, true));
+        assert!(!live_line_due(41, npc, true));
+        // A new load says it again.
+        assert!(live_line_due(42, npc, true));
+        assert!(!live_line_due(42, npc, false));
     }
 }

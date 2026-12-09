@@ -46,6 +46,15 @@ const DRAW_2006_OFFSET: usize = 0x1_4057_4f80 - 0x1_4000_0000;
 const DRAW_2006_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x30, 0x49];
 const DRAW_2012_OFFSET: usize = 0x1_4057_1510 - 0x1_4000_0000;
 const DRAW_2012_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x49, 0x8B, 0x80, 0xD0, 0x00, 0x00];
+/// docs/plans/2026-12-09b/11 (PORT item 180, live switch `guest_rest_story`): the bank 2000 handler (system; index 0
+/// starts an event: slot word at +0, event id at +4). The dispatcher `0x140569040` calls it with the same `(table, _,
+/// event, _)` shape as the 2004 handler (r8 = the running `CSEmkEventIns`, its instruction at `[r8+0xD0]`, index at +4;
+/// arguments from the `+0xD8` override, else the resolver `0x140CE3A30`, as [`instruction_args`] reads them); it answers
+/// al = 1 for a handled index (0 for an unknown one), so a skipped 2000[0] answers 1 without the original and the event
+/// advances as after a run. Entry: `mov rax,rsp; push rbp; lea rbp,[rax-0x1D8]; sub rsp,0x2D0` (18 bytes, no relative
+/// operand; found from the dispatcher's bank 0x7D0 branch, handler object at `[rcx+0]`).
+const DRAW_2000_OFFSET: usize = 0x1_4057_5bb0 - 0x1_4000_0000;
+const DRAW_2000_PROLOGUE: [u8; 18] = [0x48, 0x8B, 0xC4, 0x55, 0x48, 0x8D, 0xA8, 0x28, 0xFE, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xD0, 0x02, 0x00, 0x00];
 /// `GameMan` (this game's world type at `+0xBCA`, 0 = its own world).
 const DRAW_GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
 
@@ -93,6 +102,7 @@ static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
 
 /// Whether the bank 2004 handler is hooked (presence_diff says once when it is not: assets only).
 static CHR_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static INIT_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The enables of one generation: (thing, entity) -> (enabled, event id, block), the last one each.
 #[derive(Default)]
@@ -210,6 +220,15 @@ pub fn install(base: usize) {
         chr_hook,
     );
     CHR_HOOKED.store(chr, Ordering::Relaxed);
+    // Spec 2026-12-09b/11 decision 2 (B): common event 0's inits on a client load (solo_rules::story_init_skip).
+    let init = crate::door_watch::install_probe_retn(
+        "draw_watch",
+        "the bank 2000 handler (event starts)",
+        base + DRAW_2000_OFFSET,
+        &DRAW_2000_PROLOGUE,
+        init_hook,
+    );
+    INIT_HOOKED.store(init, Ordering::Relaxed);
     let sites: [(&str, usize, &[u8]); 3] = [
         ("the bank 2005 handler (assets, ObjAct states)", base + DRAW_2005_OFFSET, &DRAW_2005_PROLOGUE),
         ("the bank 2006 handler (asset effects)", base + DRAW_2006_OFFSET, &DRAW_2006_PROLOGUE),
@@ -423,16 +442,66 @@ fn handler_hook(regs: *mut Registers, ori: usize) -> usize {
     call_original(r, ori) as usize
 }
 
+/// docs/plans/2026-12-09b/02 (PORT item 171), R a (static, read-only): the bank 2004 handler answers al = 1 when it ran
+/// an instruction (0 for an unknown index); its index 12 (SetCharacterImmortality: entity u32 at +0, enabled byte at
+/// +4) calls the setter and then the handler's common tail (bookkeeping only), so a skipped 12 answers 1 without the
+/// original and the event advances as after a run.
+const HANDLER_DONE: usize = 1;
+
+/// The running instruction, if it is a 2004[12] in a session with switch `scripted_loss_host_dies` on: (event id,
+/// entity, enabled). Reads through `door_watch::readable_always` only after the cheap checks (game thread).
+fn immortality_args(event: usize) -> Option<(u32, u32, u8)> {
+    if !crate::solo_rules::live_scripted_loss_host_dies() || !crate::world_mirror::in_session() {
+        return None;
+    }
+    let (id, _) = crate::door_watch::event_of(event)?;
+    // Only in the Chapel (the memory checks below are OS calls; elsewhere no 2004 instruction pays them).
+    if !crate::boss_rules::scripted_loss_map_now() {
+        return None;
+    }
+    let readable = |addr: usize, len: usize| crate::door_watch::readable_always(addr, len);
+    let (ins, bank, index) = current_instruction(event, readable)?;
+    if bank != unseamless_core::wipe::IMMORTALITY_BANK || index != unseamless_core::wipe::IMMORTALITY_INDEX {
+        return None;
+    }
+    let list = instruction_args(event, ins, 2, readable)?;
+    Some((id, list.first().copied()?, list.get(1).map_or(0, |w| *w as u8)))
+}
+
 /// The bank 2004 handler (live switch `presence_diff` only, in a session; else the original alone): its index 5 lines
-/// and enables.
+/// and enables; and (spec 2026-12-09b/02) the Chapel's immortality on the host skipped.
 fn chr_hook(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    let skip = catch_unwind(AssertUnwindSafe(|| {
+        immortality_args(r.r8 as usize).is_some_and(|(id, entity, enabled)| crate::boss_rules::immortality_instruction(id, entity, enabled))
+    }))
+    .unwrap_or(false);
+    if skip {
+        return HANDLER_DONE;
+    }
     if keeping() {
         let lines = crate::door_watch::cap_open(&LOGS, DRAW_LOG_MAX);
         let _ = catch_unwind(AssertUnwindSafe(|| note(r.r8 as usize, lines, true)));
     }
     call_original(r, ori) as usize
+}
+
+/// The bank 2000 handler (spec 2026-12-09b/11 decision 2): a 2000[0] of common event 0 that B skips answers
+/// [`HANDLER_DONE`] without the original; everything else runs the original. The cheap check (one atomic) comes first.
+fn init_hook(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
+    let r = unsafe { &*regs };
+    let skip = catch_unwind(AssertUnwindSafe(|| crate::solo_rules::story_init_skip(r.r8 as usize))).unwrap_or(false);
+    if skip {
+        return HANDLER_DONE;
+    }
+    call_original(r, ori) as usize
+}
+
+/// Whether the bank 2000 handler is hooked (solo_rules' B answer needs it).
+pub(crate) fn inits_hooked() -> bool {
+    INIT_HOOKED.load(Ordering::Relaxed)
 }
 
 /// The running instruction of an event (`CSEmkEventIns`): its address, bank and index; None when the event's block,

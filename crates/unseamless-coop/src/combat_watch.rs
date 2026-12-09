@@ -91,6 +91,10 @@ const MODULE_TIME_ACT: usize = 0x18;
 const MODULE_SUPER_ARMOR: usize = 0x40;
 const MODULE_RIDE: usize = 0xe8;
 const ACTION_FLAG_LATCH: usize = 0x214; // the parried latch, bit 4 (not charted by the SDK)
+/// docs/plans/2026-12-09b/05: the pending reaction (99999 = none) and the byte the enemy damage module's slot +0x50
+/// (`0x14044C310`) reads for its parried reaction (6/7/8 -> 0x3F3/0x3F4/0x3F5, else 5); static, PORT items 141 and 174.
+const ACTION_FLAG_REACTION: usize = 0x34;
+const ACTION_FLAG_PARRY_STATE: usize = 0x1d0;
 const RIDE_NODE: usize = 0x10;
 const RIDE_NODE_STATE: usize = 0x50;
 const SUPER_ARMOR_DURABILITY: usize = 0x10;
@@ -490,6 +494,10 @@ struct Hit {
     kind: u32,
     parry_bytes: u16,
     latch: bool,
+    /// docs/plans/2026-12-09b/05: at a parry block's slot-7 entry, the parried's pending reaction (slot 9's request) and
+    /// its parry-state byte; (99999, 0) elsewhere.
+    reaction_in: i32,
+    parry_state: u8,
     /// Review of plan 2026-12-08/05: one of parry_sole's own applies (its slot-7 call on this thread).
     ours: bool,
     /// The hit's own sends ([`combat::HIT_SEND_TYPES`]).
@@ -601,8 +609,15 @@ fn on_hit(regs: *mut Registers, player_fn: bool) {
     if matches!(site, Some(SITE_PARRY | SITE_FORCE_PARRY)) && victim.present && !victim.main && !victim.player {
         note_mark(victim.handle, at_ms, false);
     }
-    let latch = matches!(site, Some(SITE_PARRY | SITE_FORCE_PARRY))
-        && peek::<u32>(peek::<usize>(peek::<usize>(victim_chr + CHR_MODULES) + MODULE_ACTION_FLAG) + ACTION_FLAG_LATCH) & 0x10 != 0;
+    let at_parry = matches!(site, Some(SITE_PARRY | SITE_FORCE_PARRY));
+    let victim_flags = if at_parry { peek::<usize>(peek::<usize>(victim_chr + CHR_MODULES) + MODULE_ACTION_FLAG) } else { 0 };
+    let latch = at_parry && peek::<u32>(victim_flags + ACTION_FLAG_LATCH) & 0x10 != 0;
+    // docs/plans/2026-12-09b/05: slot 9's request is in the pending reaction now (guarded reads; 99999 when unread).
+    let (reaction_in, parry_state) = if at_parry && victim_flags >= 0x10000 {
+        (peek::<i32>(victim_flags + ACTION_FLAG_REACTION), peek::<u8>(victim_flags + ACTION_FLAG_PARRY_STATE))
+    } else {
+        (combat::NO_REACTION, 0)
+    };
     let hit = Hit {
         frame: FRAME.load(Ordering::Relaxed),
         at_ms,
@@ -617,6 +632,8 @@ fn on_hit(regs: *mut Registers, player_fn: bool) {
         kind: peek::<u32>(data + DATA_KIND),
         parry_bytes: peek::<u16>(data + DATA_PARRY),
         latch,
+        reaction_in,
+        parry_state,
         ours: crate::parry_sole::applying_on(tid),
         sends: Vec::new(),
         other_sends: Vec::new(),
@@ -958,6 +975,10 @@ struct State {
     hits: LineBudget,
     parries: LineBudget,
     enemy_lines: LineBudget,
+    /// docs/plans/2026-12-09b/05: open reaction traces, their budget and the parries per enemy this scope.
+    traces: Vec<combat::ParryTrace>,
+    trace_lines: LineBudget,
+    parry_counts: Vec<(u64, u32)>,
     set: CombatSet,
     enemies: Vec<Enemy>,
     census_at: u64,
@@ -973,6 +994,9 @@ impl State {
             hits: LineBudget::new(20, 3000),
             parries: LineBudget::new(20, 300),
             enemy_lines: LineBudget::new(20, 400),
+            traces: Vec::new(),
+            trace_lines: LineBudget::new(20, 200),
+            parry_counts: Vec::new(),
             set: CombatSet::new(),
             enemies: Vec::new(),
             census_at: 0,
@@ -984,6 +1008,8 @@ impl State {
         self.hits.new_scope();
         self.parries.new_scope();
         self.enemy_lines.new_scope();
+        self.trace_lines.new_scope();
+        self.parry_counts.clear();
         messages_change(PENDING_SCOPE);
     }
 }
@@ -1048,6 +1074,7 @@ fn frame() {
     for hit in hits {
         report_hit(st, &hit, &boss_handles, now, (clock, shared));
     }
+    trace_reactions(st, now);
     if !loaded {
         return;
     }
@@ -1055,6 +1082,27 @@ fn frame() {
     if now.saturating_sub(st.census_at) >= CENSUS_MS {
         st.census_at = now;
         census(&boss_handles);
+    }
+}
+
+/// docs/plans/2026-12-09b/05: each open reaction trace reads its enemy (by handle) once a frame; a done one writes its line.
+fn trace_reactions(st: &mut State, now: u64) {
+    if st.traces.is_empty() {
+        return;
+    }
+    let fight = st.fight;
+    let mut i = 0;
+    while i < st.traces.len() {
+        let chr = crate::horse_watch::chr_by_handle(st.traces[i].handle).unwrap_or(0);
+        let flags = if chr != 0 { peek::<usize>(peek::<usize>(chr + CHR_MODULES) + MODULE_ACTION_FLAG) } else { 0 };
+        let pending = (flags >= 0x10000).then(|| peek::<i32>(flags + ACTION_FLAG_REACTION));
+        let anim = (chr != 0).then(|| anim_now(chr).0);
+        if st.traces[i].step(now, pending, anim) {
+            let t = st.traces.remove(i);
+            budget_line(&mut st.trace_lines, "parry reaction trace", fight, now, || t.text());
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -1141,7 +1189,22 @@ fn report_hit(st: &mut State, hit: &Hit, bosses: &[u64], now: u64, clock: (u64, 
             parried_player: parried.main || parried.player,
             parried_runs_here: parried.runs,
             parried_anim: parried.anim,
+            parried_reaction: hit.reaction_in,
         });
+        // docs/plans/2026-12-09b/05: the reaction trace of every vanilla parry (both games), when its enemy is a character.
+        if parried.present && crate::solo_rules::live_parry_two_requests() && st.traces.len() < combat::TRACES_MAX {
+            let count = combat::count_parry(&mut st.parry_counts, parried.handle);
+            st.traces.push(combat::ParryTrace {
+                handle: parried.handle,
+                at_ms: hit.at_ms,
+                after_slot9: hit.reaction_in,
+                state: hit.parry_state,
+                anim: parried.anim.0,
+                after_slot7: None,
+                next: None,
+                count,
+            });
+        }
         budget_line(&mut st.parries, "parry", fight, now, || {
             format!(
                 "combat: parry {t} ms ({clock_words}) — {} parried {} ({}), its anim {} ({} ms in), parrier anim {}, latch {}{}; sent {}",

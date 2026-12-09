@@ -50,6 +50,8 @@ mod grace_gift;
 mod handins;
 mod home_pending;
 mod melina_share;
+// Spec 2026-12-09b/07 (PORT item 176): horse_watch's whistle line.
+pub(crate) use melina_share::{whistle_flags_text, whistle_given_text};
 mod npc_steps;
 
 pub(crate) use grace_gift::note_grace_talk_esd;
@@ -1095,6 +1097,10 @@ fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
     // What this call was, read once (the lines below read the same registers after the original already).
     let set_id = peek::<u32>(r.rdx as usize);
     let set_on = r.r8 as u8 != 0;
+    // docs/plans/2026-12-09b/01 (`title_leave`): MoveMapStep's constructor and destructor set its flag 2000 (atomics).
+    if set_id == crate::join_speed::MOVE_MAP_STEP_FLAG {
+        crate::join_speed::note_move_map_step(set_on);
+    }
     let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
     let applying = APPLYING.load(Ordering::Relaxed);
     let home = HOME_WRITING.load(Ordering::Relaxed);
@@ -2131,8 +2137,9 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
             }
         }
         crate::talk_sync::KIND_LINE | crate::talk_sync::KIND_END => crate::talk_sync::on_progress(e.kind, e.id, &e.who),
-        // Melina at a grace on both screens (spec 2026-12-07c/07): build 23 logs these as unknown and ignores them.
-        crate::melina_mirror::KIND_MELINA_SHOW | crate::melina_mirror::KIND_MELINA_HIDE => {
+        // Melina at a grace on both screens (spec 2026-12-07c/07): build 23 logs these as unknown and ignores them; her
+        // animation changes (docs/plans/2026-12-09b/13, kind 75): build 26 logs them as unknown and ignores them.
+        crate::melina_mirror::KIND_MELINA_SHOW | crate::melina_mirror::KIND_MELINA_HIDE | crate::melina_mirror::KIND_MELINA_ANIM => {
             crate::melina_mirror::on_progress(e.kind, e.from, &e.who)
         }
         npc_steps::KIND_STEP => npc_steps::apply(e, lobby),
@@ -2178,6 +2185,13 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         // The host's own cutscene ended (docs/plans/2026-12-05b/01-cutscene-end-black-screen.md): a guest's end wait
         // that holds only on the end-of-scene time/lighting is closed 1 s after it (R1).
         crate::cutscene_watch::KIND_SCENE_END => crate::cutscene_watch::on_host_scene_end(lobby),
+        // A guest's scene still busy after the host's ended (docs/plans/2026-12-09b/06 decision 3): the host pauses its
+        // forced enemy sync (live switch `scene_busy_pause`).
+        crate::cutscene_watch::KIND_SCENE_BUSY => crate::cutscene_watch::on_scene_busy(e.from, e.id, lobby),
+        // docs/plans/2026-12-09b/11 (append-only, kinds 70-71): a guest's rest at one of Melina's first-meeting graces,
+        // and the host's answer to it (live switch `guest_rest_story`).
+        crate::solo_rules::KIND_REST_STORY => crate::solo_rules::on_rest_story(e.from, e.id, &e.who),
+        crate::solo_rules::KIND_REST_STORY_ANSWER => crate::solo_rules::on_rest_story_answer(e.id, &e.who),
         crate::instant_join::KIND_REST => crate::instant_join::on_rest(&e.who),
         crate::ending::KIND_ENDING => crate::ending::on_host_ending(e.id, &e.who),
         crate::grace_map::KIND_GRACE_MAP => crate::grace_map::on_host_group(e.id, &e.who),
@@ -2186,6 +2200,8 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         crate::spectate_hud::KIND_WATCHING => crate::spectate_hud::on_watching(e.from),
         crate::spectate_items::KIND_ITEMS => crate::spectate_items::on_items(e.from, &e.who),
         crate::spectate_items::KIND_SKILL => crate::spectate_items::on_skill(e.from, &e.who),
+        // docs/plans/2026-12-09b/16 (append-only, kind 76): another game's pouch (live switch `spectate_pouch`).
+        crate::spectate_items::KIND_POUCH => crate::spectate_items::on_pouch(e.from, &e.who),
         crate::respawn_target::KIND_SPOT => crate::respawn_target::on_spot(e.from, &e.who),
         // Answering reads flags only and does not look at this game's switches; taking an answer needs the entry that
         // only a switched-on game creates.
@@ -2224,6 +2240,9 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         // docs/plans/2026-12-08/06-spirit-ashes-in-co-op.md (append-only, kind 67): a member has room for a create of
         // this game's spirit that it dropped: that one create is sent again (id = its handle folded).
         crate::spirit_share::KIND_SPIRIT_ROOM => crate::spirit_share::on_room(e.id),
+        // docs/plans/2026-12-09b/12 (append-only, kind 78): another game's own copy of its spirit create record (the
+        // fallback create when this game's 0x4E reader drops it; live switch `spirit_create_any_block`).
+        crate::spirit_share::KIND_SPIRIT_RECORD => crate::spirit_share::on_record(e.from, &e.who),
         // Spec 06 after its review (append-only, kind 69): the host's spirit slot for one guest.
         crate::features::summons::KIND_SPIRIT_SLOT => crate::features::summons::on_slot(e.id, &e.who),
         // docs/plans/2026-12-09/02 (append-only, kind 72): a guest's distance start word, or the host's refusal of one.
@@ -2257,6 +2276,7 @@ fn kind_name(kind: u8) -> &'static str {
         KIND_STORY_OFF => "story/quest off",
         KIND_WORLD => "map block",
         KIND_GRACE_OFF => "grace off",
+        crate::spectate_items::KIND_POUCH => "pouch",
         _ => "?",
     }
 }

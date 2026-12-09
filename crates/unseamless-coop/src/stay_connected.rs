@@ -142,6 +142,31 @@ pub(crate) fn last_suppressed() -> Option<(std::time::Duration, char)> {
     let site = if LAST_SITE.load(Ordering::Relaxed) == SITE_PRIMITIVE { 'A' } else { 'B' };
     Some((std::time::Duration::from_millis(ago), site))
 }
+/// docs/plans/2026-12-09b/01-quit-to-title-leaves-first.md (live switch `title_leave`, PORT item 170): when site A last
+/// passed a leave as a title return (`net_watch::mono_ms() + 1`, 0 never) and its caller.
+static TITLE_PASSED_MS: AtomicU64 = AtomicU64::new(0);
+static TITLE_PASSED_CALLER: AtomicUsize = AtomicUsize::new(0);
+/// The last leave suppressed at site A (the map exit's leave call; `mono_ms() + 1`, 0 never): site B may re-decide a
+/// polled leave every frame, so the fallback and the map exit line read site A's own stamp.
+static SITE_A_SUPPRESSED_MS: AtomicU64 = AtomicU64::new(0);
+static SITE_A_CALLER: AtomicUsize = AtomicUsize::new(0);
+
+/// Site A, armed: whether this leave call passes as a title return (the exit's start read the menu's title request;
+/// [`unseamless_core::title_leave::passes_at_cleanup`]). Atomics only; when it passes, notes it for the feature's tick.
+fn title_passes(caller: usize) -> bool {
+    let now = crate::net_watch::mono_ms();
+    let used = TITLE_PASSED_MS.load(Ordering::Relaxed).checked_sub(1);
+    // Only a game in a session (as of the last frame: world_mirror's atomic) has a session to leave; a solo quit keeps
+    // build 26's path (no goodbye, no 'return to title' leave).
+    let switch_on = crate::solo_rules::live(crate::solo_rules::Live::TitleLeave) && crate::world_mirror::in_session();
+    if !unseamless_core::title_leave::passes_at_cleanup(switch_on, crate::join_speed::title_exit_at(), used, now) {
+        return false;
+    }
+    TITLE_PASSED_CALLER.store(caller, Ordering::Relaxed);
+    TITLE_PASSED_MS.store(now + 1, Ordering::Relaxed);
+    true
+}
+
 /// Resolved live VA of the inline join point (set before the site-B hook installs; the armed hook
 /// returns it as the jump destination).
 static INLINE_JOIN_VA: AtomicUsize = AtomicUsize::new(0);
@@ -300,6 +325,10 @@ fn record_suppression(site: u8, caller: usize, path: &str) {
     SUPPRESSED_TOTAL.fetch_add(1, Ordering::Relaxed);
     LAST_SITE.store(site, Ordering::Relaxed);
     LAST_SUPPRESSED_MS.store(crate::net_watch::mono_ms() + 1, Ordering::Relaxed);
+    if site == SITE_PRIMITIVE {
+        SITE_A_CALLER.store(caller, Ordering::Relaxed);
+        SITE_A_SUPPRESSED_MS.store(LAST_SUPPRESSED_MS.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
     // Site A stores its caller; site B clears it (0) so the milestone line never misattributes a
     // stale site-A return address to a site-B event.
     LAST_CALLER.store(if site == SITE_PRIMITIVE { caller } else { 0 }, Ordering::Relaxed);
@@ -350,10 +379,15 @@ fn gate_leave_session(regs: *mut Registers, ori: usize) -> usize {
     // [rsp] is the return address the caller's `call` pushed. All reads are bounded / null-guarded.
     let r = unsafe { &*regs };
     let suppress = catch_unwind(AssertUnwindSafe(|| {
+        let caller = if r.rsp != 0 { unsafe { (r.rsp as *const usize).read_volatile() } } else { 0 };
+        // docs/plans/2026-12-09b/01 (`title_leave`): a title return's leave runs vanilla (checked before the one-shot
+        // pass-through, which it leaves for a later leave of the mod's own).
+        if ARMED.load(Ordering::Relaxed) && title_passes(caller) {
+            return false;
+        }
         if !suppress_now() {
             return false;
         }
-        let caller = if r.rsp != 0 { unsafe { (r.rsp as *const usize).read_volatile() } } else { 0 };
         record_suppression(SITE_PRIMITIVE, caller, &leave_path(caller, r.rsp as usize));
         true
     }))
@@ -418,11 +452,23 @@ pub struct StayConnectedTick {
     announcer: SuppressAnnouncer,
     /// One-shot for the "enabled but not fully installed" warning (plain voice, diagnostic).
     warned_incomplete: bool,
+    /// docs/plans/2026-12-09b/01 (`title_leave`): the last site-A leave written in the map exit line (its stamp), the
+    /// lines written this session, and when the title decision last left the session.
+    leave_line_at: u64,
+    leave_lines: u32,
+    title_handled: Option<u64>,
 }
 
 impl StayConnectedTick {
     pub fn new() -> Self {
-        Self { latch: Latch::new(), announcer: SuppressAnnouncer::new(), warned_incomplete: false }
+        Self {
+            latch: Latch::new(),
+            announcer: SuppressAnnouncer::new(),
+            warned_incomplete: false,
+            leave_line_at: 0,
+            leave_lines: 0,
+            title_handled: None,
+        }
     }
 
     /// One-shot diagnostic when the config asks for suppression but not *both* hook sites are live —
@@ -486,6 +532,86 @@ impl StayConnectedTick {
     }
 }
 
+/// Map exit leave lines a session (one cap line after).
+const LEAVE_LINES_MAX: u32 = 200;
+
+impl StayConnectedTick {
+    /// docs/plans/2026-12-09b/01: one line per site-A leave call (suppressed or passed as a title return): its caller,
+    /// what the exit's start read, and how long ago this game last asked for a warp (the go-home and our own trips go
+    /// through the same request).
+    fn leave_line(&mut self) {
+        let passed = TITLE_PASSED_MS.load(Ordering::Relaxed);
+        let suppressed = SITE_A_SUPPRESSED_MS.load(Ordering::Relaxed);
+        let latest = passed.max(suppressed);
+        if latest == 0 || latest <= self.leave_line_at {
+            return;
+        }
+        self.leave_line_at = latest;
+        self.leave_lines += 1;
+        if self.leave_lines > LEAVE_LINES_MAX {
+            if self.leave_lines == LEAVE_LINES_MAX + 1 {
+                log::info!("{}", unseamless_core::log_budget::cap_line("map exit leave lines", LEAVE_LINES_MAX, unseamless_core::log_budget::Per::Session));
+            }
+            return;
+        }
+        let (caller, verdict) = if passed == latest {
+            (TITLE_PASSED_CALLER.load(Ordering::Relaxed), "passed: return to title")
+        } else {
+            (SITE_A_CALLER.load(Ordering::Relaxed), "suppressed")
+        };
+        let join = INLINE_JOIN_VA.load(Ordering::Relaxed);
+        let rva = if join == 0 || caller == 0 { 0 } else { caller.wrapping_sub(join - LEAVE_INLINE_JOIN_OFFSET) };
+        let start = match crate::join_speed::exit_start() {
+            Some((ago, kind, before, menu, warp, title)) => format!(
+                "exit start {:.2} s ago: exit kind {kind} (before {before}), menu title request {}, warp requested {}, {}",
+                ago as f64 / 1000.0,
+                u8::from(menu),
+                u8::from(warp),
+                if title { "a title return" } else { "not a title return" }
+            ),
+            None => "exit start not read".to_string(),
+        };
+        let warp = crate::solo_rules::last_warp_request()
+            .map_or("none".to_string(), |d| format!("seen {:.2} s ago", d.as_secs_f64()));
+        log::info!("stay-connected: map exit Cleanup leave - requester rva {rva:#x} ({start}; warp/go-home/death/our travel {warp}) - {verdict}");
+    }
+
+    /// docs/plans/2026-12-09b/01: leave the session when a title return passed site A (the goodbye and the side
+    /// channel after the game's own leave), or, with no title signal, when a suppressed leave's `~MoveMapStep` got no
+    /// new MoveMapStep within the wait (the fallback: the game's leave let through, the game's P2P links closed).
+    fn title_tick(&mut self) {
+        let now = crate::net_watch::mono_ms();
+        let (destructor_at, new_step_at) = crate::join_speed::move_map_steps();
+        let view = unseamless_core::title_leave::TitleView {
+            switch_on: crate::solo_rules::live(crate::solo_rules::Live::TitleLeave),
+            in_session: crate::boss_rules::in_session_now(),
+            passed_at: TITLE_PASSED_MS.load(Ordering::Relaxed).checked_sub(1),
+            suppressed_at: SITE_A_SUPPRESSED_MS.load(Ordering::Relaxed).checked_sub(1),
+            destructor_at,
+            new_step_at,
+            handled_at: self.title_handled,
+            now,
+        };
+        let Some(why) = unseamless_core::title_leave::title_leave_due(view) else { return };
+        self.title_handled = Some(now);
+        match why {
+            unseamless_core::title_leave::TitleWhy::Signal => log::info!(
+                "session: return to title detected (exit kind 4, the system menu's request) - leaving the session first (goodbye sent, side channel closed, leave_session runs)"
+            ),
+            unseamless_core::title_leave::TitleWhy::NoNewLoad => log::info!(
+                "session: ~MoveMapStep with no new map load in {:.1} s after a suppressed leave - leaving now (fallback)",
+                unseamless_core::title_leave::FALLBACK_WAIT_MS as f64 / 1000.0
+            ),
+        }
+        let members = if why == unseamless_core::title_leave::TitleWhy::NoNewLoad { crate::net_watch::other_members() } else { Vec::new() };
+        crate::features::session_actions::leave_session_now(why.why());
+        for peer in members {
+            let closed = crate::session_probe::close_game_p2p(peer);
+            log::info!("session: the game's P2P link to {} closed = {closed} (title fallback)", unseamless_core::diagnostics::peer_tag(peer));
+        }
+    }
+}
+
 impl Feature for StayConnectedTick {
     fn name(&self) -> &'static str {
         "stay-connected"
@@ -506,5 +632,7 @@ impl Feature for StayConnectedTick {
         self.warn_if_incomplete(desired, hooks);
         self.announce_arm_state(effective, hooks);
         self.announce_suppressions(tick.delta);
+        self.leave_line();
+        self.title_tick();
     }
 }

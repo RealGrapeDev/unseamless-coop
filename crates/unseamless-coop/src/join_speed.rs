@@ -57,7 +57,7 @@
 //!   per sender), so a summon's reply is always in the log; routine replies only count in the 30 s line.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
@@ -469,6 +469,84 @@ fn watch_steps() {
     w.last = text;
 }
 
+/// The trip-home watch (docs/plans/2026-12-09b/06 decision 2, live switch `trip_home_watch`; PORT item 175). Live
+/// 2026-12-09 and run 33: the trip home ran Cleanup 18 -> 19 and never reached MsbLoad (step 0, normally 0.5 - 0.8 s
+/// later); the screen stayed black until Alt+F4. Research 3 (static) found no release the mod could run: the player is
+/// told, and the probe lines carry the run machine (`0x1409fc150`'s object, noted by its hook), the cutscene, the map
+/// exit and the lobby.
+const FINISH_STEP: u32 = 19;
+const TRIP_TEXT: &str = "Your game could not finish returning to your world. Close it (Alt+F4) and start again - nothing is lost.";
+/// The map-move run's object (`0x1409fc150`'s rcx), noted by its hook (pseudo_multi's ceremony cleanup or
+/// session_probe's tracer): atomics only.
+static MOVE_RUN: AtomicUsize = AtomicUsize::new(0);
+struct TripWatch {
+    since: Instant,
+    since_ms: u64,
+    probes: u32,
+    last_probe: Option<Instant>,
+    shown: bool,
+}
+static TRIP: Mutex<Option<TripWatch>> = Mutex::new(None);
+
+/// The map-move run's hook (any thread): its object, for the trip-home probe lines.
+pub(crate) fn note_move_run(machine: usize) {
+    MOVE_RUN.store(machine, Ordering::Relaxed);
+}
+
+/// Whether a stall in Finish still counts (pure): the MoveMapStep was not destroyed and no title exit started since it
+/// began (`since_ms`, `gone_ms`, `title_ms` in `net_watch::mono_ms()`): a return to title leaves the step at 19.
+fn stall_counts(since_ms: u64, gone_ms: Option<u64>, title_ms: Option<u64>) -> bool {
+    gone_ms.is_none_or(|g| g < since_ms) && title_ms.is_none_or(|t| t + TITLE_GRACE_MS < since_ms)
+}
+/// A title exit this long before the stall began still counts as the cause.
+const TITLE_GRACE_MS: u64 = 30_000;
+
+/// Every frame: the load sitting in Finish (step 19) with no MsbLoad.
+fn trip_home_frame() {
+    let step = CUR_STEP.load(Ordering::Relaxed);
+    let Ok(mut g) = TRIP.try_lock() else { return };
+    if step != FINISH_STEP || !crate::solo_rules::live_trip_home_watch() {
+        *g = None;
+        return;
+    }
+    let now = Instant::now();
+    let now_ms = crate::net_watch::mono_ms();
+    let w = g.get_or_insert_with(|| TripWatch { since: now, since_ms: now_ms, probes: 0, last_probe: None, shown: false });
+    if !stall_counts(w.since_ms, move_map_steps().0, title_exit_at()) {
+        return;
+    }
+    let at = now.saturating_duration_since(w.since);
+    let act = unseamless_core::cutscene::trip_home_step(at, w.last_probe.map(|t| now.saturating_duration_since(t)), w.probes, w.shown);
+    if act.probe {
+        w.probes += 1;
+        w.last_probe = Some(now);
+        // The object is checked readable before its fields are read (it may be gone by now).
+        let m = MOVE_RUN.load(Ordering::Relaxed);
+        let m = if m >= 0x10000 && crate::door_watch::readable(m, 0x1a4) { m } else { 0 };
+        let protocol = crate::sdk::with_instance::<CSSessionManager, _>(|s| peek::<u32>(s as *const CSSessionManager as usize + 0x10));
+        log::info!(
+            "join_speed: trip home after Cleanup {:.0} s, no MsbLoad - run machine {} +0x174 {:#x} +0x178 {:#x} +0x188 {:#x} +0x1A1 {:#x} +0x1A2 {:#x}; cutscene {}; map exit {}; lobby {} protocol {:?}",
+            at.as_secs_f32(),
+            if m != 0 { "seen" } else { "not seen or not readable" },
+            peek::<u32>(m + 0x174),
+            peek::<u32>(m + 0x178),
+            peek::<u32>(m + 0x188),
+            peek::<u8>(m + 0x1a1),
+            peek::<u8>(m + 0x1a2),
+            crate::cutscene_watch::state_text_cached(),
+            map_exit_state().map_or_else(|| "?".to_string(), |s| s.to_string()),
+            crate::cutscene_watch::lobby_text(),
+            protocol
+        );
+    }
+    if act.message {
+        w.shown = true;
+        drop(g);
+        let shown = crate::coop_messages::show(TRIP_TEXT);
+        log::info!("join_speed: trip home stalled 10 s after Cleanup -> the player was told to close the game (shown {shown})");
+    }
+}
+
 /// The map exit's state (InGameStep +0x12A: fade-out, sound fade, the old map), from instant_join's hook at
 /// the update's entry: the time spent in each state, once per change.
 static EXIT_STATE: Mutex<Option<(u8, Instant)>> = Mutex::new(None);
@@ -483,12 +561,150 @@ pub(crate) fn map_exit_state() -> Option<u8> {
     u8::try_from(EXIT_NOW.load(Ordering::Relaxed)).ok()
 }
 
+// ---- docs/plans/2026-12-09b/01-quit-to-title-leaves-first.md (live switch `title_leave`, PORT item 170) ----------
+//
+// R1 (static, read-only): the in-game step's update (`0x140AFBEB0`) starts the map exit (+0x12A 0 -> 5) on any of
+// several requests; for the system menu's request (the byte `[[CSMenuMan 0x143D72840]+8]+0x5D`, written 1 only by a
+// menu callback `0x1407A4BD0` (a std::function the pause menu's two quit sequences build, `0x14079EA30` and
+// `0x1407EE250`) it writes the exit kind `[[0x143D74F28]+0x10]+0x180 = 4` (`0x140AFC42F`); for GameMan's warp request
+// (+0x10) it writes 3 (`0x140AFC3E1`). No other writer stores 4 there (the other writers store 1, 2 or 3; the reset to
+// 0 is `0x140A33076`). So kind 4, written in this exit's first frame, is the title return; the leave the exit makes
+// later is the TestNetStep destructor's (`0x140B07910`, caller rva 0xb07b5f), the same call on host and guest (R4).
+// R2: no step charted after `~MoveMapStep` on a quit (none is built: the fallback reads that).
+// Re-derive after a patch: the guards below (the kind's store with its global, the menu byte's store with CSMenuMan).
+
+/// `mov rax,[0x143D74F28]; mov rax,[rax+0x10]; mov dword [rax+0x180], 4` in the in-game update (the title exit kind).
+const EXIT_KIND_TITLE_OFFSET: usize = 0x1_40af_c424 - 0x1_4000_0000;
+const EXIT_KIND_TITLE_PROLOGUE: [u8; 21] =
+    [0x48, 0x8B, 0x05, 0xFD, 0x8A, 0x27, 0x03, 0x48, 0x8B, 0x40, 0x10, 0xC7, 0x80, 0x80, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00];
+/// `mov rax,[CSMenuMan]; mov rax,[rax+8]; mov byte [rax+0x5D], 1` in the menu's quit callback.
+const MENU_TITLE_REQUEST_OFFSET: usize = 0x1_407a_4c07 - 0x1_4000_0000;
+const MENU_TITLE_REQUEST_PROLOGUE: [u8; 15] = [0x48, 0x8B, 0x05, 0x32, 0xDC, 0x5C, 0x03, 0x48, 0x8B, 0x40, 0x08, 0xC6, 0x40, 0x5D, 0x01];
+/// The exit kind's owner (`[0x143D74F28]`, +0x10, kind at +0x180) and CSMenuMan (`[0x143D72840]`, +8, request +0x5D).
+const EXIT_KIND_OWNER_OFFSET: usize = 0x1_43d7_4f28 - 0x1_4000_0000;
+const TITLE_MENU_MAN_OFFSET: usize = 0x1_43d7_2840 - 0x1_4000_0000;
+/// GameMan (`[0x143D709A8]`), its warp request at +0x10.
+const TITLE_GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
+/// Both guards read as charted at install: the title signal is read (else the fallback alone).
+static TITLE_SIGNAL_OK: AtomicBool = AtomicBool::new(false);
+/// The exit kind on the last in-world frame (`u32::MAX`: not read).
+static KIND_AT_REST: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The last exit start: `net_watch::mono_ms() + 1` (0 none) and what it read (kind now | kind before << 8 | menu << 16 |
+/// warp << 17 | title << 18).
+static EXIT_START_MS: AtomicU64 = AtomicU64::new(0);
+static EXIT_START_READ: AtomicU32 = AtomicU32::new(0);
+/// The last title exit start (`mono_ms() + 1`, 0 none).
+static TITLE_EXIT_MS: AtomicU64 = AtomicU64::new(0);
+/// The last `~MoveMapStep` and MoveMapStep constructor (flag 2000 off / on; `mono_ms() + 1`, 0 none).
+static STEP_GONE_MS: AtomicU64 = AtomicU64::new(0);
+static STEP_BUILT_MS: AtomicU64 = AtomicU64::new(0);
+/// MoveMapStep's flag: its constructor sets it on, its destructor off (flag_sync's setter hook, every caller).
+pub(crate) const MOVE_MAP_STEP_FLAG: u32 = 2000;
+
+fn ms_stamp(v: u64) -> Option<u64> {
+    v.checked_sub(1)
+}
+
+/// flag_sync's setter hook: flag 2000 set (`on`: a MoveMapStep was built; off: one was destroyed). Atomics only (any
+/// thread).
+pub(crate) fn note_move_map_step(on: bool) {
+    let at = crate::net_watch::mono_ms() + 1;
+    if on { STEP_BUILT_MS.store(at, Ordering::Relaxed) } else { STEP_GONE_MS.store(at, Ordering::Relaxed) }
+}
+
+/// The last `~MoveMapStep` and MoveMapStep constructor, in `net_watch::mono_ms()` (None: none this process).
+pub(crate) fn move_map_steps() -> (Option<u64>, Option<u64>) {
+    (ms_stamp(STEP_GONE_MS.load(Ordering::Relaxed)), ms_stamp(STEP_BUILT_MS.load(Ordering::Relaxed)))
+}
+
+/// The last title exit's start (`net_watch::mono_ms()`), None when none was read.
+pub(crate) fn title_exit_at() -> Option<u64> {
+    ms_stamp(TITLE_EXIT_MS.load(Ordering::Relaxed))
+}
+
+/// The last exit start's reading for the leave line: (ms ago, kind now, kind before, menu request, warp requested,
+/// title), None before the first or when the title signal is not read.
+pub(crate) fn exit_start() -> Option<(u64, u32, u32, bool, bool, bool)> {
+    let at = ms_stamp(EXIT_START_MS.load(Ordering::Relaxed))?;
+    let r = EXIT_START_READ.load(Ordering::Relaxed);
+    let ago = crate::net_watch::mono_ms().saturating_sub(at);
+    Some((ago, r & 0xff, (r >> 8) & 0xff, r & (1 << 16) != 0, r & (1 << 17) != 0, r & (1 << 18) != 0))
+}
+
+/// The exit kind now (`u32::MAX` when its owner is not there).
+fn exit_kind(base: usize) -> u32 {
+    let owner = peek::<usize>(base + EXIT_KIND_OWNER_OFFSET);
+    let inner = peek::<usize>(owner + 0x10);
+    if inner < 0x10000 { u32::MAX } else { peek::<u32>(inner + 0x180) }
+}
+
+/// At the in-game update's entry: the exit kind on in-world frames, and on the frame after the exit started (state 0 ->
+/// not 0) the title request's reading ([`unseamless_core::title_leave::is_title_exit`]). Game thread.
+fn title_watch(prev: u32, state: u8) {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || !TITLE_SIGNAL_OK.load(Ordering::Relaxed) {
+        return;
+    }
+    if state == 0 {
+        KIND_AT_REST.store(exit_kind(base), Ordering::Relaxed);
+        return;
+    }
+    if prev != 0 {
+        return;
+    }
+    let menu = peek::<usize>(base + TITLE_MENU_MAN_OFFSET);
+    let menu_data = peek::<usize>(menu + 8);
+    let game_man = peek::<usize>(base + TITLE_GAME_MAN_OFFSET);
+    let start = unseamless_core::title_leave::ExitStart {
+        kind_now: exit_kind(base),
+        kind_before: KIND_AT_REST.load(Ordering::Relaxed),
+        menu_request: menu_data >= 0x10000 && peek::<u8>(menu_data + 0x5d) != 0,
+        warp_requested: game_man >= 0x10000 && peek::<u8>(game_man + 0x10) != 0,
+    };
+    let title = unseamless_core::title_leave::is_title_exit(start);
+    let at = crate::net_watch::mono_ms() + 1;
+    let read = (start.kind_now & 0xff)
+        | ((start.kind_before & 0xff) << 8)
+        | (u32::from(start.menu_request) << 16)
+        | (u32::from(start.warp_requested) << 17)
+        | (u32::from(title) << 18);
+    EXIT_START_READ.store(read, Ordering::Relaxed);
+    EXIT_START_MS.store(at, Ordering::Relaxed);
+    if title {
+        TITLE_EXIT_MS.store(at, Ordering::Relaxed);
+    }
+    if EXIT_LOGS.load(Ordering::Relaxed) < 400 {
+        let kind = |k: u32| if k == u32::MAX { "?".to_string() } else { k.to_string() };
+        log::info!(
+            "join_speed: map exit started - exit kind {} (before {}), menu title request {}, warp requested {} -> {}",
+            kind(start.kind_now),
+            kind(start.kind_before),
+            u8::from(start.menu_request),
+            u8::from(start.warp_requested),
+            if title { "a return to title" } else { "not a title return" }
+        );
+    }
+}
+
+/// Check the title signal's guards (install, before any hook of ours could sit on them: neither site is hooked).
+fn install_title_signal(base: usize) {
+    let ok = crate::patch::code_matches(base + EXIT_KIND_TITLE_OFFSET, &EXIT_KIND_TITLE_PROLOGUE)
+        && crate::patch::code_matches(base + MENU_TITLE_REQUEST_OFFSET, &MENU_TITLE_REQUEST_PROLOGUE);
+    TITLE_SIGNAL_OK.store(ok, Ordering::Relaxed);
+    if ok {
+        log::info!("join_speed: the title request is read at each map exit's start (title_leave)");
+    } else {
+        log::warn!("join_speed: the title exit kind or the menu's request store does not read as expected; title_leave uses its fallback alone");
+    }
+}
+
 pub fn exit_state(ingame_step: usize) {
     if ingame_step < 0x10000 {
         return;
     }
     let state = peek::<u8>(ingame_step + 0x12a);
-    EXIT_NOW.store(u32::from(state), Ordering::Relaxed);
+    let prev = EXIT_NOW.swap(u32::from(state), Ordering::Relaxed);
+    title_watch(prev, state);
     let Ok(mut g) = EXIT_STATE.try_lock() else { return };
     match g.as_ref() {
         Some((s, _)) if *s == state => {}
@@ -722,6 +938,7 @@ pub fn install(base: usize) {
         log::warn!("join_speed: the step advance at {site:#x} does not read as expected; no step timing");
     }
     BASE.store(base, Ordering::Relaxed);
+    install_title_signal(base);
     install_split_hooks(base);
     install_tex_watch(base);
     install_blend_hook(base);
@@ -773,6 +990,7 @@ pub fn tick() {
         split_frame();
         close_reads();
         watch_steps();
+        trip_home_frame();
         horse_cap();
         tex_cap();
         lod_wait();
@@ -1060,6 +1278,15 @@ fn make_reply_due(g: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_return_to_title_or_a_destroyed_step_is_not_a_stalled_trip_home() {
+        assert!(stall_counts(100_000, None, None));
+        assert!(stall_counts(100_000, Some(90_000), Some(60_000)));
+        assert!(!stall_counts(100_000, Some(100_500), None));
+        assert!(!stall_counts(100_000, None, Some(80_000)));
+        assert!(!stall_counts(100_000, None, Some(100_200)));
+    }
 
     #[test]
     fn a_wanted_list_is_answered_at_once_but_not_more_than_every_quarter_second() {

@@ -176,6 +176,38 @@ const TOUCHES_MAX: usize = 16;
 static TOUCH_LINES: Mutex<Vec<Touch>> = Mutex::new(Vec::new());
 static TOUCH_FIRST: [AtomicBool; 2] = [const { AtomicBool::new(false) }, const { AtomicBool::new(false) }];
 
+/// docs/plans/2026-12-09b/09 decision 1 (PORT item 178, under `partner_touch_request`): this player's interact presses
+/// at a grace (its entity, when), newest last, handed over by leave_watch's press probe on the frame tick.
+static PRESSES: Mutex<VecDeque<(u32, Instant)>> = Mutex::new(VecDeque::new());
+const PRESSES_MAX: usize = 8;
+const PRESS_KEEP: Duration = Duration::from_secs(5);
+
+/// leave_watch's press probe: an interact press within reach of grace `entity` (frame tick).
+pub(crate) fn note_press(entity: u32, at: Instant) {
+    if entity == 0 {
+        return;
+    }
+    if let Ok(mut q) = PRESSES.try_lock() {
+        q.retain(|(_, t)| at.saturating_duration_since(*t) < PRESS_KEEP);
+        if q.len() >= PRESSES_MAX {
+            q.pop_front();
+        }
+        q.push_back((entity, at));
+    }
+}
+
+/// This player's last kept press at grace `entity` (when).
+fn last_press(entity: u32, now: Instant) -> Option<Instant> {
+    let q = PRESSES.try_lock().ok()?;
+    q.iter().rev().find(|(e, t)| entity != 0 && *e == entity && now.saturating_duration_since(*t) < PRESS_KEEP).map(|(_, t)| *t)
+}
+
+/// The first own touch of grace `entity` at or after `from` (when).
+fn own_touch_since(entity: u32, from: Instant) -> Option<Instant> {
+    let q = TOUCHES.try_lock().ok()?;
+    q.iter().filter(|t| t.own && (t.entity == entity || t.entity == 0) && t.at >= from).map(|t| t.at).min()
+}
+
 /// One boss kill event (0xFD2) seen in or out, or a kind 68.
 #[derive(Clone, Debug)]
 struct Kill {
@@ -223,6 +255,18 @@ struct GracePending {
     at: Instant,
     lit_before: bool,
     trying: Option<(Instant, u32)>,
+    /// Spec 2026-12-09b/09: the own press this report waited on (its waiting line was written).
+    waited_on: Option<Instant>,
+}
+
+/// What [`decide_grace`] made of a discovery.
+enum Decided {
+    /// Shown as text or skipped.
+    Done,
+    /// The game's banner for this grace entity.
+    Banner(u32),
+    /// Spec 2026-12-09b/09: waiting for this game's own touch after a recent own press.
+    Wait,
 }
 
 #[derive(Default)]
@@ -626,7 +670,7 @@ pub(crate) fn queue_grace(flag: u32, from: u64, who: &str, on_at_receipt: bool) 
         let lit_here = s.lit_here.get(&flag).map(|(t, src)| (now.saturating_duration_since(*t), *src));
         let lit_before = banners::lit_before(on_at_receipt, lit_here);
         if s.graces.len() < 16 {
-            s.graces.push(GracePending { flag, from, who: who.to_string(), at: now, lit_before, trying: None });
+            s.graces.push(GracePending { flag, from, who: who.to_string(), at: now, lit_before, trying: None, waited_on: None });
         }
     });
 }
@@ -642,9 +686,13 @@ fn graces_tick(now: Instant) {
     .unwrap_or_default();
     for mut g in due {
         if g.trying.is_none() {
-            match decide_grace(&g, now) {
-                Some(entity) => g.trying = Some((now, entity)),
-                None => continue,
+            match decide_grace(&mut g, now) {
+                Decided::Banner(entity) => g.trying = Some((now, entity)),
+                Decided::Done => continue,
+                Decided::Wait => {
+                    let _ = with_state(|s| s.graces.push(g));
+                    continue;
+                }
             }
         }
         let Some((since, entity)) = g.trying else { continue };
@@ -717,13 +765,17 @@ fn grace_text(g: &GracePending, now: Instant) {
     crate::flag_sync::show_notice(format!("{} discovered {}", g.who, crate::flag_sync::grace_place(g.flag)));
 }
 
-/// Decision 2 and 3 for one discovery: its line, then the text at once, nothing, or Some(the grace's entity) for the
-/// banner.
-fn decide_grace(g: &GracePending, now: Instant) -> Option<u32> {
+/// Decision 2 and 3 for one discovery: its line, then the text at once, nothing, the grace's entity for the banner, or
+/// (spec 2026-12-09b/09) a wait for this game's own touch.
+fn decide_grace(g: &mut GracePending, now: Instant) -> Decided {
     let row = grace_row(g.flag);
     let entity = row.map_or(0, |r| r.entity);
     // The stop rule's own-banner test without the hook: an own touch within 3 s.
     let own_touch = touch_gap(true, entity, g.at).is_some_and(|d| d <= banners::OWN_WINDOW);
+    // Spec 2026-12-09b/09 decisions 1-3 (part of `partner_touch_request`; off: build 25's decision at 0.5 s).
+    let press = if crate::solo_rules::live_partner_touch_request() { last_press(entity, now) } else { None };
+    let report_age = now.saturating_duration_since(g.at);
+    let press_pending = banners::own_press_pending(press.map(|p| now.saturating_duration_since(p)), report_age);
     let own_row11 =
         HOOKED.load(Ordering::Relaxed) && game_request_near(g.at, banners::OWN_WINDOW, |r| r.row == banners::GRACE_ROW).is_some();
     let announced = with_state(|s| s.announced.contains_key(&g.flag)).unwrap_or(false);
@@ -737,7 +789,46 @@ fn decide_grace(g: &GracePending, now: Instant) -> Option<u32> {
         _ => None,
     };
     let near_ok = near.map(|n| banners::grace_near(n, alive, active, loading, spectating));
-    let show = banners::grace_banner(own_touch, own_row11, g.lit_before, announced, near_ok);
+    let show = banners::grace_banner(own_touch, press_pending, own_row11, g.lit_before, announced, near_ok);
+    if show == GraceShow::Wait {
+        if g.waited_on.is_none()
+            && let Some(p) = press
+        {
+            g.waited_on = Some(p);
+            if crate::door_watch::take_line(&GRACE_LINES, LINES_MAX, "grace_banner lines") {
+                log::info!(
+                    "grace_banner: flag {} from {}: own press {} ms before -> waiting for this game's touch (up to {:.1} s)",
+                    g.flag,
+                    peer_tag(g.from),
+                    // Negative: the press came after the report.
+                    g.at.saturating_duration_since(p).as_millis() as i64 - p.saturating_duration_since(g.at).as_millis() as i64,
+                    banners::OWN_PRESS_WAIT.as_secs_f32()
+                );
+            }
+        }
+        return Decided::Wait;
+    }
+    if let Some(p) = g.waited_on
+        && crate::door_watch::take_line(&GRACE_LINES, LINES_MAX, "grace_banner lines")
+    {
+        let decision = match show {
+            GraceShow::Banner => "banner".to_string(),
+            GraceShow::Text | GraceShow::Wait => "text".to_string(),
+            GraceShow::Skip(why) => format!("skip({})", why.text()),
+        };
+        match own_touch_since(entity, p) {
+            Some(t) if own_touch => log::info!(
+                "grace_banner: flag {} own touch {} ms after the press -> {decision}",
+                g.flag,
+                t.saturating_duration_since(p).as_millis()
+            ),
+            _ => log::info!(
+                "grace_banner: flag {} no own touch in {:.1} s -> {decision}",
+                g.flag,
+                banners::OWN_PRESS_WAIT.as_secs_f32()
+            ),
+        }
+    }
     if crate::door_watch::take_line(&GRACE_LINES, LINES_MAX, "grace_banner lines") {
         let state = if !alive {
             "dead"
@@ -768,20 +859,20 @@ fn decide_grace(g: &GracePending, now: Instant) -> Option<u32> {
             row.map_or("?".to_string(), |r| format!("{:#x}", r.block)),
             match show {
                 GraceShow::Banner => "banner".to_string(),
-                GraceShow::Text => "text".to_string(),
+                GraceShow::Text | GraceShow::Wait => "text".to_string(),
                 GraceShow::Skip(why) => format!("skip({})", why.text()),
             }
         );
     }
     match show {
-        GraceShow::Banner if entity != 0 => Some(entity),
-        GraceShow::Banner | GraceShow::Text => {
+        GraceShow::Banner if entity != 0 => Decided::Banner(entity),
+        GraceShow::Banner | GraceShow::Text | GraceShow::Wait => {
             grace_text(g, now);
-            None
+            Decided::Done
         }
         GraceShow::Skip(_) => {
             let _ = with_state(|s| s.announced.insert(g.flag, now));
-            None
+            Decided::Done
         }
     }
 }

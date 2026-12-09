@@ -636,6 +636,19 @@ impl DistanceLatch {
         s.3 = true;
         Edge::Send { first: false }
     }
+
+    /// A host refusal of event `event`'s word (docs/plans/2026-12-09b/03 decision 4): its word of this load is spent no
+    /// more, so the next false->true edge sends again (a guest still inside sends again only after stepping out and
+    /// back in: no word loop while it stands there). False when this latch holds no sent word for that event.
+    pub fn rearm(&mut self, event: u32) -> bool {
+        match self.seen.iter_mut().find(|s| s.0 == event && s.3) {
+            Some(s) => {
+                s.3 = false;
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// The guest's distance word (kind 72's `who`): the other entity, the radius, this guest's map block.
@@ -730,20 +743,103 @@ impl DistanceRefusal {
     }
 }
 
+/// Which source placed the walker's copy (docs/plans/2026-12-09b/03, PORT item 172).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceSource {
+    /// The copy's own block (`ChrIns.block_id`, else its override, else its origin).
+    Chr,
+    /// The copy's block unreadable: the guest's own word block.
+    Word,
+    /// Both unreadable: the copy's position against the event's other entity (within the radius).
+    Position,
+    /// Nothing readable.
+    None,
+}
+
+impl PlaceSource {
+    pub fn text(self) -> &'static str {
+        match self {
+            PlaceSource::Chr => "chr",
+            PlaceSource::Word => "word",
+            PlaceSource::Position => "position",
+            PlaceSource::None => "none",
+        }
+    }
+}
+
+/// A block read that means "not set" (0 or 0xFFFFFFFF).
+pub fn block_unreadable(block: u32) -> bool {
+    block == 0 || block == u32::MAX
+}
+
+/// A copy's map block from its character's fields in the decision 1 order (pure): `block_id`, else `block_id_override`,
+/// else `block_origin`; each 0 or 0xFFFFFFFF is unreadable. None: none set. The game keeps `PlayerIns.current_block_id`
+/// for its own main player only (a remote copy reads 0xFFFFFFFF there, build 26 live), so it is never asked for a copy.
+pub fn copy_block_of(block_id: u32, block_id_override: u32, block_origin: u32) -> Option<u32> {
+    [block_id, block_id_override, block_origin].into_iter().find(|b| !block_unreadable(*b))
+}
+
+/// The position fallback's slack (m) over the test's radius: a copy trails its player's own body by a few metres.
+pub const POSITION_SLACK_M: f32 = 5.0;
+
+/// Where the host sees the walker's copy for a distance word (decision 2): the copy's own block (`copy`), the guest's
+/// word block (`word`, 0 when unknown) and the running event's block (`event`); `near_entity` the position fallback's
+/// answer (None: not asked or not readable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyPlace {
+    pub copy: Option<u32>,
+    pub word: u32,
+    pub event: u32,
+    pub near_entity: Option<bool>,
+}
+
+impl CopyPlace {
+    /// Whether the copy stands at the event, and which source said so (pure): a readable copy block decides by map
+    /// ([`crate::nearby::same_place`], not raw equality); unreadable is not "another block": the word block decides
+    /// next, then the position. None: nothing readable (refused as another block).
+    pub fn at_event(self) -> (Option<bool>, PlaceSource) {
+        if let Some(block) = self.copy.filter(|b| !block_unreadable(*b)) {
+            return (Some(crate::nearby::same_place(block, self.event)), PlaceSource::Chr);
+        }
+        if !block_unreadable(self.word) {
+            return (Some(crate::nearby::same_place(self.word, self.event)), PlaceSource::Word);
+        }
+        match self.near_entity {
+            Some(near) => (Some(near), PlaceSource::Position),
+            None => (None, PlaceSource::None),
+        }
+    }
+
+    /// The position fallback (pure): the copy's physics position within the test's radius of the other entity's (both in
+    /// this game's one physics frame), with [`POSITION_SLACK_M`] for the copy trailing the guest's own body. A position
+    /// that is not a number is not read (None).
+    pub fn near_by_position(copy: [f32; 3], entity: [f32; 3], radius: f32) -> Option<bool> {
+        let d = crate::nearby::distance(copy, entity);
+        d.is_finite().then_some(d <= radius + POSITION_SLACK_M)
+    }
+
+    /// Whether the position fallback is needed (both blocks unreadable).
+    pub fn needs_position(self) -> bool {
+        self.copy.is_none_or(block_unreadable) && block_unreadable(self.word)
+    }
+}
+
 /// The host's verdict on a guest's distance word at its own test of that event (pure), in this order: the word is fresh
 /// (`age` within [`DISTANCE_WORD_KEEP`], and no load since it came: `word_load == load`), the event is a recognised boss
-/// start (`recognised`: None = the list unreadable), the sender's copy is a living member (`alive`), it stands in the
-/// event's map block (`same_block`: None = unreadable, refused), and the host is ready (`ready`; a not-ready host waits
-/// while the word is fresh: `Ok(false)`). `Ok(true)` = start now.
+/// start (`recognised`: None = the list unreadable), the sender's copy is a living member (`alive`), it stands at the
+/// event's map block (`place`, [`CopyPlace::at_event`]: an unreadable copy block falls back to the word block, then the
+/// position; nothing readable is refused), and the host is ready (`ready`; a not-ready host waits while the word is
+/// fresh: `Ok(false)`). `Ok(true)` = start now.
 pub fn accept_distance_word(
     age: Duration,
     word_load: u32,
     load: u32,
     recognised: Option<bool>,
     alive: bool,
-    same_block: Option<bool>,
+    place: CopyPlace,
     ready: Result<(), HostWait>,
 ) -> Result<bool, DistanceRefusal> {
+    let same_block = place.at_event().0;
     if word_load != load {
         return Err(DistanceRefusal::Stale);
     }
@@ -1157,22 +1253,88 @@ pub(crate) mod tests {
         assert_eq!(l.step(10002860, 4, true), Edge::None);
     }
 
+    /// The copy place of the old tests: the event block 0x0A000000, the copy there (Some(true)), elsewhere (Some(false))
+    /// or unreadable with no word block (None).
+    fn at(same: Option<bool>) -> CopyPlace {
+        let copy = match same {
+            Some(true) => Some(0x0A00_0000),
+            Some(false) => Some(0x0A01_0000),
+            None => None,
+        };
+        CopyPlace { copy, word: 0, event: 0x0A00_0000, near_entity: None }
+    }
+
     #[test]
     fn a_stale_load_is_refused() {
         let ok = Ok(());
         let s = Duration::from_secs(1);
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, Some(true), ok), Ok(true));
-        assert_eq!(accept_distance_word(s, 3, 4, Some(true), true, Some(true), ok), Err(DistanceRefusal::Stale), "the host loaded since");
-        assert_eq!(accept_distance_word(DISTANCE_WORD_KEEP + s, 3, 3, Some(true), true, Some(true), ok), Err(DistanceRefusal::Stale));
-        assert_eq!(accept_distance_word(s, 3, 3, None, true, Some(true), ok), Err(DistanceRefusal::NotABossStart));
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), false, Some(true), ok), Err(DistanceRefusal::NotAlive));
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, Some(false), ok), Err(DistanceRefusal::OtherBlock));
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, None, ok), Err(DistanceRefusal::OtherBlock));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, at(Some(true)), ok), Ok(true));
+        assert_eq!(accept_distance_word(s, 3, 4, Some(true), true, at(Some(true)), ok), Err(DistanceRefusal::Stale), "the host loaded since");
+        assert_eq!(accept_distance_word(DISTANCE_WORD_KEEP + s, 3, 3, Some(true), true, at(Some(true)), ok), Err(DistanceRefusal::Stale));
+        assert_eq!(accept_distance_word(s, 3, 3, None, true, at(Some(true)), ok), Err(DistanceRefusal::NotABossStart));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), false, at(Some(true)), ok), Err(DistanceRefusal::NotAlive));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, at(Some(false)), ok), Err(DistanceRefusal::OtherBlock));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, at(None), ok), Err(DistanceRefusal::OtherBlock));
         // A busy host waits while the word is fresh, then refuses with its reason.
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, Some(true), Err(HostWait::Cutscene)), Ok(false));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, at(Some(true)), Err(HostWait::Cutscene)), Ok(false));
         assert_eq!(
-            accept_distance_word(DISTANCE_WORD_KEEP + s, 3, 3, Some(true), true, Some(true), Err(HostWait::Cutscene)),
+            accept_distance_word(DISTANCE_WORD_KEEP + s, 3, 3, Some(true), true, at(Some(true)), Err(HostWait::Cutscene)),
             Err(DistanceRefusal::HostBusy(HostWait::Cutscene))
         );
+    }
+
+    /// docs/plans/2026-12-09b/03 (build 26 live: the copy's current_block_id read 0xFFFFFFFF, refused as "another map
+    /// block"): an unreadable copy block with the word block at the event is accepted on the word; a readable copy block
+    /// in another map is refused; a large-tile id against the m60 event block is the same map.
+    #[test]
+    fn an_unreadable_copy_block_falls_back_to_the_word() {
+        let ok = Ok(());
+        let s = Duration::from_secs(1);
+        let margit = CopyPlace { copy: None, word: 0x0A00_0000, event: 0x0A00_0000, near_entity: None };
+        assert_eq!(margit.at_event(), (Some(true), PlaceSource::Word));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, margit, ok), Ok(true));
+        assert_eq!(copy_block_of(u32::MAX, 0, u32::MAX), None, "nothing set reads unreadable");
+        let elsewhere = CopyPlace { copy: Some(0x0B00_0000), ..margit };
+        assert_eq!(elsewhere.at_event(), (Some(false), PlaceSource::Chr));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, elsewhere, ok), Err(DistanceRefusal::OtherBlock));
+        let tile = CopyPlace { copy: Some(0x3C0A_0902), word: 0, event: 0x3C2A_2500, near_entity: None };
+        assert_eq!(tile.at_event(), (Some(true), PlaceSource::Chr));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, tile, ok), Ok(true));
+        // The word block of a guest really elsewhere with an unreadable copy is refused on the word.
+        let word_elsewhere = CopyPlace { copy: Some(u32::MAX), word: 0x0A01_0000, ..margit };
+        assert!(!word_elsewhere.needs_position());
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, word_elsewhere, ok), Err(DistanceRefusal::OtherBlock));
+        // Both unreadable: the position decides; not read: refused.
+        let none = CopyPlace { copy: None, word: 0, event: 0x0A00_0000, near_entity: None };
+        assert!(none.needs_position());
+        assert_eq!(none.at_event(), (None, PlaceSource::None));
+        assert_eq!(CopyPlace { near_entity: Some(true), ..none }.at_event(), (Some(true), PlaceSource::Position));
+        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, CopyPlace { near_entity: Some(false), ..none }, ok), Err(DistanceRefusal::OtherBlock));
+        assert_eq!(CopyPlace::near_by_position([0.0; 3], [29.0, 0.0, 0.0], 25.0), Some(true), "within the radius and slack");
+        assert_eq!(CopyPlace::near_by_position([0.0; 3], [31.0, 0.0, 0.0], 25.0), Some(false));
+        assert_eq!(CopyPlace::near_by_position([f32::NAN, 0.0, 0.0], [0.0; 3], 25.0), None);
+    }
+
+    #[test]
+    fn the_copy_block_fields_in_order() {
+        assert_eq!(copy_block_of(0x0A00_0000, 0x0B00_0000, 0x0C00_0000), Some(0x0A00_0000));
+        assert_eq!(copy_block_of(u32::MAX, 0x0B00_0000, 0x0C00_0000), Some(0x0B00_0000));
+        assert_eq!(copy_block_of(0, u32::MAX, 0x0C00_0000), Some(0x0C00_0000));
+    }
+
+    /// docs/plans/2026-12-09b/03 decision 4 (build 26 live: "already sent this load" after a refusal): a refusal re-arms
+    /// the event's latch; the next edge sends again, standing inside sends nothing.
+    #[test]
+    fn a_refusal_rearms_the_latch() {
+        let mut l = DistanceLatch::new();
+        assert!(!l.rearm(10002860), "no word sent yet");
+        assert_eq!(l.step(10002860, 3, true), Edge::Send { first: true });
+        assert!(l.rearm(10002860));
+        assert!(!l.rearm(10002860), "spent once");
+        assert_eq!(l.step(10002860, 3, true), Edge::None, "still inside: no loop");
+        assert_eq!(l.step(10002860, 3, false), Edge::None);
+        assert_eq!(l.step(10002860, 3, true), Edge::Send { first: false }, "the next edge sends again");
+        assert_eq!(l.step(10002860, 3, false), Edge::None);
+        assert_eq!(l.step(10002860, 3, true), Edge::Again);
     }
 }

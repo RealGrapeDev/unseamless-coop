@@ -62,8 +62,9 @@ pub fn tick() {
         // The grace probe's control (docs/plans/2026-12-06/12-grace-after-leave-probe.md): an own-world load end, out
         // of a session only (live switch `leave_watch`, log only).
         crate::leave_watch::arm(crate::leave_watch::Arm::Load);
-    } else if !active {
-        ACTIVE.store(false, Ordering::Relaxed);
+    } else if !active && ACTIVE.swap(false, Ordering::Relaxed) {
+        // A load starts (spec 2026-12-09b/11, PORT item 180): common event 0's client-load arm ends with its load.
+        crate::solo_rules::story_load_started();
     }
 }
 

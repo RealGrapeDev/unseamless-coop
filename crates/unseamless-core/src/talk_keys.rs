@@ -12,6 +12,10 @@
 //! - Melina's lines (talk ESD 3000) start only on her mirror's own talk script, held while her mirror is coming, at
 //!   most [`MIRROR_WAIT`] ([`melina_start`]);
 //! - talk_watch's identical repeats are counted, not logged one by one ([`Fold`]).
+//!
+//! Spec 2026-12-09b/10 (PORT item 179): a script not updated for [`STALE_FRAMES`] frames leaves its key
+//! ([`Registry::prune`]); a key's END is held only for another script still in the registry ([`Registry::others_live`]);
+//! the live scripts per owner are counted for the same-owner probe ([`Registry::live_by_owner`]).
 
 use std::time::Duration;
 
@@ -83,6 +87,12 @@ pub fn melina_start(her: Option<usize>, coming: bool, ti: usize, waited: Duratio
     }
 }
 
+/// docs/plans/2026-12-09b/10 decision 1 (PORT item 179, under `talk_key_owner`): a script not updated for this many
+/// frames leaves its key ([`Registry::prune`]).
+pub const STALE_FRAMES: u32 = 120;
+/// Decision 2's probe: a script updated within this many frames counts as live ([`Registry::live_by_owner`]).
+pub const LIVE_FRAMES: u32 = 30;
+
 /// One talk script of an (ESD, block) in this load: its address, its owner handle and the entity found for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Script {
@@ -91,6 +101,8 @@ pub struct Script {
     pub entity: u32,
     /// The handle named a character (whatever its entity id).
     pub chr: bool,
+    /// Spec 2026-12-09b/10: the frame of its last update.
+    pub seen_frame: u32,
 }
 
 /// What [`Registry::note`] answers.
@@ -102,11 +114,33 @@ pub struct Noted {
     pub shared: Option<Vec<u32>>,
 }
 
-/// The talk scripts seen per (ESD, block) in a load, in the order they first updated (pure).
+/// A script in its key's list with the order it got when it was noted (kept when an earlier one is pruned).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry {
+    s: Script,
+    order: usize,
+}
+
+impl Entry {
+    fn tag(&self) -> u32 {
+        owner_tag(self.s.entity, self.order)
+    }
+}
+
+/// One (ESD, block)'s scripts and the order the next new one gets.
+#[derive(Clone, Debug)]
+struct KeyList {
+    key: (i32, u32),
+    list: Vec<Entry>,
+    next: usize,
+}
+
+/// The talk scripts seen per (ESD, block) in a load, in the order they first updated (pure). Spec 2026-12-09b/10: a
+/// script that stops updating leaves after [`STALE_FRAMES`]; one that returns later is noted again with a new order.
 #[derive(Clone, Debug, Default)]
 pub struct Registry {
     load: u32,
-    keys: Vec<((i32, u32), Vec<Script>)>,
+    keys: Vec<KeyList>,
 }
 
 impl Registry {
@@ -114,13 +148,37 @@ impl Registry {
         Registry { load: 0, keys: Vec::new() }
     }
 
-    /// The entity cached for `script` with this owner `handle` in `load`, if it was looked up.
-    pub fn cached(&self, load: u32, key: (i32, u32), script: usize, handle: u64) -> Option<(u32, bool)> {
+    fn list(&self, load: u32, key: (i32, u32)) -> Option<&[Entry]> {
         if load != self.load {
             return None;
         }
-        let (_, list) = self.keys.iter().find(|(k, _)| *k == key)?;
-        list.iter().find(|s| s.script == script && s.handle == handle).map(|s| (s.entity, s.chr))
+        self.keys.iter().find(|k| k.key == key).map(|k| k.list.as_slice())
+    }
+
+    /// The entity cached for `script` with this owner `handle` in `load`, if it was looked up.
+    pub fn cached(&self, load: u32, key: (i32, u32), script: usize, handle: u64) -> Option<(u32, bool)> {
+        self.list(load, key)?.iter().find(|e| e.s.script == script && e.s.handle == handle).map(|e| (e.s.entity, e.s.chr))
+    }
+
+    /// Spec 2026-12-09b/10 decision 1: drop every script of `load` not updated for [`STALE_FRAMES`] frames by `frame`
+    /// (the rest keep their order); answers the dropped ones: (key, script, frames since its last update).
+    pub fn prune(&mut self, load: u32, frame: u32) -> Vec<((i32, u32), usize, u32)> {
+        let mut dropped = Vec::new();
+        if load != self.load {
+            return dropped;
+        }
+        for k in &mut self.keys {
+            let key = k.key;
+            k.list.retain(|e| {
+                let idle = frame.wrapping_sub(e.s.seen_frame);
+                if idle >= STALE_FRAMES {
+                    dropped.push((key, e.s.script, idle));
+                }
+                idle < STALE_FRAMES
+            });
+        }
+        self.keys.retain(|k| !k.list.is_empty());
+        dropped
     }
 
     /// Note `script`'s owner (`entity` 0: no character, or not looked up), and answer its tag. A load starts a new list.
@@ -129,50 +187,75 @@ impl Registry {
             self.load = load;
             self.keys.clear();
         }
-        let i = match self.keys.iter().position(|(k, _)| *k == key) {
+        let i = match self.keys.iter().position(|k| k.key == key) {
             Some(i) => i,
             None => {
                 if self.keys.len() >= REGISTRY_KEYS_MAX {
                     self.keys.remove(0);
                 }
-                self.keys.push((key, Vec::new()));
+                self.keys.push(KeyList { key, list: Vec::new(), next: 0 });
                 self.keys.len() - 1
             }
         };
-        let list = &mut self.keys[i].1;
-        let mut shared = None;
-        let order = match list.iter().position(|x| x.script == s.script) {
-            Some(o) => {
-                list[o] = s;
-                o
+        let k = &mut self.keys[i];
+        let mut joined = false;
+        let order = match k.list.iter().position(|e| e.s.script == s.script) {
+            Some(p) => {
+                k.list[p].s = s;
+                k.list[p].order
             }
-            None if list.len() < REGISTRY_SCRIPTS_MAX => {
-                list.push(s);
-                if list.len() >= 2 {
-                    shared = Some(Vec::new());
-                }
-                list.len() - 1
+            None if k.list.len() < REGISTRY_SCRIPTS_MAX => {
+                let order = k.next;
+                k.next += 1;
+                k.list.push(Entry { s, order });
+                joined = k.list.len() >= 2;
+                order
             }
             None => REGISTRY_SCRIPTS_MAX,
         };
-        if shared.is_some() {
-            shared = Some(list.iter().enumerate().map(|(o, x)| owner_tag(x.entity, o)).collect());
-        }
+        let shared = joined.then(|| k.list.iter().map(Entry::tag).collect());
         Noted { tag: owner_tag(s.entity, order), shared }
     }
 
     /// Whether some script of `key` in `load` has the owner `tag` (a received line's owner is known here).
     pub fn has_owner(&self, load: u32, key: (i32, u32), tag: u32) -> bool {
-        load == self.load
-            && self.keys.iter().any(|(k, list)| *k == key && list.iter().enumerate().any(|(o, x)| owner_tag(x.entity, o) == tag))
+        self.list(load, key).is_some_and(|list| list.iter().any(|e| e.tag() == tag))
     }
 
-    /// The first script of `key` seen in `load`.
+    /// The first script of `key` seen in `load` (of those still in the registry).
     pub fn first(&self, load: u32, key: (i32, u32)) -> Option<usize> {
-        if load != self.load {
-            return None;
+        self.list(load, key)?.first().map(|e| e.s.script)
+    }
+
+    /// How many scripts `key` holds in `load`.
+    pub fn scripts(&self, load: u32, key: (i32, u32)) -> usize {
+        self.list(load, key).map_or(0, <[Entry]>::len)
+    }
+
+    /// Spec 2026-12-09b/10 decision 2: per owner tag (in the scripts' order), how many scripts of `key` were updated
+    /// within `window` frames of `frame`.
+    pub fn live_by_owner(&self, load: u32, key: (i32, u32), frame: u32, window: u32) -> Vec<(u32, usize)> {
+        let mut out: Vec<(u32, usize)> = Vec::new();
+        for e in self.list(load, key).unwrap_or_default() {
+            if frame.wrapping_sub(e.s.seen_frame) > window {
+                continue;
+            }
+            match out.iter_mut().find(|(t, _)| *t == e.tag()) {
+                Some((_, n)) => *n += 1,
+                None => out.push((e.tag(), 1)),
+            }
         }
-        self.keys.iter().find(|(k, _)| *k == key).and_then(|(_, list)| list.first()).map(|s| s.script)
+        out
+    }
+
+    /// Spec 2026-12-09b/10 decision 1 (the END): whether another script than `script` of `key` with the owner `tag` (0:
+    /// any owner, the key's tag with no owner) is still in the registry at `frame` (updated within [`STALE_FRAMES`]).
+    pub fn others_live(&self, load: u32, key: (i32, u32), tag: u32, script: usize, frame: u32) -> bool {
+        self.list(load, key).is_some_and(|list| {
+            list.iter().any(|e| {
+                e.s.script != script && frame.wrapping_sub(e.s.seen_frame) < STALE_FRAMES && (tag == 0 || e.tag() == tag)
+            })
+        })
     }
 }
 
@@ -257,12 +340,12 @@ mod tests {
     fn two_scripts_of_one_key_are_two_owners() {
         let mut r = Registry::default();
         let key = (314_001_110, 0x0b0a_0000);
-        let a = r.note(5, key, Script { script: 0xa0, handle: 1, entity: 11_100_700, chr: true });
+        let a = r.note(5, key, Script { script: 0xa0, handle: 1, entity: 11_100_700, chr: true, seen_frame: 0 });
         assert_eq!(a, Noted { tag: 11_100_700, shared: None });
-        let b = r.note(5, key, Script { script: 0xb0, handle: 2, entity: 0, chr: false });
+        let b = r.note(5, key, Script { script: 0xb0, handle: 2, entity: 0, chr: false, seen_frame: 0 });
         assert_eq!(b, Noted { tag: ORDER_TAG | 1, shared: Some(vec![11_100_700, ORDER_TAG | 1]) });
         // Seen again: no new shared line, the cache answers.
-        assert_eq!(r.note(5, key, Script { script: 0xb0, handle: 2, entity: 0, chr: false }).shared, None);
+        assert_eq!(r.note(5, key, Script { script: 0xb0, handle: 2, entity: 0, chr: false, seen_frame: 0 }).shared, None);
         assert_eq!(r.cached(5, key, 0xa0, 1), Some((11_100_700, true)));
         assert_eq!(r.cached(5, key, 0xa0, 9), None, "another handle is looked up again");
         assert!(r.has_owner(5, key, 11_100_700));
@@ -270,7 +353,84 @@ mod tests {
         assert_eq!(r.first(5, key), Some(0xa0));
         // A load starts over.
         assert_eq!(r.cached(6, key, 0xa0, 1), None);
-        assert_eq!(r.note(6, key, Script { script: 0xb0, handle: 2, entity: 0, chr: false }).tag, ORDER_TAG);
+        assert_eq!(r.note(6, key, Script { script: 0xb0, handle: 2, entity: 0, chr: false, seen_frame: 0 }).tag, ORDER_TAG);
+    }
+
+    fn at(script: usize, entity: u32, frame: u32) -> Script {
+        Script { script, handle: script as u64, entity, chr: entity != 0, seen_frame: frame }
+    }
+
+    #[test]
+    fn a_stale_script_leaves_the_key() {
+        let mut r = Registry::default();
+        let key = (2000, 0x3c2a_2500);
+        r.note(7, key, at(0xa0, 0, 0));
+        r.note(7, key, at(0xb0, 0, 10));
+        assert_eq!(r.prune(7, 119), vec![]);
+        // 0xa0 last updated at frame 0: gone at frame 120; 0xb0 keeps its order (its tag o1).
+        assert_eq!(r.prune(7, 120), vec![(key, 0xa0, 120)]);
+        assert_eq!(r.scripts(7, key), 1);
+        assert_eq!(r.first(7, key), Some(0xb0));
+        assert!(r.has_owner(7, key, ORDER_TAG | 1));
+        assert!(!r.has_owner(7, key, ORDER_TAG));
+        assert_eq!(r.note(7, key, at(0xb0, 0, 121)).tag, ORDER_TAG | 1);
+        // Another load's prune changes nothing; a key left empty is gone.
+        assert_eq!(r.prune(8, 1000), vec![]);
+        assert_eq!(r.prune(7, 300), vec![(key, 0xb0, 179)]);
+        assert_eq!(r.scripts(7, key), 0);
+        assert_eq!(r.first(7, key), None);
+    }
+
+    #[test]
+    fn a_returning_script_is_noted_again() {
+        let mut r = Registry::default();
+        let key = (2000, 0x3c2a_2500);
+        r.note(7, key, at(0xa0, 0, 0));
+        r.note(7, key, at(0xb0, 0, 100));
+        assert_eq!(r.prune(7, 130), vec![(key, 0xa0, 130)]);
+        // 0xa0 updates again: a new script with a new order (o2), and the key's owners are said again.
+        let back = r.note(7, key, at(0xa0, 0, 131));
+        assert_eq!(back, Noted { tag: ORDER_TAG | 2, shared: Some(vec![ORDER_TAG | 1, ORDER_TAG | 2]) });
+        // An entity's tag does not change.
+        let mut r = Registry::default();
+        r.note(7, key, at(0xa0, 1_042_370_100, 0));
+        assert_eq!(r.prune(7, 200).len(), 1);
+        assert_eq!(r.note(7, key, at(0xa0, 1_042_370_100, 201)).tag, 1_042_370_100);
+    }
+
+    #[test]
+    fn live_by_owner_counts_only_recent_updates() {
+        let mut r = Registry::default();
+        let key = (2000, 0x3c2a_2500);
+        let e = 1_042_370_100;
+        r.note(7, key, at(0xa0, e, 0));
+        r.note(7, key, at(0xb0, e, 90));
+        r.note(7, key, at(0xc0, e, 100));
+        r.note(7, key, at(0xd0, 0, 100));
+        assert_eq!(r.scripts(7, key), 4);
+        // At frame 110: 0xa0 is 110 frames old (still in the registry, not live), the others live.
+        assert_eq!(r.live_by_owner(7, key, 110, LIVE_FRAMES), vec![(e, 2), (ORDER_TAG | 3, 1)]);
+        assert_eq!(r.live_by_owner(7, key, 125, LIVE_FRAMES), vec![(e, 1), (ORDER_TAG | 3, 1)]);
+        assert_eq!(r.live_by_owner(8, key, 110, LIVE_FRAMES), vec![]);
+    }
+
+    #[test]
+    fn end_ignores_pruned_scripts() {
+        let mut r = Registry::default();
+        let key = (2000, 0x3c2a_2500);
+        let e = 1_042_370_100;
+        r.note(7, key, at(0xa0, e, 0));
+        r.note(7, key, at(0xb0, e, 50));
+        // 0xb0 goes idle: 0xa0 (same owner) still counts at frame 100, not at 120 (no update for 120 frames).
+        assert!(r.others_live(7, key, e, 0xb0, 100));
+        assert!(!r.others_live(7, key, e, 0xb0, 120));
+        r.prune(7, 120);
+        assert!(!r.others_live(7, key, e, 0xb0, 121));
+        // Another owner's script never holds this owner's END; tag 0 (no owner) counts any script.
+        r.note(7, key, at(0xc0, 11_000_100, 121));
+        assert!(!r.others_live(7, key, e, 0xb0, 122));
+        assert!(r.others_live(7, key, 0, 0xb0, 122));
+        assert!(r.others_live(7, key, 0, 0xc0, 122), "0xb0 is still in the registry");
     }
 
     #[test]

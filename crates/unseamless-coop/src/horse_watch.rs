@@ -87,6 +87,10 @@ struct State {
     traces: Vec<RideTrace>,
     /// The last 0x12 kind per rider and when (the trace line's "since its previous kind").
     last_kinds: HashMap<usize, (u8, Instant)>,
+    /// Spec 2026-12-09b/07 decision 3: this game's player's whistle bit (PlayerIns +0x69C bit 5) last frame, and a use
+    /// whose outcome is read [`WHISTLE_LOOK`] later (when, the horse handle then).
+    whistle_bit: bool,
+    whistle_used: Option<(Instant, u64)>,
 }
 
 /// The most "another player's horse" lines per rider and load (spec 2026-12-07b/04 item 2: test 8 wrote 45 on the
@@ -168,6 +172,10 @@ struct After {
     done: u8,
     /// The rider's physics position at the summon (horse_origin_probe's `far`).
     rider_at: Option<[f32; 3]>,
+    /// Spec 2026-12-09b/07 decision 1: the distance checks run (`horse_origin_fix` was on at the summon), and the far
+    /// horse's ride was ended already.
+    fix: bool,
+    ended: bool,
 }
 
 /// The load a line names (pure): `world_load::seq` in the world; while this game loads (its main player not active)
@@ -1050,6 +1058,7 @@ fn frame() {
     }
     let Ok(mut guard) = STATE.lock() else { return };
     let state = guard.get_or_insert_with(State::default);
+    whistle_watch(state, main, own_handle, |handle| lookup_in(base, wcm, handle));
     // A rider gone from this game: its unwritten changes are said now (its count would be lost with it).
     state.logged.retain(|a, lines| {
         let keep = others.contains(a);
@@ -1147,6 +1156,14 @@ fn frame() {
             if probe {
                 fields_line(state, ctx.key, horse, rider, "before summon", rider_at, false);
             }
+            // Spec 2026-12-09b/07 decision 1: the horse takes its rider's ground (the game's block-change step) first.
+            let fix = crate::solo_rules::live_horse_origin_fix();
+            if fix {
+                let text = origin_fix(base, main, rider, horse);
+                if origin_line() {
+                    log::info!("{text}");
+                }
+            }
             let summoned = summon(base, rider, horse);
             if probe {
                 fields_line(state, ctx.key, horse, rider, "after summon", rider_at, false);
@@ -1166,7 +1183,7 @@ fn frame() {
                     retries: 0,
                 });
             }
-            state.after.push(After { rider, handle: peek::<u64>(handle_at as usize), at: Instant::now(), done: 0, rider_at });
+            state.after.push(After { rider, handle: peek::<u64>(handle_at as usize), at: Instant::now(), done: 0, rider_at, fix, ended: false });
         }
     }
     if probe {
@@ -1179,6 +1196,11 @@ fn frame() {
         if a.at.elapsed().as_secs_f32() < *due {
             keep.push(a);
             continue;
+        }
+        let mut a = a;
+        if a.fix && !a.ended && others.contains(&a.rider) {
+            let horse = lookup(wcm, a.handle);
+            a.ended = far_check(base, state, ctx.key, a.rider, horse, a.at.elapsed());
         }
         if check_writes(*due, probe) {
             let horse = lookup(wcm, a.handle);
@@ -1263,6 +1285,150 @@ fn watch_summoned(state: &mut State, others: &[usize], lookup: impl Fn(u64) -> u
         }
         true
     });
+}
+
+// ---- docs/plans/2026-12-09b/07-riding-copies-in-place.md (PORT item 176) ------------------------------------------
+//
+// Research (static analysis of 2.7.2.0, read-only): R1: a character's block words (+0x30/+0x34, +0x38/+0x3C) and its
+// chunk position (the re-base through its vtable +0x170) are written by the block-change step `0x1403F67E0(chr, ground
+// hit)`; the hit a character stands on is named by its +0x2C0 (an id, low word -1 for none) and resolved by
+// `0x1403EFC40(chr)` (mov rcx,[rcx+2C0h]; jmp to the hit lookup `0x14062F360`; null when not loaded). The ride link
+// `0x140479980` calls exactly `0x1403F67E0(rider, 0x1403EFC40(horse))` every frame of a ride: the setter is that pair,
+// here the other way round (the horse takes its rider's ground) once, before the summon. R2: the rider copy's own ground
+// comes with its samples (the sync reader runs the same step), so only the horse needs it; when the rider has none yet,
+// this game's own player's ground is the place the summon puts both.
+
+/// The ground a character stands on (`mov rcx,[rcx+2C0h]; jmp` the hit lookup: 12 bytes, its rel32 fixed in the image).
+const GROUND_OF_OFFSET: usize = 0x1_403e_fc40 - 0x1_4000_0000;
+const GROUND_OF_PROLOGUE: [u8; 12] = [0x48, 0x8B, 0x89, 0xC0, 0x02, 0x00, 0x00, 0xE9, 0x14, 0xF7, 0x23, 0x00];
+/// The block-change step (called, not hooked: `push rbp/rsi/rdi/r12-r15; lea rbp,[rsp-27h]`).
+const BLOCK_CHANGE_OFFSET: usize = 0x1_403f_67e0 - 0x1_4000_0000;
+const BLOCK_CHANGE_PROLOGUE: [u8; 16] = [0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24];
+/// A character's ground hit id (low word -1: none).
+const GROUND_HIT: usize = 0x2c0;
+/// The origin-fix lines a session.
+const ORIGIN_LINES_MAX: u32 = 60;
+static ORIGIN_LINES: AtomicU32 = AtomicU32::new(0);
+
+fn origin_line() -> bool {
+    take_line(&ORIGIN_LINES, ORIGIN_LINES_MAX, "horse_watch: horse_origin_fix lines")
+}
+
+/// The ground hit a character stands on, through the game's own resolve (0: none or not loaded). Game thread.
+fn ground_of(base: usize, chr: usize) -> usize {
+    if chr < 0x10000 || peek::<u32>(chr + GROUND_HIT) == u32::MAX || !code_reads(base + GROUND_OF_OFFSET, &GROUND_OF_PROLOGUE) {
+        return 0;
+    }
+    // SAFETY: the byte-checked resolve the ride link calls on a horse each frame (it reads the character's +0x2C0 and
+    // looks the hit up; no write), on a live character of this frame's player set or its looked-up horse, game thread.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> usize>(base + GROUND_OF_OFFSET)(chr) }
+}
+
+/// A character's block word and chunk as text.
+fn origin_text(chr: usize) -> String {
+    let c = [peek::<f32>(chr + CHUNK_POSITION), peek::<f32>(chr + CHUNK_POSITION + 4), peek::<f32>(chr + CHUNK_POSITION + 8)];
+    format!("block {:#x} chunk {}", peek::<u32>(chr + BLOCK_ID), pos_text(Some(c)))
+}
+
+/// Decision 1: before the summon, the horse copy takes its rider's ground (or this game's own player's) through the
+/// game's block-change step when its block word differs from the rider's. Returns the line.
+fn origin_fix(base: usize, main: usize, rider: usize, horse: usize) -> String {
+    use unseamless_core::motion::flip::{OriginFrom, origin_from};
+    let before = origin_text(horse);
+    let rider_ground = ground_of(base, rider);
+    let own_ground = ground_of(base, main);
+    let from = origin_from(peek::<u32>(horse + BLOCK_ID), peek::<u32>(rider + BLOCK_ID), rider_ground != 0, own_ground != 0);
+    let (hit, whose) = match from {
+        OriginFrom::Same => return format!("horse_origin_fix: horse {horse:#x} already in its rider's block ({before}); nothing set"),
+        OriginFrom::Unknown => {
+            return format!(
+                "horse_origin_fix: horse {horse:#x} {before}, rider {}: no ground known for the rider or this game's player; left as it is",
+                origin_text(rider)
+            );
+        }
+        OriginFrom::Rider => (rider_ground, "the rider's"),
+        OriginFrom::OwnPlayer => (own_ground, "this game's own player's"),
+    };
+    if !code_reads(base + BLOCK_CHANGE_OFFSET, &BLOCK_CHANGE_PROLOGUE) {
+        return format!("horse_origin_fix: horse {horse:#x} {before}: the block-change step does not read as charted; not set");
+    }
+    // SAFETY: the byte-checked block-change step with the shapes the ride link uses (a character and a resolved ground
+    // hit, non-null), on the game thread before the summon; the horse is the rider's own looked-up horse copy.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize)>(base + BLOCK_CHANGE_OFFSET)(horse, hit) };
+    format!(
+        "horse_origin_fix: horse {horse:#x} {before} -> {} ({whose} ground; rider {}, own player {}), set via the block-change step 0x1403F67E0",
+        origin_text(horse),
+        origin_text(rider),
+        origin_text(main)
+    )
+}
+
+/// Decision 1's checks at 0.1 / 0.25 / 0.5 s (and later ones while the horse is inactive): the horse-rider distance, and
+/// past 0.5 s a far horse's ride ended through the game's own end request. Returns whether the ride was ended.
+fn far_check(base: usize, state: &mut State, key: (u32, bool), rider: usize, horse: usize, since: Duration) -> bool {
+    if !is_active(horse) || !is_active(rider) {
+        if origin_line() {
+            log::info!("horse_origin_fix: horse at {} s: not active yet (horse {}, rider {})", secs_text(since.as_secs_f32()), is_active(horse), is_active(rider));
+        }
+        return false;
+    }
+    let d = match (state.physics_at(horse, key), state.physics_at(rider, key)) {
+        (Some(h), Some(r)) => distance(h, r),
+        _ => f32::NAN,
+    };
+    let far = unseamless_core::motion::flip::horse_far(d, since);
+    let ended = if far { Some(request_ride_end(base, rider)) } else { None };
+    if origin_line() {
+        let what = match ended {
+            None => "ride kept".to_string(),
+            Some(Ok(raw)) => format!("ride ended (far horse): yes (rider node state {raw})"),
+            Some(Err(why)) => format!("ride ended (far horse): no ({why}); looked at again at the next check"),
+        };
+        log::info!(
+            "horse_origin_fix: at {} s horse-rider distance {d:.1} m (horse {}, rider {}); {what}",
+            secs_text(since.as_secs_f32()),
+            origin_text(horse),
+            origin_text(rider)
+        );
+    }
+    matches!(ended, Some(Ok(_)))
+}
+
+/// Decision 3's probe: this game's player's whistle (PlayerIns +0x69C bit 5, the summon's special-effect state as the
+/// game kept it last frame) rising is a use; [`WHISTLE_LOOK`] later its outcome (the own horse found and active).
+const WHISTLE_BYTE: usize = 0x69c;
+const WHISTLE_BIT: u8 = 0x20;
+const WHISTLE_LOOK: Duration = Duration::from_millis(1500);
+const WHISTLE_LINES_MAX: u32 = 20;
+static WHISTLE_LINES: AtomicU32 = AtomicU32::new(0);
+
+fn whistle_watch(state: &mut State, main: usize, own_handle: u64, lookup: impl Fn(u64) -> usize) {
+    if !is_active(main) {
+        state.whistle_bit = false;
+        state.whistle_used = None;
+        return;
+    }
+    let bit = peek::<u8>(main + WHISTLE_BYTE) & WHISTLE_BIT != 0;
+    if bit && !state.whistle_bit {
+        state.whistle_used = Some((Instant::now(), own_handle));
+    }
+    state.whistle_bit = bit;
+    let Some((at, handle)) = state.whistle_used else { return };
+    if at.elapsed() < WHISTLE_LOOK {
+        return;
+    }
+    state.whistle_used = None;
+    let horse = if handle == 0 || handle == u64::MAX { 0 } else { lookup(handle) };
+    let outcome = if is_active(horse) && peek::<u8>(horse + 0x20) == 0 { "summoned" } else { "refused" };
+    if take_line(&WHISTLE_LINES, WHISTLE_LINES_MAX, "horse_watch: whistle lines") {
+        log::info!(
+            "melina_share: whistle used: outcome {outcome} (own horse {}), horse handle +0x950 {handle:#x}, {}, this player's ride node state {}; {}",
+            if horse < 0x10000 { "not found".to_string() } else { chr_state(horse) },
+            crate::flag_sync::whistle_flags_text(),
+            peek::<i32>(ride_node(main) + NODE_STATE),
+            crate::flag_sync::whistle_given_text()
+        );
+    }
 }
 
 /// The game's own main-player summon, for a remote rider whose mount is pending.

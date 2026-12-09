@@ -9766,3 +9766,577 @@ below).
       `spectate_items::tests::the_ammo_slots_are_the_steps_loop`; `solo_rules::live_default_tests::
       spectate_swap_highlight_ends_the_table`.
     - **Still unknown:** the highlight's trigger (R5; the own-slot probe).
+170. **A quit to the title leaves the co-op session the game's own way first (2026-12-09, built, NOT run in game; spec
+    docs/plans/2026-12-09b/01-quit-to-title-leaves-first.md, live switch 227 `title_leave`, stamp
+    `[defaults 2026-12-09l]`).**
+    - **Research (static, read-only).** R1: the in-game step's update `0x140AFBEB0` starts the map exit (+0x12A 0 -> 5)
+      on a warp request (GameMan +0x10), the ending flags (GameMan +0xB7C / +0xB7D), the system menu's request byte
+      `[[CSMenuMan 0x143D72840]+8]+0x5D`, a state-2 request or the fatal byte. It writes the exit kind
+      `[[0x143D74F28]+0x10]+0x180 = 3` for a warp (`0x140AFC3E1`) and `= 4` only for the menu's request (`0x140AFC42F`);
+      no other writer stores 4 (1/2/3 elsewhere, the reset to 0 at `0x140A33076`). The menu byte is set to 1 only by
+      a menu callback (`0x1407A4BD0`, built by the pause menu's two quit sequences). So kind 4 written in an exit's
+      first frame (or with the menu byte set) is the title return, read before the exit's leave. R4: the leave at
+      caller rva 0xb07b5f is the TestNetStep destructor's (`0x140B07910`, member count above 0 and lobby state not 4
+      or 7), the same code on host and guest: yes. R2: the step after `~MoveMapStep` on a quit is not charted (the
+      fallback needs only that no MoveMapStep is built). R3: Return to Desktop is the same menu request byte and exit
+      kind by the code; not proven live. Logs (builds 13-26, 122 warps and death loads): `~MoveMapStep` to the next
+      MoveMapStep 0.32-0.93 s, so by the stop rule the fallback's window is 1.5 s, not 1.0 s.
+    - **The change.** core title_leave.rs (pure): `is_title_exit`, `passes_at_cleanup` (5 s window, once per exit),
+      `title_leave_due` (Signal / NoNewLoad, once), `FALLBACK_WAIT_MS` 1500. join_speed.rs: at the in-game update's
+      entry the exit kind is kept on in-world frames and read with the menu byte and the warp request on the exit's
+      first frame (guards `EXIT_KIND_TITLE_PROLOGUE` 0x140AFC424 and `MENU_TITLE_REQUEST_PROLOGUE` 0x1407A4C07; a
+      mismatch leaves the fallback alone); flag 2000's setter calls (MoveMapStep's constructor on, destructor off) are
+      stamped from flag_sync's setter hook before its session gate (atomics). stay_connected.rs: site A (atomics only)
+      lets a title exit's leave run vanilla (switch on) before the one-shot pass-through; the tick writes the map exit
+      line and runs `session_actions::leave_session_now("return to title")`, or for the fallback
+      `leave_session_now("title fallback")` (its `allow_next_leave` lets the game's leave through) and
+      `session_probe::close_game_p2p` (CloseP2PSessionWithUser, +0x20 of the game's ISteamNetworking006) per member.
+      solo_rules.rs: `last_warp_request` (the warp core's hook) for the line; switch 227 and the new end pin
+      `title_leave_ends_the_table` (the old one renamed `spectate_swap_highlight_sits_after_spectate_ammo`; the
+      tests' references updated). session_probe.rs: the MEMBER-RESET line gains `thread {id}, live peer: last packet
+      {s} ago`. crashdump.rs: an `st[n]` entry between two verified game return sites (the bytes before end in a
+      call) is marked `stale (inside a game frame's locals)`.
+    - **Deviation.** On a title signal the game's own leave runs first (at site A, where only atomics are used) and the
+      goodbye and side-channel close follow on the next tick (`leave_session_now`, whose game leave is then already
+      under way: no second call). Final pass: site A passes a title leave only for a game in a session as of the last
+      frame (`world_mirror::in_session`, an atomic); a solo quit keeps build 26's path (no goodbye, no leave line). Lines: `stay-connected: map exit Cleanup leave - requester rva ... - suppressed |
+      passed: return to title`, `join_speed: map exit started - exit kind ...`, `session: return to title detected
+      ...`, `session: ~MoveMapStep with no new map load in 1.5 s after a suppressed leave - leaving now (fallback)`.
+    - **Tests.** `title_leave::tests` (6: a warp never leaves, a quit leaves once, a title signal leaves at Cleanup and
+      once, switch off never, only the menu's request is a title exit, the window clears every logged warp);
+      `crashdump::tests::stale_slots_lie_between_game_return_sites`; `solo_rules::live_default_tests::
+      title_leave_ends_the_table`. F10 and both title paths share `leave_session_now`.
+    - **Still unknown:** R2's title step; R3 live; the destroyed object (not needed if the leave comes first).
+171. **The Chapel: the host's immortality, not 4290, is what is skipped (2026-12-09, built, NOT run in game; spec
+    docs/plans/2026-12-09b/02-chapel-immortality-skipped.md, live switch 214 `scripted_loss_host_dies` kept: same
+    index, no stamp).**
+    - **Research (static, read-only).** R a: the bank 2004 handler `0x140569740` answers al = 1 when it ran an
+      instruction (0 for an unknown index); case 12 (`0x140569B25`) resolves the target, calls the setter
+      `0x1405E2BD0(target, enabled)` and the common tail (bookkeeping); draw_watch's Retn probe can answer 1 without the
+      original. R b: for one character the setter jumps to `0x1405F5EF0`, which sets bit 7 of byte +0x19A of
+      `[[ChrIns+0x190]+0]` (the data module; unnamed in the SDK) and nothing else. R c: args entity u32 at +0, enabled
+      byte at +4. R d: not dumped here (the 2004[12] line in 0xa010000 shows any other).
+    - **The change.** core wipe.rs: `IMMORTALITY_EVENT` 10010031, `chapel_immortality_skip` (bank 2004, index 12,
+      entity 10000, enabled, host lobby, `scripted_loss_veto`). draw_watch.rs: in the Chapel and a session with 214 on,
+      the 2004 hook reads the running 2004[12]'s event and args and, when boss_rules skips it, answers 1 without the
+      original. boss_rules.rs: `immortality_instruction` (the per-load 2004[12] lines, the skip line, `take_loss_veto`),
+      the put-back (bit 7 written on this game's player, guard `IMMORTAL_WRITE_PROLOGUE` 0x1405F5F08; without it, no
+      put-back and the loss is the game's at the host's death), `host immortality on|off`, `10010030 fired by
+      hp==1|dead`. solo_rules.rs: the 4290 veto and its `ret` constants removed (the apply runs; R1's param line kept);
+      214's text names 2004[12].
+    - **Deviation.** The put-back writes the setter's own bit on this game's player instead of calling the setter
+      (the setter needs the event's resolved target handle, which a frame tick does not have); the write is the same.
+    - **Tests.** `wipe::tests::only_the_chapel_immortality_on_the_host_is_skipped`; `the_host_dies_while_the_partner_
+      fights` drives the skip; `alone_the_loss_is_vanilla`, `a_wipe_releases_the_hold` unchanged.
+    - **Still unknown:** whether the skip leaves 10010031 consistent in every later step (its off instruction still
+      runs and is harmless).
+172. **A guest's walk-in on a distance boss: the copy's block from a field the game keeps for copies (2026-12-09, built,
+    NOT run in game; spec docs/plans/2026-12-09b/03-margit-reads-the-copy-block.md, live switch 195
+    `boss_start_distance` kept: same index, no stamp).**
+    - **Research.** R1 (live, answered by the probe line, which ships): whether a remote copy's `ChrIns.block_id` /
+      `block_id_override` is set inside a legacy dungeon (m10). Known: build 26 read the copy's
+      `PlayerIns.current_block_id` as 0xffffffff on the host (the field is kept for the main player only; the host's
+      own read 0xa010000 worked), and horse_watch read real `ChrIns.block_id`s of a remote rider in the open world
+      (0x3c2a2500, and the large-tile 0x3c0a0902). R2 (by the code, read-only): `nearby::same_chunk` does NOT accept a
+      large-tile id against a small-tile event block (it needs one scale); hence `nearby::same_place` (one chunk, or a
+      larger tile of the same area holding the smaller tile or a neighbour: the small grid shifted right by the scale
+      difference). An m10 copy compares by the exact block (0x0a000000), as before. Stop rule not needed: with the
+      fields unset in m10 the word block decides (decision 2 alone), which is built in.
+    - **The change.** core boss_start.rs: `copy_block_of` (block_id, else override, else origin; 0 and 0xffffffff
+      unreadable), `CopyPlace` (`at_event`: the copy's block by `same_place`, else the guest's word block, else the
+      position; `needs_position`, `near_by_position` with `POSITION_SLACK_M` 5 m), `PlaceSource`;
+      `accept_distance_word` takes the `CopyPlace`; `DistanceLatch::rearm`. core nearby.rs: `same_place`. coop
+      boss_start.rs: `CopyBlock` / `copy_block` (the one helper), `copy_place` returns the fields, status and physics
+      position, `with_entity` (a character by event entity id over the character sets, plain reads) and
+      `entity_position` (both blocks unreadable: the copy within the test's radius of its other entity, 10000850 for
+      Margit), the probe line `boss_start: copy place of {peer} for {event}: current_block_id ... chr block ...
+      override ... origin ... status ... alive ... -> used {chr|word|position|none} ...` on every kind 72 word and at
+      the host's start or refusal (not on wait frames; decision-line budget); on a guest a refusal re-arms the event's
+      latch (`boss_start: refusal re-armed {event}`; the next false->true edge sends again, standing inside sends
+      nothing). boss_rules.rs `partner_copy_block` and sign_watch.rs `others_text` use the helper (`same_place`;
+      others_text's distance between the two physics positions, since a copy's `block_position` is the main player's
+      field too).
+    - **Deviation.** The position fallback compares physics positions (both characters in this game's one physics
+      world) with 5 m slack over the radius; the plan named "the event's region", which for a distance start is its
+      other entity. The word format and kind 72 are unchanged (mixed-build safe with build 26 peers).
+    - **Tests.** `boss_start::tests::an_unreadable_copy_block_falls_back_to_the_word`, `the_copy_block_fields_in_order`,
+      `a_refusal_rearms_the_latch`, `a_stale_load_is_refused` (on the new place); `nearby::tests::
+      a_large_tile_holds_its_small_tiles`.
+    - **Still unknown:** whether the copy fields are set in m10 (the probe line's `chr block` answers it).
+173. **The game's summon texts on the host when a guest summons an NPC (2026-12-09, built, NOT run in game; spec
+    docs/plans/2026-12-09b/04-summon-texts-on-the-host.md, inside live switches 177 `guest_npc_signs` and 215
+    `npc_sign_anywhere`: no new switch, no stamp).**
+    - **Research (static, read-only).** Every co-op message reaches the row queue `0x14076F640` from `0x1408122D0`
+      (caller rva 0x812331 in every build 26 line): it passes the menu manager from its global (rcx), the priority
+      (rdx, u16), the force byte (r8), the MenuString (r9) and a constant flag on the stack. No FMG row id reaches the
+      hook. Stop rule: windows are not keyed by row; the soonest-ending window is spent (one stray co-op text can show
+      if another hidden text comes first; its line names the window). The priority is now logged with each row line.
+    - **The change.** coop_messages.rs: `LET_THROUGH` holds up to `WINDOWS_MAX` 4 (until, why) windows
+      (`open_window`, `spend_window`: expired ones first, a full list drops the soonest-ending, a hidden message spends
+      the soonest-ending); lines `coop_messages: window opened {why} ({n} open)` and `... — let through ({why}) row ?`
+      (capped). sign_watch.rs: `on_lua_event` (net_trace's Lua event read, before its log gate: an inbound family
+      0x36 id 4058 on the host with 177 and 215 on opens a 1 s window); the host's summon for a guest opens the 30 s
+      "summoned" window (215 on); decision 4 (owner decision 3): both games watch the NPCs summoned from a sign
+      (`Fellow`, at most 6, every 0.5 s by event entity id through boss_start's `with_entity`, forgotten after 60 s
+      not found) and a death after being seen alive (death flag, or an active character's HP 0) opens a 10 s window
+      for the game's "<NPC> has died" (build 26: 2.5-3.3 s after the NPC's HP read 0); line `sign_summon: summoned NPC
+      {entity} died here - the game's death text is let through`. forward.rs: `own_network_target` no longer drops
+      `coop_messages` (build 26's `unseamless_coop::coop` prefix caught it), and the module ranks first.
+    - **Deviation.** None in behaviour; the death watch reads the NPC by its sign entity id (the summoned NPC's event
+      entity id) with plain reads, no game call.
+    - **Tests.** `coop_messages::tests::a_summon_window_lets_one_message_through_in_time` (updated),
+      `two_windows_let_two_messages_through_in_either_order`; `sign_watch::tests::
+      the_guests_touch_event_opens_the_hosts_window`, `a_summoned_npcs_death_is_seen_once`; `forward::tests::
+      coop_message_lines_are_forwarded`.
+    - **Still unknown:** the guest's own display of these texts (its coop message lines are forwarded now); whether
+      the summoned NPC's character carries the sign's entity id on both games (the death line answers it).
+174. **A guest's parry asks the owner for the reaction its own game picked (2026-12-09, built, NOT run in game; spec
+    docs/plans/2026-12-09b/05-margit-needs-two-parries.md, live switch 228 `parry_two_requests`, stamp `[defaults
+    2026-12-09m]`; owner: Margit "staggered (riposte) after one parry instead of the usual two").**
+    - **Research 1 (static, read-only).** `0x140445FA0` (rcx = the parried's damage module, rdx = the damage struct)
+      picks the reaction: HP 0 with ChrIns +0x1C4 bit 0x20 (and module +0x68's test) -> 9; struct +0x263 -> 7; HP 0 ->
+      2; kind 0x40 -> the damage module's slot +0x50; kind 0x3F -> 0x3EA; else from +0x258..+0x25A / +0x24 / +0x267;
+      then calls `0x140446160` with that id and the direction built from struct +0x1C0 and the victim's position
+      (`0x140405120`). `0x140446160` writes action-flag +0x34 (the pending reaction; skipped only for 99999 with a
+      zero level), +0x1C (`0x140691550`'s byte from struct +0x24 when +0x25F and +0x260 are both clear, from 0
+      otherwise), +0x20 (+0x20C), +0x24/+0x25 (from the attack's param row found by +0x40/+0x44), +0x26/+0x27, +0x30
+      bits 1-2, +0x38 and module +0x50 (+0x1C0); nothing counts parries. Slot +0x50 of `CS::CSEnemyDamageModule`
+      (`0x14044C310`) gives 5, or 0x3F3/0x3F4/0x3F5 when action-flag byte +0x1D0 is 6/7/8. So the vanilla parry
+      block's two requests (slot 9's success path, then slot 7's tail) compute the same id and the second overwrites
+      the first before the per-frame consume (`0x140406080`): **design A (a request before the bytes) changes
+      nothing** and is not built. The parry block (`0x14044B4A0`..`0x14044B57B`, read again): slot 9, then
+      `0x1404455F0` on the PARRIER's damage module (its action-flag +0x40 bit 7 -> +0x210 bit 0 and a behaviour call;
+      the parrier's own side, run on the parrier's game), +0x25E = 0x0101, slot 7, the latch.
+    - **Research 2.** Not needed after A was dropped (no new call, no new prologue).
+    - **Design B (built).** combat_watch's hit hook reads the parried's pending reaction (+0x34) and +0x1D0 at a parry
+      block's slot-7 entry (after slot 9's request); `ParrySeen.parried_reaction` carries it to claim_watch, which sends
+      `claim2 boot seq handle at anim into reaction` (core `claim_text` / `parse_claim`, `FastClaim.reaction`) only while
+      every other game's fresh hello offers `caps::PARRY_REACTION` (64, offered with `PARRY_SOLE` and the switch;
+      build 26's `ALL` 63 masks it off, so a build 26 peer gets `claim1` and never sees `claim2`). parry_sole's apply,
+      after slot 7: `combat::apply_steps(switch, claimed)` / `combat::reaction_pick(own, claimed)`: the claimed id is
+      written into the enemy's pending reaction only when both ids are parried ones (`PARRIED_REACTIONS`) and differ;
+      `Done::Applied` gains `own`, `state`, `picked`.
+    - **Lines.** Both games, every vanilla parry with the switch on (own budget 20/s, 200 a scope): `combat: parry
+      reaction trace enemy {h}: pending after slot9 {r1}, after slot7 {r2} (read N ms later) | none left (N ms later:
+      consumed), parry state {s}, next anim {a} in {ms} ms | none in 3000 ms, parry #{n} on this enemy this fight`
+      (core `ParryTrace`, `count_parry`; at most 8 open, the count per enemy reset at a fight's start or a load). The
+      owner: `combat: parry claim N reaction requests: before bytes none (one request, research R1), after slot7 {own}
+      (parry state {s}); claimed {c} | none (a claim1 word) -> used the claimed {c} | kept its own`.
+    - **Deviation.** The spec's `apply_steps(kind)` is `apply_steps(switch, claimed)`; no "before bytes" request.
+    - **Tests.** `combat::tests::a_claim_with_a_reaction_is_claim2_and_claim1_is_unchanged`,
+      `the_claimed_reaction_is_used_only_over_a_parried_request`, `a_parry_trace_ends_at_the_next_animation`,
+      `the_own_mask_offers_only_what_its_switches_and_hooks_allow`, `a_build24_hello_keeps_vanilla` (updated);
+      `claim_watch::tests::a_claim_carries_the_copys_reaction_only_when_every_game_reads_it`;
+      `solo_rules::live_default_tests::parry_two_requests_ends_the_table` (the new end pin;
+      `title_leave_ends_the_table` renamed `title_leave_sits_after_spectate_swap_highlight`).
+    - **Still unknown:** whether Margit's two-parry rule is behaviour data (HKS / SpEffect) rather than +0x1D0; the
+      trace on the guest's copy answers it (its first parry at 5 / 2008500 = behaviour).
+175. **A guest's scene stalled in its start is aborted; a trip home stalled after Cleanup is probed and told; the host
+    pauses its forced enemy sync for a guest still in a scene (2026-12-09, built, NOT run in game; spec
+    docs/plans/2026-12-09b/06-melina-scene-stall-and-trip-home.md, live switches 229 `cutscene_start_stall`, 230
+    `trip_home_watch`, 231 `scene_busy_pause`, all on, stamp `[defaults 2026-12-09n]`; report: the guest's black screen,
+    the dropped link and Alt+F4 at the first Melina meeting).**
+    - **Research 1 (static, read-only).** The manager's update `0x140AAD0B0` runs the scene at the head of its queue
+      (`[[[man+0xB0]]+0x10]` while +0xB8 counts one; it first ORs the scene's +0xBC with 4 at `0x140AA80A0`) and sets
+      the manager's bits from the scene's +0x130 (0x2 = +0x130 bit 1). The scene is a `CS::CSRemoIns` (vtable
+      `0x142B57058`, its RTTI) whose step table (name and handler pairs filled at `0x1400A1FD0`) reads: Init
+      `0x140AA8690`, Play_Init `0x140AA8790`, Play_WaitSoundRes `0x140AA8F70`, Play_Wait `0x140AA88F0`, Finish
+      `0x140AA8460`, Finish_Wait `0x140AA8590`, DummyForWarp Init / Update / Finish. Between 0x495 and 0x8f the scene
+      sits in Play_WaitSoundRes (it polls its resource's sound readiness `0x140AB48B0`) or in Play_Wait (it polls the
+      movie player's ready answer `0x142678410` before `or [scene+0x130],2` at `0x140AA8D72`). Neither waits on the
+      world-ready check, a menu or a rest gate. Each start step tests the scene's +0xBC bit 0x2 first: Play_WaitSoundRes
+      then ends its step machine (+0x44 = -1), Play_Wait (and Init / Play_Init) go on through `0x140AA90F0` and the
+      scene's vtable +0x30. Play_Wait sets that bit itself when the scene's resource is gone (`0x140AB1F30` null): the
+      game's own abort.
+    - **Research 2.** The skip `0x140A9E5D0` -> `0x140AABC90` needs the manager's bit 0x2 (the scene started); a scene
+      still in its start (0x495) is not touched (the host's skip and the map exit's call at return rva 0xafce38 are the
+      same path). Fallback taken: the abort flag above.
+    - **Research 3.** Not answered statically: no release of a load sitting in Finish was found. Fallback taken: the
+      message, with probe lines carrying the run machine (`0x1409fc150`'s object, noted by its hook through pseudo_multi's
+      ceremony cleanup or session_probe's tracer).
+    - **Research 4.** Not found: the pool's connection is known only inside the close hook (`[conn+0x90]`), and its
+      free list (`[pool+0x20]`) has no count field (a linked list). The pause keys on the busy word alone; the spec's
+      "receive pool {free}/{count}" line is not written.
+    - **Built.** R5 (cutscene_watch `start_stall_frame`, core `cutscene::start_stalled`): a Client whose manager has bit
+      0 without `STARTED_BIT` 0x2 for 1.5 s after the host's end (`R5_AFTER_END`; the end counts only when it came after
+      this scene's play request) or 4 s with no end (`R5_MAX`): `abort_start` walks CSRemo -> manager -> queue -> head
+      -> scene with each pointer checked readable, checks the vtable, and ORs 0x2 into +0xBC (one atomic OR, at most 3
+      writes a scene one second apart, at most 10 attempts); one `coop_messages::show` ("The scene was skipped to keep
+      you connected.") from the next frame's tick. The host and a game alone never run it. Trip home (join_speed
+      `trip_home_frame`, core `cutscene::trip_home_step`): step 19 with no MsbLoad for 5 s -> a probe line a second (at
+      most 30 a stall); at 10 s the message (once): "Your game could not finish returning to your world. Close it
+      (Alt+F4) and start again - nothing is lost."; not counted when the MoveMapStep was destroyed or a title exit
+      started (30 s before the stall or later; `stall_counts`). Busy word (cutscene_watch `busy_word`, core
+      `busy_word_due`): a Client whose scene is busy 1 s after the host's end sends progress kind 77
+      (`KIND_SCENE_BUSY`, id = seconds since the end) once a second, at most 30 a busy stretch. The host
+      (`on_scene_busy`, `busy_stretch`, core `pause_holds`) pauses while a guest's last word is under 2 s old and its
+      stretch under 10 s; enemy_sync then does not force the 0x04 (its words "off (paused: a guest's scene is busy)";
+      the game's own rate stays).
+    - **Deviation.** world_mirror and flag_sync are not paused: they send over our side channel
+      (ISteamNetworkingMessages, channel 0x5543), not the game's receive pool that ran dry; the forced 0x04 is the only
+      send of ours into that pool. The 950 read line (decision 4) has the rest grace, the menu gate, the idle word and
+      the cutscene state; sit, rest age and time change have no reader in this build (said in the line).
+    - **Mixed builds.** Kind 77 is new: a build 26 game logs "unknown progress kind 77" at most 3 lines a session and
+      ignores it; a build 26 guest never sends it. R5 and the trip-home watch act on this game alone.
+    - **Lines.** `cutscene: start stall {s} s in state {bits} (host end seen {s} s ago | none) -> still waiting | closed by
+      R5 (abort, {why}; the scene's step {n}, write {w}) | not closed: {why} (try {n}) | would close by R5
+      (cutscene_start_stall is off)`; `cutscene: this game's scene is still busy {s} s after the host's end ({state}) ->
+      busy word sent`; `cutscene: guest scene busy {s} s after the host's end -> host pauses our sends to {peer}
+      (forced enemy 0x04; at most 10 s)`; `cutscene: the host's pause of its forced enemy sync ended (capped at 10 s |
+      no busy word for 2 s)`; `cutscene: 0x68 read for 950 - rest grace {id at d m | none}, menu gate {x}, idle word
+      {x}, cutscene {state} (...)`; `join_speed: trip home after Cleanup {s} s, no MsbLoad - run machine {seen | not
+      seen or not readable} +0x174 .. +0x1A2; cutscene {state}; map exit {n}; lobby {l} protocol {p}`; `join_speed:
+      trip home stalled 10 s after Cleanup -> the player was told to close the game (shown {b})`.
+    - **Tests.** `cutscene::tests::a_stalled_start_is_closed_after_the_hosts_end_or_four_seconds`,
+      `the_trip_home_watch_probes_after_five_seconds_and_tells_once_at_ten`,
+      `the_busy_word_goes_a_second_after_the_hosts_end_and_the_pause_is_capped`;
+      `cutscene_watch::tests::a_busy_word_within_two_seconds_carries_the_stretch_on`;
+      `join_speed::tests::a_return_to_title_or_a_destroyed_step_is_not_a_stalled_trip_home`;
+      `solo_rules::live_default_tests::scene_busy_pause_ends_the_table` (the new end pin;
+      `parry_two_requests_ends_the_table` renamed `parry_two_requests_sits_after_title_leave`).
+    - **Still unknown:** why the start stalled (sound resource or movie player: R5's line names the scene's step), and
+      what a load sitting in Finish waits on (the probe lines); whether the abort at Play_WaitSoundRes (+0x44 = -1)
+      leaves the manager idle as cleanly as Play_Wait's path does.
+
+176. **Riding copies in place: a remote horse takes its rider's ground before its summon, a far horse's ride ends, an
+    alternating flip is seen, the whistle given in the world is explained (2026-12-09, built, NOT run in game; spec
+    docs/plans/2026-12-09b/07-riding-copies-in-place.md, live switches 232 `horse_origin_fix`, 233
+    `whistle_after_share`, both on, stamp `[defaults 2026-12-09o]`; 191 `copy_flip_rebuild` stays reserved; report:
+    the guest and Torrent invisible and stuttering, no whistle answer, "two of me").**
+    - **R1 (static, read-only).** A character's block words (+0x30/+0x34, +0x38/+0x3C) and its chunk (the re-base through
+      its vtable +0x170) are written only by the block-change step `0x1403F67E0(chr, ground hit)`. The hit a character
+      stands on is named by its +0x2C0 (a 64-bit id; low word -1 = none; the step stores the hit's id there) and resolved
+      by `0x1403EFC40(chr)` (`mov rcx,[rcx+2C0h]` then a jump to the hit lookup `0x14062F360`; null when not loaded). The
+      ride link `0x140479980` runs exactly `0x1403F67E0(rider, 0x1403EFC40(horse))` each ride frame, and the wrapper
+      `0x1403F7090(chr, id)` is the same step from an id. So the per-character setter is that pair, used here the other
+      way round once: `0x1403F67E0(horse, 0x1403EFC40(rider))` (or this game's own player's ground) before the summon.
+    - **R2.** The rider copy's own ground comes with its samples (the sync reader runs the same step), so the horse alone
+      needs it; when the rider's block word is unset or its ground unresolved, this game's own player's ground is used
+      (`motion::flip::origin_from`: Same / Rider / OwnPlayer / Unknown).
+    - **R3.** The whistle's horse call is the PlayerIns update `0x140661030`'s own summon: a special-effect state (0x150 on
+      the player's +0x178 list, queried by `0x1404FA450`; its last value kept in PlayerIns +0x69C bit 5) rising, then the
+      character lookup of PlayerGameData +0x950 and the summon pair `0x14065ED90` / `0x14065ACB0`. What a load supplies
+      that a whistle given in the world lacks (most likely the horse character behind +0x950, created at a load) was not
+      found. Stop rule: `whistle_after_share` gates the message only; every whistle use is logged with its outcome.
+    - **R4.** Not found: what writes the copy's second spot after a ride end with no ride message. Stop rule:
+      `copy_flip_rebuild` (191) stays reserved ("reserved: not built in build 27 (see PORT item 176)"); the snap pause is a
+      logged test only (the alternating line says what would pause; nothing is paused).
+    - **Built.** horse_watch `origin_fix` before `summon` (both functions byte-checked: `GROUND_OF_PROLOGUE` 12 bytes with
+      its fixed rel32, `BLOCK_CHANGE_PROLOGUE` 16 bytes; called, not hooked, game thread); the After checks at 0.1 /
+      0.25 / 0.5 s (and 2 / 5 s while the horse or rider is not active yet) log the horse-rider distance and, from 0.5 s
+      with the horse 5 m or more away (`motion::flip::horse_far`), call build 25's `request_ride_end` (the game's own end
+      request, F2's) on the rider; an end not possible yet ("not linked to a horse") is tried at the next check.
+      partner_motion `alt_tick`: per copy the positions of the last 500 ms; `motion::flip::alternating_flip` (the last 6
+      steps each >= 2 m, lengths within 0.1 m, each back at the spot two frames before) starts an episode;
+      `AltWatch` ends it only after steps < 0.5 m for 1 s; start / every 5 s / end lines (own budget of 40). melina_share:
+      the whistle given in the world (`Take::NeedWhistle`) shows "Torrent will answer your whistle after your next rest or
+      travel." once a run (switch on) and is kept for the whistle line; horse_watch `whistle_watch` notes PlayerIns
+      +0x69C bit 5 rising and 1.5 s later logs the outcome.
+    - **Deviation.** instant_join.rs and rebuild_players.rs are unchanged: the origin fix keys on the horse's block word,
+      whatever built the copy, so the instant join's and rebuild's copies are covered at their first summon; player copies
+      are never rebuilt or set mid-world. The mount link timing line already exists (spec 2026-12-09/11's mount-wait line
+      gives kind 3 to the game's link in ms); no new one.
+    - **Mixed builds.** No message change: everything acts on this game's own copies and player.
+    - **Lines.** `horse_origin_fix: horse {h} block {b} chunk (..) -> block {b} chunk (..) ({whose} ground; rider ..., own
+      player ...), set via the block-change step 0x1403F67E0` (or already in its rider's block / no ground known / does
+      not read as charted); `horse_origin_fix: at {t} s horse-rider distance {d} m (horse .., rider ..); ride kept | ride
+      ended (far horse): yes (rider node state {n}) | no ({why}); looked at again at the next check` (60 a session);
+      `partner_motion: copy flip (alternating) of {copy}: spots A / B {d} m apart (...): A {snap}; B {snap}; {ride link};
+      last 0x12 {kind}; {chase}; the chase's snaps on this copy would pause for 1 s (a logged test only ...); still
+      going`, then every 5 s, then `ended (steps < 0.5 m for 1 s) after {ms} ms` (40 a session); `flag_sync: the whistle
+      was given in the world - the player was told ... (shown {b}; whistle_after_share)`; `melina_share: whistle used:
+      outcome {summoned|refused} (own horse ..), horse handle +0x950 {h}, flags 4680 {x} / 4681 {x}, this player's ride
+      node state {n}; given in the world {s} s ago, this game loaded since: yes|no | not given in the world this run` (20
+      a session).
+    - **Tests.** `unseamless_core::motion::tests::an_alternating_flip_fires_and_ends_only_after_a_quiet_second`,
+      `a_far_horse_ends_the_ride_only_after_it_had_time_to_settle`;
+      `solo_rules::live_default_tests::whistle_after_share_sits_after_scene_busy_pause`
+      (`scene_busy_pause_ends_the_table` renamed `scene_busy_pause_sits_after_parry_two_requests`).
+    - **Still unknown:** the whistle's missing step (the use line answers whether the own horse exists after a share);
+      the second spot's writer (the alternating line's spots and words); the jump-on lever.
+
+177. **An opened crit hit no longer ends the enemy's throw early (2026-12-09, built, NOT run in game; spec
+    docs/plans/2026-12-09b/08-crit-hit-keeps-the-throw.md, live switch 234 `crit_hit_no_release`, on, stamp
+    `[defaults 2026-12-09p]`; from the build 26 check: Margit got up 0.65 s early after two host hits in a guest's crit).**
+    - **R1 (static, read-only).** The apply `0x140444BD0` writes the damage struct's byte +0x24 (`0x1406914D0`'s answer)
+      at `0x140444C3C`, just before the gate's three loads (`0x140444C61`, crit_coop's hook). The real apply
+      `0x140449E10` has one caller (`0x140444D1A`); on the opened path its stack byte is 0 (the throw-hit path's 1 is
+      only for +0xD9 = 2 with bit 3 up), so the release branch runs: +0xD9 in 1 / 3 starts a throw (`0x140480FD0`); else
+      +0x70 >= 0 goes to the knockback module (+0xA8, `0x140450740`); else +0x24 above 0 (signed) hands the victim's
+      throw module (+0x88) to `0x140481180`, which ends the node's state (+0x68, 4 / 6 -> 0 through `0x140481AD0`) unless
+      it is 1 or 2.
+    - **R2.** +0x24 is read once in `0x140449E10` and nowhere after it in `0x140444BD0`; HP damage does not depend on it.
+      Decision 1 is built; decision 2 (the "riposte not landed" fallback) is not needed and not built.
+    - **R3.** The throw-module checks before the apply (`0x140444CE0` -> `0x140480CF0`: the node's `0x140482C60` == 1;
+      `0x140444CFF` -> `0x140480D30`: the node's `0x140482CB0`; both true: no apply at all) are the node's own state
+      queries; the opened-hit line's throw state stands in for them.
+    - **Built.** crit_coop's gate: `combat::release_byte_kept(switch, opened, throw state)` (4 / 6 only); the byte is set
+      to 0 only when it reads above 0 (counted; the 60 s totals line says how many). The event ring carries +0x24, +0x70,
+      +0xD9 and the decision (bits 11, 16-63 of its second word). The tick follows each opened hit (first 40 a session)
+      over the next two frames of its walk (throw state, the enemy's TimeAct animation). The per-crit line reads "get-up
+      after {ms} ms" and "(nobody else swung)" for n = 0 (decision 3); the thrower's game's get-up time is not known
+      here and not printed.
+    - **Mixed builds.** No message change: the gate acts on this game's own applies.
+    - **Lines.** `crit co-op: opened hit on cid {cid}: struct +0x24 {b} +0x70 {k} +0xD9 {d}; throw state {s} -> {s2} one
+      frame later, animation {a} -> {a2}; release byte kept 0 | kept 0 (it read {b}: nothing written) | left` (40 a
+      session); `crit co-op: enemy cid {cid} get-up after {ms} ms: hit-test calls by non-thrower {n} (nobody else swung)
+      ...`; the totals line's `{n} release bytes kept 0 (crit_hit_no_release)`.
+    - **Tests.** `unseamless_core::combat::tests::an_opened_hit_keeps_the_throw`,
+      `the_thrower_and_closed_windows_are_vanilla`, `switch_off_is_build_26`;
+      `crit_coop::tests::the_per_crit_line_says_nobody_swung`, `the_opened_hit_line_names_the_release_byte`,
+      `an_event_survives_its_words` (the new bytes); `solo_rules::live_default_tests::crit_hit_no_release_ends_the_table`
+      (the new end pin; the spec's name for it is `crit_hit_no_release_sits_after_whistle_after_share`, which it takes
+      when a later switch moves the pin).
+    - **Still unknown:** whether build 26's one early get-up was this release (the opened-hit line's state 4 -> 4 and the
+      get-up time answer it).
+178. **A grace both players find at once: a recent own press waits for this game's own touch, one banner (2026-12-09,
+    built, NOT run in game; spec docs/plans/2026-12-09b/09-own-grace-press-wins.md, part of live switch 216
+    `partner_touch_request`, no new switch, no stamp; from the build 26 check: two LOST GRACE DISCOVERED and our
+    "discovered" text at the Stranded Graveyard on the guest).**
+    - **Research (logs only).** Own press to own touch event (0x0e out, family 0x36 id 4079): 1.00, 1.55, 0.93, 1.38,
+      1.64 and 1.31 s over six touches of build 26 (both games; the press line comes 0.5 s after the press). Two of
+      them (The First Step) followed an env 56 answer 0 asked by another talk script (ESD 301006000).
+    - **Built.** leave_watch's press probe hands every interact press within 3 m of a grace to game_banner at the press
+      (with 216 on; its own line still needs 217); game_banner keeps 8 presses for 5 s. A partner's report whose grace
+      had an own press at most 2 s before it (or any time after it) waits up to 2.5 s after the report
+      (`banners::own_press_pending`, `GraceShow::Wait`); this game's own touch or row-11 banner in the wait skips as
+      before, else the usual decision follows. Deviation: no env 56 = 1 filter (the research above).
+    - **Mixed builds.** No message change.
+    - **Lines.** `grace_banner: flag {f} from {peer}: own press {ms} ms before -> waiting for this game's touch (up to 2.5
+      s)`; `grace_banner: flag {f} own touch {ms} ms after the press -> skip(own touch)` | `... no own touch in 2.5 s ->
+      {decision}`.
+    - **Tests.** `unseamless_core::banners::tests::a_press_just_before_the_report_waits_for_the_own_touch`,
+      `a_press_without_a_touch_decides_after_the_wait`, `an_old_press_does_not_wait`.
+    - **Still unknown:** the Roundtable exit-trip seat and The First Step seat (217) stay unexercised.
+179. **Talk keys: stale scripts leave the registry, a key's END is held only by a script still in it, same-owner scripts
+    counted (2026-12-09, built, NOT run in game; spec docs/plans/2026-12-09b/10-talk-registry-drops-stale-scripts.md,
+    part of live switch 218 `talk_key_owner`, no new switch, no stamp; from the build 26 check: keys of 2-6 scripts
+    with repeated owner tags, never cleared within a load).**
+    - **Research (source only).** A received line starts only on the update of the script it plays on (talk_sync's
+      update hook calls the game's talk start on that script's own instance); a pruned script does not update, so it
+      can start nothing and needs no tag.
+    - **Built.** talk_keys `Registry`: each script's last update frame and its order as noted; `prune` drops scripts
+      not updated for 120 frames (the rest keep their order tags), `live_by_owner` (updated within 30 frames, per
+      owner), `others_live` (the END hold). talk_sync: the prune before each `note` (218 on), the dropped-script line,
+      the live-by-owner probe line; the END hold needs another script of the key still in the registry (else the END
+      goes on the first idle update). Decision 3 (`e<entity>.<n>`) not built.
+    - **Mixed builds.** No message change (the owner words are as in build 26; a returning order-tagged script gets a
+      new order, as two games' orders could already differ).
+    - **Lines.** `talk_sync: key {esd}/{block}: {n} scripts, live in 30 frames by owner [{owner} x{k} ...]{; two live of
+      one owner}` (first per key and load, and the first two-live; 40 a session); `talk_sync: key {esd}/{block}: script
+      {s} dropped (no update for {f} frames)` (20 a session).
+    - **Tests.** `unseamless_core::talk_keys::tests::a_stale_script_leaves_the_key`, `a_returning_script_is_noted_again`,
+      `live_by_owner_counts_only_recent_updates`, `end_ignores_pruned_scripts`;
+      `talk_sync::key_probe_tests::the_live_line_names_owners_and_two_of_one`,
+      `the_live_line_comes_once_per_key_and_load_then_once_for_two`.
+    - **Still unknown:** whether two scripts of one owner are ever live together (the probe line's "two live of one
+      owner"); if so, the `e<entity>.<n>` tag next build.
+180. **A guest's rest starts Melina's first meeting: event 0 starts only 950 on a client load, and the rest handshake
+    answers 950's "is my world" (2026-12-09, built, NOT run in game; spec
+    docs/plans/2026-12-09b/11-guest-rest-starts-the-story.md, live switch 209 `guest_rest_story` reserved -> built, same
+    index, name and default, no stamp; open since build 25, PORT item 158).**
+    - **Research (static, read-only).** The bank 2000 handler `0x140575BB0` (from the dispatcher `0x140569040`'s bank
+      0x7D0 branch) takes the 2004 handler's arguments (r8 = the running event; instruction at `[r8+0xD0]`, index +4;
+      arguments from the `+0xD8` override, else the resolver `0x140CE3A30`); index 0 reads a u16 slot at +0 and the event
+      id at +4; it answers 1 when handled (0 for an unknown index). Entry 18 bytes, no relative operand
+      (`DRAW_2000_PROLOGUE`). Earlier answers (logs): event 0's guard is index 60 (1003[14], block -1, operand 1), 950's
+      init index 156; flag 2052 is off on the guest; 950 restarts at each followed reset once started.
+    - **Built.** B: the "is my world (now)" hook answers event 0's guard "own world" on a Client with its own 951 off
+      (the game's own answer "end" only); draw_watch's bank 2000 hook skips every other 2000[0] of that event instance
+      positioned after the guard (answers 1, no original) for 1 s. A: kind 70 (a guest's rest within 2 m of one of 950's graces, 951 off) and kind
+      71 (the host's `ready` / `busy <why>`: loading, dead, scene, boss fight); on ready the "is my world" hook answers
+      950's 3[26] as in the own world until the followed reset + 3 s (20 s without one). Busy shows "Melina cannot come
+      now: <why>". Safety: no scene 8 s after 951 -> 9001 / 9021 cleared and a message. Probe fixes: the rest line
+      without `event_listed` (removed), "none asked" names 951 when on. Decision 4 (running 950's steps) not built: the
+      hook places on the admitted exe.
+    - **Review fix (build 27).** The arm could outlive its load: the next load's event 0 (possibly at the same
+      address) within 10 s would have lost its pre-guard inits (indices 0-59: 900, 910, 1400-1403, 1600, 3040, which
+      vanilla starts on clients) for a whole load. Now the skip re-checks the instance as the arm did (event id 0, block
+      -1) and skips only inits positioned after the guard (index > 61, from `[r8+0xD0]` as `dump_event` numbers it;
+      unread: runs); 950 (slot 0) still runs. The arm is cleared when a load starts (world_load's tick, the player
+      active -> inactive) and holds 1 s (event 0 finishes in the frame its guard passes); its time is an atomic, so
+      the hook takes no lock. "950 started" counts only 950's own init. Pure decision
+      `unseamless_core::melina::story_init_skip(event, block, index, slot, init_event, armed)`, `GUARD_END_INDEX`.
+    - **Mixed builds.** Kinds 70 / 71 are new (a build 26 game logs them as unknown, 3 lines a session); a build 26 host
+      never answers, so the meeting does not start (as build 26).
+    - **Lines.** `melina_story: common event 0 on a client load: own world answered; 950 {started|not started ...}, {n}
+      other inits skipped`; `melina_story: guest rest at grace {i} {d} m (951 {v}) -> asked the host (kind 70)`;
+      `melina_story: {peer} rested at grace {i} {d} m -> host {ready|busy(why)}`; `melina_story: guest rest at grace {i}
+      -> host answer {ready|busy(why)}`; `melina_story: 950's my-world test answered 1 for this guest ({A|B}; ...)`;
+      `melina_story: no scene 8 s after 951 - 9001 and 9021 cleared ...` (60 a session).
+    - **Tests.** `unseamless_core::melina::tests::only_950_starts_from_event_0_on_a_client`,
+      `a_pre_guard_init_is_never_skipped`, `own_world_loads_are_vanilla`, `met_951_on_never_arms`,
+      `ready_answers_950s_my_world_until_the_reset`;
+      `solo_rules::live_default_tests::guest_rest_story_is_built`.
+    - **Still unknown:** whether the guest's direct play of the scene starts (spec 06), and whether its counter test
+      passes in the host's world at the graces that need it.
+181. **The host's spirit summons on the guest: probes name the drop; a fallback create from the owner's own record
+    (2026-12-09, built, NOT run in game; spec docs/plans/2026-12-09b/12-spirits-created-from-the-kept-record.md, live
+    switch 210 `spirit_create_any_block` reserved -> built, same index, name and default, no stamp; open since build
+    25, PORT item 160).**
+    - **Research (static, read-only).** R1: the create send `0x140CA1030` and the reader `0x140CA5800` append to their
+      lists with the same 0x48-byte element copy `0x140CA76F0`: the record and the parsed element are one type; the
+      parse `0x140CA7F60` reads 65 bytes into +0 .. +0x43 and fails only on a short stream. R2: the step `0x14050E410`
+      (rcx = WorldChrMan) calls the create read `0x1404B7D80` per element with `[WorldChrMan+0x1E538]` (skipped when
+      null), no lock around it, then the 0x4F deletes through the same pointer. The reader's poll buffer is
+      `0x143D80790` (0x800 bytes, count byte at +0).
+    - **Built.** Log-only returning hooks on the reader (23-byte entry) and the parse (15 bytes, two short branches the
+      hook library relocates); the poll length and member from net_trace's per-member read; the element check counts
+      refusals. A returning hook on the step runs the fallback: kind 78 carries the owner's record (from the create
+      send hook); a receiver keeps it unless the handle is here or was created by the game in the last 30 s (or its
+      block is -1 / the Colosseum's); it is created once through the hooked create read (`guard_create`, the build 25
+      slot rules) at once after a reader refusal within 1 s, else 1 s after it came (never after 5 s).
+    - **Mixed builds.** Kind 78 is new (unknown on a build 26 game, 3 lines a session).
+    - **Lines.** `spirit_share: 0x4E reader: {accepted|refused (...)} poll {n} B, count {c}, left {l} B, from member
+      {tag}`; `spirit_share: 0x4E parse: {ok x n|refused after {b} B (element k)}`; `spirit_share: the create step's
+      BuddyMan pointer is null with a 0x4E pending`; `spirit_share: fallback create for handle {h} (owner {o}, block
+      {b}): {created|guard refused ...}` (150 a session).
+    - **Tests.** `unseamless_core::spirits::tests::a_refused_create_falls_back_once`,
+      `a_game_create_cancels_the_fallback`, `the_record_round_trips`;
+      `solo_rules::live_default_tests::spirit_create_any_block_is_built`.
+    - **Still unknown:** which step refuses the host's 0x4E (the probes); a delete that comes before a due record is
+      not seen (a spirit dismissed within about 1 s of its summon could be created from the record).
+182. **Melina's gestures on the other game: each animation change sent and played on her mirror with the game's own
+    event animation request (2026-12-09, built, NOT run in game; spec docs/plans/2026-12-09b/13-melina-gestures-
+    mirrored.md, live switch 221 `melina_anim_mirror` reserved -> built, same index, name and default, no stamp;
+    reserved in build 26, PORT item 167).**
+    - **Research (static, read-only).** R1: the event module request `0x14043B020` takes two arguments (rcx = the
+      character's event module, `[[chr+0x190]+0x58]`; rdx = a pointer to the id; r8 is not read). It takes the
+      module's owner (`[module+8]`, the SDK's `CSChrEventModule.owner`) through `0x14043D2E0`, lowers the owner's
+      request priority word (+0xBC) to 5 through `0x1403F7580`, stores the id in the module (+0x18, the SDK's
+      `request_animation_id`) and through the owner's +0x18 pointer, and returns: the module's own step plays it next
+      frame. Its first four whole instructions (16 bytes) come before its first call (a relative operand): the guard
+      `EVENT_ANIM_PROLOGUE` covers them; it is called, never hooked. `0x1405EEB00` is the same request from a ChrIns
+      pointer and `0x1405EEA60` from an entity id (bank 2003's ForceAnimationPlayback, case 18): the sender's own line
+      gestures take this path, so the mirror's request is the game's own. A talk-spawned character is a normal ChrIns
+      (its module container built with it); the request is made only when the controller's character is in
+      WaitActivate / Active, active, its event module non-null and owned by it, and its +0x18 pointer non-null. R2
+      (2000x -> 3000x by itself): not answered statically; both ids are sent (the sender's lines show both 0.25 s
+      apart). R3 (a request during a talk): the sender's own 2003[18] does the same on its talking Melina.
+    - **Built.** Sender (inside her grace talk's update, while she stands): each change of her TimeAct animation (the
+      build 26 probe) is sent as progress kind 75 at most once each 250 ms (`anim_send_due`), with her talk's line on
+      this game (her ESD 3000 script's base and line and the ms since that line began) and the shared clock. Receiver:
+      kind 75 for the mirror of its SHOW (created, no hide asked) is queued (8 at most); her grace talk script's update
+      plays one per update through the request (a played line 100 ms later reads her animation); ids outside 20000-
+      20099 / 30000-30099 or more than 1 s late are dropped (late = shared clocks, else the time since the same line
+      began here minus the sender's ms into it, at least the time it waited here); a hide after a played gesture puts
+      30000 back first (the dismiss follows on the next update). The host relays a guest's kind 75 once (key: origin,
+      running number).
+    - **Deviation.** The play runs in the update of the grace talk script that owns her controller (the character is
+      read from that controller in the same update), not in her ESD 3000 script's own update.
+    - **Mixed builds.** Kind 75 is new: a build 26 game logs it as unknown (capped) and ignores it; a build 26 sender
+      sends none (the mirror stands idle as in build 26).
+    - **Lines.** `melina_mirror: the event animation request checked at {addr} (called, not hooked)` (or differs);
+      `melina_mirror: animation {id} sent (talk {t} line {l}, {ms} ms into it)` (60 a session); `melina_mirror: played
+      {id} on the mirror ({age} ms late) -> mirror animation now {id2}`, `melina_mirror: {id} dropped (late {ms} ms |
+      not her set | no mirror)`, `melina_mirror: hide: idle 30000 put back before her dismiss` (60 a session).
+    - **Tests.** `unseamless_core::melina_mirror::tests::changes_are_sent_at_most_four_a_second`, `late_ids_are_dropped`,
+      `only_her_talk_set_plays`, `hide_returns_to_idle`, `an_animation_message_round_trips`;
+      `melina_mirror::tests::the_animation_kind_and_guard`, `an_animation_reaches_only_its_mirror`;
+      `solo_rules::live_default_tests::melina_anim_mirror_is_built`.
+    - **Still unknown:** whether the gestures look the same on the mirror (the played lines name the id), and whether a
+      request made while her module is busy plays (the played line shows no change then).
+183. **Melina's mirror faces this game's player; a listener line for each relayed line's voice (2026-12-09, built, NOT
+    run in game; spec docs/plans/2026-12-09b/14-melina-faces-this-player.md, live switch 235 `melina_face_here`, on,
+    stamp `[defaults 2026-12-09q]`).**
+    - **Research (static, read-only).** R1: the talk start `0x140E9CE20` reads the line's TalkParam row in its next-line
+      step `0x140E9D7D0` (row id = base + line + 1; no row ends the talk) and stores the row's voice id at the talk
+      instance's +0x34 (-1 when absent) with two flag bytes (+0x38, +0x39); at its end it sets +0x2E. The instance's
+      update `0x140E9D110` (when +0x2E is 1: the owner looked up through the +0x40 handle) hands +0x34 and the flags to
+      `0x140E9DE70` and clears +0x2E. So +0x34 = the line's voice id and +0x2E = the voice start still pending; the
+      speaker's talk module (`[[chr+0x190]+0x50]`) gets +0x28 = the listener's handle and +0x19 = 1 at the start (not
+      read). Medium confidence that `0x140E9DE70` is the voice start (its arguments are the voice id and the row's
+      flags). R2 and R3 were answered in the plan (yaw = bearing - 180 deg, three live samples; the written yaw
+      survives Create).
+    - **Built.** `receiver_place` keeps the sender's spot (block bridge or drawn sender) and writes yaw =
+      `face_here(spot, this player, the game's pick yaw)`: wrap(bearing(spot -> player) - 180 deg); this player under
+      0.6 m (horizontal) from the spot: the game's pick's yaw; this player's place unknown or the switch off: the
+      sender's yaw (build 26). The placement line names the yaw used, the sender's and the game's pick's; each drift
+      line's mirror facing part gains "facing this player {x} off" (+0 off = she faces this player; she keeps the placed
+      yaw when this player moves, as vanilla) and the sender's yaw. talk_sync: 0.5 s after a relayed line is started on
+      an instance, that instance's next update writes one listener line (log only, every relayed talk).
+    - **Lines.** `melina_mirror: placed as on {who}'s game via {block|drawn}: {pos} yaw {y} deg (facing this player;
+      sender's {s} deg; game's pick {p} deg{; used: under 0.6 m}); ...`; `talk_sync: relayed line {t}/{l} 0.5 s in:
+      voice {id|none} lip-sync {started|pending} (talk state {active|not active}, {e} of {d} s, speaker {present|
+      absent})` (40 a session; "lip-sync" here = the voice start step: pending = +0x2E still set).
+    - **Tests.** `unseamless_core::melina_mirror::tests::she_faces_this_player`, `too_close_uses_the_games_pick`,
+      `the_yaw_wraps`, `switch_off_keeps_the_senders_yaw`;
+      `talk_sync::talk_once_tests::the_voice_line_reads_as_specified`;
+      `solo_rules::live_default_tests::melina_face_here_ends_the_table`.
+    - **Still unknown:** whether a relayed line is audible: the listener line shows the voice id the line set and that
+      the voice start ran, not the sound itself.
+184. **Spectating: a watched swap plays the game's own slot flash (2026-12-09, built, NOT run in game; spec
+    docs/plans/2026-12-09b/15-spectate-swap-cue.md, live switch 226 `spectate_swap_highlight` reserved -> built, on, no
+    stamp).**
+    - **Research (static, read-only; done in the plan).** The slot formatter `0x140775E40` keeps its second argument
+      (the select byte) and stores it unchanged at slot +0x143; the HUD view plays the slot's "Flash" clip ("Normal")
+      on 1 and "Selected" on 2. The HUD step passes the one-frame pulse bytes `hud + 0x4E68` (quick item), `+ 0x4E69`
+      (spell), `+ 0x4E6A` (slot +0x4B0), `+ 0x4E6D` (slot +0x600) that the HUD's own d-pad component `0x1407769E0`
+      sets from this game's own presses only. Calling that component on a spectator is not safe (it reads this game's
+      pad and cycles this player's own selections), so the byte is handed to the formatter call instead. Checked again
+      at build time: the formatter's entry `movzx r15d, dl` and its store of r15b at +0x143; the step's four reads of
+      0x4E68..0x4E6D as the formatter's dl.
+    - **Built.** spectate_items: a rebuild of the kept descriptors for a change of the SAME watch (same character and
+      sending game, items from its message before and after) marks that slot's flash pending; the next spectating HUD
+      step hands its swapped call select 1 (`FLASH_SELECT`) and every other swapped call of the four slots 0 (only the
+      low byte of rdx changes; the spectator's own d-pad pulse is masked). After the step the byte is read back: 1 ->
+      the game's flash; anything else -> our cue (the slot formatted with an empty descriptor, room index 6, for 6 HUD
+      frames, then the item). A new watch, another character or sender, the first message after this game's copy, or
+      a refill of the same items never flash. The ammo slots and the pouch keep select 0. Build 26's own-slot byte probe
+      is retired. `SLOTS` names follow the view (+0x4B0 "left weapon", +0x600 "right weapon"; log names only, the
+      message order is build 26's). Core: `spectate::swap_flash`, `swap_cue`, `CUE_FRAMES`. Off: rdx untouched (build
+      26). The watched game sends nothing new (works with a build 26 watched player).
+    - **Lines.** `spectate_items: watched slot {name} changed ({a} -> {b}) -> game flash (select 1 handed over, read
+      back 1) | our cue (6 frames, read back {v})`; `... - no flash (an ammo slot has no flash | spectate_swap_highlight
+      off | not the same watch's message)`; `spectate_items: own d-pad flash masked on the watched slots` (once); 40 a
+      session together.
+    - **Tests.** `unseamless_core::spectate::tests::a_change_of_the_same_watch_flashes_once`,
+      `a_new_watch_does_not_flash`, `no_change_no_flash`, `a_second_change_flashes_again`,
+      `a_failed_read_back_cues_six_frames`; `spectate_items::tests::the_select_byte_sits_at_0x143`;
+      `solo_rules::live_default_tests::spectate_swap_highlight_is_built`.
+    - **Still unknown:** whether one forced frame of the byte looks like the game's own pulse (the playthrough).
+185. **Spectating: the watched player's pouch shows while they hold its button (2026-12-09, built, NOT run in game;
+    spec docs/plans/2026-12-09b/16-spectate-pouch.md, live switch 236 `spectate_pouch`, on, stamp
+    `[defaults 2026-12-09r]`).**
+    - **Research (static, read-only).** The plan's reading stands (the step's pouch block `0x140774F89..0x14077523E`:
+      the gate `0x140E581D0`, the hold of input action 11 with the menu checks, the timer `hud + 0x59A0`, the shown byte
+      `hud + 0xC0` = timer > 0, the four pouch slots `hud + 0x9E8 + i * 0x150` formatted with select 0 for equipment
+      index 0x20 + i, then slot +0x141). R1 (other readers of the shown byte): a whole-image scan for the pouch's
+      unique fields: the timer +0x59A0 is used only by the step and the HUD set-up `0x14076B9E0` (one large function
+      at `0x141CBD590` only zero-fills a block that holds it); the view's pouch panel fields (view +0x4800 / +0x4868)
+      only by the PlayerHUD set-up `0x1408D0420`, the view's constructor `0x1408D1490`, the view update `0x1408D1F50`
+      (the shown test) and the same large zero-filling function. No reader that changes play: the main path (the
+      game's panel) is used. R3 (which Item_i is which d-pad direction, fallback B only): not found (the d-pad
+      component reads only its own actions 0xD, 0xE, 0x16; the pouch use is elsewhere); fallback B uses the guess up,
+      right, down, left = spell, slot +0x600, quick item, slot +0x4B0, and its lines say "fallback B".
+    - **Landmarks (read-only, not hooked).** `STEP_POUCH_LANDMARK_PROLOGUE` at `0x1407750F0` (32 bytes: the timer
+      read, the compare, the store of the shown byte at +0xC0, r14 = +0xB29, index 0x20) and
+      `VIEW_POUCH_LANDMARK_PROLOGUE` at `0x1408D2332` (11 bytes: model + 0x40 == 1 -> view + 0x4800); check-source:
+      both match. Step mismatch -> no pouch at all; only the view mismatches -> fallback B.
+    - **Built.** The watched game (Capture steps) reads its four pouch pairs from the formatter hook and the shown byte
+      after its step (a step whose gate skipped the block keeps the last pairs, held 0); without a capture for 2 s it
+      reads the pouch slots through the slot-item helper `0x1407C6530` once a second, held 0. spectate_hud's tick
+      sends progress kind 76 (`3 held id n id n id n id n`; kind 28 unchanged) on a new watch, a change, at most 10 a
+      second, and once a second while held (`spectate::pouch_send`); kind 76 wakes the side-channel driver. The
+      spectator takes the pouch of the sender the items cache picked for the watched character (none for items from
+      its own copy), builds four descriptors per change of the pairs (its own small cache, no flash), hands them to
+      the four pouch calls (usable 1, the watched FP, select 0), and after the step clears the slots' +0x141 and writes
+      `hud + 0xC0` = held (a held message older than 2.5 s counts as released) or 0 with no message (the spectator's
+      own pouch button opens nothing then). A held frame whose step skipped the pouch block: the four slots are
+      formatted after the step with the PlayerGameData the step passed the other slots (none -> not shown). Fallback B:
+      no byte write; while held the four normal slots' calls get the pouch descriptors (select 0, no flash).
+    - **Lines.** `spectate_items: pouch landmarks step {ok|mismatch}, view {ok|mismatch} -> pouch panel | pouch in the
+      four slots (fallback B) | no pouch` (install); `pouch sent to the watching player: held {0|1}, {pairs} (kind 76,
+      items version 3)`; `the watched player's pouch {shown|hidden} (held, message {age} ms old | released | stale
+      after 2.5 s | no pouch message: its game sends none (build 26 or 236 off)): {pairs}`; `own pouch button masked
+      while spectating` (once); `the HUD step skipped the pouch slots (its own gate); ...` (once) and its watch-end
+      count line; 40 a session together. A build 26 peer logs `flag_sync: unknown progress kind 76` (3 a session).
+    - **Tests.** `unseamless_core::spectate::tests::a_pouch_message_round_trips`,
+      `the_items_message_is_unchanged_by_the_pouch`, `a_pouch_message_needs_marker_3_and_a_held_of_0_or_1`,
+      `a_later_pouch_tail_is_ignored`, `the_pouch_is_sent_on_change_capped_and_refreshed_while_held`,
+      `a_stale_hold_hides_the_pouch`, `no_pouch_message_masks_the_own_button`, `the_switch_off_is_build_26`;
+      `spectate_items::tests::the_pouch_slots_are_the_steps_loop`, `the_pouch_progress_kind_is_free`,
+      `the_pouch_landmarks_cover_the_shown_byte`; `progress::tests::only_the_parry_words_wake_the_driver` (kind 76
+      added); `solo_rules::live_default_tests::spectate_pouch_ends_the_table`.
+    - **Still unknown:** the gate `0x140E581D0` (Arxan-wrapped); whether the HUD's "Auto" display keeps the panel faded;
+      the d-pad direction of each Item_i (fallback B only).

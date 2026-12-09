@@ -285,6 +285,8 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("boss_intro: the skip request", 4, 2),
     ("cutscene_watch: the end wait's area chain", 2, 2),
     ("cutscene_watch: the cutscene end wait (world ready)", 1, 1),
+    // Spec 2026-12-09b/11: the bank 2000 handler (the dispatcher passes rcx, rdx, r8, as to the 2004 handler).
+    ("draw_watch: the bank 2000 handler", 4, 3),
     ("draw_watch: the bank 2004 handler", 4, 3),
     ("draw_watch: the bank 2005 handler", 4, 3),
     ("draw_watch: the bank 2006 handler", 4, 3),
@@ -347,6 +349,11 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("spirit_share: the spirit share create read", 4, 2),
     // Spec 2026-12-09/03 (PORT item 160): the 0x4E reader's element check, rcx only (a probe: the answer is unchanged).
     ("spirit_share: the 0x4E element check (log)", 1, 1),
+    // Spec 2026-12-09b/12 (PORT item 181): the 0x4E reader (rcx, rdx: its output list) and its per-element parse (rcx
+    // the element, rdx the stream), log only; the WorldChrMan spirit step (rcx = WorldChrMan) runs the fallback creates.
+    ("spirit_share: the 0x4E reader (log)", 4, 2),
+    ("spirit_share: the 0x4E parse (log)", 4, 2),
+    ("spirit_share: the spirit create step", 4, 1),
     ("stay_connected: leave_session (site A)", 4, 1),
     ("travel: the follow dialog's text lookup", 2, 2),
     // The float argument travels in xmm2 (forwarded as an f32 in the third position); the game passes rcx, edx, xmm2.

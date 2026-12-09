@@ -936,6 +936,133 @@ pub mod flip {
     pub fn remote_horse_floor_off(since_prev_apply: Option<Duration>) -> bool {
         since_prev_apply.is_none_or(|d| d >= HORSE_PACED)
     }
+
+    // ---- docs/plans/2026-12-09b/07-riding-copies-in-place.md (PORT item 176) ----
+
+    /// Decision 2: a step of at least this (metres) can be one half of an alternating flip (build 26's watch needed 10 m
+    /// and went blind on the 9.66 m flip of 2026-12-09).
+    pub const ALT_STEP_M: f32 = 2.0;
+    /// The steps of an alternating flip differ in length by less than this (the live spread was 0.000).
+    pub const ALT_SPREAD_M: f32 = 0.1;
+    /// Steps in a row that make an alternating flip (all inside [`WINDOW`]).
+    pub const ALT_STEPS: usize = 6;
+    /// An alternating flip is over only after the copy's steps stay under this for [`ALT_QUIET`].
+    pub const ALT_QUIET_M: f32 = 0.5;
+    pub const ALT_QUIET: Duration = Duration::from_secs(1);
+
+    /// An alternating flip seen in a copy's positions: how many steps, their mean length and the spread of their lengths.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Flip {
+        pub steps: usize,
+        pub step_m: f32,
+        pub spread_m: f32,
+    }
+
+    fn gap(a: [f32; 3], b: [f32; 3]) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    /// Whether a copy's last positions (oldest first, one a frame, all inside [`WINDOW`]) flip between two spots (pure):
+    /// the last [`ALT_STEPS`] steps are each at least [`ALT_STEP_M`], their lengths agree within [`ALT_SPREAD_M`], and
+    /// each step comes back to the spot two frames before (within half a step): A-B-A-B. A run, however fast, never
+    /// comes back. Non-finite positions never count.
+    pub fn alternating_flip(points: &[[f32; 3]]) -> Option<Flip> {
+        if points.len() < ALT_STEPS + 1 || points.iter().flatten().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let last = &points[points.len() - (ALT_STEPS + 1)..];
+        let steps: Vec<f32> = last.windows(2).map(|w| gap(w[0], w[1])).collect();
+        let (lo, hi) = steps.iter().fold((f32::MAX, 0.0f32), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
+        if lo < ALT_STEP_M || hi - lo >= ALT_SPREAD_M {
+            return None;
+        }
+        let back = last.windows(3).all(|w| gap(w[0], w[2]) < lo / 2.0);
+        back.then(|| Flip { steps: steps.len(), step_m: steps.iter().sum::<f32>() / steps.len() as f32, spread_m: hi - lo })
+    }
+
+    /// What one frame's note did to an [`AltWatch`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum AltNote {
+        Quiet,
+        Started,
+        Going,
+        /// Over: the steps stayed under [`ALT_QUIET_M`] for [`ALT_QUIET`]; how long it lasted.
+        Ended { lasted: Duration },
+    }
+
+    /// One copy's alternating flips (decision 2): started by [`alternating_flip`], ended only by a quiet second of small
+    /// steps (never "by itself" while the steps go on).
+    #[derive(Debug, Clone, Default)]
+    pub struct AltWatch {
+        pub from: Option<Duration>,
+        small_since: Option<Duration>,
+        pub frames: u32,
+    }
+
+    impl AltWatch {
+        /// One frame: `flip` from [`alternating_flip`], `step_m` the copy's step this frame.
+        pub fn note(&mut self, flip: bool, step_m: f32, now: Duration) -> AltNote {
+            let Some(from) = self.from else {
+                if flip {
+                    self.from = Some(now);
+                    self.small_since = None;
+                    self.frames = 1;
+                    return AltNote::Started;
+                }
+                return AltNote::Quiet;
+            };
+            if flip {
+                self.frames += 1;
+            }
+            if step_m.is_finite() && step_m < ALT_QUIET_M {
+                let since = *self.small_since.get_or_insert(now);
+                if now.saturating_sub(since) >= ALT_QUIET {
+                    *self = AltWatch::default();
+                    return AltNote::Ended { lasted: now.saturating_sub(from) };
+                }
+            } else {
+                self.small_since = None;
+            }
+            AltNote::Going
+        }
+    }
+
+    /// Decision 1: the horse must stand within this of its rider (metres) by [`HORSE_SETTLE`] after the summon.
+    pub const HORSE_NEAR_M: f32 = 5.0;
+    pub const HORSE_SETTLE: Duration = Duration::from_millis(500);
+
+    /// Whether a summoned horse copy stands too far from its rider to keep the ride (pure): at or after
+    /// [`HORSE_SETTLE`], `d` metres at least [`HORSE_NEAR_M`] (or not finite). Earlier checks only log.
+    pub fn horse_far(d: f32, since_summon: Duration) -> bool {
+        since_summon >= HORSE_SETTLE && (!d.is_finite() || d >= HORSE_NEAR_M)
+    }
+
+    /// Where a remote horse copy takes its block from before its summon (decision 1).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OriginFrom {
+        /// Nothing to do: the horse's block word already matches its rider's.
+        Same,
+        /// The rider copy's ground (its block word is set and its ground hit is known).
+        Rider,
+        /// This game's own player's ground (the rider's is unset too).
+        OwnPlayer,
+        /// No ground known for either: left as it is.
+        Unknown,
+    }
+
+    /// The source of a horse copy's origin fix (pure): `horse_block` / `rider_block` the copies' current block words
+    /// (`u32::MAX` unset), `rider_ground` / `own_ground` whether that character's ground hit resolves.
+    pub fn origin_from(horse_block: u32, rider_block: u32, rider_ground: bool, own_ground: bool) -> OriginFrom {
+        if horse_block != u32::MAX && horse_block == rider_block {
+            OriginFrom::Same
+        } else if rider_block != u32::MAX && rider_ground {
+            OriginFrom::Rider
+        } else if own_ground {
+            OriginFrom::OwnPlayer
+        } else {
+            OriginFrom::Unknown
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1670,5 +1797,57 @@ mod tests {
         assert!(!flip::saddle_due(ms(500), ms(800)));
         assert!(flip::saddle_due(ms(800), ms(800)));
         assert!(!flip::saddle_due(ms(0), ms(0)) && flip::saddle_due(ms(1), ms(0)));
+    }
+
+    // docs/plans/2026-12-09b/07-riding-copies-in-place.md (PORT item 176).
+
+    /// Decision 2: A-B-A-B at 9.66 m with spread 0 fires (build 26's 10 m watch missed it); a run, a slow walk and a
+    /// spread over 0.1 m fire nothing; "ended" needs a whole second of small steps.
+    #[test]
+    fn an_alternating_flip_fires_and_ends_only_after_a_quiet_second() {
+        let a = [10.0, 5.0, 3.0];
+        let b = [19.66, 5.0, 3.0];
+        let ab: Vec<[f32; 3]> = (0..7).map(|i| if i % 2 == 0 { a } else { b }).collect();
+        let f = flip::alternating_flip(&ab).expect("A-B-A-B");
+        assert_eq!(f.steps, 6);
+        assert!((f.step_m - 9.66).abs() < 0.01 && f.spread_m < 0.01);
+        let run: Vec<[f32; 3]> = (0..7).map(|i| [i as f32 * 9.66, 0.0, 0.0]).collect();
+        assert_eq!(flip::alternating_flip(&run), None, "a run never comes back");
+        let walk: Vec<[f32; 3]> = (0..7).map(|i| if i % 2 == 0 { [0.0; 3] } else { [1.5, 0.0, 0.0] }).collect();
+        assert_eq!(flip::alternating_flip(&walk), None, "steps under 2 m");
+        let spread: Vec<[f32; 3]> = (0..7).map(|i| if i % 2 == 0 { a } else { [19.66 + i as f32 * 0.05, 5.0, 3.0] }).collect();
+        assert_eq!(flip::alternating_flip(&spread), None, "lengths spread over 0.1 m");
+        assert_eq!(flip::alternating_flip(&ab[..6]), None, "five steps");
+        assert_eq!(flip::alternating_flip(&[[f32::NAN; 3]; 7]), None);
+
+        let mut w = flip::AltWatch::default();
+        assert_eq!(w.note(false, 0.1, ms(0)), flip::AltNote::Quiet);
+        assert_eq!(w.note(true, 9.66, ms(100)), flip::AltNote::Started);
+        assert_eq!(w.note(false, 9.66, ms(117)), flip::AltNote::Going, "big steps go on");
+        assert_eq!(w.note(false, 0.2, ms(200)), flip::AltNote::Going);
+        assert_eq!(w.note(false, 3.0, ms(900)), flip::AltNote::Going, "a big step starts the quiet second again");
+        assert_eq!(w.note(false, 0.2, ms(1000)), flip::AltNote::Going);
+        assert_eq!(w.note(false, 0.2, ms(1999)), flip::AltNote::Going);
+        assert_eq!(w.note(false, 0.2, ms(2000)), flip::AltNote::Ended { lasted: ms(1900) });
+        assert_eq!(w.note(false, 0.2, ms(2100)), flip::AltNote::Quiet);
+    }
+
+    /// Decision 1: a horse 5 m or more from its rider at 0.5 s ends the ride; one settled within 0.25 s, or any distance
+    /// before 0.5 s, does not.
+    #[test]
+    fn a_far_horse_ends_the_ride_only_after_it_had_time_to_settle() {
+        assert!(flip::horse_far(5.0, ms(500)));
+        assert!(flip::horse_far(150.0, ms(2000)));
+        assert!(flip::horse_far(f32::NAN, ms(500)));
+        assert!(!flip::horse_far(4.9, ms(500)));
+        assert!(!flip::horse_far(150.0, ms(250)), "earlier checks only log");
+        assert!(!flip::horse_far(1.0, ms(250)));
+        use flip::OriginFrom::*;
+        assert_eq!(flip::origin_from(0x3c0a_0902, 0x3c0a_0902, true, true), Same);
+        assert_eq!(flip::origin_from(u32::MAX, 0x3c0a_0902, true, true), Rider);
+        assert_eq!(flip::origin_from(0x3c2a_2500, 0x3c0a_0902, true, true), Rider);
+        assert_eq!(flip::origin_from(u32::MAX, u32::MAX, false, true), OwnPlayer, "both unset: this game's player");
+        assert_eq!(flip::origin_from(u32::MAX, 0x3c0a_0902, false, true), OwnPlayer);
+        assert_eq!(flip::origin_from(u32::MAX, u32::MAX, false, false), Unknown);
     }
 }

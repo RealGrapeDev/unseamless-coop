@@ -187,6 +187,8 @@ fn log_cleanup(regs: *mut Registers, ori: usize) -> usize {
     crate::session_probe::on_move_run(regs);
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    // The trip-home watch's probe lines read this object (docs/plans/2026-12-09b/06 decision 2; an atomic store).
+    crate::join_speed::note_move_run(r.rcx as usize);
     let before = state();
     let protocol_before = lobby_protocol();
     let ret = call_original(r, ori);

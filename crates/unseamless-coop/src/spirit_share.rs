@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSChrPhysicsModule, ChrIns, ChrInsModuleContainer};
@@ -61,7 +61,7 @@ const SHARE_FIND_PROLOGUE: [u8; 12] = [0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0xFF,
 /// The per-load WorldChrMan teardown (`rcx` = WorldChrMan).
 const SHARE_TEARDOWN_OFFSET: usize = 0x1_4050_c560 - 0x1_4000_0000;
 const SHARE_TEARDOWN_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57];
-/// Spec 2026-12-09/03 (PORT item 160; switch `spirit_create_any_block` reserved), probe only: the 0x4E reader's
+/// Spec 2026-12-09/03 (PORT item 160; switch `spirit_create_any_block`, built by spec 2026-12-09b/12), probe only: the 0x4E reader's
 /// per-element check (`rcx` = the parsed element; a bool in al). Its first chunk is 0x1F bytes: a push, the frame, the
 /// -1 test, a register move and a local's store (21 bytes, no relative operand) before its first branch. The reader
 /// (`0x140CA5800`, reached through the dispatcher's thunk) is its one caller.
@@ -69,6 +69,58 @@ const SHARE_BLOCK_CHECK_OFFSET: usize = 0x1_40ca_89a0 - 0x1_4000_0000;
 const SHARE_BLOCK_CHECK_PROLOGUE: [u8; 21] =
     [0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x83, 0x79, 0x04, 0xFF, 0x48, 0x8B, 0xF9, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00];
 const SHARE_READER_OFFSET: usize = 0x1_40ca_5800 - 0x1_4000_0000;
+/// Spec 2026-12-09b/12 (PORT item 181, log only): the reader's entry, `mov rax,rsp; push rbp/r12/r13/r14/r15; lea
+/// rbp,[rax-0x5F]; sub rsp,0xD0` (23 bytes, no relative operand). It polls type 0x4E into the buffer below (0x800
+/// bytes, every member), reads the count byte, then per element: clear, parse, check; a failed parse or check, or bytes
+/// left, refuses the whole message (answers 0, nothing handed on); success hands the elements on and answers 1. Polled
+/// nothing: answers 0 too (normal, every frame).
+const SHARE_READER_PROLOGUE: [u8; 23] =
+    [0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA1, 0x48, 0x81, 0xEC, 0xD0, 0x00, 0x00, 0x00];
+/// The reader's poll buffer (its count byte at +0, the first element at +1).
+const SHARE_POLL_BUFFER_OFFSET: usize = 0x1_43d8_0790 - 0x1_4000_0000;
+/// The reader's per-element parse (`rcx` = the element, `rdx` = the stream: +0 the read pointer, +8 bytes left (i32), +0xC
+/// the error byte; a bool in al). A leaf with no unwind entry; its first 15 bytes: a test of the error byte, a register
+/// move, a short `jne`, a test of the bytes left and a short `jl` (ilhook relocates both short branches; their target
+/// 0x140CA7F7F lies outside the moved bytes and nothing jumps into them). It reads 65 bytes into the 0x48 element.
+const SHARE_PARSE_OFFSET: usize = 0x1_40ca_7f60 - 0x1_4000_0000;
+const SHARE_PARSE_PROLOGUE: [u8; 15] = [0x80, 0x7A, 0x0C, 0x00, 0x4C, 0x8B, 0xC1, 0x75, 0x16, 0x83, 0x7A, 0x08, 0x01, 0x7C, 0x10];
+/// The per-frame spirit step (`rcx` = WorldChrMan; the reader's only caller through its thunk): after the session and
+/// arena gates it loops the reader and calls the create read per element with `rcx = [WorldChrMan+0x1E538]` (BuddyMan,
+/// skipped when null), then the 0x4F deletes through the same pointer; no lock is taken around either loop. Entry: `push
+/// rbp/rsi/rdi; sub rsp,0x50; mov qword [rsp+0x28],-2` (17 bytes, no relative operand). Hooked (returning) so the
+/// fallback creates run on the same thread, in the same step, after the game's own loops.
+const SHARE_STEP_OFFSET: usize = 0x1_4050_e410 - 0x1_4000_0000;
+const SHARE_STEP_PROLOGUE: [u8; 17] = [0x40, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7, 0x44, 0x24, 0x28, 0xFE, 0xFF, 0xFF, 0xFF];
+/// Progress kind 78 (spec 2026-12-09b/12, unused before; 75-77 are this build's other specs): the owner's own copy of a
+/// create record (id = its handle folded, who = the 0x48 bytes as hex). A build 26 game logs it as an unknown kind
+/// (3 lines a session) and ignores it.
+pub(crate) const KIND_SPIRIT_RECORD: u8 = 78;
+/// The build 27 lines' own budget.
+static LOGS27: AtomicU32 = AtomicU32::new(0);
+const LOG27_MAX: u32 = 150;
+/// The reader is running (its hooks count into the atomics below; game thread).
+static READING: AtomicBool = AtomicBool::new(false);
+/// The last 0x4E poll's length and member (net_trace's per-member read, during the reader).
+static POLL_LEN: AtomicU32 = AtomicU32::new(0);
+static POLL_PEER: AtomicU64 = AtomicU64::new(0);
+/// This reader call's parses, whether one failed and the bytes it had consumed then, the bytes left after the last.
+static PARSES: AtomicU32 = AtomicU32::new(0);
+static PARSE_FAILED_AFTER: AtomicU32 = AtomicU32::new(u32::MAX);
+static PARSE_LEFT: AtomicI32 = AtomicI32::new(0);
+/// This reader call's element checks that refused.
+static CHECKS_FAILED: AtomicU32 = AtomicU32::new(0);
+/// When the reader last refused a polled 0x4E.
+static REFUSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// The records kept for the fallback (the pure book and the bytes by handle).
+static FALLBACKS: Mutex<Option<Kept>> = Mutex::new(None);
+/// The fallback book and the kept records' bytes by handle.
+type Kept = (spirits::Fallbacks, HashMap<u64, [u8; RECORD_LEN]>);
+/// A returning probe hook's body.
+type Body = fn(*mut Registers, usize) -> usize;
+/// Our own fallback create runs (the create read hook does not count it as the game's).
+static FALLBACK_CALLING: AtomicBool = AtomicBool::new(false);
+/// The null-BuddyMan line once per load.
+static NULL_BM_LOAD: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The reader's call of the check returns here (checked by the port script).
 const SHARE_BLOCK_CHECK_RETURN_OFFSET: usize = 0x1_40ca_5977 - 0x1_4000_0000;
 /// The trampoline type the check's body calls (hook.rs' RETN_ARITY row is tied to it).
@@ -77,7 +129,7 @@ pub(crate) type BlockCheckFn = extern "win64" fn(u64) -> u64;
 static LOGS26: AtomicU32 = AtomicU32::new(0);
 const LOG26_MAX: u32 = 120;
 
-const RECORD_LEN: usize = 0x48;
+const RECORD_LEN: usize = spirits::RECORD_LEN;
 const RESEND_AFTER: Duration = Duration::from_secs(3);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -251,6 +303,7 @@ pub fn install(base: usize) {
                     Err(e) => log::warn!("spirit_share: hooking the delete send failed: {e:?}"),
                 }
                 install_block_probe(base);
+                install_reader_probes(base);
             }
             (a, b, c) => log::warn!(
                 "spirit_share: hooking failed (create send {:?}, create read {:?}, teardown {:?})",
@@ -262,9 +315,9 @@ pub fn install(base: usize) {
     }
 }
 
-/// Spec 2026-12-09/03 (PORT item 160): the stop rule reserved `spirit_create_any_block` (the element check already
-/// accepts every block but -1 and the Colosseum's, so lifting it changes nothing outside the Colosseum); this probe
-/// hook only logs what the check answers for each element (the game's own answer, unchanged).
+/// Spec 2026-12-09/03 (PORT item 160): the element check accepts every block but -1 and the Colosseum's; this probe hook
+/// only logs what the check answers for each element (the game's own answer, unchanged). Spec 2026-12-09b/12 counts its
+/// refusals for the reader's line.
 fn install_block_probe(base: usize) {
     let site = base + SHARE_BLOCK_CHECK_OFFSET;
     if !crate::patch::code_matches(site, &SHARE_BLOCK_CHECK_PROLOGUE) {
@@ -277,7 +330,7 @@ fn install_block_probe(base: usize) {
         Ok(h) => {
             std::mem::forget(h);
             log::info!(
-                "spirit_share: the 0x4E element check hooked at {site:#x} (log only; called by the reader {:#x}): spirit_create_any_block is reserved (PORT item 160)",
+                "spirit_share: the 0x4E element check hooked at {site:#x} (log only; called by the reader {:#x}; PORT items 160, 181)",
                 base + SHARE_READER_OFFSET
             );
         }
@@ -292,6 +345,9 @@ fn block_check(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: the trampoline of the element check, one register argument, a bool in al.
     let f: BlockCheckFn = unsafe { std::mem::transmute(ori) };
     let answer = f(r.rcx);
+    if READING.load(Ordering::Relaxed) && answer as u8 == 0 {
+        CHECKS_FAILED.fetch_add(1, Ordering::Relaxed);
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| block_probe(r, answer as u8 != 0)));
     answer as usize
 }
@@ -307,11 +363,240 @@ fn block_probe(r: &Registers, verdict: bool) {
     let from_reader = r.rsp >= 0x10000 && peek::<usize>(r.rsp as usize) == at(SHARE_BLOCK_CHECK_RETURN_OFFSET);
     note26(|| {
         format!(
-            "0x4E element read: handle {handle:#x} owner {owner:#x} block {block:#x}: the game's check {}{} (spirit_create_any_block reserved, PORT item 160)",
+            "0x4E element read: handle {handle:#x} owner {owner:#x} block {block:#x}: the game's check {}{} (PORT items 160, 181)",
             spirits::create_block_words(block, verdict),
             if from_reader { "" } else { "; called from another place" }
         )
     });
+}
+
+fn note27(text: impl FnOnce() -> String) {
+    if crate::door_watch::cap_open(&LOGS27, LOG27_MAX) && crate::door_watch::take_line(&LOGS27, LOG27_MAX, "spirit_share: build 27 lines") {
+        log::info!("spirit_share: {}", text());
+    }
+}
+
+/// Spec 2026-12-09b/12 (PORT item 181): the reader's and the parse's probe hooks (log only, the game's answers unchanged)
+/// and the step's returning hook (the fallback creates behind `spirit_create_any_block`).
+fn install_reader_probes(base: usize) {
+    let sites: [(&str, usize, &[u8], Body); 3] = [
+        ("spirit_share: the 0x4E reader (log)", SHARE_READER_OFFSET, &SHARE_READER_PROLOGUE, reader_hook),
+        ("spirit_share: the 0x4E parse (log)", SHARE_PARSE_OFFSET, &SHARE_PARSE_PROLOGUE, parse_hook),
+        ("spirit_share: the spirit create step", SHARE_STEP_OFFSET, &SHARE_STEP_PROLOGUE, step_hook),
+    ];
+    for (name, off, prologue, body) in sites {
+        let site = base + off;
+        if !crate::patch::code_matches(site, prologue) {
+            log::warn!("{name} at {site:#x} does not read as expected; not hooked");
+            continue;
+        }
+        // SAFETY: byte-checked entries (the parse's two short branches are relocated by the hook library); each body
+        // forwards the four argument registers to the original and returns its answer unchanged.
+        match unsafe { crate::hook::place_retn(name, site, body, CallbackOption::None, HookFlags::empty()) } {
+            Ok(h) => {
+                std::mem::forget(h);
+                log::info!("{name} hooked at {site:#x}");
+            }
+            Err(e) => log::warn!("hooking {name} failed: {e:?}"),
+        }
+    }
+}
+
+fn forward(r: &Registers, ori: usize) -> u64 {
+    // SAFETY: ilhook's trampoline of a function taking at most four register arguments (the RETN_ARITY rows).
+    let f: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ori) };
+    f(r.rcx, r.rdx, r.r8, r.r9)
+}
+
+/// The probes and the fallback run with spirit sharing on (the hooks only forward otherwise).
+fn probes_on() -> bool {
+    on()
+}
+
+/// From net_trace's per-member read (any thread; atomics only): a 0x4E message of `len` bytes was read from `peer`.
+pub(crate) fn note_poll(peer: u64, len: u32) {
+    if READING.load(Ordering::Relaxed) {
+        POLL_LEN.store(len, Ordering::Relaxed);
+        POLL_PEER.store(peer, Ordering::Relaxed);
+    }
+}
+
+/// The reader (game thread, the spirit step): the counts are reset, the original runs, then one line for a polled
+/// message.
+fn reader_hook(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
+    let r = unsafe { &*regs };
+    let watch = probes_on();
+    if watch {
+        POLL_LEN.store(0, Ordering::Relaxed);
+        PARSES.store(0, Ordering::Relaxed);
+        PARSE_FAILED_AFTER.store(u32::MAX, Ordering::Relaxed);
+        PARSE_LEFT.store(0, Ordering::Relaxed);
+        CHECKS_FAILED.store(0, Ordering::Relaxed);
+        READING.store(true, Ordering::Relaxed);
+    }
+    let ret = forward(r, ori);
+    if watch {
+        READING.store(false, Ordering::Relaxed);
+        let _ = catch_unwind(AssertUnwindSafe(|| reader_probe(ret as u8 != 0)));
+    }
+    ret as usize
+}
+
+/// The parse (inside the reader): the stream's bytes left before and after, and its verdict (atomics only).
+fn parse_hook(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
+    let r = unsafe { &*regs };
+    let stream = r.rdx as usize;
+    let ours = READING.load(Ordering::Relaxed) && stream >= 0x10000;
+    let before = if ours { peek::<i32>(stream + 8) } else { 0 };
+    let ret = forward(r, ori);
+    if ours {
+        let after = peek::<i32>(stream + 8);
+        PARSES.fetch_add(1, Ordering::Relaxed);
+        PARSE_LEFT.store(after, Ordering::Relaxed);
+        if ret as u8 == 0 {
+            PARSE_FAILED_AFTER.store(before.saturating_sub(after).max(0) as u32, Ordering::Relaxed);
+        }
+    }
+    ret as usize
+}
+
+/// One line per polled 0x4E: the reader's verdict and what refused it, the parse, and a null BuddyMan with elements
+/// pending. A refusal is kept for the fallback.
+fn reader_probe(accepted: bool) {
+    let (poll, parses) = (POLL_LEN.load(Ordering::Relaxed), PARSES.load(Ordering::Relaxed));
+    if poll == 0 && parses == 0 && !accepted {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    // The buffer holds this message only when something was polled (net_trace's read, or a parse ran).
+    let count = if poll > 0 || parses > 0 { u32::from(peek::<u8>(base + SHARE_POLL_BUFFER_OFFSET)) } else { 0 };
+    let left = PARSE_LEFT.load(Ordering::Relaxed);
+    let failed_after = PARSE_FAILED_AFTER.load(Ordering::Relaxed);
+    let checks_failed = CHECKS_FAILED.load(Ordering::Relaxed);
+    let words = spirits::reader_words(accepted, parses, failed_after != u32::MAX, checks_failed, left);
+    let peer = unseamless_core::diagnostics::peer_tag(POLL_PEER.load(Ordering::Relaxed));
+    note27(|| format!("0x4E reader: {words} poll {poll} B, count {count}, left {left} B, from member {peer}"));
+    if parses > 0 {
+        note27(|| match failed_after {
+            u32::MAX => format!("0x4E parse: ok x {parses}"),
+            b => format!("0x4E parse: refused after {b} B (element {parses})"),
+        });
+    }
+    if !accepted {
+        if let Ok(mut t) = REFUSED_AT.lock() {
+            *t = Some(Instant::now());
+        }
+    } else if count > 0 && crate::patch::field::<usize>(wcm(), 0x1e538) < 0x10000 {
+        let load = crate::world_load::seq();
+        if NULL_BM_LOAD.swap(load, Ordering::Relaxed) != load {
+            note27(|| "the create step's BuddyMan pointer is null with a 0x4E pending".to_string());
+        }
+    }
+}
+
+/// The game's own create read for a record (not ours): its kept fallback is dropped.
+fn game_create_seen(pkt: usize) {
+    if !crate::door_watch::readable_always(pkt, 0x18) {
+        return;
+    }
+    let handle = peek::<u64>(pkt + 8);
+    if let Ok(mut f) = FALLBACKS.lock() {
+        let (book, records) = f.get_or_insert_with(Default::default);
+        book.game_created(handle, Instant::now());
+        records.remove(&handle);
+    }
+}
+
+/// From flag_sync's receiver: another game's own copy of one of its create records (kind 78).
+pub(crate) fn on_record(from: u64, who: &str) {
+    if !live(Live::SpiritCreateAnyBlock) || !on() {
+        return;
+    }
+    let Some(record) = spirits::parse_record_word(who) else { return };
+    let (handle, owner, block) = spirits::record_fields(&record);
+    if !spirits::game_accepts_create_block(block) {
+        note27(|| format!("record for handle {handle:#x} from {}: block {block:#x} is one the game refuses; not kept", unseamless_core::diagnostics::peer_tag(from)));
+        return;
+    }
+    let kept = FALLBACKS.lock().is_ok_and(|mut f| {
+        let (book, records) = f.get_or_insert_with(Default::default);
+        let kept = find(&handle) == 0 && book.keep(handle, Instant::now());
+        if kept {
+            records.retain(|h, _| book.waiting(*h));
+            records.insert(handle, record);
+        }
+        kept
+    });
+    if kept {
+        note27(|| format!("record kept for handle {handle:#x} (owner {owner:#x}, block {block:#x}) from {}", unseamless_core::diagnostics::peer_tag(from)));
+    }
+}
+
+/// The spirit step's returning hook (game thread): the original's loops, then the due fallback creates.
+fn step_hook(regs: *mut Registers, ori: usize) -> usize {
+    // SAFETY: ilhook entry registers (read only).
+    let r = unsafe { &*regs };
+    let ret = forward(r, ori);
+    if probes_on() && live(Live::SpiritCreateAnyBlock) {
+        let _ = catch_unwind(AssertUnwindSafe(|| fallback_step(r.rcx as usize)));
+    }
+    ret as usize
+}
+
+/// The due fallback creates, through the create read (and so through [`guard_create`], the build 25 slot rules).
+fn fallback_step(wcm: usize) {
+    let refused = REFUSED_AT.lock().ok().and_then(|t| *t);
+    let due: Vec<(u64, [u8; RECORD_LEN])> = match FALLBACKS.try_lock() {
+        Ok(mut f) => {
+            let Some((book, records)) = f.as_mut() else { return };
+            let now = Instant::now();
+            // A handle that already names a character here was created (by the game or a re-send).
+            for h in book.handles() {
+                if find(&h) != 0 {
+                    book.game_created(h, now);
+                }
+            }
+            let due = book.take_due(now, refused);
+            records.retain(|h, _| book.waiting(*h) || due.contains(h));
+            due.iter().filter_map(|h| records.remove(h).map(|r| (*h, r))).collect()
+        }
+        Err(_) => return,
+    };
+    // Out of a session nothing is created (a record can only come from a member).
+    if due.is_empty() || members() == 0 {
+        return;
+    }
+    let bm = crate::patch::field::<usize>(wcm, 0x1e538);
+    for (handle, record) in due {
+        let (_, owner, block) = spirits::record_fields(&record);
+        if bm < 0x10000 {
+            note27(|| format!("fallback create for handle {handle:#x} (owner {owner:#x}, block {block:#x}): not made, the create step's BuddyMan pointer is null"));
+            continue;
+        }
+        // The element as the create read takes it (8-byte aligned).
+        let mut element = [0u64; RECORD_LEN / 8];
+        for (i, w) in element.iter_mut().enumerate() {
+            *w = u64::from_le_bytes(record[i * 8..i * 8 + 8].try_into().unwrap_or_default());
+        }
+        FALLBACK_CALLING.store(true, Ordering::Relaxed);
+        // SAFETY: the byte-checked create read (hooked: guard_create runs first) with this step's BuddyMan, on the step's
+        // own thread after its loops, and a whole 0x48 record of the type the reader hands it.
+        let create: extern "win64" fn(usize, *const u64) -> u64 = unsafe { std::mem::transmute(at(SHARE_CREATE_READ_OFFSET)) };
+        create(bm, element.as_ptr());
+        FALLBACK_CALLING.store(false, Ordering::Relaxed);
+        let made = find(&handle) != 0;
+        if let Ok(mut f) = FALLBACKS.lock() {
+            f.get_or_insert_with(Default::default).0.game_created(handle, Instant::now());
+        }
+        note27(|| {
+            format!(
+                "fallback create for handle {handle:#x} (owner {owner:#x}, block {block:#x}): {}",
+                if made { "created" } else { "guard refused (or the create made nothing; the line above says why)" }
+            )
+        });
+    }
 }
 
 /// A create 0x4E leaves this game: its record is kept for a later re-send.
@@ -337,6 +622,10 @@ fn create_sent(r: &Registers) {
     if let Ok(mut m) = RECORDS.lock() {
         m.get_or_insert_with(HashMap::new).insert(handle, bytes);
     }
+    // Spec 2026-12-09b/12 decision 2 (`spirit_create_any_block`): our own copy of the record to the members.
+    if live(Live::SpiritCreateAnyBlock) && members() > 0 {
+        crate::progress::report(KIND_SPIRIT_RECORD, spirits::fold(handle), spirits::record_word(&bytes));
+    }
 }
 
 /// A create 0x4E arrives: whatever this game holds at its handle is replaced, never filed twice.
@@ -344,6 +633,9 @@ fn create_read(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     crate::solo_feel::spirit_log("create read", r);
+    if !FALLBACK_CALLING.load(Ordering::Relaxed) {
+        let _ = catch_unwind(AssertUnwindSafe(|| game_create_seen(r.rdx as usize)));
+    }
     let skip = catch_unwind(AssertUnwindSafe(|| guard_create(r.rcx as usize, r.rdx as usize))).unwrap_or(false);
     if skip {
         return 0;

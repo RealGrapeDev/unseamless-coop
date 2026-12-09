@@ -769,6 +769,9 @@ fn on_lua_event(inbound: bool, peer: u64, family: u32, id: u32) {
     if !inbound {
         crate::boss_rules::note_chain_send(family, id);
     }
+    // docs/plans/2026-12-09b/04 decision 2 (PORT item 173): the guest's touch event 4058 opens the host's window for the
+    // game's "Summoning cooperator..." (a few compares and an atomic; the window itself only on that event).
+    crate::sign_watch::on_lua_event(inbound, family, id);
     if !(crate::solo_rules::live_boss_clear_watch() || crate::solo_rules::live_net_watch()) {
         return;
     }
@@ -799,6 +802,10 @@ fn gate_read(regs: *mut Registers, ori: usize) -> usize {
             let rva = if base != 0 && ret > base { ret - base } else { 0 };
             if let Ok(mut g) = READS.try_lock() {
                 g.get_or_insert_with(ReadBook::default).note(peer, (kind & 0xff) as u8, Instant::now(), rva);
+            }
+            // Spec 2026-12-09b/12 (PORT item 181): a spirit create (0x4E) polled for the reader's probe line.
+            if kind & 0xff == 0x4e {
+                crate::spirit_share::note_poll(peer, len);
             }
         }));
     }

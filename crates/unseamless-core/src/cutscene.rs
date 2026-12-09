@@ -177,6 +177,95 @@ pub fn host_end_age(host_end: Option<Instant>, scene_started: Instant, now: Inst
     host_end.filter(|t| *t >= scene_started).map(|t| now.saturating_duration_since(t))
 }
 
+// ---- docs/plans/2026-12-09b/06: a scene that never starts, the trip home after Cleanup, the busy word ----
+
+/// The manager's "started" bit (+0x14C bit 0x2, the scene's own +0x130 bit 1): set from the 0x8f / 0xa3 states on; a
+/// scene still in its start (0x491 / 0x495) has bit 0 without it.
+pub const STARTED_BIT: u32 = 0x2;
+/// R5: a guest's scene still in its start is closed this long after the host's scene ended ...
+pub const R5_AFTER_END: Duration = Duration::from_millis(1500);
+/// R5: ... or this long after it was asked to play, when no end of the host's scene was seen.
+pub const R5_MAX: Duration = Duration::from_secs(4);
+
+/// Why R5 closes a scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Close {
+    /// The host's scene ended [`R5_AFTER_END`] ago.
+    AfterHostEnd,
+    /// [`R5_MAX`] since the play request, no end of the host's scene seen.
+    NoEnd,
+}
+
+/// What R5 reads, one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartView {
+    pub role: Role,
+    /// The manager's +0x14C.
+    pub bits: u32,
+    /// Since the scene was asked to play (bit 0 turned on).
+    pub waiting: Duration,
+    /// Since the host's scene ended, when that end came after this scene was asked to play.
+    pub host_end_ago: Option<Duration>,
+}
+
+/// R5 (pure): whether a guest's scene that plays (bit 0) but has not started (no [`STARTED_BIT`]) is closed now. The
+/// host and a game alone never close one (their scene is the session's own). Live 2026-12-09: a normal start takes
+/// 0.5 - 0.7 s, the stalled one sat at 0x495 until the link dropped 11.7 s later.
+pub fn start_stalled(v: StartView) -> Option<Close> {
+    if v.role != Role::Client || v.bits & 1 == 0 || v.bits & STARTED_BIT != 0 {
+        return None;
+    }
+    if v.host_end_ago.is_some_and(|d| d >= R5_AFTER_END) {
+        Some(Close::AfterHostEnd)
+    } else if v.waiting >= R5_MAX {
+        Some(Close::NoEnd)
+    } else {
+        None
+    }
+}
+
+/// The trip-home watch: a load sitting in Finish (step 19) with no MsbLoad for this long gets a probe line a second ...
+pub const TRIP_PROBE_AFTER: Duration = Duration::from_secs(5);
+pub const TRIP_PROBE_EVERY: Duration = Duration::from_secs(1);
+pub const TRIP_PROBES_MAX: u32 = 30;
+/// ... and after this long the player is told once.
+pub const TRIP_MESSAGE_AFTER: Duration = Duration::from_secs(10);
+
+/// What the trip-home watch does this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TripStep {
+    pub probe: bool,
+    pub message: bool,
+}
+
+/// The trip-home watch (pure): `at_finish` = how long the load has sat after Cleanup with no MsbLoad, `since_probe` the
+/// last probe line's age, `probes` the lines written for this stall, `shown` whether the message was shown for it.
+pub fn trip_home_step(at_finish: Duration, since_probe: Option<Duration>, probes: u32, shown: bool) -> TripStep {
+    TripStep {
+        probe: at_finish >= TRIP_PROBE_AFTER && probes < TRIP_PROBES_MAX && since_probe.is_none_or(|d| d >= TRIP_PROBE_EVERY),
+        message: at_finish >= TRIP_MESSAGE_AFTER && !shown,
+    }
+}
+
+/// The busy word: a guest whose scene is still busy this long after the host's scene ended says so ...
+pub const BUSY_AFTER_END: Duration = Duration::from_secs(1);
+/// ... once a second ...
+pub const BUSY_EVERY: Duration = Duration::from_secs(1);
+/// ... and the host pauses while the last word is younger than this, for at most [`PAUSE_MAX`] from the first.
+pub const PAUSE_HOLD: Duration = Duration::from_secs(2);
+pub const PAUSE_MAX: Duration = Duration::from_secs(10);
+
+/// Whether a guest sends its busy word now (pure).
+pub fn busy_word_due(role: Role, busy: bool, host_end_ago: Option<Duration>, since_word: Option<Duration>) -> bool {
+    role == Role::Client && busy && host_end_ago.is_some_and(|d| d >= BUSY_AFTER_END) && since_word.is_none_or(|d| d >= BUSY_EVERY)
+}
+
+/// Whether the host's pause for one guest holds (pure): its last busy word is younger than [`PAUSE_HOLD`] and its
+/// first word of this stretch younger than [`PAUSE_MAX`].
+pub fn pause_holds(first_word_ago: Duration, last_word_ago: Duration) -> bool {
+    last_word_ago < PAUSE_HOLD && first_word_ago < PAUSE_MAX
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +389,55 @@ mod tests {
         if before < start {
             assert_eq!(host_end_age(Some(before), start, later), None);
         }
+    }
+
+    fn view(role: Role, bits: u32, waiting_ms: u64, end_ms: Option<u64>) -> StartView {
+        StartView { role, bits, waiting: Duration::from_millis(waiting_ms), host_end_ago: end_ms.map(Duration::from_millis) }
+    }
+
+    #[test]
+    fn a_stalled_start_is_closed_after_the_hosts_end_or_four_seconds() {
+        // A normal start (0.6 s, then 0x8f) never closes.
+        assert_eq!(start_stalled(view(Role::Client, 0x495, 600, None)), None);
+        assert_eq!(start_stalled(view(Role::Client, 0x8f, 6000, Some(3000))), None);
+        // 1.5 s after the host's end.
+        assert_eq!(start_stalled(view(Role::Client, 0x495, 2000, Some(1400))), None);
+        assert_eq!(start_stalled(view(Role::Client, 0x495, 2000, Some(1500))), Some(Close::AfterHostEnd));
+        // 4 s with no end.
+        assert_eq!(start_stalled(view(Role::Client, 0x495, 3900, None)), None);
+        assert_eq!(start_stalled(view(Role::Client, 0x495, 4000, None)), Some(Close::NoEnd));
+        // The host and a game alone never run it; an idle manager is not a scene.
+        assert_eq!(start_stalled(view(Role::Host, 0x495, 9000, Some(5000))), None);
+        assert_eq!(start_stalled(view(Role::Alone, 0x495, 9000, None)), None);
+        assert_eq!(start_stalled(view(Role::Client, 0x494, 9000, Some(5000))), None);
+    }
+
+    #[test]
+    fn the_trip_home_watch_probes_after_five_seconds_and_tells_once_at_ten() {
+        let ms = Duration::from_millis;
+        // MsbLoad at 0.8 s: nothing.
+        assert_eq!(trip_home_step(ms(800), None, 0, false), TripStep::default());
+        assert_eq!(trip_home_step(ms(5000), None, 0, false), TripStep { probe: true, message: false });
+        assert!(!trip_home_step(ms(5500), Some(ms(500)), 1, false).probe);
+        assert!(trip_home_step(ms(6000), Some(ms(1000)), 1, false).probe);
+        assert!(!trip_home_step(ms(40_000), Some(ms(1000)), TRIP_PROBES_MAX, true).probe);
+        // 10 s: one message.
+        assert!(trip_home_step(ms(10_000), Some(ms(1000)), 5, false).message);
+        assert!(!trip_home_step(ms(11_000), Some(ms(1000)), 6, true).message);
+    }
+
+    #[test]
+    fn the_busy_word_goes_a_second_after_the_hosts_end_and_the_pause_is_capped() {
+        let ms = Duration::from_millis;
+        assert!(!busy_word_due(Role::Client, true, Some(ms(900)), None));
+        assert!(busy_word_due(Role::Client, true, Some(ms(1000)), None));
+        assert!(!busy_word_due(Role::Client, true, Some(ms(3000)), Some(ms(400))));
+        assert!(busy_word_due(Role::Client, true, Some(ms(3000)), Some(ms(1000))));
+        assert!(!busy_word_due(Role::Client, false, Some(ms(3000)), None));
+        assert!(!busy_word_due(Role::Host, true, Some(ms(3000)), None));
+        assert!(!busy_word_due(Role::Client, true, None, None));
+        assert!(pause_holds(ms(5000), ms(1000)));
+        assert!(!pause_holds(ms(5000), ms(2000)));
+        assert!(!pause_holds(ms(10_000), ms(100)));
     }
 }

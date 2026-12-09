@@ -27,9 +27,12 @@ pub fn set_driver(thread: Thread) {
     }
 }
 
-/// Whether a kind wakes the driver at once (pure): the parry claim and answer words (plan 2026-12-08/05).
+/// Whether a kind wakes the driver at once (pure): the parry claim and answer words (plan 2026-12-08/05), and a pouch
+/// message (plan 2026-12-09b/16: a pouch use is short).
 fn wakes_driver(kind: u8) -> bool {
-    kind == crate::claim_watch::KIND_PARRY_CLAIM || kind == crate::claim_watch::KIND_PARRY_ANSWER
+    kind == crate::claim_watch::KIND_PARRY_CLAIM
+        || kind == crate::claim_watch::KIND_PARRY_ANSWER
+        || kind == crate::spectate_items::KIND_POUCH
 }
 
 /// Game thread: report a piece of progress made by this game's player `who`.
@@ -98,6 +101,8 @@ mod tests {
     fn only_the_parry_words_wake_the_driver() {
         assert!(wakes_driver(49) && wakes_driver(50));
         assert!(!wakes_driver(48) && !wakes_driver(crate::session_flow::KIND_SESSION));
+        // Plan 2026-12-09b/16: the pouch message too.
+        assert!(wakes_driver(crate::spectate_items::KIND_POUCH) && !wakes_driver(crate::spectate_items::KIND_ITEMS));
     }
 
     #[test]

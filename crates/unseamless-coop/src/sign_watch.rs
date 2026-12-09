@@ -1018,6 +1018,10 @@ struct Signs {
     region_sent: HashMap<u32, (bool, Instant)>,
     /// Messages for the player (shown by the tick).
     messages: Vec<&'static str>,
+    /// Both (docs/plans/2026-12-09b/04 decision 4): the NPCs summoned from a sign in this session (the host's summon for
+    /// a guest, the guest's "summoned" answer), watched for their death; the last watch.
+    fellows: Vec<Fellow>,
+    fellow_at: Option<Instant>,
 }
 
 fn with_signs<R>(f: impl FnOnce(&mut Signs) -> R) -> Option<R> {
@@ -1507,6 +1511,7 @@ pub(crate) fn on_progress(e: &crate::progress::ProgressEvent, lobby: Option<Lobb
                 }
                 if r == Summon::Summoned {
                     crate::coop_messages::let_next_through(JOINED_TEXT_WINDOW, "the game's summoned text");
+                    add_fellow(&mut s.fellows, e.id, now);
                 }
                 if crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
                     log::info!("sign_summon: result {} after {} ms (NPC {})", r.text(), now.saturating_duration_since(a.at).as_millis(), e.id);
@@ -1592,6 +1597,9 @@ fn frame() {
         ROLE_GUEST => guest_frame(base, switch, active, now, load),
         ROLE_HOST => host_frame(base, switch, active, now, load),
         _ => {}
+    }
+    if role != ROLE_NONE && switch && crate::solo_rules::live_npc_sign_anywhere() {
+        watch_fellows(now);
     }
 }
 
@@ -1952,8 +1960,14 @@ fn answer_request(base: usize, entity: u32, nonce: u32, block: u32, active: bool
             if st.joins.len() < REQUESTS_MAX {
                 st.joins.push(Join { entity, flag, party, at: Instant::now() });
             }
+            add_fellow(&mut st.fellows, entity, Instant::now());
         });
         summoned = true;
+        // docs/plans/2026-12-09b/04 decision 3: the game's "summoned as a cooperator" row reaches the host too (build 26:
+        // 10 s after the summon, hidden); inside npc_sign_anywhere's behaviour (this path runs with guest_npc_signs on).
+        if anywhere {
+            crate::coop_messages::let_next_through(JOINED_TEXT_WINDOW, "the game's summoned text (a guest's summon)");
+        }
     }
     crate::progress::report(KIND_SIGN_RESULT, entity, ns::encode_result(answer, nonce, party, limit));
     if crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
@@ -2095,11 +2109,18 @@ fn own_block() -> Option<u32> {
 }
 
 /// How far the other players stand from this one (their copies in this game's player set): `3.2 m`, `another chunk`,
-/// `?`, several joined by `, `; `nobody` when there is no other player.
+/// `?`, several joined by `, `; `nobody` when there is no other player. docs/plans/2026-12-09b/03 decision 3: a copy's
+/// block comes from the one copy-block helper (`current_block_id` and `block_position` are kept for the main player
+/// only), the place rule is `nearby::same_place`, and the distance is between the two physics positions (one frame:
+/// both characters are in this game's physics world).
 fn others_text() -> String {
     let texts = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
         let me = wcm.main_player.as_ref()?;
-        let mine = (i32::from(me.current_block_id) as u32, Some([me.block_position.x, me.block_position.y, me.block_position.z]));
+        let my_block = i32::from(me.current_block_id) as u32;
+        let my_pos = me.superclass().chr_flags1c8.is_active().then(|| {
+            let p = me.superclass().modules.physics.position;
+            [p.0, p.1, p.2]
+        });
         let main = me.as_ptr() as usize;
         let set = &wcm.player_chr_set;
         let mut out = Vec::new();
@@ -2113,14 +2134,20 @@ fn others_text() -> String {
             if chr.as_ptr() as usize == main || status != 4 {
                 continue;
             }
-            // SAFETY: a PlayerIns of the set at the in-world status; its block and block position are part of it.
+            // SAFETY: a PlayerIns of the set at the in-world status; its block fields are part of it, its physics module is
+            // read only when the character is active (wired).
             let p = unsafe { chr.as_ref() };
-            let theirs = (i32::from(p.current_block_id) as u32, Some([p.block_position.x, p.block_position.y, p.block_position.z]));
-            let n = unseamless_core::nearby::near(theirs, mine);
-            out.push(match (n.dist_m, n.why) {
-                (Some(d), _) => format!("{d:.1} m"),
-                (None, unseamless_core::nearby::NearWhy::OtherChunk) => "another chunk".to_string(),
-                _ => "?".to_string(),
+            let their_pos = p.superclass().chr_flags1c8.is_active().then(|| {
+                let q = p.superclass().modules.physics.position;
+                [q.0, q.1, q.2]
+            });
+            out.push(match crate::boss_start::copy_block(p) {
+                Some(b) if !unseamless_core::nearby::same_place(b, my_block) => "another chunk".to_string(),
+                Some(_) => match (my_pos, their_pos) {
+                    (Some(a), Some(b)) if unseamless_core::nearby::distance(a, b).is_finite() => format!("{:.1} m", unseamless_core::nearby::distance(a, b)),
+                    _ => "?".to_string(),
+                },
+                None => "?".to_string(),
             });
         }
         Some(out)
@@ -2286,10 +2313,161 @@ fn remove_done(joins: &mut Vec<Join>, done: &[Join]) {
     joins.retain(|j| !done.contains(j));
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The game's own summon texts on the host (docs/plans/2026-12-09b/04-summon-texts-on-the-host.md, PORT item 173, inside
+// live switch `npc_sign_anywhere` with `guest_npc_signs`). Build 26 live: the host hid "Summoning cooperator..." (its
+// 4058 from the guest), "... summoned as a cooperator" and "... has died" (05:00:35, about 3 s after the NPC's HP read
+// 0): only the guest opened let-through windows. Now the host opens one for each, and both games open one at a summoned
+// NPC's death.
+
+/// The guest's touch event (Lua family 0x36, id 4058) that queues "Summoning cooperator..." on the host.
+const SUMMON_TEXT_EVENT: (u32, u32) = (0x36, 4058);
+/// A summoned NPC's death opens the filter for the game's "<NPC> has died" this long (build 26: 2.5-3.3 s after).
+const DEATH_TEXT_WINDOW: Duration = Duration::from_secs(10);
+/// The NPCs watched for their death at most, how often, and how long one not found is kept.
+const FELLOWS_MAX: usize = 6;
+const FELLOW_EVERY: Duration = Duration::from_millis(500);
+const FELLOW_GONE: Duration = Duration::from_secs(60);
+
+/// Whether a Lua event read from another game opens the summon-text window (pure, decision 2): inbound, the touch event,
+/// this game the host, both switches on.
+fn summon_text_window(inbound: bool, family: u32, id: u32, host: bool, signs: bool, anywhere: bool) -> bool {
+    inbound && (family, id) == SUMMON_TEXT_EVENT && host && signs && anywhere
+}
+
+/// net_trace's Lua event read (game thread, before its own log gate): the guest's 4058 opens the host's window.
+pub(crate) fn on_lua_event(inbound: bool, family: u32, id: u32) {
+    let host = ROLE.load(Ordering::Relaxed) == ROLE_HOST;
+    if summon_text_window(inbound, family, id, host, crate::solo_rules::live_guest_npc_signs(), crate::solo_rules::live_npc_sign_anywhere()) {
+        crate::coop_messages::let_next_through(TOUCH_TEXT_WINDOW, "the game's summon text (a guest's touch)");
+    }
+}
+
+/// One summoned NPC watched for its death.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fellow {
+    entity: u32,
+    /// Seen alive since the summon (a death edge needs one).
+    alive_seen: bool,
+    /// Last found.
+    last: Instant,
+}
+
+/// Watch one more summoned NPC (pure): a known one starts over, a full list drops its oldest.
+fn add_fellow(list: &mut Vec<Fellow>, entity: u32, now: Instant) {
+    list.retain(|f| f.entity != entity);
+    if list.len() >= FELLOWS_MAX {
+        list.remove(0);
+    }
+    list.push(Fellow { entity, alive_seen: false, last: now });
+}
+
+/// One watch of a summoned NPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FellowStep {
+    Keep,
+    /// Seen alive, now dead: the death text's window opens.
+    Died,
+    /// Not found for [`FELLOW_GONE`] (sent home, the area left): no longer watched.
+    Forget,
+}
+
+/// The step for one watched NPC (pure): `dead` its state now (None: not found).
+fn fellow_step(f: &mut Fellow, dead: Option<bool>, now: Instant) -> FellowStep {
+    match dead {
+        Some(false) => {
+            f.alive_seen = true;
+            f.last = now;
+            FellowStep::Keep
+        }
+        Some(true) if f.alive_seen => FellowStep::Died,
+        Some(true) => {
+            f.last = now;
+            FellowStep::Keep
+        }
+        None if now.saturating_duration_since(f.last) >= FELLOW_GONE => FellowStep::Forget,
+        None => FellowStep::Keep,
+    }
+}
+
+/// Every [`FELLOW_EVERY`]: each summoned NPC's state by its entity id (plain reads, boss_start's lookup); a death opens
+/// the window for the game's "<NPC> has died" (decision 4, owner decision 3).
+fn watch_fellows(now: Instant) {
+    let list = with_signs(|s| {
+        if s.fellows.is_empty() || s.fellow_at.is_some_and(|t| now.saturating_duration_since(t) < FELLOW_EVERY) {
+            return Vec::new();
+        }
+        s.fellow_at = Some(now);
+        s.fellows.clone()
+    })
+    .unwrap_or_default();
+    if list.is_empty() {
+        return;
+    }
+    let before: Vec<Fellow> = list.clone();
+    let mut kept = Vec::with_capacity(list.len());
+    for mut f in list {
+        // Dead: the death flag, or an active character's HP at 0 (its modules are read only when active).
+        let dead = crate::boss_start::with_entity(f.entity, |c| c.chr_flags1c5.death_flag() || (c.chr_flags1c8.is_active() && c.modules.data.hp <= 0));
+        match fellow_step(&mut f, dead, now) {
+            FellowStep::Keep => kept.push(f),
+            FellowStep::Died => {
+                crate::coop_messages::let_next_through(DEATH_TEXT_WINDOW, "the game's died text (a summoned NPC)");
+                if crate::door_watch::take_line(&SUMMON_LOGS, SUMMON_LOG_MAX, "sign_watch: sign_summon") {
+                    log::info!("sign_summon: summoned NPC {} died here - the game's death text is let through", f.entity);
+                }
+            }
+            FellowStep::Forget => {}
+        }
+    }
+    let _ = with_signs(|s| {
+        // An entry added (or started over) since the list was taken keeps its new state.
+        let fresh: Vec<Fellow> = s.fellows.iter().filter(|f| !before.contains(f)).copied().collect();
+        kept.retain(|k| !fresh.iter().any(|f| f.entity == k.entity));
+        s.fellows = kept;
+        s.fellows.extend(fresh);
+    });
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/plans/2026-12-09b/04 decision 2: only the guest's inbound 4058 on the host with both switches opens the window.
+    #[test]
+    fn the_guests_touch_event_opens_the_hosts_window() {
+        assert!(summon_text_window(true, 0x36, 4058, true, true, true));
+        assert!(!summon_text_window(false, 0x36, 4058, true, true, true), "this game's own send");
+        assert!(!summon_text_window(true, 0x36, 4057, true, true, true));
+        assert!(!summon_text_window(true, 0x35, 4058, true, true, true));
+        assert!(!summon_text_window(true, 0x36, 4058, false, true, true), "a guest opens its own at the touch");
+        assert!(!summon_text_window(true, 0x36, 4058, true, false, true));
+        assert!(!summon_text_window(true, 0x36, 4058, true, true, false));
+    }
+
+    /// Decision 4: a summoned NPC seen alive and then dead opens the death text's window once; one never seen alive does
+    /// not; one not found for a minute is forgotten.
+    #[test]
+    fn a_summoned_npcs_death_is_seen_once() {
+        let t0 = Instant::now();
+        let mut list = Vec::new();
+        add_fellow(&mut list, 10000716, t0);
+        add_fellow(&mut list, 10000716, t0);
+        assert_eq!(list.len(), 1, "one entry per NPC");
+        let mut f = list[0];
+        assert_eq!(fellow_step(&mut f, None, t0 + Duration::from_secs(1)), FellowStep::Keep, "still materialising");
+        assert_eq!(fellow_step(&mut f, Some(true), t0 + Duration::from_secs(2)), FellowStep::Keep, "never seen alive");
+        assert_eq!(fellow_step(&mut f, Some(false), t0 + Duration::from_secs(3)), FellowStep::Keep);
+        assert_eq!(fellow_step(&mut f, Some(true), t0 + Duration::from_secs(60)), FellowStep::Died);
+        let mut g = Fellow { entity: 1, alive_seen: true, last: t0 };
+        assert_eq!(fellow_step(&mut g, None, t0 + FELLOW_GONE - Duration::from_millis(1)), FellowStep::Keep);
+        assert_eq!(fellow_step(&mut g, None, t0 + FELLOW_GONE), FellowStep::Forget);
+        for e in 0..FELLOWS_MAX as u32 + 1 {
+            add_fellow(&mut list, e, t0);
+        }
+        assert_eq!(list.len(), FELLOWS_MAX);
+        assert!(!list.iter().any(|f| f.entity == 10000716), "the oldest went");
+    }
 
     /// Spec 07 decision 1: every call check whose bytes a hook of this module may take runs before that hook is placed
     /// (build 24 checked the sign add after hooking it). The overlay would read through the hook anyway; the order keeps

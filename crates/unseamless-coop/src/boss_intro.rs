@@ -975,16 +975,6 @@ fn find_running(id: u32, key: u32) -> Option<usize> {
     None
 }
 
-/// Whether an event with this id and key is in this game's event system lists (solo_rules' guest-rest probe, spec
-/// 2026-12-09/01). None: the event system is not there.
-pub(crate) fn event_listed(id: u32, key: u32) -> Option<bool> {
-    let base = BASE.load(Ordering::Relaxed);
-    if base == 0 || peek::<usize>(base + crate::cutscene_watch::CUTSCENE_WAIT_SYSTEM_OFFSET) < 0x10000 {
-        return None;
-    }
-    Some(find_running(id, key).is_some())
-}
-
 /// The stored cutscene wait names this event (event system +0xE0 id, +0xE8 key, +0xFC the instruction, -1 empty).
 fn wait_stored_for(id: u32, key: u32) -> bool {
     let base = BASE.load(Ordering::Relaxed);

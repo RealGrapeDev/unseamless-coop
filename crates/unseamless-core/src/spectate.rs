@@ -163,6 +163,128 @@ pub fn slot_changed(old: Option<(i32, i32)>, new: (i32, i32)) -> bool {
     old.is_some_and(|(id, _)| id != new.0)
 }
 
+/// A watched slot's select byte in this frame's swapped formatter call (docs/plans/2026-12-09b/15-spectate-swap-cue.md,
+/// PORT item 184): the game's own flash ("Normal" on the slot's Flash clip) or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashState {
+    /// Select byte 1: the game plays the slot's flash.
+    Flash,
+    /// Select byte 0: no flash (the spectator's own d-pad pulse is masked too).
+    Quiet,
+}
+
+/// Whether a watched slot flashes (pure): a flash still pending from an earlier rebuild, or a rebuild of the kept items
+/// for a change of the SAME watch (`same_watch`: the same watched character, the same sending game, items from its
+/// message before and after; `changed`: [`slot_changed`]). A new watch, another watched character or sender, the first
+/// message after this game's own copy, or a message gap that refills the same items never flash.
+pub fn swap_flash(same_watch: bool, changed: bool, flash_pending: bool) -> FlashState {
+    if flash_pending || (same_watch && changed) { FlashState::Flash } else { FlashState::Quiet }
+}
+
+/// The fallback cue's length in HUD frames (about 0.1 s): the slot shows empty, then the new item.
+pub const CUE_FRAMES: u32 = 6;
+
+/// What a watched slot shows this frame while the fallback cue runs (pure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CueState {
+    /// The cue: the slot is formatted empty.
+    Empty,
+    /// The kept item (no cue, or the cue is over).
+    Item,
+}
+
+/// The fallback cue (pure): a slot whose flash did not read back starts a cue at frame `changed_at` (this module's own
+/// HUD frame count); it shows empty for [`CUE_FRAMES`] frames from there, then the item.
+pub fn swap_cue(frame: u32, changed_at: Option<u32>) -> CueState {
+    match changed_at {
+        Some(at) if frame >= at && frame - at < CUE_FRAMES => CueState::Empty,
+        _ => CueState::Item,
+    }
+}
+
+/// A player's pouch as its own HUD step showed it (docs/plans/2026-12-09b/16-spectate-pouch.md, PORT item 185): whether
+/// the pouch panel was open (its own pouch button held) and the four pouch slots (item id as the HUD's descriptor holds
+/// it, count; id -1 = none). Progress kind 76, the items family's version 3: `3 held id n id n id n id n`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PouchMsg {
+    pub held: bool,
+    pub slots: [(i32, i32); 4],
+}
+
+/// The version marker of a pouch message (the items family's version 3; kind 28 stays at versions 1 and 2).
+pub const POUCH_V3: i32 = 3;
+/// A held pouch shows on the spectator while its last message is younger than this (the watched game refreshes a held
+/// pouch once a second, so a lost release closes the panel 2.5 s after the last held message).
+pub const HELD_STALE_MS: u64 = 2_500;
+/// The watched game sends at most one pouch message per this many ms (a change inside it goes out at the next tick).
+pub const POUCH_SEND_GAP_MS: u64 = 100;
+/// While held, the watched game sends its pouch again after this many ms with no change (the refresh).
+pub const POUCH_REFRESH_MS: u64 = 1_000;
+
+impl PouchMsg {
+    pub fn encode(&self) -> String {
+        let mut words = vec![format!("{POUCH_V3} {}", u8::from(self.held))];
+        words.extend(self.slots.iter().map(|(id, n)| format!("{id} {n}")));
+        words.join(" ")
+    }
+
+    /// Exactly 10 integers with the marker 3, or 10 or more with a marker above 3 (a later build's tail is ignored); the
+    /// held byte 0 or 1.
+    pub fn decode(text: &str) -> Option<PouchMsg> {
+        let p: Vec<i32> = text.split_whitespace().map(|v| v.parse().ok()).collect::<Option<_>>()?;
+        let shape = (p.len() == 10 && p[0] == POUCH_V3) || (p.len() >= 10 && p[0] > POUCH_V3);
+        if !shape || !(0..=1).contains(&p[1]) {
+            return None;
+        }
+        Some(PouchMsg { held: p[1] == 1, slots: [(p[2], p[3]), (p[4], p[5]), (p[6], p[7]), (p[8], p[9])] })
+    }
+}
+
+/// Whether the watched game sends its pouch now (pure): never inside [`POUCH_SEND_GAP_MS`] of the last message; else
+/// when a watch began (`started`, kept by the caller until a message went out), nothing was sent yet, held or a slot
+/// changed, or the pouch is held and the last message is [`POUCH_REFRESH_MS`] old.
+pub fn pouch_send(started: bool, now_ms: u64, last: Option<(PouchMsg, u64)>, msg: PouchMsg) -> bool {
+    let Some((last, sent_ms)) = last else { return true };
+    let gap = now_ms.saturating_sub(sent_ms);
+    if gap < POUCH_SEND_GAP_MS {
+        return false;
+    }
+    started || last != msg || (msg.held && gap >= POUCH_REFRESH_MS)
+}
+
+/// What the spectator's pouch panel shows (pure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PouchShow {
+    /// The spectator's own pouch with its own button (`spectate_pouch` off: build 26).
+    Own,
+    /// No pouch message from the watched game (a build 26 game, its switch off, none yet): the panel stays closed
+    /// (which also masks the spectator's own pouch button), the slots untouched.
+    Hidden,
+    /// The watched player's pouch: open while `held`, its four slots.
+    Watched { held: bool, slots: [(i32, i32); 4] },
+}
+
+impl PouchShow {
+    /// The panel's shown byte to write after the HUD step (`None`: leave the step's own value).
+    pub fn shown_byte(&self) -> Option<u8> {
+        match self {
+            PouchShow::Own => None,
+            PouchShow::Hidden => Some(0),
+            PouchShow::Watched { held, .. } => Some(u8::from(*held)),
+        }
+    }
+}
+
+/// The spectator's pouch for the watched game's latest pouch message and its age in ms (pure): a held message older
+/// than [`HELD_STALE_MS`] counts as released.
+pub fn pouch_show(switch_on: bool, msg: Option<(PouchMsg, u64)>) -> PouchShow {
+    match (switch_on, msg) {
+        (false, _) => PouchShow::Own,
+        (true, None) => PouchShow::Hidden,
+        (true, Some((m, age_ms))) => PouchShow::Watched { held: m.held && age_ms < HELD_STALE_MS, slots: m.slots },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +405,134 @@ mod tests {
         assert!(!slot_changed(Some((0x4000_03E8, 12)), (0x4000_03E8, 11)), "a quick item used is no swap");
         assert!(!slot_changed(None, (100, 1)), "the first items of a watch");
         assert!(slot_changed(Some((-1, 0)), (100, 1)) && slot_changed(Some((100, 1)), (-1, 0)));
+    }
+
+    // docs/plans/2026-12-09b/15-spectate-swap-cue.md (PORT item 184).
+
+    #[test]
+    fn a_change_of_the_same_watch_flashes_once() {
+        // The rebuild for a change of the same watch marks the slot; its next swapped call flashes.
+        let pending = swap_flash(true, slot_changed(Some((100, 1)), (200, 1)), false) == FlashState::Flash;
+        assert!(pending);
+        // That call consumed it: the next frame (no new change) is quiet.
+        assert_eq!(swap_flash(true, false, false), FlashState::Quiet);
+        // A flash still pending (no HUD step yet) stays pending through a refill of the same items.
+        assert_eq!(swap_flash(true, false, true), FlashState::Flash);
+    }
+
+    #[test]
+    fn a_new_watch_does_not_flash() {
+        // Another watched character, another sender, or the first message after this game's copy: not the same watch.
+        assert_eq!(swap_flash(false, true, false), FlashState::Quiet);
+        assert_eq!(swap_flash(false, slot_changed(None, (100, 1)), false), FlashState::Quiet);
+    }
+
+    #[test]
+    fn no_change_no_flash() {
+        assert_eq!(swap_flash(true, slot_changed(Some((100, 1)), (100, 1)), false), FlashState::Quiet);
+        assert_eq!(swap_flash(true, slot_changed(Some((0x4000_03E8, 12)), (0x4000_03E8, 11)), false), FlashState::Quiet, "a quick item used");
+    }
+
+    #[test]
+    fn a_second_change_flashes_again() {
+        assert_eq!(swap_flash(true, slot_changed(Some((100, 1)), (200, 1)), false), FlashState::Flash);
+        assert_eq!(swap_flash(true, false, false), FlashState::Quiet);
+        assert_eq!(swap_flash(true, slot_changed(Some((200, 1)), (100, 1)), false), FlashState::Flash);
+    }
+
+    #[test]
+    fn a_failed_read_back_cues_six_frames() {
+        assert_eq!(CUE_FRAMES, 6);
+        assert_eq!(swap_cue(10, None), CueState::Item, "no cue");
+        let cue: Vec<CueState> = (40..48).map(|f| swap_cue(f, Some(41))).collect();
+        assert_eq!(cue[0], CueState::Item, "the frame before the cue starts");
+        assert!(cue[1..7].iter().all(|c| *c == CueState::Empty), "six frames empty: {cue:?}");
+        assert_eq!(cue[7], CueState::Item, "then the new item");
+    }
+
+    // docs/plans/2026-12-09b/16-spectate-pouch.md (PORT item 185).
+
+    fn pouch(held: bool) -> PouchMsg {
+        PouchMsg { held, slots: [(0x4000_03E8, 3), (-1, 0), (0x4000_0FA0, 1), (0x4000_0BB8, 10)] }
+    }
+
+    #[test]
+    fn a_pouch_message_round_trips() {
+        for m in [pouch(true), pouch(false), PouchMsg { held: false, slots: [(-1, 0); 4] }] {
+            assert_eq!(PouchMsg::decode(&m.encode()), Some(m));
+            assert_eq!(m.encode().split_whitespace().count(), 10);
+        }
+        assert!(pouch(true).encode().starts_with("3 1 "), "{}", pouch(true).encode());
+    }
+
+    #[test]
+    fn the_items_message_is_unchanged_by_the_pouch() {
+        // Kind 28 stays byte-identical to build 26's (versions 1 and 2), and a pouch text is no items message.
+        let slots = [(2_000_000, 1), (31_000_000, 1), (0x4000_0FA0, 1), (0x4000_03E8, 12)];
+        assert_eq!(ItemsMsg { slots, ammo: None }.encode(), "2000000 1 31000000 1 1073745824 1 1073742824 12");
+        let v2 = ItemsMsg { slots, ammo: Some(Ammo { shown: true, slots: [(50_000_000, 99), (-1, 0)] }) };
+        assert_eq!(v2.encode(), "2000000 1 31000000 1 1073745824 1 1073742824 12 2 1 50000000 99 -1 0");
+        // A pouch text is no items message (each rides its own progress kind: 28 and 76).
+        assert_eq!(ItemsMsg::decode(&pouch(true).encode()), None);
+    }
+
+    #[test]
+    fn a_pouch_message_needs_marker_3_and_a_held_of_0_or_1() {
+        assert_eq!(PouchMsg::decode("2 1 1 1 2 1 3 1 4 1"), None, "marker 2");
+        assert_eq!(PouchMsg::decode("3 2 1 1 2 1 3 1 4 1"), None, "held 2");
+        assert_eq!(PouchMsg::decode("3 -1 1 1 2 1 3 1 4 1"), None, "held -1");
+        assert_eq!(PouchMsg::decode("3 1 1 1 2 1 3 1 4"), None, "9 integers");
+        assert_eq!(PouchMsg::decode("3 1 1 1 2 1 3 1 4 1 5"), None, "marker 3 with a tail");
+        assert_eq!(PouchMsg::decode("3 1 1 1 2 x 3 1 4 1"), None);
+        assert_eq!(PouchMsg::decode(""), None);
+    }
+
+    #[test]
+    fn a_later_pouch_tail_is_ignored() {
+        let m = PouchMsg::decode("4 1 1 1 2 1 3 1 4 1 99 98").unwrap();
+        assert_eq!(m, PouchMsg { held: true, slots: [(1, 1), (2, 1), (3, 1), (4, 1)] });
+        assert_eq!(PouchMsg::decode("4 0 1 1 2 1 3 1 4 1"), Some(PouchMsg { held: false, ..m }));
+        assert_eq!(PouchMsg::decode("4 3 1 1 2 1 3 1 4 1 7"), None, "a later marker still needs held 0 or 1");
+    }
+
+    #[test]
+    fn the_pouch_is_sent_on_change_capped_and_refreshed_while_held() {
+        let (open, closed) = (pouch(true), pouch(false));
+        // Nothing sent yet: out at once.
+        assert!(pouch_send(true, 5_000, None, closed));
+        // Unchanged and not held: never again.
+        assert!(!pouch_send(false, 9_000, Some((closed, 5_000)), closed));
+        // A change: out, but not inside 100 ms of the last message (the next tick takes it).
+        assert!(!pouch_send(false, 5_050, Some((closed, 5_000)), open));
+        assert!(pouch_send(false, 5_100, Some((closed, 5_000)), open));
+        // Held: refreshed once a second.
+        assert!(!pouch_send(false, 5_900, Some((open, 5_100)), open));
+        assert!(pouch_send(false, 6_100, Some((open, 5_100)), open));
+        // A new watch sends again (after the 100 ms gap).
+        assert!(pouch_send(true, 9_000, Some((closed, 5_000)), closed));
+        assert!(!pouch_send(true, 5_010, Some((closed, 5_000)), closed));
+    }
+
+    #[test]
+    fn a_stale_hold_hides_the_pouch() {
+        let m = pouch(true);
+        assert_eq!(pouch_show(true, Some((m, 300))), PouchShow::Watched { held: true, slots: m.slots });
+        assert_eq!(pouch_show(true, Some((m, HELD_STALE_MS - 1))).shown_byte(), Some(1));
+        assert_eq!(pouch_show(true, Some((m, HELD_STALE_MS))), PouchShow::Watched { held: false, slots: m.slots });
+        assert_eq!(pouch_show(true, Some((m, HELD_STALE_MS))).shown_byte(), Some(0));
+        assert_eq!(pouch_show(true, Some((pouch(false), 10))).shown_byte(), Some(0), "released");
+    }
+
+    #[test]
+    fn no_pouch_message_masks_the_own_button() {
+        assert_eq!(pouch_show(true, None), PouchShow::Hidden);
+        assert_eq!(PouchShow::Hidden.shown_byte(), Some(0));
+    }
+
+    #[test]
+    fn the_switch_off_is_build_26() {
+        assert_eq!(pouch_show(false, Some((pouch(true), 10))), PouchShow::Own);
+        assert_eq!(pouch_show(false, None), PouchShow::Own);
+        assert_eq!(PouchShow::Own.shown_byte(), None);
     }
 }

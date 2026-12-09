@@ -392,8 +392,12 @@ pub mod caps {
     /// Runs a boss intro by its walker: takes the intro notice, the skip and phase words, the boss-start list and the
     /// host-far hold (docs/plans/2026-12-08/04-boss-intro-by-the-walker.md decision 12).
     pub const INTRO_WALKER: u8 = 32;
+    /// docs/plans/2026-12-09b/05 (switch `parry_two_requests`): this game applies a `claim2` word's reaction (the parried
+    /// copy's pending reaction). Build 26's [`ALL`] is 63, so a build 26 game drops this bit from a hello; a parrier sends
+    /// `claim2` only when every other game offers it.
+    pub const PARRY_REACTION: u8 = 64;
     /// Every bit this build knows; a later build's bits are ignored.
-    pub const ALL: u8 = FAST_ENEMY | ENEMY_FLOOR | CLAIM_LOG | PARRY_APPLY | PARRY_SOLE | INTRO_WALKER;
+    pub const ALL: u8 = FAST_ENEMY | ENEMY_FLOOR | CLAIM_LOG | PARRY_APPLY | PARRY_SOLE | INTRO_WALKER | PARRY_REACTION;
 
     /// The log words of a mask: "fast enemy sync, enemy floor, claim logging, parry claims, one parry verdict" or
     /// "nothing".
@@ -405,6 +409,7 @@ pub mod caps {
             (PARRY_APPLY, "parry claims"),
             (PARRY_SOLE, "one parry verdict"),
             (INTRO_WALKER, "intro by the walker"),
+            (PARRY_REACTION, "parry reaction"),
         ]
         .iter()
         .filter(|(bit, _)| mask & bit != 0)
@@ -473,6 +478,8 @@ pub struct Offers {
     pub sole_apply: bool,
     /// Plan 2026-12-08/05: the automatic breaker tripped this session ([`Breaker`]): no longer offered.
     pub sole_tripped: bool,
+    /// docs/plans/2026-12-09b/05: live switch `parry_two_requests` on (the apply uses a `claim2` word's reaction).
+    pub parry_reaction: bool,
 }
 
 /// This game's own mask (pure): only what its switches and installed hooks allow. `FAST_ENEMY` needs a receiving side
@@ -499,6 +506,10 @@ pub fn own_caps(o: Offers) -> u8 {
     // suppresses, the apply point applies; the breaker withdraws it for the session.
     if o.parry_claims && o.claim_watch && o.hit_hook && o.sole_hook && o.sole_apply && !o.sole_tripped {
         mask |= caps::PARRY_SOLE;
+        // docs/plans/2026-12-09b/05: the claimed reaction rides on one parry verdict's apply.
+        if o.parry_reaction {
+            mask |= caps::PARRY_REACTION;
+        }
     }
     mask
 }
@@ -762,6 +773,9 @@ pub struct FastClaim {
     pub at_ms: u64,
     pub anim: i32,
     pub into_ms: u32,
+    /// docs/plans/2026-12-09b/05 (B): the parried copy's pending reaction on the parrier's game, read at its parry block's
+    /// slot-7 entry (after slot 9's request); `None` in a `claim1` word.
+    pub reaction: Option<i32>,
 }
 
 /// The owner's state reads for one enemy at the apply point (spec 05's research 6); for a side-channel word, read when
@@ -933,25 +947,163 @@ pub fn state_check(s: &EnemyState) -> Result<(), Refuse> {
 /// The side-channel claim word's text (the `who` of progress kind 49; its id is the seq): a version tag and the fast
 /// claim's values. No player is named in it.
 pub fn claim_text(c: &FastClaim) -> String {
-    format!("claim1 {} {} {:x} {} {} {}", c.boot, c.seq, c.handle, c.at_ms, c.anim, c.into_ms)
+    match c.reaction {
+        // docs/plans/2026-12-09b/05 (B): `claim2` adds the parried copy's pending reaction; it is sent only when every other
+        // game offers [`caps::PARRY_REACTION`] (build 26's parser refuses the extra field).
+        Some(r) => format!("claim2 {} {} {:x} {} {} {} {r}", c.boot, c.seq, c.handle, c.at_ms, c.anim, c.into_ms),
+        None => format!("claim1 {} {} {:x} {} {} {}", c.boot, c.seq, c.handle, c.at_ms, c.anim, c.into_ms),
+    }
 }
 
 /// A claim word's values, or `None` for anything else (another tag, a missing or extra field, a number that does not
-/// parse).
+/// parse). `claim1` has no reaction; `claim2` (docs/plans/2026-12-09b/05) has one more field, the reaction.
 pub fn parse_claim(who: &str) -> Option<FastClaim> {
     let mut p = who.split_whitespace();
-    if p.next()? != "claim1" {
-        return None;
-    }
-    let claim = FastClaim {
+    let with_reaction = match p.next()? {
+        "claim1" => false,
+        "claim2" => true,
+        _ => return None,
+    };
+    let mut claim = FastClaim {
         boot: p.next()?.parse().ok()?,
         seq: p.next()?.parse().ok()?,
         handle: u64::from_str_radix(p.next()?, 16).ok()?,
         at_ms: p.next()?.parse().ok()?,
         anim: p.next()?.parse().ok()?,
         into_ms: p.next()?.parse().ok()?,
+        reaction: None,
     };
+    if with_reaction {
+        claim.reaction = Some(p.next()?.parse().ok()?);
+    }
     p.next().is_none().then_some(claim)
+}
+
+/// The parried reaction ids the enemy damage module's slot +0x50 (`0x14044C310`) gives: 5, or 0x3F3 / 0x3F4 / 0x3F5 when
+/// the parried's action-flag byte +0x1D0 is 6 / 7 / 8 (static, 2.7.2.0; PORT items 141 and 174).
+pub const PARRIED_REACTIONS: [i32; 4] = [5, 0x3F3, 0x3F4, 0x3F5];
+
+/// No pending reaction (the action-flag module's constructor value and the per-frame consume's reset).
+pub const NO_REACTION: i32 = 99_999;
+
+/// What the owner's apply does with a claim's reaction (docs/plans/2026-12-09b/05, design B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReactionPick {
+    /// The owner's own request stands (the switch off, no reaction in the claim, the same id, or an id outside
+    /// [`PARRIED_REACTIONS`]).
+    Own,
+    /// The parried copy's reaction replaces the owner's pending one.
+    Claimed(i32),
+}
+
+/// The owner's pick after its slot-7 request (pure): the claimed reaction only with the switch on, both ids parried ones
+/// (so the owner's own game asked for a parried reaction too and only its variant changes) and the two different.
+pub fn reaction_pick(switch_on: bool, own: i32, claimed: Option<i32>) -> ReactionPick {
+    match claimed {
+        Some(c) if switch_on && c != own && PARRIED_REACTIONS.contains(&c) && PARRIED_REACTIONS.contains(&own) => ReactionPick::Claimed(c),
+        _ => ReactionPick::Own,
+    }
+}
+
+/// One step of the owner's apply of a parry claim, in order (docs/plans/2026-12-09b/05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyStep {
+    /// The damage struct's constructor, kind 0x40.
+    Build,
+    /// +0x25E / +0x25F = 0x0101.
+    ParryBytes,
+    /// The enemy's slot 7 (the game's own reaction request: `0x140445FA0` through the apply's tail).
+    Slot7,
+    /// The parried copy's reaction written over the pending one when [`reaction_pick`] picks it.
+    ClaimedReaction,
+    /// The parried latch (action-flag +0x214 |= 0x10).
+    Latch,
+}
+
+/// The apply's steps (pure). The spec's design A (a second request before the bytes) is not built: research R1 found
+/// both vanilla requests compute the same id from the same slot and the second overwrites the first before any consume
+/// (PORT item 174), so build 26's list stands and switch 228 adds the claimed reaction after slot 7.
+pub fn apply_steps(switch_on: bool, claimed: Option<i32>) -> Vec<ApplyStep> {
+    let mut steps = vec![ApplyStep::Build, ApplyStep::ParryBytes, ApplyStep::Slot7];
+    if switch_on && claimed.is_some_and(|c| PARRIED_REACTIONS.contains(&c)) {
+        steps.push(ApplyStep::ClaimedReaction);
+    }
+    steps.push(ApplyStep::Latch);
+    steps
+}
+
+/// How long a parry's reaction trace waits for the enemy's next animation (ms).
+pub const TRACE_WAIT_MS: u64 = 3_000;
+/// Traces open at once (more are not traced).
+pub const TRACES_MAX: usize = 8;
+/// Enemies whose parries are counted in one scope.
+pub const PARRY_COUNTS_MAX: usize = 32;
+
+/// One vanilla parry's reaction trace (docs/plans/2026-12-09b/05): the parried's pending reaction at its slot-7 entry
+/// (after slot 9's request), the one read at the first tick after it (after slot 7's request, unless the per-frame
+/// consume ran first), its parry-state byte (+0x1D0), and the next animation it plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParryTrace {
+    pub handle: u64,
+    pub at_ms: u64,
+    pub after_slot9: i32,
+    pub state: u8,
+    pub anim: i32,
+    /// The pending reaction at the first tick and how long after the parry (ms).
+    pub after_slot7: Option<(i32, u64)>,
+    /// The next animation and when it started after the parry (ms).
+    pub next: Option<(i32, u64)>,
+    /// This parry's number on this enemy in the scope (a fight, or a load outside one).
+    pub count: u32,
+}
+
+impl ParryTrace {
+    /// One tick (pure): `pending` the parried's pending reaction now and `anim` its animation now (`None` = not found).
+    /// Returns true when the trace is done (the next animation seen, the enemy gone or [`TRACE_WAIT_MS`] passed).
+    pub fn step(&mut self, now: u64, pending: Option<i32>, anim: Option<i32>) -> bool {
+        let age = now.saturating_sub(self.at_ms);
+        if let (None, Some(p)) = (self.after_slot7, pending) {
+            self.after_slot7 = Some((p, age));
+        }
+        match anim {
+            None => true,
+            Some(a) if a != self.anim && self.next.is_none() => {
+                self.next = Some((a, age));
+                true
+            }
+            Some(_) => age >= TRACE_WAIT_MS,
+        }
+    }
+
+    /// The trace's line (pure).
+    pub fn text(&self) -> String {
+        let slot7 = match self.after_slot7 {
+            Some((r, ms)) if r == NO_REACTION => format!("none left ({ms} ms later: consumed)"),
+            Some((r, ms)) => format!("{r} (read {ms} ms later)"),
+            None => "not read".to_string(),
+        };
+        let next = match self.next {
+            Some((a, ms)) => format!("{a} in {ms} ms"),
+            None => format!("none in {TRACE_WAIT_MS} ms (still {})", self.anim),
+        };
+        format!(
+            "combat: parry reaction trace enemy {:#x}: pending after slot9 {}, after slot7 {slot7}, parry state {}, next anim {next}, parry #{} on this enemy this fight",
+            self.handle, self.after_slot9, self.state, self.count
+        )
+    }
+}
+
+/// Parries per enemy in one scope (pure, bounded): the number of this one.
+pub fn count_parry(counts: &mut Vec<(u64, u32)>, handle: u64) -> u32 {
+    if let Some(c) = counts.iter_mut().find(|c| c.0 == handle) {
+        c.1 += 1;
+        return c.1;
+    }
+    if counts.len() >= PARRY_COUNTS_MAX {
+        counts.remove(0);
+    }
+    counts.push((handle, 1));
+    1
 }
 
 /// The owner's outcome for one claim: spec 05's (applied, already staggered, refused) for a fast claim, or what its
@@ -2037,6 +2189,15 @@ pub fn opened_stance(stance_damage: f32, kept: bool) -> f32 {
     if kept { 0.0 } else { stance_damage.max(0.0) }
 }
 
+/// docs/plans/2026-12-09b/08-crit-hit-keeps-the-throw.md decision 1 (live switch `crit_hit_no_release`, PORT item 177):
+/// whether an opened hit's release byte (damage struct +0x24, which the real apply `0x140449E10` hands to the victim's
+/// throw module when the hit starts no throw and its +0x70 is negative: thrown states 4 / 6 go to 0) is kept at 0
+/// (pure). Only an opened hit (another player's, not the thrower's) on an enemy thrown now; the thrower's own riposte
+/// damage, a get-up hit and the switch off keep the game's byte.
+pub fn release_byte_kept(switch_on: bool, opened: bool, throw_state: u8) -> bool {
+    switch_on && opened && matches!(throw_state, 4 | 6)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2359,7 +2520,7 @@ mod tests {
         assert_eq!(caps::names(0), "nothing");
         assert_eq!(
             caps::names(caps::ALL),
-            "fast enemy sync, enemy floor, claim logging, parry claims, one parry verdict, intro by the walker"
+            "fast enemy sync, enemy floor, claim logging, parry claims, one parry verdict, intro by the walker, parry reaction"
         );
         assert_eq!(caps::names(caps::INTRO_WALKER), "intro by the walker");
         assert_eq!(caps::names(caps::PARRY_SOLE), "one parry verdict");
@@ -2553,8 +2714,11 @@ mod tests {
             sole_hook: true,
             sole_apply: true,
             sole_tripped: false,
+            parry_reaction: true,
         };
         assert_eq!(own_caps(all), caps::ALL);
+        // docs/plans/2026-12-09b/05: the claimed reaction needs its switch and rides on one parry verdict.
+        assert_eq!(own_caps(Offers { parry_reaction: false, ..all }), caps::ALL & !caps::PARRY_REACTION);
         assert_eq!(own_caps(Offers { intro_walker: false, ..all }), caps::ALL & !caps::INTRO_WALKER);
         // Fast enemy sync needs a smooth receiving side: the floor or the proven path, never neither.
         assert_eq!(own_caps(Offers { enemy_floor: false, ..all }) & caps::FAST_ENEMY, 0);
@@ -2564,11 +2728,11 @@ mod tests {
         assert_eq!(own_caps(Offers { fast_enemy_sync: false, ..all }), caps::ALL & !caps::FAST_ENEMY);
         // The claims need the hit hook.
         assert_eq!(own_caps(Offers { hit_hook: false, ..all }), caps::FAST_ENEMY | caps::ENEMY_FLOOR | caps::INTRO_WALKER);
-        assert_eq!(own_caps(Offers { claim_watch: false, ..all }), caps::ALL & !caps::CLAIM_LOG & !caps::PARRY_SOLE);
-        assert_eq!(own_caps(Offers { parry_claims: false, ..all }), caps::ALL & !caps::PARRY_APPLY & !caps::PARRY_SOLE);
+        assert_eq!(own_caps(Offers { claim_watch: false, ..all }), caps::ALL & !caps::CLAIM_LOG & !caps::PARRY_SOLE & !caps::PARRY_REACTION);
+        assert_eq!(own_caps(Offers { parry_claims: false, ..all }), caps::ALL & !caps::PARRY_APPLY & !caps::PARRY_SOLE & !caps::PARRY_REACTION);
         // Plan 2026-12-08/05: one parry verdict needs its two hooks, and the breaker withdraws it.
         for o in [Offers { sole_hook: false, ..all }, Offers { sole_apply: false, ..all }, Offers { sole_tripped: true, ..all }] {
-            assert_eq!(own_caps(o), caps::ALL & !caps::PARRY_SOLE, "{o:?}");
+            assert_eq!(own_caps(o), caps::ALL & !caps::PARRY_SOLE & !caps::PARRY_REACTION, "{o:?}");
         }
         for o in [
             Offers { claim_receiver: false, ..all },
@@ -2582,7 +2746,7 @@ mod tests {
     // Spec 04: parry claim logging.
 
     fn claim() -> FastClaim {
-        FastClaim { boot: 0xDEAD_BEEF, seq: 7, handle: 0xFFFF_FFFF_0012_3456, at_ms: 1_796_696_281_386, anim: -3, into_ms: 420 }
+        FastClaim { boot: 0xDEAD_BEEF, seq: 7, handle: 0xFFFF_FFFF_0012_3456, at_ms: 1_796_696_281_386, anim: -3, into_ms: 420, reaction: None }
     }
 
     /// One play of `anim` from `start` (shared ms), one entry every 16 ms up to `len` ms into it.
@@ -2592,6 +2756,66 @@ mod tests {
             ring.push(Entry { at_ms: start + u64::from(into), anim, into_ms: into, parryable: (300..=400).contains(&into), latched: false, throw: 0 });
             into += 16;
         }
+    }
+
+    /// docs/plans/2026-12-09b/05: `claim2` carries the copy's reaction and round-trips; `claim1` stays build 26's word;
+    /// build 26's parser (a `claim1` tag and exactly six fields) never reads a `claim2`.
+    #[test]
+    fn a_claim_with_a_reaction_is_claim2_and_claim1_is_unchanged() {
+        let c = FastClaim { reaction: Some(0x3F3), ..claim() };
+        let text = claim_text(&c);
+        assert!(text.starts_with("claim2 ") && text.ends_with(" 1011"), "{text}");
+        assert_eq!(parse_claim(&text), Some(c));
+        assert_eq!(claim_text(&claim()), "claim1 3735928559 7 ffffffff00123456 1796696281386 -3 420");
+        assert_eq!(parse_claim(&claim_text(&claim())), Some(claim()));
+        for junk in ["claim2 1 2 3 4 5 6", "claim2 1 2 3 4 5 6 x", "claim2 1 2 3 4 5 6 7 8", "claim3 1 2 3 4 5 6 7"] {
+            assert_eq!(parse_claim(junk), None, "{junk:?}");
+        }
+    }
+
+    /// docs/plans/2026-12-09b/05: the claimed reaction replaces the owner's only when both are parried ids and differ,
+    /// with the switch on; the step list is build 26's with the switch off.
+    #[test]
+    fn the_claimed_reaction_is_used_only_over_a_parried_request() {
+        assert_eq!(reaction_pick(true, 5, Some(0x3F3)), ReactionPick::Claimed(0x3F3));
+        assert_eq!(reaction_pick(true, 5, Some(5)), ReactionPick::Own, "the same id");
+        assert_eq!(reaction_pick(false, 5, Some(0x3F3)), ReactionPick::Own, "switch off");
+        assert_eq!(reaction_pick(true, 5, None), ReactionPick::Own, "a claim1 word");
+        assert_eq!(reaction_pick(true, NO_REACTION, Some(0x3F3)), ReactionPick::Own, "the game asked for nothing");
+        assert_eq!(reaction_pick(true, 2, Some(5)), ReactionPick::Own, "a dying enemy's reaction stays");
+        assert_eq!(reaction_pick(true, 5, Some(9)), ReactionPick::Own, "not a parried id");
+        let build26 = [ApplyStep::Build, ApplyStep::ParryBytes, ApplyStep::Slot7, ApplyStep::Latch];
+        assert_eq!(apply_steps(false, Some(0x3F3)), build26);
+        assert_eq!(apply_steps(true, None), build26);
+        assert_eq!(apply_steps(true, Some(NO_REACTION)), build26);
+        assert_eq!(
+            apply_steps(true, Some(5)),
+            [ApplyStep::Build, ApplyStep::ParryBytes, ApplyStep::Slot7, ApplyStep::ClaimedReaction, ApplyStep::Latch]
+        );
+    }
+
+    /// docs/plans/2026-12-09b/05: a trace reads the pending reaction at the first tick, ends at the next animation (or
+    /// the enemy gone, or 3 s), and counts parries per enemy.
+    #[test]
+    fn a_parry_trace_ends_at_the_next_animation() {
+        let mut t = ParryTrace { handle: 0x10, at_ms: 1_000, after_slot9: 5, state: 0, anim: 3_000, after_slot7: None, next: None, count: 1 };
+        assert!(!t.step(1_010, Some(5), Some(3_000)));
+        assert!(!t.step(1_020, Some(NO_REACTION), Some(3_000)), "the first read stays");
+        assert_eq!(t.after_slot7, Some((5, 10)));
+        assert!(t.step(1_032, None, Some(2_008_500)));
+        assert_eq!(t.next, Some((2_008_500, 32)));
+        assert!(t.text().contains("pending after slot9 5, after slot7 5 (read 10 ms later), parry state 0, next anim 2008500 in 32 ms, parry #1"));
+        let mut quiet = ParryTrace { after_slot7: None, next: None, ..t };
+        assert!(!quiet.step(3_999, Some(NO_REACTION), Some(3_000)));
+        assert!(quiet.step(4_000, None, Some(3_000)));
+        assert!(quiet.text().contains("after slot7 none left (2999 ms later: consumed)") && quiet.text().contains("none in 3000 ms"));
+        assert!(ParryTrace { ..t }.step(1_100, None, None), "the enemy gone");
+        let mut counts = Vec::new();
+        assert_eq!((count_parry(&mut counts, 1), count_parry(&mut counts, 2), count_parry(&mut counts, 1)), (1, 1, 2));
+        for h in 10..10 + PARRY_COUNTS_MAX as u64 {
+            count_parry(&mut counts, h);
+        }
+        assert_eq!(counts.len(), PARRY_COUNTS_MAX);
     }
 
     #[test]
@@ -3050,7 +3274,7 @@ mod tests {
         // This build's own hello, read by build 24's parse (mask & 15): the bit is gone, every other bit kept.
         assert_eq!(parse_hello(&hello_text(caps::ALL)), Some(caps::ALL));
         // Build 25 merge: spec 04's INTRO_WALKER (32) is dropped by build 24's parse too.
-        assert_eq!(caps::ALL & BUILD24_ALL, caps::ALL & !caps::PARRY_SOLE & !caps::INTRO_WALKER);
+        assert_eq!(caps::ALL & BUILD24_ALL, caps::ALL & !caps::PARRY_SOLE & !caps::INTRO_WALKER & !caps::PARRY_REACTION);
         // Build 24's answer codes are never sent to it: the would path keeps the old checks (no new reason).
         assert!(Refuse::ALL[..13].iter().all(|r| !matches!(r, Refuse::AlreadyParried | Refuse::ApplyLate | Refuse::ApplyUnsafe)));
         assert_eq!((Refuse::AlreadyParried.code(), Refuse::ApplyLate.code(), Refuse::ApplyUnsafe.code()), (13, 14, 15));
@@ -3349,5 +3573,30 @@ mod tests {
         assert_eq!(opened_stance(12.5, true), 0.0);
         assert_eq!(opened_stance(12.5, false), 12.5);
         assert_eq!(opened_stance(-1.0, false), 0.0);
+    }
+
+    /// docs/plans/2026-12-09b/08 decision 1: an opened hit on a thrown enemy (4, or 6 in a death throw) keeps the
+    /// release byte at 0.
+    #[test]
+    fn an_opened_hit_keeps_the_throw() {
+        assert!(release_byte_kept(true, true, 4));
+        assert!(release_byte_kept(true, true, 6));
+    }
+
+    /// The thrower's own hits (never opened) and a hit outside the thrown states (the get-up, a closed window) keep the
+    /// game's byte.
+    #[test]
+    fn the_thrower_and_closed_windows_are_vanilla() {
+        assert!(!release_byte_kept(true, false, 4), "the thrower's own riposte hit");
+        for state in [0, 1, 2, 3, 5] {
+            assert!(!release_byte_kept(true, true, state), "state {state}");
+        }
+    }
+
+    /// Off: build 26 (an opened hit may release the throw).
+    #[test]
+    fn switch_off_is_build_26() {
+        assert!(!release_byte_kept(false, true, 4));
+        assert!(!release_byte_kept(false, true, 6));
     }
 }

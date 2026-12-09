@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 use eldenring::cs::{CSFade, CSSessionManager, LobbyState, WorldChrMan};
 use fromsoftware_shared::Subclass;
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
-use unseamless_core::cutscene::{Chain, EndWait, HoldClass, Role, Rule, Session};
+use unseamless_core::cutscene::{self, Chain, EndWait, HoldClass, Role, Rule, Session};
 
 use crate::door_watch::{Known, take_line};
 
@@ -356,6 +356,8 @@ pub(crate) fn on_cutscene_read(data: usize, readable: u32) {
     };
     if read.event == MELINA_EVENT {
         crate::flag_sync::melina_flags_line("the guest's 0x68 read");
+        // The frame tick writes the 950 read line (decision 4; game reads stay on the game thread).
+        MELINA_READ.store(true, Ordering::Relaxed);
     }
     if !crate::door_watch::cap_open(&WAIT_READ_LOGS, WAIT_READ_LOG_MAX) {
         return;
@@ -522,6 +524,10 @@ pub fn tick() {
         if RELEASE_MESSAGE.swap(false, Ordering::Relaxed) {
             crate::coop_messages::show("The cutscene did not end on this game; it was closed.");
         }
+        // R5's message, queued by the frame's close (docs/plans/2026-12-09b/06).
+        if R5_MESSAGE.swap(false, Ordering::Relaxed) {
+            crate::coop_messages::show("The scene was skipped to keep you connected.");
+        }
     }));
     let _ = catch_unwind(AssertUnwindSafe(watch));
 }
@@ -531,6 +537,13 @@ fn watch() {
     let view = manager_view();
     let busy = busy_of(view);
     track_scene(busy, view.map(|(bits, _)| bits));
+    // docs/plans/2026-12-09b/06: R5 (a guest's scene stalled in its start), the busy word and the host's pause, the
+    // 950 read line (each under its own switch).
+    start_stall_frame(view.map(|(bits, _)| bits));
+    busy_pause_frame(busy);
+    if crate::solo_rules::live_melina_watch() {
+        melina_read_line();
+    }
     // The guest's 0x68 reads and their wait slot (live switch `melina_watch`, log only).
     if crate::solo_rules::live_melina_watch() {
         wait_reads_frame();
@@ -941,6 +954,253 @@ fn rescue_calm(in_lobby: bool, session_ingame: bool, player: bool, in_load: bool
     (!in_lobby || session_ingame) && player && !in_load && exit.is_none_or(|s| s == 0) && !busy
 }
 
+// ---- docs/plans/2026-12-09b/06 (PORT item 175): R5, the busy word, the 950 read line ----
+
+/// R5 (static, 2.7.2.0): the manager's current scene is `[[[man+0xB0]]+0x10]` (the queue's head node, as its update
+/// `0x140AAD0B0` reads it while +0xB8 counts one), a CSRemoIns (vtable `0x142B57058`, its RTTI). Its steps (a name and
+/// handler table filled at `0x1400A1FD0`): Init `0x140AA8690`, Play_Init `0x140AA8790`, Play_WaitSoundRes `0x140AA8F70`
+/// (waits for the scene's sound resource), Play_Wait `0x140AA88F0` (waits for the movie player's ready answer, then
+/// sets the scene's +0x130 bit 1, the manager's 0x2), Finish, Finish_Wait. Each start step tests +0xBC bit 0x2 first
+/// and ends the scene when it is set (Play_Wait sets it itself when the scene's resource is gone): the game's own
+/// abort. The skip `0x140A9E5D0` acts only once bit 0x2 is on (research 2), so a scene still in its start is ended by
+/// the abort flag. +0x40 is the step index (logged).
+const REMO_INS_VTABLE_OFFSET: usize = 0x1_42b5_7058 - 0x1_4000_0000;
+const INS_FLAGS: usize = 0xbc;
+const INS_ABORT: u32 = 0x2;
+const INS_STEP: usize = 0x40;
+/// Abort writes a scene, one a second; attempts (with unreadable pointers) a scene.
+const R5_WRITES: u32 = 3;
+const R5_ATTEMPTS: u32 = 10;
+const R5_EVERY: Duration = Duration::from_secs(1);
+const R5_LINES_MAX: u32 = 60;
+/// The busy word (decision 3): a guest's scene still busy after the host's ended (kind 77, unused before; a build 26
+/// game logs "unknown progress kind 77" at most 3 lines a session and ignores it).
+pub(crate) const KIND_SCENE_BUSY: u8 = 77;
+const BUSY_WORDS_PER_SCENE: u32 = 30;
+const BUSY_LINES_MAX: u32 = 60;
+const MELINA_READ_LINES_MAX: u32 = 20;
+static R5_LINES: AtomicU32 = AtomicU32::new(0);
+static R5_MESSAGE: AtomicBool = AtomicBool::new(false);
+static BUSY_LINES: AtomicU32 = AtomicU32::new(0);
+static MELINA_READ: AtomicBool = AtomicBool::new(false);
+static MELINA_READ_LINES: AtomicU32 = AtomicU32::new(0);
+/// The host pauses its forced enemy 0x04 (enemy_sync reads it).
+static SENDS_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// R5 and the busy word, per scene ([`SCENE_SEQ`]) and busy stretch.
+struct StartStall {
+    scene: u32,
+    attempts: u32,
+    writes: u32,
+    last_try: Option<Instant>,
+    waiting_said: bool,
+    off_said: bool,
+}
+static START_STALL: Mutex<Option<StartStall>> = Mutex::new(None);
+/// A guest's busy words this busy stretch and the last one's time.
+static BUSY_WORDS: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+/// The host: each guest's busy stretch (Steam id, first word, last word).
+static BUSY_PEERS: Mutex<Vec<(u64, Instant, Instant)>> = Mutex::new(Vec::new());
+
+/// Whether the host pauses its forced enemy sync for a guest's busy scene (enemy_sync, live switch `scene_busy_pause`).
+pub(crate) fn sends_paused() -> bool {
+    SENDS_PAUSED.load(Ordering::Relaxed)
+}
+
+/// The host end's age when it came at or after `from` (pure).
+fn end_after(end: Option<Instant>, from: Option<Instant>, now: Instant) -> Option<Duration> {
+    let (end, from) = (end?, from?);
+    (end >= from).then(|| now.saturating_duration_since(end))
+}
+
+/// Sets the current scene's abort flag (game thread). Ok(step index), or why not.
+fn abort_start() -> Result<i32, &'static str> {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return Err("no image base");
+    }
+    let remo = peek::<usize>(base + REMO_OFFSET);
+    if remo < 0x10000 || !crate::door_watch::readable(remo, 0x10) {
+        return Err("CSRemo not readable");
+    }
+    let man = peek::<usize>(remo + 8);
+    if man < 0x10000 || !crate::door_watch::readable(man, 0x150) {
+        return Err("the manager not readable");
+    }
+    if peek::<u64>(man + 0xb8) == 0 {
+        return Err("no queued scene");
+    }
+    let queue = peek::<usize>(man + 0xb0);
+    if queue < 0x10000 || !crate::door_watch::readable(queue, 8) {
+        return Err("the queue not readable");
+    }
+    let node = peek::<usize>(queue);
+    if node < 0x10000 || !crate::door_watch::readable(node, 0x18) {
+        return Err("the queue's head not readable");
+    }
+    let ins = peek::<usize>(node + 0x10);
+    if ins < 0x10000 || !ins.is_multiple_of(8) || !crate::door_watch::readable(ins, INS_FLAGS + 4) {
+        return Err("the scene not readable");
+    }
+    if peek::<usize>(ins) != base + REMO_INS_VTABLE_OFFSET {
+        return Err("the head is not a CSRemoIns");
+    }
+    let step = peek::<i32>(ins + INS_STEP);
+    // SAFETY: a readable, aligned u32 field of the game's live scene object, checked by its vtable; one atomic OR of the
+    // flag its own start steps test (the game sets the same bit itself). Game thread.
+    unsafe { (*((ins + INS_FLAGS) as *const AtomicU32)).fetch_or(INS_ABORT, Ordering::SeqCst) };
+    Ok(step)
+}
+
+/// Every frame: R5 (a guest's scene stalled in its start, live switch `cutscene_start_stall`).
+fn start_stall_frame(bits: Option<u32>) {
+    let Some(bits) = bits else { return };
+    if LOBBY_NOW.load(Ordering::Relaxed) != LOBBY_CLIENT || bits & 1 == 0 || bits & cutscene::STARTED_BIT != 0 {
+        return;
+    }
+    let Some(at) = SCENE.try_lock().ok().and_then(|s| s.play_started) else { return };
+    let now = Instant::now();
+    let scene = SCENE_SEQ.load(Ordering::Relaxed);
+    let waiting = now.saturating_duration_since(at);
+    let host_end_ago = end_after(host_end_seen(), Some(at), now);
+    let close = cutscene::start_stalled(cutscene::StartView { role: Role::Client, bits, waiting, host_end_ago });
+    let Ok(mut g) = START_STALL.try_lock() else { return };
+    if g.as_ref().is_none_or(|s| s.scene != scene) {
+        *g = Some(StartStall { scene, attempts: 0, writes: 0, last_try: None, waiting_said: false, off_said: false });
+    }
+    let Some(st) = g.as_mut() else { return };
+    let end_text = host_end_ago.map_or_else(|| "none".to_string(), |d| format!("seen {:.1} s ago", d.as_secs_f32()));
+    let line = |what: &str| {
+        if take_line(&R5_LINES, R5_LINES_MAX, "cutscene: start stall lines") {
+            log::info!("cutscene: start stall {:.1} s in state {bits:#x} (host end {end_text}) -> {what}", waiting.as_secs_f32());
+        }
+    };
+    let Some(close) = close else {
+        if waiting >= Duration::from_secs(1) && !st.waiting_said {
+            st.waiting_said = true;
+            line("still waiting");
+        }
+        return;
+    };
+    if !crate::solo_rules::live_cutscene_start_stall() {
+        if !st.off_said {
+            st.off_said = true;
+            line("would close by R5 (cutscene_start_stall is off)");
+        }
+        return;
+    }
+    if st.writes >= R5_WRITES || st.attempts >= R5_ATTEMPTS || st.last_try.is_some_and(|t| now.saturating_duration_since(t) < R5_EVERY) {
+        return;
+    }
+    st.attempts += 1;
+    st.last_try = Some(now);
+    let why = match close {
+        cutscene::Close::AfterHostEnd => "after the host's end",
+        cutscene::Close::NoEnd => "no end seen",
+    };
+    match abort_start() {
+        Ok(step) => {
+            st.writes += 1;
+            if st.writes == 1 {
+                R5_MESSAGE.store(true, Ordering::Relaxed);
+            }
+            line(&format!("closed by R5 (abort, {why}; the scene's step {step}, write {})", st.writes));
+        }
+        Err(e) => line(&format!("not closed: {e} (try {})", st.attempts)),
+    }
+}
+
+/// Every frame: the guest's busy word and the host's pause (live switch `scene_busy_pause`).
+fn busy_pause_frame(busy: bool) {
+    let code = LOBBY_NOW.load(Ordering::Relaxed);
+    let on = crate::solo_rules::live_scene_busy_pause();
+    let now = Instant::now();
+    if code == LOBBY_CLIENT
+        && on
+        && let Ok(mut w) = BUSY_WORDS.try_lock()
+    {
+        let started = SCENE.try_lock().ok().and_then(|s| s.started);
+        busy_word(&mut w, busy, end_after(host_end_seen(), started, now), now);
+    }
+    let Ok(mut peers) = BUSY_PEERS.try_lock() else { return };
+    let paused = code == LOBBY_HOST
+        && on
+        && peers.iter().any(|&(_, first, last)| cutscene::pause_holds(now.saturating_duration_since(first), now.saturating_duration_since(last)));
+    if code != LOBBY_HOST {
+        peers.clear();
+    }
+    if SENDS_PAUSED.swap(paused, Ordering::Relaxed) && !paused && take_line(&BUSY_LINES, BUSY_LINES_MAX, "cutscene: busy words") {
+        let capped = peers.iter().any(|&(_, first, last)| {
+            now.saturating_duration_since(last) < cutscene::PAUSE_HOLD && now.saturating_duration_since(first) >= cutscene::PAUSE_MAX
+        });
+        log::info!("cutscene: the host's pause of its forced enemy sync ended ({})", if capped { "capped at 10 s" } else { "no busy word for 2 s" });
+    }
+}
+
+/// A guest's busy word, once a second while its scene is busy 1 s after the host's ended (at most 30 a busy stretch).
+fn busy_word(w: &mut (u32, Option<Instant>), busy: bool, host_end_ago: Option<Duration>, now: Instant) {
+    if !busy {
+        *w = (0, None);
+        return;
+    }
+    if w.0 >= BUSY_WORDS_PER_SCENE
+        || !cutscene::busy_word_due(Role::Client, busy, host_end_ago, w.1.map(|t| now.saturating_duration_since(t)))
+    {
+        return;
+    }
+    let secs = host_end_ago.map_or(0, |d| d.as_secs() as u32);
+    crate::progress::report(KIND_SCENE_BUSY, secs, String::new());
+    if w.0 == 0 && take_line(&BUSY_LINES, BUSY_LINES_MAX, "cutscene: busy words") {
+        log::info!("cutscene: this game's scene is still busy {secs} s after the host's end ({}) -> busy word sent", state_text_cached());
+    }
+    *w = (w.0 + 1, Some(now));
+}
+
+/// flag_sync's progress dispatch (game thread): a guest's scene is still busy after this game's (the host's) ended.
+pub(crate) fn on_scene_busy(from: u64, secs: u32, lobby: Option<LobbyState>) {
+    if lobby != Some(LobbyState::Host) || !crate::solo_rules::live_scene_busy_pause() {
+        return;
+    }
+    let now = Instant::now();
+    let Ok(mut peers) = BUSY_PEERS.lock() else { return };
+    let new = busy_stretch(&mut peers, from, now);
+    drop(peers);
+    if new && take_line(&BUSY_LINES, BUSY_LINES_MAX, "cutscene: busy words") {
+        log::info!(
+            "cutscene: guest scene busy {secs} s after the host's end -> host pauses our sends to {} (forced enemy 0x04; at most 10 s)",
+            unseamless_core::diagnostics::peer_tag(from)
+        );
+    }
+}
+
+/// One busy word into the host's list (pure): a word within [`cutscene::PAUSE_HOLD`] of the last carries the stretch
+/// on, else a new stretch starts. True for a new stretch.
+fn busy_stretch(peers: &mut Vec<(u64, Instant, Instant)>, from: u64, now: Instant) -> bool {
+    peers.retain(|&(_, _, last)| now.saturating_duration_since(last) < cutscene::PAUSE_HOLD);
+    if let Some(p) = peers.iter_mut().find(|p| p.0 == from) {
+        p.2 = now;
+        false
+    } else {
+        peers.push((from, now, now));
+        true
+    }
+}
+
+/// Every frame: the guest's 0x68 read for 950 (decision 4, live switch `melina_watch`; log only), from the read's flag.
+fn melina_read_line() {
+    if !MELINA_READ.swap(false, Ordering::Relaxed) || !take_line(&MELINA_READ_LINES, MELINA_READ_LINES_MAX, "cutscene: 950 read lines") {
+        return;
+    }
+    let grace = crate::grace_watch::rest_grace().map_or_else(|| "none".to_string(), |(id, d)| format!("{id} at {d:.1} m"));
+    let (gate, idle) = crate::objact_watch::latest_gate_and_idle().unwrap_or((None, None));
+    log::info!(
+        "cutscene: 0x68 read for 950 - rest grace {grace}, menu gate {}, idle word {}, cutscene {} (sit, rest age and time change: no reader in this build)",
+        gate.map_or_else(|| "?".to_string(), |g| format!("{g:#x}")),
+        idle.map_or_else(|| "?".to_string(), |i| format!("{i:#x}")),
+        state_text_cached()
+    );
+}
+
 /// flag_sync's progress dispatch (game thread): the host's scene ended (a guest).
 pub(crate) fn on_host_scene_end(lobby: Option<LobbyState>) {
     if lobby != Some(LobbyState::Client) {
@@ -1267,6 +1527,23 @@ fn after_end_wait(base: usize, area: usize, passed: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_word_within_two_seconds_carries_the_stretch_on() {
+        let t0 = Instant::now();
+        let mut peers = Vec::new();
+        assert!(busy_stretch(&mut peers, 7, t0));
+        assert!(!busy_stretch(&mut peers, 7, t0 + Duration::from_millis(1000)));
+        assert_eq!(peers, vec![(7, t0, t0 + Duration::from_millis(1000))]);
+        assert!(busy_stretch(&mut peers, 9, t0 + Duration::from_millis(1500)));
+        // 2 s without a word: the next one starts a new stretch.
+        assert!(busy_stretch(&mut peers, 7, t0 + Duration::from_millis(3000)));
+        assert_eq!(peers.iter().find(|p| p.0 == 7).map(|p| p.1), Some(t0 + Duration::from_millis(3000)));
+        // The host's end counts only when it came after this scene began.
+        assert_eq!(end_after(Some(t0), Some(t0 + Duration::from_secs(1)), t0 + Duration::from_secs(2)), None);
+        assert_eq!(end_after(Some(t0 + Duration::from_secs(1)), Some(t0), t0 + Duration::from_secs(3)), Some(Duration::from_secs(2)));
+        assert_eq!(end_after(None, Some(t0), t0), None);
+    }
 
     #[test]
     fn a_skip_from_the_map_exit_says_so() {

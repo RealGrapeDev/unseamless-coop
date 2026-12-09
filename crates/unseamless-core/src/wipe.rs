@@ -306,11 +306,35 @@ pub fn parse_blocks(who: &str) -> Option<Vec<u32>> {
 // ---- the Chapel's scripted loss for a host (docs/plans/2026-12-09/06-chapel-loss-for-both.md, PORT item 163) ----------
 
 /// The SpEffect the Chapel's event applies at the fight's start (build 25: to entity 20000 on the host, about 26 s
-/// before the host was held at 1 HP); vetoed for a host whose partner fights on.
+/// before the host was held at 1 HP). Build 26 vetoed it, and the host was still held at 1 HP: it has no HP role (its
+/// param: state info 69, HP change 0). Kept for the R1 param line only; the floor is [`IMMORTALITY_EVENT`]'s 2004[12].
 pub const LOSS_FLOOR_EFFECT: i32 = 4290;
 /// The scripted loss's event and its cutscene (2002[12]: cutscene 10010000 to the Stranded Graveyard's 18002020).
 pub const LOSS_EVENT: u32 = 10_010_030;
 pub const LOSS_CUTSCENE: i32 = 10_010_000;
+
+/// docs/plans/2026-12-09b/02 (PORT item 171): what really holds the host at 1 HP. Event 10010031 (own world only: the
+/// host) runs 2004[12] SetCharacterImmortality(10000, 1) once the fog is passed and (10000, 0) when the player leaves
+/// the arena or the boss dies; 4290 has no HP role (build 26's R1 line).
+pub const IMMORTALITY_EVENT: u32 = 10_010_031;
+/// The instruction's bank and index (2004[12], SetCharacterImmortality: entity u32, enabled byte).
+pub const IMMORTALITY_BANK: u32 = 2004;
+pub const IMMORTALITY_INDEX: u32 = 12;
+/// The player's entity id in the event (10000: this game's player).
+pub const IMMORTALITY_ENTITY: u32 = 10_000;
+
+/// Whether this 2004[12] is skipped (pure, decision 1): the Chapel's own event turning immortality ON for the player,
+/// in a host's game ([`scripted_loss_veto`]: switch on, the loss map, boss not beaten, another player alive, this host
+/// alive, not spent). The off instruction, other events and a guest always run.
+pub fn chapel_immortality_skip(event: u32, bank: u32, idx: u32, args: (u32, u8), host_lobby: bool, v: LossView) -> bool {
+    event == IMMORTALITY_EVENT
+        && bank == IMMORTALITY_BANK
+        && idx == IMMORTALITY_INDEX
+        && args.0 == IMMORTALITY_ENTITY
+        && args.1 != 0
+        && host_lobby
+        && scripted_loss_veto(v)
+}
 
 /// What the scripted loss's rules read for this game (pure input).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -327,7 +351,7 @@ pub struct LossView {
     pub others_alive: u32,
     /// This player is alive.
     pub own_alive: bool,
-    /// The floor effect was vetoed in this load.
+    /// The floor (the host's immortality, 2004[12]) was skipped in this load.
     pub vetoed: bool,
     /// The floor was put back in this load (nobody else alive).
     pub restored: bool,
@@ -354,7 +378,7 @@ pub enum Hold {
     Release(LossEnd),
 }
 
-/// Whether the floor effect's apply is vetoed (pure, decision 1): a living host in the loss's map, boss not beaten,
+/// Whether the floor (the immortality instruction, [`chapel_immortality_skip`]) is skipped (pure, decision 1): a living host in the loss's map, boss not beaten,
 /// another player alive, the switch on and not spent. Alone (nobody else alive): vanilla.
 pub fn scripted_loss_veto(v: LossView) -> bool {
     v.switch_on && v.host && v.loss_map && !v.boss_beaten && v.others_alive > 0 && v.own_alive && !v.spent
@@ -407,6 +431,8 @@ mod tests {
     fn the_host_dies_while_the_partner_fights() {
         let start = LossView { switch_on: true, host: true, loss_map: true, others_alive: 1, own_alive: true, ..LossView::default() };
         assert!(scripted_loss_veto(start));
+        // Spec 2026-12-09b/02: the veto is the skip of 10010031's 2004[12](10000, 1).
+        assert!(chapel_immortality_skip(IMMORTALITY_EVENT, 2004, 12, (10_000, 1), true, start));
         let down = LossView { own_alive: false, vetoed: true, ..start };
         assert!(floor_off(down));
         assert_eq!(scripted_loss_held(down), Hold::Hold);
@@ -432,6 +458,23 @@ mod tests {
         assert!(!scripted_loss_restore(restored), "once");
         assert!(!floor_off(restored));
         assert_eq!(scripted_loss_held(LossView { own_alive: false, ..restored }), Hold::Vanilla, "the floor is back: the story's");
+    }
+
+    /// Spec 2026-12-09b/02: only the Chapel event's immortality ON for this player, in a host's game with the veto due, is
+    /// skipped; the off instruction, other events, entities, instructions and a guest run.
+    #[test]
+    fn only_the_chapel_immortality_on_the_host_is_skipped() {
+        let v = LossView { switch_on: true, host: true, loss_map: true, others_alive: 1, own_alive: true, ..LossView::default() };
+        assert!(chapel_immortality_skip(10_010_031, 2004, 12, (10_000, 1), true, v));
+        assert!(!chapel_immortality_skip(10_010_031, 2004, 12, (10_000, 0), true, v), "the off instruction runs");
+        assert!(!chapel_immortality_skip(10_010_030, 2004, 12, (10_000, 1), true, v), "another event");
+        assert!(!chapel_immortality_skip(10_010_031, 2004, 12, (10_010_800, 1), true, v), "another entity");
+        assert!(!chapel_immortality_skip(10_010_031, 2004, 8, (10_000, 1), true, v), "another instruction");
+        assert!(!chapel_immortality_skip(10_010_031, 2003, 12, (10_000, 1), true, v), "another bank");
+        assert!(!chapel_immortality_skip(10_010_031, 2004, 12, (10_000, 1), false, v), "a guest's game");
+        assert!(!chapel_immortality_skip(10_010_031, 2004, 12, (10_000, 1), true, LossView { others_alive: 0, ..v }), "alone");
+        assert!(!chapel_immortality_skip(10_010_031, 2004, 12, (10_000, 1), true, LossView { switch_on: false, ..v }), "off");
+        assert!(!chapel_immortality_skip(10_010_031, 2004, 12, (10_000, 1), true, LossView { spent: true, ..v }), "spent");
     }
 
     /// Nobody alive: the hold ends with the wipe (its load drops the instruction); a later load spends the veto.

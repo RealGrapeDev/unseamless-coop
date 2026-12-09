@@ -31,13 +31,19 @@
 //! next test of that event (vanilla false), makes the verdict true when the word is fresh, the guest's copy is a living
 //! member in the event's map block and the host is ready (the region rule's waits), and records that guest as the
 //! intro's walker (boss_intro). A refusal goes back to the guest (kind 72, `refused`), shown on its screen.
+//!
+//! The copy's place (docs/plans/2026-12-09b/03, PORT item 172): build 26 read the copy's `PlayerIns.current_block_id`,
+//! which the game keeps for its own main player only (0xFFFFFFFF for a copy), so every guest walk-in was refused as
+//! "another map block". The one helper [`copy_block`] reads the character's `block_id`, else its override, else its
+//! origin, compared by map (`nearby::same_place`); unreadable falls back to the guest's own word block, then the copy's
+//! position against the test's other entity. A host refusal re-arms the guest's latch for that event.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use eldenring::cs::{CSSessionManager, LobbyState, PlayerIns, WorldChrMan};
+use eldenring::cs::{CSSessionManager, ChrIns, LobbyState, PlayerIns, WorldChrMan};
 use fromsoftware_shared::Subclass;
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::boss_start::{
@@ -451,14 +457,20 @@ fn host_distance(this: usize, row: rule::DistanceRow, vanilla: bool, event: usiz
     let Some(recognised) = distance_start(id, event, load) else { return };
     let block = peek::<u32>(event + 0x7c);
     let copy = copy_place(w.from);
-    let alive = copy.is_some_and(|c| c.0);
-    let same_block = copy.map(|c| c.1 == block);
+    let alive = copy.is_some_and(|c| c.alive);
+    let mut place = rule::CopyPlace { copy: copy.and_then(|c| c.fields.used()), word: w.block, event: block, near_entity: None };
+    if alive && place.needs_position() {
+        // Both blocks unreadable (decision 2): the copy's position against the test's other entity, in this game's frame.
+        place.near_entity = copy.and_then(|c| c.position).zip(entity_position(row.other)).and_then(|(c, e)| rule::CopyPlace::near_by_position(c, e, row.radius));
+    }
+    let (same_block, source) = place.at_event();
     let ready = if recognised == Some(true) && alive && same_block == Some(true) { host_ready() } else { Ok(()) };
-    let verdict = rule::accept_distance_word(w.at.elapsed(), w.load, load, recognised, alive, same_block, ready);
+    let verdict = rule::accept_distance_word(w.at.elapsed(), w.load, load, recognised, alive, place, ready);
     let what = || {
         format!(
-            "event {id} copy in block {:#x} (event block {block:#x}; r {:.1} from entity {}; its word: entity {} r {:.1} block {:#x})",
-            copy.map_or(0, |c| c.1),
+            "event {id} copy in block {:#x} by {} (event block {block:#x}; r {:.1} from entity {}; its word: entity {} r {:.1} block {:#x})",
+            place.copy.unwrap_or(0),
+            source.text(),
             row.radius,
             row.other,
             w.other,
@@ -476,6 +488,7 @@ fn host_distance(this: usize, row: rule::DistanceRow, vanilla: bool, event: usiz
             crate::boss_intro::start_asked(id, block, load);
             // The walker of this start is the guest whose own test was true (spec 2026-12-08/04 decision 1).
             crate::boss_intro::record_walker(id, load, w.from);
+            place_probe(load, w.from, id, copy, source, place);
             decision_line(load, || {
                 format!("boss_start: distance start by {}: {} - started after {:.1} s", peer_tag(w.from), what(), w.at.elapsed().as_secs_f32())
             });
@@ -494,6 +507,7 @@ fn host_distance(this: usize, row: rule::DistanceRow, vanilla: bool, event: usiz
         Err(why) => {
             forget_word(id);
             refuse(w.from, id, why);
+            place_probe(load, w.from, id, copy, source, place);
             decision_line(load, || format!("boss_start: distance start by {}: {} - refused ({})", peer_tag(w.from), what(), why.text()));
         }
     }
@@ -559,7 +573,9 @@ pub(crate) fn on_distance_word(from: u64, id: u32, who: &str) {
                     decision_line(load, || format!("boss_start: distance word from {} for {id}: not taken (boss_start_distance off)", peer_tag(from)));
                     return;
                 }
-                if !copy_place(from).is_some_and(|c| c.0) {
+                let copy = copy_place(from);
+                place_probe(load, from, id, copy, rule::PlaceSource::None, rule::CopyPlace { copy: copy.and_then(|c| c.fields.used()), word: block, event: 0, near_entity: None });
+                if !copy.is_some_and(|c| c.alive) {
                     refuse(from, id, rule::DistanceRefusal::NotAlive);
                     decision_line(load, || format!("boss_start: distance word from {} for {id}: refused ({})", peer_tag(from), rule::DistanceRefusal::NotAlive.text()));
                     return;
@@ -586,6 +602,10 @@ pub(crate) fn on_distance_word(from: u64, id: u32, who: &str) {
                     return;
                 }
                 edge_line(load, || format!("boss_start: the host refused this player's distance start of {id}: {}", why.text()));
+                // Decision 4: the refusal re-arms this event's latch (the next false->true edge sends again this load).
+                if DISTANCE_LATCH.try_lock().is_ok_and(|mut l| l.rearm(id)) {
+                    edge_line(load, || format!("boss_start: refusal re-armed {id}"));
+                }
                 crate::coop_messages::show(&format!("The boss does not wake: {}", refusal_text(why)));
             }
             _ => {}
@@ -643,9 +663,54 @@ fn own_block() -> Option<u32> {
     crate::sdk::with_instance::<WorldChrMan, _>(|wcm| wcm.main_player.as_ref().map(|p| i32::from(p.current_block_id) as u32)).flatten()
 }
 
-/// The copy of the player with Steam id `steam` in this game's player set: (a living guest's body by
-/// [`rule::copy_alive`], its map block).
-fn copy_place(steam: u64) -> Option<(bool, u32)> {
+/// One copy's block fields (docs/plans/2026-12-09b/03, PORT item 172): `PlayerIns.current_block_id` (the game keeps it
+/// for its own main player only: a remote copy read 0xFFFFFFFF in build 26, so it is logged, never used) and the
+/// character's `block_id`, `block_id_override` and `block_origin` (live: horse_watch read real `block_id`s of a remote
+/// rider in the open world; whether they are set inside a legacy dungeon is what the probe line answers).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CopyBlock {
+    pub current: u32,
+    pub chr: u32,
+    pub over: u32,
+    pub origin: u32,
+}
+
+impl CopyBlock {
+    /// The character's fields of one copy (plain reads of the ChrIns itself).
+    pub(crate) fn of(p: &PlayerIns) -> Self {
+        let c = p.superclass();
+        CopyBlock {
+            current: i32::from(p.current_block_id) as u32,
+            chr: i32::from(c.block_id) as u32,
+            over: i32::from(c.block_id_override) as u32,
+            origin: i32::from(c.block_origin) as u32,
+        }
+    }
+
+    /// The helper's block ([`rule::copy_block_of`]: `block_id`, else the override, else the origin; None unreadable).
+    pub(crate) fn used(self) -> Option<u32> {
+        rule::copy_block_of(self.chr, self.over, self.origin)
+    }
+}
+
+/// The one copy-block helper (decision 1) for every reader of a remote copy's map block (boss_rules, sign_watch).
+pub(crate) fn copy_block(p: &PlayerIns) -> Option<u32> {
+    CopyBlock::of(p).used()
+}
+
+/// The copy of one player in this game's player set.
+#[derive(Clone, Copy, Debug)]
+struct CopyAt {
+    /// A living guest's body by [`rule::copy_alive`].
+    alive: bool,
+    status: u8,
+    fields: CopyBlock,
+    /// Its physics position (read only for an active character).
+    position: Option<[f32; 3]>,
+}
+
+/// The copy of the player with Steam id `steam` in this game's player set.
+fn copy_place(steam: u64) -> Option<CopyAt> {
     if steam == 0 {
         return None;
     }
@@ -653,17 +718,91 @@ fn copy_place(steam: u64) -> Option<(bool, u32)> {
     crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
         let set = &wcm.player_chr_set;
         (0..set.capacity as usize).find_map(|i| {
-            // SAFETY: an index inside the set's entry array; a plain read of its pointer.
-            let chr = unsafe { std::ptr::read(std::ptr::addr_of!((*set.entries.as_ptr().add(i)).chr_ins)) }?;
+            // SAFETY: an index inside the set's entry array; plain reads of its pointer and raw status byte.
+            let (chr, status) = unsafe {
+                let entry = set.entries.as_ptr().add(i);
+                (std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)), std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status).cast::<u8>()))
+            };
+            let chr = chr?;
             if chr.as_ptr() as usize != addr {
                 return None;
             }
-            // SAFETY: the same PlayerIns copy_list just read at a loaded status (its block id is part of the PlayerIns).
+            // SAFETY: the same PlayerIns copy_list just read at a loaded status (its block fields are part of the
+            // PlayerIns and its ChrIns); the physics module is read only when the character is active (wired).
             let p: &PlayerIns = unsafe { chr.as_ref() };
-            Some((alive, i32::from(p.current_block_id) as u32))
+            let c = p.superclass();
+            let position = (status == rule::STATUS_IN_WORLD && c.chr_flags1c8.is_active()).then(|| {
+                let pos = c.modules.physics.position;
+                [pos.0, pos.1, pos.2]
+            });
+            Some(CopyAt { alive, status, fields: CopyBlock::of(p), position })
         })
     })
     .flatten()
+}
+
+/// `f` on the character with event entity id `entity` at the in-world status in any of this game's character sets (the
+/// first found; plain reads of the sets and the ChrIns, no game call). None: not found (or `entity` 0).
+pub(crate) fn with_entity<R>(entity: u32, f: impl Fn(&ChrIns) -> R) -> Option<R> {
+    if entity == 0 {
+        return None;
+    }
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+        wcm.chr_sets.iter().flatten().find_map(|set| {
+            (0..set.capacity as usize).find_map(|i| {
+                // SAFETY: an index inside the set's entry array; plain reads of its pointer and raw status byte.
+                let (chr, status) = unsafe {
+                    let entry = set.entries.as_ptr().add(i);
+                    (std::ptr::read(std::ptr::addr_of!((*entry).chr_ins)), std::ptr::read(std::ptr::addr_of!((*entry).chr_load_status).cast::<u8>()))
+                };
+                let chr = chr?;
+                if status != rule::STATUS_IN_WORLD {
+                    return None;
+                }
+                // SAFETY: a character of the set at the in-world status (its entity id is part of the ChrIns).
+                let c: &ChrIns = unsafe { chr.as_ref() };
+                (c.event_entity_id == entity).then(|| f(c))
+            })
+        })
+    })
+    .flatten()
+}
+
+/// The physics position of the active character with event entity id `entity` (decision 2's last fallback; asked only
+/// when both blocks are unreadable). The physics module is read only when the character is active (wired).
+fn entity_position(entity: u32) -> Option<[f32; 3]> {
+    with_entity(entity, |c| {
+        c.chr_flags1c8.is_active().then(|| {
+            let pos = c.modules.physics.position;
+            [pos.0, pos.1, pos.2]
+        })
+    })
+    .flatten()
+}
+
+/// The host's copy-place probe line (spec 03's log line, decision-line budget): on every kind 72 word and at the fight's
+/// start test.
+fn place_probe(load: u32, from: u64, id: u32, copy: Option<CopyAt>, source: rule::PlaceSource, place: rule::CopyPlace) {
+    let used = match source {
+        rule::PlaceSource::Chr => format!("chr {:#x}", place.copy.unwrap_or(0)),
+        rule::PlaceSource::Word => format!("word {:#x}", place.word),
+        rule::PlaceSource::Position => format!("position {}", if place.near_entity == Some(true) { "near" } else { "far" }),
+        rule::PlaceSource::None if place.event == 0 => format!("(word only) chr {}", place.copy.map_or_else(|| "?".to_string(), |b| format!("{b:#x}"))),
+        rule::PlaceSource::None => "none".to_string(),
+    };
+    decision_line(load, || match copy {
+        Some(c) => format!(
+            "boss_start: copy place of {} for {id}: current_block_id {:#x} chr block {:#x} override {:#x} origin {:#x} status {} alive {} -> used {used}",
+            peer_tag(from),
+            c.fields.current,
+            c.fields.chr,
+            c.fields.over,
+            c.fields.origin,
+            c.status,
+            if c.alive { "y" } else { "n" }
+        ),
+        None => format!("boss_start: copy place of {} for {id}: no copy in this game's player set -> used {used}", peer_tag(from)),
+    });
 }
 
 /// The recogniser's kept answer for event `id`: `Some(None)` not asked yet, `Some(Some(yes))` kept; None when the memory
