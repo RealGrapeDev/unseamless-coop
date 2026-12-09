@@ -1,0 +1,66 @@
+serial = 27
+label = "build 27: Build 27: quit-to-title crash fix, Chapel loss, Margit for the guest, guest Torrent meeting, spirits, Melina, spectate pouch"
+game_version = "2.7.2.0"
+trusted_keys = ["45435331200000000c5f55393ce38c765119eaf9a3bcdc69391c0ec396220d18181bd7cd50f65cf0d8ff4050b56177c58066b0b2008f41dadd0f57d69f4416a44eadec5d1cb4d83a", "454353312000000058cbbd93ffa3600435f96a260b21f0e5d44f86b3ea5c8efbfeeb1d5647b236075e7c8343049343ebd9aa6f19bb384efbda01df7525842f1fd254d726513ed0d2"]
+
+[[file]]
+name = "unseamless_coop.dll"
+sha256 = "437db3babc5681d3d409ee9760375318372694459ef3531ad74d86e0f62b4c9e"
+size = 5288960
+
+[[file]]
+name = "unseamless_launcher.exe"
+sha256 = "e62fc7f4293fe0299cc5b7ec9cfbaebc19eb2842493ecacca2c8e07b760c3270"
+size = 923136
+
+[[file]]
+name = "THIRD-PARTY-NOTICES.txt"
+sha256 = "24209c7b80bdaedd5593971a6825795bc873aba5e21722cdef461e64db41313c"
+size = 317624
+
+[settings.set.debug]
+auto_session = "join"
+enabled = true
+forward_to_host = true
+heap_check = false
+level = "debug"
+overlay = false
+
+[settings.set.debug.probes]
+drive_add_peer_joiner = false
+drive_establish_handler = false
+drive_join = true
+drive_session_established = false
+instrument_host_accept = true
+instrument_type5_recv = true
+join_attempts = 6
+join_dest_from_host = true
+join_force_poll_after = 0
+join_keep_blob_gate = true
+join_keep_poll = true
+join_set_established_bit = true
+join_set_online_bit = true
+join_swallow_fail = true
+join_type_fix = -1
+join_write_identity = true
+land_socket_holder = true
+presence_probe = true
+register_peer_connection = false
+send_type5 = false
+session_probe = false
+snapshot_secs = 30
+stand_up_transport = true
+suppress_leave = true
+suppress_syn = true
+symmetric_peer = false
+
+[settings.set.gameplay]
+bypass_session_create_gate = true
+enable_offline_multiplayer = true
+solo_rules = true
+stay_connected = true
+
+[settings.sealed]
+salt = "02d0e37b54fdd19eaaaea634f9d61c9b"
+nonce = "bf9fa3887699a457131af3f6"
+data = "c186210a8d0329571bef8081381ddbffd8d56860edd9963d85c02f19c1932422cc96d885258fc7deb1830128e189b92cb93ba7207a4d7aeb8e871115054c05dba6e50da02600802b2a4b384a06413547f54d0d7eb6a6db8ae639a7737a5f1b64479b73c611b38e7fd249035d9c440a05696731c0ddc1bcf63eb3b9861f6f9df5aa591038c4e8341d53e5bf5d8fff9b8d92eebd04081edef6b13f"
