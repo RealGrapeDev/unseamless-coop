@@ -98,6 +98,7 @@ mod claim_watch;
 mod parry_sole;
 mod boss_clear;
 mod instant_join;
+mod reset_drop;
 mod instant_leave;
 mod leave_watch;
 mod pseudo_multi;

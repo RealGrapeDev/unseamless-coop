@@ -1601,6 +1601,26 @@ fn gate_award_lot(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let lot = r.rdx as u32;
+    // Spec 2026-12-11/03 (`helper_reward_veto`, PORT item 188): a guest in a session is not a summoned helper; the boss
+    // reward handler's helper award (build 27: lot 5410 at kill + 5 s, the Rune Arc) is not given.
+    if !APPLYING.load(Ordering::Relaxed)
+        && catch_unwind(AssertUnwindSafe(|| {
+            let ret = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
+            let vetoed = unseamless_core::boss_reward::helper_reward_vetoed(
+                crate::solo_rules::live_helper_reward_veto(),
+                in_session() && lobby() == Some(LobbyState::Client),
+                ret,
+                r.r8 as u32,
+            );
+            if vetoed {
+                log::info!("items: the helper's boss reward (lot {lot}, mode {}) not given - this guest is a co-op partner, not a helper", r.r8 as u32);
+            }
+            vetoed
+        }))
+        .unwrap_or(false)
+    {
+        return 0;
+    }
     if !APPLYING.load(Ordering::Relaxed)
         && crate::solo_rules::live_items_both()
         && catch_unwind(|| crate::items_both::award_is_double(lot)).unwrap_or(false)

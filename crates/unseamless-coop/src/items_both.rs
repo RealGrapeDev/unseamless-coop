@@ -63,6 +63,8 @@ static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
 /// Copies to give: (kind, id, who).
 static PENDING: Mutex<Vec<(u8, u32, String)>> = Mutex::new(Vec::new());
 static LAST_COPY: Mutex<Option<Instant>> = Mutex::new(None);
+/// The "a reward copy waits" line was written for this wait.
+static WAIT_SAID: AtomicBool = AtomicBool::new(false);
 static SEEDED_LOAD: AtomicU32 = AtomicU32::new(u32::MAX);
 static SKIP_NOTICES: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 /// Flags a guest picked up in this run whose own-save write was not confirmed: (character name, flags). Replaced when
@@ -377,7 +379,19 @@ pub fn tick() {
         if !due {
             return;
         }
-        let next = PENDING.lock().ok().and_then(|mut q| if q.is_empty() { None } else { Some(q.remove(0)) });
+        // Spec 2026-12-11/03 (`boss_reward_after_load`, PORT item 189): a guest's event reward copy right after its boss
+        // defeat waits for its next load (build 27: its item-get queue stayed stuck from the kill to that load).
+        let waits = reward_waits_now();
+        let next = PENDING.lock().ok().and_then(|mut q| {
+            let i = q.iter().position(|(kind, _, _)| *kind == KIND_TREASURE || !waits)?;
+            Some(q.remove(i))
+        });
+        if waits && PENDING.lock().ok().is_some_and(|q| q.iter().any(|(kind, _, _)| *kind != KIND_TREASURE)) && !WAIT_SAID.swap(true, Ordering::Relaxed) {
+            log::info!("items_both: a reward copy waits - this guest's boss defeat was under 60 s ago and no load has ended since (its item-get queue stayed stuck there in build 27)");
+        }
+        if !waits {
+            WAIT_SAID.store(false, Ordering::Relaxed);
+        }
         if let Some((kind, id, who)) = next {
             if let Ok(mut t) = LAST_COPY.lock() {
                 *t = Some(Instant::now());
@@ -385,6 +399,23 @@ pub fn tick() {
             give_copy(kind, id, &who);
         }
     }));
+}
+
+/// Whether an event reward copy waits now ([`unseamless_core::boss_reward::reward_waits`]).
+fn reward_waits_now() -> bool {
+    let guest = crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state == LobbyState::Client).unwrap_or(false);
+    if !guest || !crate::solo_rules::live_boss_reward_after_load() {
+        return false;
+    }
+    let defeat = crate::boss_clear::last_defeat();
+    // A copy that comes in the same frames as the kill, before boss_clear's tick saw it: the fight is still on.
+    let since = defeat.map(|(t, _)| t.elapsed()).or_else(|| crate::boss_rules::fight_on().then_some(Duration::ZERO));
+    let loaded = defeat.and_then(|(_, load)| {
+        let end = crate::session_probe::last_load_end_ms();
+        (crate::world_load::seq() != load && end != 0 && !crate::join_speed::in_load())
+            .then(|| Duration::from_millis(crate::net_watch::mono_ms().saturating_sub(end)))
+    });
+    unseamless_core::boss_reward::reward_waits(true, guest, since, loaded)
 }
 
 /// At each load of this character's own world: every treasure flag already on there goes into its ledger (also what

@@ -2214,6 +2214,9 @@ const IMMORTAL_LINES_PER_LOAD: u32 = 10;
 /// The load (seq + 1) whose skip line and whose 10010030 "fired by" line were written.
 static IMMORTAL_SKIP_LOGGED: AtomicU32 = AtomicU32::new(0);
 static LOSS_FIRED_LOGGED: AtomicU32 = AtomicU32::new(0);
+/// Spec 2026-12-11/02: the load (seq + 1) whose floor kill was written, and the lines after it.
+static FLOOR_KILL_LOAD: AtomicU32 = AtomicU32::new(0);
+static FLOOR_KILL_LINES: AtomicU32 = AtomicU32::new(0);
 
 /// This game's player's data module, the byte holding the immortality bit (None: no active player or the write is
 /// not charted).
@@ -2306,6 +2309,25 @@ pub(crate) fn scripted_loss_step() -> Option<bool> {
             None => "dead (no active player)".to_string(),
         };
         log::info!("scripted_loss: {} fired by {by}", wipe::LOSS_EVENT);
+    }
+    // Spec 2026-12-11/02 (`chapel_floor_kill`): the floor is off, yet the host is held at 1 HP (a floor not known): put
+    // it down and hold the scene; from the next frame its death is held like any boss death.
+    let hp = crate::solo_rules::own_hp();
+    if wipe::floor_kill_due(crate::solo_rules::live_chapel_floor_kill(), view, hp) {
+        if FLOOR_KILL_LOAD.swap(load, Ordering::Relaxed) != load {
+            let immortal = host_immortal().map_or("?", |on| if on { "on" } else { "off" });
+            let written = crate::sdk::with_active_main_player(|p| {
+                p.superclass_mut().modules.data.hp = 0;
+            })
+            .is_some();
+            log::info!(
+                "scripted_loss: the host is held at 1 HP with its floor off (immortality bit {immortal}; partner alive, boss not beaten) - {}",
+                if written { "its HP written 0: its death is held while the partner fights on" } else { "no active player to write" }
+            );
+        } else if FLOOR_KILL_LINES.fetch_add(1, Ordering::Relaxed) < 3 {
+            log::info!("scripted_loss: the host is still at 1 HP after its HP was written 0 this load - the scene stays held");
+        }
+        return Some(false);
     }
     let step = wipe::scripted_loss_held(view);
     let (code, text, answer) = match step {

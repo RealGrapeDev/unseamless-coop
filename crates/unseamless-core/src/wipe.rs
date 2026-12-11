@@ -413,6 +413,16 @@ pub fn scripted_loss_held(v: LossView) -> Hold {
     }
 }
 
+/// docs/plans/2026-12-11/02-chapel-floor-kill.md (live switch `chapel_floor_kill`, PORT item 187): the host held at 1 HP
+/// although its floor is off (pure). Builds 25-27: the host reached 1 HP and stayed there with 4290 vetoed (build 26) and
+/// with the immortality 2004[12] skipped (build 27): a third floor whose source is not known. 10010030 then fires by
+/// hp==1 and its scene took both players to the graveyard. Here: with the floor off in this load, the host alive at
+/// exactly 1 HP, the boss not beaten and a partner alive, the host is put down (its HP written 0), so its death is
+/// held like any boss death while the partner fights on.
+pub fn floor_kill_due(switch_on: bool, v: LossView, hp: Option<i32>) -> bool {
+    switch_on && floor_off(v) && v.own_alive && hp == Some(1) && v.others_alive > 0 && !v.boss_beaten
+}
+
 /// Whether a veto is spent (pure, the loop guard): a load came after a veto in this session with the boss not beaten
 /// (a wipe's restart, or leaving), so the next Chapel fight keeps the game's floor and its story move.
 pub fn veto_spent(vetoed_load: Option<u32>, load: u32, boss_beaten: bool) -> bool {
@@ -421,6 +431,20 @@ pub fn veto_spent(vetoed_load: Option<u32>, load: u32, boss_beaten: bool) -> boo
 
 #[cfg(test)]
 mod tests {
+
+    /// docs/plans/2026-12-11/02: the floor kill (build 27's 22:42:35: HP 1 with 2004[12] skipped, the guest alive).
+    #[test]
+    fn a_host_held_at_1_hp_with_the_floor_off_is_put_down() {
+        let v = LossView { switch_on: true, host: true, loss_map: true, others_alive: 1, own_alive: true, vetoed: true, ..LossView::default() };
+        assert!(floor_kill_due(true, v, Some(1)));
+        assert!(!floor_kill_due(false, v, Some(1)), "switch off: build 27");
+        assert!(!floor_kill_due(true, v, Some(2)), "not at the floor");
+        assert!(!floor_kill_due(true, LossView { vetoed: false, ..v }, Some(1)), "the floor is the game's (alone or spent)");
+        assert!(!floor_kill_due(true, LossView { restored: true, ..v }, Some(1)), "put back: the loss is the game's");
+        assert!(!floor_kill_due(true, LossView { others_alive: 0, ..v }, Some(1)), "nobody else alive");
+        assert!(!floor_kill_due(true, LossView { boss_beaten: true, ..v }, Some(1)), "won");
+        assert!(!floor_kill_due(true, LossView { own_alive: false, ..v }, Some(0)), "already down");
+    }
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;

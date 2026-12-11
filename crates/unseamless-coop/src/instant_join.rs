@@ -397,6 +397,12 @@ pub(crate) fn rest(base: usize, why: &str) {
     if base == 0 || !READY.load(Ordering::Relaxed) {
         return;
     }
+    // Spec 2026-12-11/01: after a reset-bound drop, no reset with a partner in the session (build 27: each rejoin's reset
+    // dropped the guest again).
+    if crate::reset_drop::skip(why) {
+        return;
+    }
+    crate::reset_drop::note_reset(why);
     // net_watch's settle clock starts again at every world reset (the fast network period waits 10 s after it).
     crate::net_watch::world_reset_seen(why);
     let budget = global(base, WCM_BUDGET_GLOBAL);

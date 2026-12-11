@@ -139,6 +139,8 @@ struct Watch {
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 /// When this game last saw a boss defeat (any switch; stay_connected's reason).
 static LAST_BOSS: Mutex<Option<Instant>> = Mutex::new(None);
+/// This game's load count at its last boss defeat (spec 2026-12-11/03: a guest's reward copy waits for a later load).
+static LAST_BOSS_LOAD: AtomicU32 = AtomicU32::new(0);
 /// 2026-12-08 (docs/plans/2026-12-08/01, PORT item 143): the load and time of this guest's last phantom clear skip
 /// (LeaveAction1 / BlockClear2_3 on a session guest), for boss_rules' death chain gate line (P1) and probe P5.
 static PHANTOM_CLEAR: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
@@ -448,6 +450,12 @@ fn recent_at(last: Option<Instant>, now: Instant) -> bool {
     last.is_some_and(|t| now.saturating_duration_since(t) < RECENT)
 }
 
+/// This game's last boss defeat this run: when, and the load count then (None: none, or the lock is busy).
+pub(crate) fn last_defeat() -> Option<(Instant, u32)> {
+    let at = LAST_BOSS.try_lock().ok().and_then(|g| *g)?;
+    Some((at, LAST_BOSS_LOAD.load(Ordering::Relaxed)))
+}
+
 /// A boss defeat seen in the last 30 s (any thread; false when the lock is busy).
 pub(crate) fn boss_recent() -> bool {
     LAST_BOSS.try_lock().ok().is_some_and(|g| recent_at(*g, Instant::now()))
@@ -650,6 +658,7 @@ fn frame() {
         if let Ok(mut last) = LAST_BOSS.try_lock() {
             *last = Some(now);
         }
+        LAST_BOSS_LOAD.store(crate::world_load::seq(), Ordering::Relaxed);
         let open_age = w.open.map(|(from, _)| now.saturating_duration_since(from));
         if opens_window(before, defeats, crate::solo_rules::live_boss_clear_watch(), w.windows, open_age) && lobby != Lobby::None {
             w.windows += 1;

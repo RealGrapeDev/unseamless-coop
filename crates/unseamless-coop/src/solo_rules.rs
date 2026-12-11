@@ -294,6 +294,11 @@ pub fn install(config: &unseamless_core::config::Config) {
     log::info!("solo_rules: spectate_swap_highlight {} (while spectating, a watched slot whose item changed gets select byte 1 in its swapped slot formatter call once: the game's own flash; every other swapped call of the four slots gets 0; a flash that does not read back 1 -> the slot shows empty for 6 frames)", if live(Live::SpectateSwapHighlight) { "on" } else { "off" });
     // Spec 2026-12-09b/16 (PORT item 185).
     log::info!("solo_rules: spectate_pouch {} (the watched game sends its pouch, kind 76; while spectating, the HUD's pouch panel opens with the watched player's hold and shows its four pouch items; the own pouch button opens nothing then)", if live(Live::SpectatePouch) { "on" } else { "off" });
+    // Build 28 (docs/plans/2026-12-11).
+    log::info!("solo_rules: reset_drop_guard {} (a member disconnect within 1 s of a world reset arms it; then no world reset while another player is in the session)", if live(Live::ResetDropGuard) { "on" } else { "off" });
+    log::info!("solo_rules: chapel_floor_kill {} (the Chapel host held at 1 HP with its floor off and a partner alive is put down; its death held like any boss death)", if live(Live::ChapelFloorKill) { "on" } else { "off" });
+    log::info!("solo_rules: helper_reward_veto {} (a guest is not given the helper's boss reward, lot award mode 6 from rva 0x5f046e)", if live(Live::HelperRewardVeto) { "on" } else { "off" });
+    log::info!("solo_rules: boss_reward_after_load {} (a guest's reward copy within 60 s of its boss defeat waits for its next load + 2 s, 60 s at most)", if live(Live::BossRewardAfterLoad) { "on" } else { "off" });
     install_retn("this game's own session id", base + LOCAL_ID_OFFSET, &LOCAL_ID_PROLOGUE, gate_local_id);
     install_retn("rest respawn wait", base + REST_WAIT_STEP_OFFSET, &REST_WAIT_STEP_PROLOGUE, gate_rest_wait);
     install_retn("warp core (a guest stays in the session)", base + WARP_CORE_OFFSET, &WARP_CORE_PROLOGUE, gate_warp_core);
@@ -1361,7 +1366,8 @@ fn log_my_world_now(regs: *mut Registers, ori: usize) -> usize {
         {
             ret = (ret & !0xff) | u64::from(operand == 0);
         }
-        log_condition("is my world (now)", r.rcx as usize, u64::from(operand), ret & 0xff, || format!("operand {operand}"));
+        log_condition("is my world (now)", r.rcx as usize, u64::from(operand), ret & 0xff, || format!("operand {operand}"));
+
         dump_world_script(r.rcx as usize);
     }));
     ret as usize
@@ -4140,9 +4146,17 @@ pub(crate) enum Live {
     MelinaFaceHere,
     /// Spec 2026-12-09b/16 (PORT item 185): the watched player's pouch on the spectator's HUD.
     SpectatePouch,
+    /// Spec 2026-12-11/01 (PORT item 186): no world reset with a partner in the session after a reset-bound drop.
+    ResetDropGuard,
+    /// Spec 2026-12-11/02 (PORT item 187): a host held at 1 HP in the Chapel with its floor off is put down.
+    ChapelFloorKill,
+    /// Spec 2026-12-11/03 (PORT item 188): a guest is not given the helper's boss reward.
+    HelperRewardVeto,
+    /// Spec 2026-12-11/03 (PORT item 189): a guest's boss reward copy waits for its next load.
+    BossRewardAfterLoad,
 }
 
-const LIVE_NAMES: [(&str, &str); 237] = [
+const LIVE_NAMES: [(&str, &str); 241] = [
     ("near_bits", "each game works out 'near a player' itself in a session (patch 0x140400DC9)"),
     ("host_sync", "a guest skips the host-sync wait for host-synced characters (patch 0x1403F37AD)"),
     ("claim_blocks", "the host claims its owner map's blocks as its own (0x140C96BB0)"),
@@ -4380,9 +4394,13 @@ const LIVE_NAMES: [(&str, &str); 237] = [
     ("crit_hit_no_release", "another player's opened hit on an enemy thrown in a crit (throw state 4 or 6) has its damage struct's release byte (+0x24) set to 0 in the gate, so the real apply never hands it to the enemy's throw module (which would end the throw: the enemy got up 0.65 s early); HP damage and everything else stay; off: build 26 (an opened hit may release the throw) (features/crit_coop.rs)"),
     ("melina_face_here", "a mirrored Melina keeps the sender's spot and is turned toward this game's player (yaw = the bearing from her spot to this player - 180 deg, the game's convention); this player under 0.6 m from her spot: the game's own pick's yaw; off: build 26 (the mirror keeps the sender's yaw: she faces the other player) (melina_mirror.rs)"),
     ("spectate_pouch", "the watched game sends its pouch (four pouch slots and whether its pouch button is held: progress kind 76, the items family's version 3; kind 28 unchanged) on a new watch, a change and once a second while held; while spectating, the HUD's pouch panel opens with that hold and shows those four items (the game's own panel byte hud+0xC0 written after the HUD step, the game's own slot formatter), so the spectator's own pouch button opens nothing then; no pouch message (a build 26 game): the panel stays closed; off: build 26 (no pouch sent; the spectator's own pouch with its own button) (spectate_items.rs)"),
+    ("reset_drop_guard", "a member disconnect within 1 s of this game's world reset (build 27 after Godrick: 170-330 ms, five times) arms a guard for the rest of the run: from then on a world reset that would run while another player is in this game's session (the host's rest, a guest's rest, an instant join's reset) is skipped with a line and one message, so a rejoin is not dropped by the next reset; every member disconnect line says how long after the last world reset it came; off: build 27 (every reset runs) (reset_drop.rs)"),
+    ("chapel_floor_kill", "in the Chapel, a host whose floor was skipped in this load (scripted_loss_host_dies) and who is held at exactly 1 HP while a partner is alive and the boss not beaten has its HP written 0 (once a load) and 10010030's scene held, so the host's death is held like any boss death while the partner fights on (the floor that still held it at 1 HP in builds 26 and 27 is not known); off: build 27 (HP 1 fires the loss scene for both) (boss_rules.rs)"),
+    ("helper_reward_veto", "a guest in a session is not given the helper's boss reward (the reward handler's lot award, return rva 0x5f046e, mode 6: lot 5410, the Rune Arc after Margit), with a line; off: build 27 (the helper reward added 5 s after the kill) (flag_sync.rs)"),
+    ("boss_reward_after_load", "on a guest, another player's event reward copy that comes within 60 s of this game's boss defeat waits until a load that started after the defeat has been over 2 s (60 s at most), because the guest's item-get queue stayed stuck from the kill to its next load in build 27; off: build 27 (given at once) (items_both.rs)"),
 ];
 
-static LIVE_ON: [AtomicBool; 237] = [
+static LIVE_ON: [AtomicBool; 241] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -4510,6 +4528,10 @@ static LIVE_ON: [AtomicBool; 237] = [
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(false) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
+    const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
     const { AtomicBool::new(true) },
@@ -4623,7 +4645,7 @@ static LIVE_ON: [AtomicBool; 237] = [
 ];
 /// The defaults' stamp in the live switch file; bump it whenever a switch's default changes, so every install's file
 /// is rewritten from the new defaults (nobody edits it by hand on a friend's PC).
-const LIVE_FILE_STAMP: &str = "[defaults 2026-12-09r]";
+const LIVE_FILE_STAMP: &str = "[defaults 2026-12-11]";
 static LIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 /// The co-op modules (travel ... coop_messages) were installed: their per-frame ticks may run. Without it (a config
 /// with `gameplay.solo_rules` off) their image base is 0 and a tick would read `0 + offset` (run 48: the second PC
@@ -5648,6 +5670,26 @@ pub fn live_spectate_pouch() -> bool {
     live(Live::SpectatePouch)
 }
 
+/// Live switch `reset_drop_guard` (for reset_drop.rs).
+pub fn live_reset_drop_guard() -> bool {
+    live(Live::ResetDropGuard)
+}
+
+/// Live switch `chapel_floor_kill` (for boss_rules.rs).
+pub fn live_chapel_floor_kill() -> bool {
+    live(Live::ChapelFloorKill)
+}
+
+/// Live switch `helper_reward_veto` (for flag_sync.rs).
+pub fn live_helper_reward_veto() -> bool {
+    live(Live::HelperRewardVeto)
+}
+
+/// Live switch `boss_reward_after_load` (for items_both.rs).
+pub fn live_boss_reward_after_load() -> bool {
+    live(Live::BossRewardAfterLoad)
+}
+
 /// Live switch `force_parry_sole` (docs/plans/2026-12-09/04-force-parry-one-verdict.md, PORT item 161): the slot-9 hook
 /// also leaves a sole partner's copy-parry at the defender's force-parry block to the partner's game (parry_sole.rs).
 /// Off: build 25 (that block judged on this game too).
@@ -6134,6 +6176,7 @@ fn world_reset(base: usize, why: &str, followed: bool) -> bool {
     }
     crate::flag_sync::world_reset_now();
     crate::net_watch::note_world_reset();
+    crate::reset_drop::note_reset(why);
     log::info!("solo_rules: world reset — {why}");
     crate::flag_sync::before_world_reset();
     // SAFETY: byte-checked entry of a no-argument function the game calls from its rest and warp steps on
@@ -6168,7 +6211,9 @@ fn gate_rest_wait(regs: *mut Registers, ori: usize) -> usize {
         }
         let base = IMAGE_BASE.load(Ordering::Relaxed);
         if is_host() {
-            if world_reset(base, "the host rested", false) {
+            // Spec 2026-12-11/01: after a reset-bound drop, no reset with a partner in the session (the rest itself goes on).
+            if crate::reset_drop::skip("the host rested") {
+            } else if world_reset(base, "the host rested", false) {
                 crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
             }
         } else if is_client() {
@@ -6407,7 +6452,7 @@ fn world_resets(base: usize, lobby: Option<LobbyState>) {
             let (next, changed) =
                 rests_step(RESTS_ANSWERED.load(Ordering::Relaxed), crate::steam::GUEST_RESTS_FROM_GUESTS.load(Ordering::Relaxed));
             RESTS_ANSWERED.store(next, Ordering::Relaxed);
-            if changed && live(Live::RestResets) {
+            if changed && live(Live::RestResets) && !crate::reset_drop::skip("a guest rested") {
                 // Spec 2026-12-05b/01 F1: never inside this game's cutscene, load or map exit.
                 reset_seen(base, true, "a guest rested");
             }
@@ -7183,7 +7228,7 @@ mod live_default_tests {
 
     /// Same spec: `rejoin_retry` sits right after `link_lifecycle`, a behaviour switch that starts on; it ended the
     /// table under the stamp `[defaults 2026-12-07g]` until build 24's switches (158-183) followed it. The table's end
-    /// and the exact stamp are pinned by the newest switch's test, `spectate_pouch_ends_the_table`.
+    /// and the exact stamp are pinned by the newest switch's test, `boss_reward_after_load_ends_the_table`.
     #[test]
     fn rejoin_retry_sits_after_link_lifecycle() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7199,7 +7244,7 @@ mod live_default_tests {
 
     /// Spec 2026-12-07c/01: `session_drop_watch` sits right after `rejoin_retry` (158, stamp `[defaults 2026-12-07h]`),
     /// a log-only switch that starts on (named when it ended the table in its own copy; the table's end and the exact
-    /// stamp are pinned by the newest switch's test, `spectate_pouch_ends_the_table`).
+    /// stamp are pinned by the newest switch's test, `boss_reward_after_load_ends_the_table`).
     #[test]
     fn session_drop_watch_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7215,7 +7260,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/02-guest-fog-and-boss-intro.md: `intro_keeps_world` and then `guest_fog_follow` sit right
     /// after `session_drop_watch` (159 and 160, stamp `[defaults 2026-12-07i]`), behaviour switches (not "log only")
     /// that start on (named when they ended the table in their own copy; the table's end and the exact stamp are pinned
-    /// by the newest switch's test, `spectate_pouch_ends_the_table`).
+    /// by the newest switch's test, `boss_reward_after_load_ends_the_table`).
     #[test]
     fn guest_fog_follow_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7236,7 +7281,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/03-boss-starts-for-either-player.md: `boss_start_any_player` sits right after
     /// `guest_fog_follow` (161, stamp `[defaults 2026-12-07j]`), a behaviour switch that starts on (named when it ended
     /// the table in its own copy; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `spectate_pouch_ends_the_table`).
+    /// `boss_reward_after_load_ends_the_table`).
     #[test]
     fn boss_start_any_player_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7254,7 +7299,7 @@ mod live_default_tests {
     /// follow `boss_start_any_player` in that order (162-164, stamp `[defaults 2026-12-07k]`) and start on;
     /// `guest_in_battle` is reserved (R2 named no game setter for the player's battle state; PORT item 129). Named when
     /// it ended the table in its own copy; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `spectate_pouch_ends_the_table`.
+    /// `boss_reward_after_load_ends_the_table`.
     #[test]
     fn guest_in_battle_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7278,7 +7323,7 @@ mod live_default_tests {
     /// order (165-168, stamp `[defaults 2026-12-07l]`), each on; `grace_gate_watch` is a probe and `grace_gate_clear`
     /// is reserved (research named no gate, PORT item 130). Named when they ended the table in their own copy; the
     /// table's end and the exact stamp are pinned by the newest switch's test,
-    /// `spectate_pouch_ends_the_table`.
+    /// `boss_reward_after_load_ends_the_table`.
     #[test]
     fn wipe_and_grace_switches_end_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7306,7 +7351,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/06-one-reward-popup-at-a-time.md: `award_one_at_a_time` right after `grace_gate_clear`,
     /// reserved (its research stopped the hold: it starts on and gates nothing), then the probe `item_dialog_watch`, on
     /// (169-170, stamp `[defaults 2026-12-07m]`). Named when it ended the table in its own copy; the table's end and
-    /// the exact stamp are pinned by the newest switch's test, `spectate_pouch_ends_the_table`.
+    /// the exact stamp are pinned by the newest switch's test, `boss_reward_after_load_ends_the_table`.
     #[test]
     fn item_dialog_watch_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7326,7 +7371,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/07-melina-on-both-screens.md: `melina_mirror` and `roundtable_trip` follow
     /// `item_dialog_watch` (171-172, stamp `[defaults 2026-12-07n]`), two behaviour switches that start on. Named when
     /// it ended the table in its own copy; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `spectate_pouch_ends_the_table`.
+    /// `boss_reward_after_load_ends_the_table`.
     #[test]
     fn roundtable_trip_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7348,7 +7393,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/08-world-mirror-npcs.md: `world_mirror` (behaviour) and `presence_diff` (probe) follow
     /// `roundtable_trip` (173-174, stamp `[defaults 2026-12-07o]`), both start on. Named when they ended the table in
     /// their own copy; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `spectate_pouch_ends_the_table`.
+    /// `boss_reward_after_load_ends_the_table`.
     #[test]
     fn world_mirror_and_presence_diff_end_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7370,7 +7415,7 @@ mod live_default_tests {
     /// `revive_full` right after it (175-176, stamp `[defaults 2026-12-07p]`), both on; `revive_full` is reserved (its
     /// research stopped the fix, PORT item 134) and gates nothing. Named when it ended the table in its own copy; the
     /// table's end and the exact stamp are pinned by the newest switch's test,
-    /// `spectate_pouch_ends_the_table`.
+    /// `boss_reward_after_load_ends_the_table`.
     #[test]
     fn revive_full_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7391,7 +7436,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/10-gold-signs-for-the-guest.md: `guest_npc_signs` sits right after `revive_full` (177,
     /// stamp `[defaults 2026-12-07q]`), a behaviour switch that starts on. Named when it ended the table in its own
     /// copy; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `spectate_pouch_ends_the_table`.
+    /// `boss_reward_after_load_ends_the_table`.
     #[test]
     fn guest_npc_signs_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7412,7 +7457,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-07c/11-logs-that-last-and-fewer-hitches.md: `log_budgets` and `os_query_budget` sit right
     /// after `guest_npc_signs` (178-179, stamp `[defaults 2026-12-07r]`), both behaviour switches that start on. Named
     /// when it ended the table in its own copy; the table's end and the exact stamp are pinned by the newest switch's
-    /// test, `spectate_pouch_ends_the_table`.
+    /// test, `boss_reward_after_load_ends_the_table`.
     #[test]
     fn os_query_budget_ends_the_table() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7431,7 +7476,7 @@ mod live_default_tests {
 
     /// Spec 2026-12-07/01: `combat_watch` sits right after `os_query_budget` (180, stamp `[defaults 2026-12-07s]`), a
     /// probe that starts on; the table's end and the exact stamp are pinned by the newest switch's test,
-    /// `spectate_pouch_ends_the_table`.
+    /// `boss_reward_after_load_ends_the_table`.
     #[test]
     fn combat_watch_sits_after_os_query_budget() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7455,7 +7500,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-07/03-fast-enemy-sync.md: `fast_enemy_sync` and `smooth_enemy` sit right after `combat_watch`
     /// (181-182, stamp `[defaults 2026-12-07t]`), two behaviour switches that start on (the table's end and the stamp
-    /// are pinned by `spectate_pouch_ends_the_table`).
+    /// are pinned by `boss_reward_after_load_ends_the_table`).
     #[test]
     fn fast_enemy_sync_and_smooth_enemy_sit_after_combat_watch() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7494,7 +7539,7 @@ mod live_default_tests {
     }
     /// Crit co-op (owner 2026-12-08): `crit_every_enemy` sits right after `parry_claim_watch` (184), a behaviour that
     /// starts on (it ended the table under the stamp `[defaults 2026-12-07v]`; 2026-12-08: the pins of the table's end
-    /// and the stamp moved to `spectate_pouch_ends_the_table`).
+    /// and the stamp moved to `boss_reward_after_load_ends_the_table`).
     #[test]
     fn crit_every_enemy_sits_after_parry_claim_watch() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7511,7 +7556,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-08/01 (PORT item 143): `death_gate_clear` (185) and `death_restart_driver` (186) sit right after
     /// `crit_every_enemy`, both behaviours that start on, added under the stamp `[defaults 2026-12-08a]`. The table's end
-    /// and the exact stamp are pinned by the newest switch's test, `spectate_pouch_ends_the_table`.
+    /// and the exact stamp are pinned by the newest switch's test, `boss_reward_after_load_ends_the_table`.
     #[test]
     fn death_switches_sit_after_crit_every_enemy() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7534,7 +7579,7 @@ mod live_default_tests {
 
     /// A guest always gets back in (spec 2026-12-08 02, PORT item 144): `boss_clear_joinable` (187) sits right after
     /// `death_restart_driver`, `kick_reopen` (188) right after it; both behaviours start on, added under the stamp
-    /// `[defaults 2026-12-08b]`. The table's end and the exact stamp are pinned by `spectate_pouch_ends_the_table`.
+    /// `[defaults 2026-12-08b]`. The table's end and the exact stamp are pinned by `boss_reward_after_load_ends_the_table`.
     #[test]
     fn boss_clear_joinable_and_kick_reopen_sit_after_death_restart_driver() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7557,7 +7602,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-08/03-partners-never-blink-after-a-ride.md: `copy_flip_watch` (189, a probe), `ride_end_resync`
     /// (190), `copy_flip_rebuild` (191, reserved: its research stopped the re-sync, PORT item 145) and
     /// `horse_copy_vanilla_sync` (192) sit right after `kick_reopen`, all on, added under the stamp `[defaults 2026-12-08c]`.
-    /// The table's end and the exact stamp are pinned by `spectate_pouch_ends_the_table`.
+    /// The table's end and the exact stamp are pinned by `boss_reward_after_load_ends_the_table`.
     #[test]
     fn phasing_switches_sit_after_kick_reopen() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7588,7 +7633,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-08/04-boss-intro-by-the-walker.md: the four switches (193-196) sit after `horse_copy_vanilla_sync`,
     /// in order, every one on, added under the stamp `[defaults 2026-12-08d]`; `boss_start_distance` and `far_boss_on_guest`
-    /// are reserved (PORT item 146). The table's end and the stamp are pinned by `spectate_pouch_ends_the_table`.
+    /// are reserved (PORT item 146). The table's end and the stamp are pinned by `boss_reward_after_load_ends_the_table`.
     #[test]
     fn intro_switches_sit_after_horse_copy_vanilla_sync() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7621,7 +7666,7 @@ mod live_default_tests {
 
     /// One parry verdict (docs/plans/2026-12-08/05-one-parry-verdict.md, PORT item 147): `parry_claims` (197) sits right
     /// after `far_boss_on_guest`, a behaviour that starts on, added under the stamp `[defaults 2026-12-08e]`. The table's
-    /// end and the exact stamp are pinned by `spectate_pouch_ends_the_table`. Its install reads only an explicit `off`
+    /// end and the exact stamp are pinned by `boss_reward_after_load_ends_the_table`. Its install reads only an explicit `off`
     /// under the current stamp.
     #[test]
     fn parry_claims_sits_after_far_boss_on_guest_and_starts_on() {
@@ -7640,7 +7685,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-08/06-spirit-ashes-in-co-op.md: `spirit_stones` (198) and `spirit_slots` (199) sit right after
     /// `parry_claims`, two behaviours that start on, added under the stamp `[defaults 2026-12-08f]`. The table's end and
-    /// the exact stamp are pinned by `spectate_pouch_ends_the_table`.
+    /// the exact stamp are pinned by `boss_reward_after_load_ends_the_table`.
     #[test]
     fn spirit_stones_and_spirit_slots_sit_after_parry_claims() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7662,7 +7707,7 @@ mod live_default_tests {
 
     /// Spec 2026-12-08/08: `melina_spot` (200), `melina_rearm` (201) and `roundtable_arrival_wait` (202) sit right after
     /// `spirit_slots`, behaviours that start on, added under the stamp `[defaults 2026-12-08g]`. The table's end and the
-    /// exact stamp are pinned by `spectate_pouch_ends_the_table`.
+    /// exact stamp are pinned by `boss_reward_after_load_ends_the_table`.
     #[test]
     fn melina_spot_and_rearm_sit_after_spirit_slots() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7689,7 +7734,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-08/09-the-games-own-banners.md: `grace_banner_near` (203) and `boss_banner_far` (204) follow
     /// `roundtable_arrival_wait`, behaviours that start on, added under the stamp `[defaults 2026-12-08h]`. The table's
-    /// end and the exact stamp are pinned by `spectate_pouch_ends_the_table`.
+    /// end and the exact stamp are pinned by `boss_reward_after_load_ends_the_table`.
     #[test]
     fn banner_switches_sit_after_roundtable_arrival_wait() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7713,7 +7758,7 @@ mod live_default_tests {
 
     /// Spec 2026-12-08/10: `mirror_cheap_reads` (205) comes right after `boss_banner_far`, a behaviour that starts on,
     /// added under the stamp `[defaults 2026-12-08i]`. The table's end and the exact stamp are pinned by
-    /// `spectate_pouch_ends_the_table`.
+    /// `boss_reward_after_load_ends_the_table`.
     #[test]
     fn mirror_cheap_reads_sits_after_boss_banner_far() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7730,7 +7775,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-08/11 (PORT item 153): `coop_write_saves` (206) sits right after `mirror_cheap_reads`, a
     /// behaviour that starts on, added under the stamp `[defaults 2026-12-08j]`. The table's end and the exact stamp are
-    /// pinned by `spectate_pouch_ends_the_table`.
+    /// pinned by `boss_reward_after_load_ends_the_table`.
     #[test]
     fn coop_write_saves_sits_after_mirror_cheap_reads() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7747,7 +7792,7 @@ mod live_default_tests {
 
     /// Spec 2026-12-08/12 (PORT item 154): `pass_time_menu_only` (207) sits right after `coop_write_saves`, a behaviour
     /// that starts on, added under the stamp `[defaults 2026-12-08k]`. The table's end and the exact stamp are pinned by
-    /// `spectate_pouch_ends_the_table`.
+    /// `boss_reward_after_load_ends_the_table`.
     #[test]
     fn pass_time_menu_only_sits_after_coop_write_saves() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7764,7 +7809,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-08/13 (PORT item 155): `held_death_place` (208) sits right after `pass_time_menu_only`, a
     /// behaviour that starts on; `grace_list_repair` now starts off. The table's end and the exact stamp are pinned by the
-    /// newest switch's test, `spectate_pouch_ends_the_table`.
+    /// newest switch's test, `boss_reward_after_load_ends_the_table`.
     #[test]
     fn held_death_place_sits_after_pass_time_menu_only() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7787,7 +7832,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-09/01 (PORT item 158): `guest_rest_story` (209) sits right after `held_death_place`, on, added
     /// under the stamp `[defaults 2026-12-09a]`, reserved in build 26; docs/plans/2026-12-09b/11 (PORT item 180) built it
     /// with the same index, name and default (no stamp). The table's end and the exact stamp are pinned by the newest
-    /// switch's test, `spectate_pouch_ends_the_table` (this test was the end pin `guest_rest_story_ends_the_table`,
+    /// switch's test, `boss_reward_after_load_ends_the_table` (this test was the end pin `guest_rest_story_ends_the_table`,
     /// then `guest_rest_story_sits_after_held_death_place`).
     #[test]
     fn guest_rest_story_is_built() {
@@ -7807,7 +7852,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-09/03 (PORT item 160): `spirit_create_any_block` (210) sits right after `guest_rest_story`, on,
     /// added under the stamp `[defaults 2026-12-09b]`, reserved in build 26; docs/plans/2026-12-09b/12 (PORT item 181)
     /// built it with the same index, name and default (no stamp). The table's end and the exact stamp are pinned by
-    /// `spectate_pouch_ends_the_table` (this test was `spirit_create_any_block_sits_after_guest_rest_story`).
+    /// `boss_reward_after_load_ends_the_table` (this test was `spirit_create_any_block_sits_after_guest_rest_story`).
     #[test]
     fn spirit_create_any_block_is_built() {
         assert_eq!(Live::SpiritCreateAnyBlock as usize, Live::GuestRestStory as usize + 1);
@@ -7822,7 +7867,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09/04 (PORT item 161): `force_parry_sole` (211) sits right after `spirit_create_any_block`, on,
     /// added under the stamp `[defaults 2026-12-09c]`. The table's end and the exact stamp are pinned by
-    /// `spectate_pouch_ends_the_table`.
+    /// `boss_reward_after_load_ends_the_table`.
     #[test]
     fn force_parry_sole_sits_after_spirit_create_any_block() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7839,7 +7884,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09/05 (PORT item 162): `crit_thrown_hits` (212) and `crit_stance_kept` (213) sit right after
     /// `force_parry_sole`, on, added under the stamp `[defaults 2026-12-09d]`. The table's end and the exact stamp are
-    /// pinned by `spectate_pouch_ends_the_table`.
+    /// pinned by `boss_reward_after_load_ends_the_table`.
     #[test]
     fn crit_switches_sit_after_force_parry_sole() {
         assert_eq!(Live::CritThrownHits as usize, Live::ForceParrySole as usize + 1);
@@ -7859,7 +7904,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09/06 (PORT item 163): `scripted_loss_host_dies` (214) sits right after `crit_stance_kept`, on,
     /// added under the stamp `[defaults 2026-12-09e]` (the table's end and the exact stamp are pinned by the newest
-    /// switch's test, `spectate_pouch_ends_the_table`).
+    /// switch's test, `boss_reward_after_load_ends_the_table`).
     #[test]
     fn scripted_loss_host_dies_sits_after_crit_stance_kept() {
         // R1's param line: the event script's call of the apply (the 4290 veto is gone, spec 2026-12-09b/02).
@@ -7879,7 +7924,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09/07 (PORT item 164): `npc_sign_anywhere` (215) sits right after `scripted_loss_host_dies`, on,
     /// added under the stamp `[defaults 2026-12-09f]` (the table's end and the exact stamp are pinned by the newest
-    /// switch's test, `spectate_pouch_ends_the_table`).
+    /// switch's test, `boss_reward_after_load_ends_the_table`).
     #[test]
     fn npc_sign_anywhere_sits_after_scripted_loss_host_dies() {
         assert_eq!(Live::NpcSignAnywhere as usize, Live::ScriptedLossHostDies as usize + 1);
@@ -7893,7 +7938,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09/08 (PORT item 165): `partner_touch_request` (216) and `grace_unloaded_unusable` (217) sit
     /// right after `npc_sign_anywhere`, on, added under the stamp `[defaults 2026-12-09g]` (the table's end and the exact
-    /// stamp are pinned by the newest switch's test, `spectate_pouch_ends_the_table`; this test was the end pin
+    /// stamp are pinned by the newest switch's test, `boss_reward_after_load_ends_the_table`; this test was the end pin
     /// `grace_unloaded_unusable_ends_the_table`).
     #[test]
     fn grace_unloaded_unusable_sits_after_npc_sign_anywhere() {
@@ -7913,7 +7958,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09/09 (PORT item 166): `talk_key_owner` (218) and `talk_on_mirror` (219) sit right after
     /// `grace_unloaded_unusable`, on, added under the stamp `[defaults 2026-12-09h]` (the table's end and the exact stamp
-    /// are pinned by the newest switch's test, `spectate_pouch_ends_the_table`).
+    /// are pinned by the newest switch's test, `boss_reward_after_load_ends_the_table`).
     #[test]
     fn talk_switches_sit_after_grace_unloaded_unusable() {
         assert_eq!(Live::TalkKeyOwner as usize, Live::GraceUnloadedUnusable as usize + 1);
@@ -7933,7 +7978,7 @@ mod live_default_tests {
     /// build 26: its research stopped decision 2) sit right after `talk_on_mirror`, on, added under the stamp `[defaults
     /// 2026-12-09i]`; docs/plans/2026-12-09b/13 (PORT item 182) built 221 with the same index, name and default (no
     /// stamp). The table's end and the exact stamp are pinned by the newest switch's test,
-    /// `spectate_pouch_ends_the_table` (this test was the end pin `melina_anim_mirror_ends_the_table`, then
+    /// `boss_reward_after_load_ends_the_table` (this test was the end pin `melina_anim_mirror_ends_the_table`, then
     /// `melina_anim_mirror_sits_after_talk_on_mirror`).
     #[test]
     fn melina_anim_mirror_is_built() {
@@ -7956,7 +8001,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09/11 (PORT item 168): `dismount_waits` (222), `mount_after_horse` (223) and `rider_no_snap`
     /// (224) sit right after `melina_anim_mirror`, on, added under the stamp `[defaults 2026-12-09j]` (the table's end and
-    /// the exact stamp are pinned by the newest switch's test, `spectate_pouch_ends_the_table`).
+    /// the exact stamp are pinned by the newest switch's test, `boss_reward_after_load_ends_the_table`).
     #[test]
     fn riding_switches_sit_after_melina_anim_mirror() {
         assert_eq!(Live::DismountWaits as usize, Live::MelinaAnimMirror as usize + 1);
@@ -7979,7 +8024,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09/12 (PORT item 169): `spectate_ammo` (225) and `spectate_swap_highlight` (226, reserved in
     /// build 26, built in build 27: PORT item 184) sit right after `rider_no_snap`, on, added under the stamp `[defaults 2026-12-09k]`
-    /// (the table's end and the exact stamp are pinned by the newest switch's test, `spectate_pouch_ends_the_table`).
+    /// (the table's end and the exact stamp are pinned by the newest switch's test, `boss_reward_after_load_ends_the_table`).
     #[test]
     fn spectate_swap_highlight_sits_after_spectate_ammo() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -7999,7 +8044,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09b/01 (PORT item 170): `title_leave` (227) sits right after `spectate_swap_highlight`, on,
     /// added under the stamp `[defaults 2026-12-09l]` (the table's end and the exact stamp are pinned by the newest
-    /// switch's test, `spectate_pouch_ends_the_table`).
+    /// switch's test, `boss_reward_after_load_ends_the_table`).
     #[test]
     fn title_leave_sits_after_spectate_swap_highlight() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -8016,7 +8061,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09b/05 (PORT item 174): `parry_two_requests` (228) sits right after `title_leave`, on, added
     /// under the stamp `[defaults 2026-12-09m]` (the table's end and the exact stamp are pinned by the newest switch's
-    /// test, `spectate_pouch_ends_the_table`).
+    /// test, `boss_reward_after_load_ends_the_table`).
     #[test]
     fn parry_two_requests_sits_after_title_leave() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -8033,7 +8078,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09b/06 (PORT item 175): `cutscene_start_stall` (229), `trip_home_watch` (230) and
     /// `scene_busy_pause` (231) sit right after `parry_two_requests`, on, added under the stamp `[defaults 2026-12-09n]`
-    /// (the table's end and the exact stamp are pinned by the newest switch's test, `spectate_pouch_ends_the_table`;
+    /// (the table's end and the exact stamp are pinned by the newest switch's test, `boss_reward_after_load_ends_the_table`;
     /// this test was the end pin `scene_busy_pause_ends_the_table`).
     #[test]
     fn scene_busy_pause_sits_after_parry_two_requests() {
@@ -8059,7 +8104,7 @@ mod live_default_tests {
     /// docs/plans/2026-12-09b/07 (PORT item 176): `horse_origin_fix` (232) and `whistle_after_share` (233) sit right
     /// after `scene_busy_pause`, on, added under the stamp `[defaults 2026-12-09o]`; `copy_flip_rebuild` (191) stays
     /// reserved (R4 found no writer of the second spot). The table's end and the exact stamp are pinned by the newest
-    /// switch's test, `spectate_pouch_ends_the_table`.
+    /// switch's test, `boss_reward_after_load_ends_the_table`.
     #[test]
     fn whistle_after_share_sits_after_scene_busy_pause() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -8084,7 +8129,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09b/08 (PORT item 177): `crit_hit_no_release` (234) sits right after `whistle_after_share`,
     /// on, added under the stamp `[defaults 2026-12-09p]`. The table's end and the exact stamp are pinned by
-    /// `spectate_pouch_ends_the_table` (this test was the end pin `crit_hit_no_release_ends_the_table`).
+    /// `boss_reward_after_load_ends_the_table` (this test was the end pin `crit_hit_no_release_ends_the_table`).
     #[test]
     fn crit_hit_no_release_sits_after_whistle_after_share() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -8101,7 +8146,7 @@ mod live_default_tests {
 
     /// docs/plans/2026-12-09b/14 (PORT item 183): `melina_face_here` (235) sits right after `crit_hit_no_release`, on,
     /// added under the stamp `[defaults 2026-12-09q]`. The table's end and the exact stamp are pinned by
-    /// `spectate_pouch_ends_the_table` (this test was the end pin `melina_face_here_ends_the_table`).
+    /// `boss_reward_after_load_ends_the_table` (this test was the end pin `melina_face_here_ends_the_table`).
     #[test]
     fn melina_face_here_sits_after_crit_hit_no_release() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
@@ -8130,11 +8175,10 @@ mod live_default_tests {
     }
 
     /// docs/plans/2026-12-09b/16 (PORT item 185): `spectate_pouch` (236) sits right after `melina_face_here`, on, added
-    /// under the stamp `[defaults 2026-12-09r]` (the spec's `spectate_pouch_is_on`). This is the newest switch's test:
-    /// it pins the table's end (236, 237 entries) and the exact stamp; a later switch moves both pins to its own test
-    /// (and calls this one `spectate_pouch_sits_after_melina_face_here`).
+    /// under the stamp `[defaults 2026-12-09r]` (the spec's `spectate_pouch_is_on`). Build 28 moved the table's end pin
+    /// and the stamp to `boss_reward_after_load_ends_the_table`.
     #[test]
-    fn spectate_pouch_ends_the_table() {
+    fn spectate_pouch_sits_after_melina_face_here() {
         assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
         assert_eq!(Live::SpectatePouch as usize, Live::MelinaFaceHere as usize + 1);
         assert_eq!(Live::SpectatePouch as usize, 236);
@@ -8146,9 +8190,29 @@ mod live_default_tests {
         let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\nspectate_pouch = off\n");
         assert_eq!(live_file_value(&file, "spectate_pouch"), Some(false));
         assert_eq!(live_file_value(&format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n"), "spectate_pouch"), None);
-        assert_eq!(LIVE_NAMES.len(), 237);
-        assert_eq!(Live::SpectatePouch as usize, LIVE_NAMES.len() - 1);
-        assert_eq!(LIVE_FILE_STAMP, "[defaults 2026-12-09r]");
+    }
+
+    /// docs/plans/2026-12-11 (build 28): four switches after `spectate_pouch`, on by default, new stamp.
+    #[test]
+    fn boss_reward_after_load_ends_the_table() {
+        assert_eq!(LIVE_NAMES.len(), LIVE_ON.len());
+        assert_eq!(Live::ResetDropGuard as usize, Live::SpectatePouch as usize + 1);
+        assert_eq!(Live::ResetDropGuard as usize, 237);
+        assert_eq!(Live::ChapelFloorKill as usize, 238);
+        assert_eq!(Live::HelperRewardVeto as usize, 239);
+        assert_eq!(Live::BossRewardAfterLoad as usize, 240);
+        for (i, name) in [(237, "reset_drop_guard"), (238, "chapel_floor_kill"), (239, "helper_reward_veto"), (240, "boss_reward_after_load")] {
+            assert_eq!(LIVE_NAMES[i].0, name);
+            assert!(!LIVE_NAMES[i].1.starts_with("reserved"));
+            assert!(LIVE_NAMES[i].1.contains("off: build 27"));
+            assert!(LIVE_ON[i].load(Ordering::Relaxed));
+            let file = format!("# unseamless-coop live switches {LIVE_FILE_STAMP}\n{name} = off\n");
+            assert_eq!(live_file_value(&file, name), Some(false));
+        }
+        assert!(live_reset_drop_guard() && live_chapel_floor_kill() && live_helper_reward_veto() && live_boss_reward_after_load());
+        assert_eq!(LIVE_NAMES.len(), 241);
+        assert_eq!(Live::BossRewardAfterLoad as usize, LIVE_NAMES.len() - 1);
+        assert_eq!(LIVE_FILE_STAMP, "[defaults 2026-12-11]");
     }
 
     /// docs/plans/2026-12-09/08 decision 4: a guest's grace whose block is not loaded answers usable 0; a loaded one, an

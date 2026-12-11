@@ -10880,6 +10880,11 @@ static OUT_RING: Mutex<Vec<(u64, u64, u32)>> = Mutex::new(Vec::new());
 const OUT_KEPT: usize = 8;
 /// When the last load ended (mono ms; 0: none seen) and whether a load runs (the frame tick's edge).
 static LOAD_END_MS: AtomicU64 = AtomicU64::new(0);
+
+/// When this game's last load ended (net_watch's monotonic ms; 0: none yet).
+pub(crate) fn last_load_end_ms() -> u64 {
+    LOAD_END_MS.load(Ordering::Relaxed)
+}
 static LOAD_WAS: AtomicBool = AtomicBool::new(false);
 
 /// One member-state hook's call, read at its entry (the frame tick writes it with the rest of its context).
@@ -11227,7 +11232,15 @@ fn join_guard_tick() {
         }
         let events: Vec<MemberEvent> = MEMBER_EVENTS.try_lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
         for (i, e) in events.iter().enumerate() {
-            log_member_event(e, (e.kind == "member-lost").then(|| lost_next(&events, i)));
+            let next = if e.kind == "member-lost" {
+                Some(lost_next(&events, i))
+            } else if e.kind == "member-disconnected" && e.is_member {
+                // Spec 2026-12-11/01: how long after this game's last world reset (a reset-bound one arms the guard).
+                Some(crate::reset_drop::on_member_disconnected(e.at_ms)).filter(|t| !t.is_empty()).map(|t| t.trim_start_matches(", ").to_string())
+            } else {
+                None
+            };
+            log_member_event(e, next);
         }
         reopen_step(loading);
     }));

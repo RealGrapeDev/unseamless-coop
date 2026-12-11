@@ -10340,3 +10340,50 @@ below).
       added); `solo_rules::live_default_tests::spectate_pouch_ends_the_table`.
     - **Still unknown:** the gate `0x140E581D0` (Arxan-wrapped); whether the HUD's "Auto" display keeps the panel faded;
       the d-pad direction of each Item_i (fallback B only).
+
+186. **World resets: a guest drop within 1 s of a reset arms a no-reset guard (2026-12-11, built, NOT run in game;
+    spec docs/plans/2026-12-11/01-reset-bound-drop.md, live switch 237 `reset_drop_guard`, on, stamp
+    `[defaults 2026-12-11]`).**
+    - **Research (logs only).** Build 27, after Godrick: every member-disconnect on the host came 170-330 ms after a
+      host world reset (a rest or an instant-join reset); the guest rejoined and the next reset dropped it again.
+    - **Built.** `reset_drop` records each world reset (solo_rules `world_reset`, instant_join `rest`) and has net_watch
+      watch the link around it while a partner is in the session; each member-disconnect line gives the gap to the last
+      reset; a drop within `BOUND_WINDOW_MS` (1 s) arms the guard; armed, the host skips its rest reset, a guest's rest
+      reset and the instant-join reset while another player is in the session (shown once to the player, logged 30 a
+      session).
+    - **Tests.** `unseamless_core::reset_drop::tests::build_27s_drops_are_bound`,
+      `a_late_early_or_resetless_drop_is_not_bound`, `only_an_armed_switch_with_a_partner_skips`;
+      `solo_rules::live_default_tests::boss_reward_after_load_ends_the_table` (renamed from
+      `spectate_pouch_ends_the_table`, now `spectate_pouch_sits_after_melina_face_here`).
+    - **Still unknown:** why a world reset drops the guest. A mitigation only: enemies do not respawn on a rest once armed.
+
+187. **Chapel: the host held at 1 HP with its floor off is put down (2026-12-11, built, NOT run in game; spec
+    docs/plans/2026-12-11/02-chapel-floor-kill.md, live switch 238 `chapel_floor_kill`, on, stamp
+    `[defaults 2026-12-11]`).**
+    - **Research (logs only).** Build 27 skipped 2004[12] at 22:42:24.775; the host's HP still stopped at 1 at
+      22:42:35.8 and 10010030 fired from hp == 1 at 22:42:36.6, sending both players to the Stranded Graveyard.
+    - **Built.** `wipe::floor_kill_due`: switch on, floor off, own player alive at exactly 1 HP, another player alive,
+      boss not beaten -> boss_rules' scripted-loss step sets the host's HP to 0 (once a load), logs it and holds the event.
+    - **Tests.** `unseamless_core::wipe::tests::a_host_held_at_1_hp_with_the_floor_off_is_put_down`.
+    - **Still unknown:** the code that holds the host at 1 HP.
+
+188. **Items: a guest gets no helper boss reward (2026-12-11, built, NOT run in game; spec
+    docs/plans/2026-12-11/03-guest-boss-reward.md, live switch 239 `helper_reward_veto`, on, stamp
+    `[defaults 2026-12-11]`).**
+    - **Research (logs only).** Margit, 23:01:56.01: the guest's game awarded lot 5410 (a Rune Arc) in mode 6 from
+      return rva 0x5f046e (the helper's reward); its hold bit read 0.
+    - **Built.** `flag_sync::gate_award_lot` returns 0 for that caller and mode on a guest in a session
+      (`boss_reward::helper_reward_vetoed`), logged.
+    - **Tests.** `unseamless_core::boss_reward::tests::only_the_reward_handlers_helper_award_on_a_guest_is_vetoed`.
+    - **Still unknown:** what gates the handout; whether other bosses use another caller.
+
+189. **Items: a guest's boss reward copy waits for its next load (2026-12-11, built, NOT run in game; spec
+    docs/plans/2026-12-11/03-guest-boss-reward.md, live switch 240 `boss_reward_after_load`, on, stamp
+    `[defaults 2026-12-11]`).**
+    - **Research (logs only).** Margit, 23:01:51.04: the host's reward copy (lot 10000, the talisman pouch) reached the
+      guest while its defeat scene settled; the item-get queue stayed "waiting" until the load at 23:02:12.
+    - **Built.** items_both holds reward copies (not treasure pickups) during a boss fight and for up to 60 s after a
+      defeat until a load has ended 2 s ago (`boss_reward::reward_waits`); `boss_clear::last_defeat`,
+      `session_probe::last_load_end_ms`; logged once.
+    - **Tests.** `unseamless_core::boss_reward::tests::a_guests_reward_waits_for_its_load_or_a_minute`.
+    - **Still unknown:** whether a copy given after the load always shows and closes.

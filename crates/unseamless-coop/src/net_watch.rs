@@ -1009,6 +1009,18 @@ static NET_TICK_CODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// A world reset ran on this game (instant_join::rest): the settle clock starts again.
 static NET_RESET_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// From reset_drop (spec 2026-12-11/01): B6's 5 s watch of a world reset with a partner in the session, without
+/// touching the settle clock (rest resets never started it).
+pub(crate) fn watch_reset(why: &str) {
+    if crate::solo_rules::live_net_watch()
+        && let Ok(mut resets) = RESETS.try_lock()
+        && resets.len() < 8
+        && !resets.iter().any(|r| r.why == why && mono_ms().saturating_sub(r.at) < 100)
+    {
+        resets.push(ResetWatch { why: why.to_string(), at: mono_ms(), queued: 0, sampled: None });
+    }
+}
+
 /// From instant_join::rest. Sets NET_RESET_SEEN; with `net_watch` on, B6 watches the 5 s after it (`why` names it).
 pub(crate) fn world_reset_seen(why: &str) {
     NET_RESET_SEEN.store(true, Ordering::Relaxed);
