@@ -1934,6 +1934,9 @@ struct MountWait {
     /// A finish (kind 5) read during the wait: how long after the mount it came.
     saddle_gap: Option<Duration>,
     replayed: Option<Instant>,
+    /// Spec 2026-12-11/06 item 3 (`mount_plays_jump`): the clears of the game's pending pair this wait made (0: the pair
+    /// stays as the game stored it, build 27).
+    pair_clears: u32,
 }
 
 /// A rider's ride nodes traced after a 0x12 message.
@@ -1983,11 +1986,32 @@ fn mount_line() -> bool {
     take_line(&MOUNT_LINES, MOUNT_LINES_MAX, "horse_watch: mount wait lines")
 }
 
+/// Spec 2026-12-11/06 item 3: the `mount_plays_jump` lines of a session (pair cleared, put back, horse active with the
+/// pair cleared).
+const MOUNT_FIX_LINES_MAX: u32 = 60;
+static MOUNT_FIX_LINES: AtomicU32 = AtomicU32::new(0);
+
+fn mount_fix_line() -> bool {
+    take_line(&MOUNT_FIX_LINES, MOUNT_FIX_LINES_MAX, "horse_watch: mount_plays_jump lines")
+}
+
+/// A character's pending ride value (its ride module +0x84: 5 a rider's pending mount, 6 its horse's; 0 if unreadable).
+fn pending_of(chr: usize) -> i32 {
+    peek::<i32>(peek::<usize>(chr + 0x18) + 0x84)
+}
+
 /// Each frame (decision 2): the kept messages taken; each wait replayed once its horse is active (at most 1 s), its
-/// finish after its own gap; the build 25 order when the wait runs out.
+/// finish after its own gap; the build 25 order when the wait runs out. Spec 2026-12-11/06 item 3 (`mount_plays_jump`):
+/// while the horse is parked and after horse_watch's summon, the game's pending straight-into-the-saddle pair is
+/// cleared (the game would link it itself the frame the horse is active, before the replay); it is put back when the
+/// wait runs out or the replay's receive fails.
 fn mount_waits(base: usize, wcm: usize, others: &[usize], state: &mut State) {
     use unseamless_core::motion::flip::{self, MountStep};
     let on = crate::solo_rules::live_mount_after_horse();
+    let plays_jump = crate::solo_rules::live_mount_plays_jump();
+    // The riders whose pending mount horse_watch's summon has run for (this frame or before; `summoned` is emptied for a
+    // rider once its pending value is not 5).
+    let summoned: Vec<usize> = state.summoned.iter().copied().collect();
     for s in &KEPT {
         if s.state.load(Ordering::Acquire) != 2 {
             continue;
@@ -2005,7 +2029,7 @@ fn mount_waits(base: usize, wcm: usize, others: &[usize], state: &mut State) {
         if kind == flip::KIND_MOUNT {
             let handle = peek::<u64>(peek::<usize>(rider + 0x580) + 0x950);
             state.mount_waits.retain(|w| w.rider != rider);
-            state.mount_waits.push(MountWait { rider, horse, handle, words, at, saddle_gap: None, replayed: None });
+            state.mount_waits.push(MountWait { rider, horse, handle, words, at, saddle_gap: None, replayed: None, pair_clears: 0 });
             if mount_line() {
                 log::info!(
                     "horse_watch: mount_after_horse: rider {:#x} mounts with its horse {handle:#x} parked (rider {}, horse {}) - the mount waits for the horse",
@@ -2045,17 +2069,57 @@ fn mount_waits(base: usize, wcm: usize, others: &[usize], state: &mut State) {
         let rider_raw = node_raw(base, w.rider);
         let linked = flip::rider_state(rider_raw);
         let horse_active = present && is_active(w.horse) && peek::<u8>(w.horse + BACKREAD) == 0;
-        let step = flip::mount_wait_step(w.at.elapsed(), present, linked, horse_active);
         let ms = w.at.elapsed().as_millis();
+        // Item 3: the pair the receive stored for the parked horse (rider 5 / horse 6) is cleared once the summon ran,
+        // and again should a parked finish store it anew (no second summon is made then: the horse is out of backread,
+        // so a first clear stands for the summon); the replay then plays the jump-on once the horse is active.
+        let kept_kind3 = present && !linked && !horse_active && pending_of(w.rider) == 5;
+        if flip::parked_mount_clear(plays_jump, kept_kind3, summoned.contains(&w.rider) || w.pair_clears > 0) {
+            let ok = pending_pair(base, w.rider, w.horse, false);
+            if ok {
+                w.pair_clears += 1;
+            }
+            if mount_fix_line() {
+                log::info!(
+                    "horse_watch: mount_plays_jump: rider {:#x}'s pending saddle pair {} {ms} ms after its mount, after the horse's summon (clear {}; rider pending 5 -> {}, horse pending {}; horse parked)",
+                    peek::<u64>(w.rider + 8),
+                    if ok { "cleared" } else { "NOT cleared (the pending pair call does not read as charted)" },
+                    w.pair_clears,
+                    pending_of(w.rider),
+                    pending_of(w.horse)
+                );
+            }
+        }
+        let cleared = w.pair_clears > 0;
+        let step = flip::mount_wait_step(w.at.elapsed(), present, linked, horse_active, cleared);
         match step {
             MountStep::Wait => true,
             MountStep::Drop => {
                 if present && mount_line() {
                     log::info!(
-                        "horse_watch: mount_after_horse: rider {:#x} linked by the game {ms} ms after its mount, before the replay (rider node {rider_raw}, horse {}, horse node {})",
+                        "horse_watch: mount_after_horse: rider {:#x} linked by the game {ms} ms after its mount, {} (rider node {rider_raw}, horse {}, horse node {})",
                         peek::<u64>(w.rider + 8),
+                        flip::linked_text(cleared),
                         if is_active(w.horse) { "active" } else { "parked" },
                         node_raw(base, w.horse)
+                    );
+                } else if !present && cleared && mount_fix_line() {
+                    log::info!(
+                        "horse_watch: mount_plays_jump: the rider of horse {:#x} left this game's player set or its horse copy changed {ms} ms after its mount with the pending pair cleared - nothing put back",
+                        w.handle
+                    );
+                }
+                false
+            }
+            MountStep::Restore => {
+                let ok = pending_pair(base, w.rider, w.horse, true);
+                if mount_fix_line() {
+                    log::info!(
+                        "horse_watch: mount_plays_jump: rider {:#x}'s horse still parked {ms} ms after the mount - the pending saddle pair {} (rider pending {}, horse pending {}; the game links it when the horse is active, build 27)",
+                        peek::<u64>(w.rider + 8),
+                        if ok { "put back" } else { "NOT put back (the pending pair call does not read as charted)" },
+                        pending_of(w.rider),
+                        pending_of(w.horse)
                     );
                 }
                 false
@@ -2073,8 +2137,29 @@ fn mount_waits(base: usize, wcm: usize, others: &[usize], state: &mut State) {
             MountStep::Replay => {
                 let horse_before = node_raw(base, w.horse);
                 let ok = replay(base, w.rider, w.horse, &w.words, flip::KIND_MOUNT);
+                // Item 3: a failed receive with the pair cleared puts the pair back at once (the game links it, build 27).
+                if !ok && w.pair_clears > 0 {
+                    let back = pending_pair(base, w.rider, w.horse, true);
+                    if mount_fix_line() {
+                        log::info!(
+                            "horse_watch: mount_plays_jump: rider {:#x}'s replay failed with the pending pair cleared - the pair {} (rider pending {})",
+                            peek::<u64>(w.rider + 8),
+                            if back { "put back" } else { "NOT put back (the pending pair call does not read as charted)" },
+                            pending_of(w.rider)
+                        );
+                    }
+                } else if w.pair_clears > 0 && mount_fix_line() {
+                    log::info!(
+                        "horse_watch: mount_plays_jump: rider {:#x}'s horse active {ms} ms after the mount with the pending pair cleared ({} clears) - replayed (rider node {rider_raw} -> {}, horse node {horse_before} -> {}, rider animation {})",
+                        peek::<u64>(w.rider + 8),
+                        w.pair_clears,
+                        node_raw(base, w.rider),
+                        node_raw(base, w.horse),
+                        crate::partner_motion::anim_text(w.rider)
+                    );
+                }
                 // The mount ran through the receive: the pair it stored while the horse was parked is obsolete.
-                let cleared = ok && peek::<i32>(peek::<usize>(w.rider + 0x18) + 0x84) == 5 && pending_pair(base, w.rider, w.horse, false);
+                let cleared = ok && pending_of(w.rider) == 5 && pending_pair(base, w.rider, w.horse, false);
                 if mount_line() {
                     log::info!(
                         "horse_watch: mount_after_horse: rider {:#x}'s horse active {ms} ms after the mount - the kept mount run through the game's receive (rider node {rider_raw} -> {}, horse node {horse_before} -> {}; pending pair cleared {cleared}{})",

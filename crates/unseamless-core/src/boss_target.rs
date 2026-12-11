@@ -196,11 +196,223 @@ pub fn keep_in_battle(guest: bool, in_session: bool, switch: bool, fight_on: boo
     guest && in_session && switch && fight_on && alive && in_fight_map
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The target share (docs/plans/2026-12-11/08-boss-target-share.md, live switch `boss_target_share`). Build 27, Godrick
+// (H 23:07:44.65-23:10:44): all 179 target reads named the host, while the guest's living copy (chr type 1, team 2) was
+// in the fight and hit him 46 times; Margit, same build and copy state, switched about 40 times. Why Godrick's AI never
+// picks the copy is not known. The mitigation runs the same 2004[16] pair as fix A on a boss that has held the living
+// host a long time while the copy kept hitting it, so the AI chooses again by its own rules; nothing is written.
+
+/// The host must have been the boss's target (and alive) this long.
+pub const SHARE_HELD_FOR: Duration = Duration::from_secs(20);
+/// The copy's hits on the boss counted over this window, at least [`SHARE_HITS_MIN`].
+pub const SHARE_HIT_WINDOW: Duration = Duration::from_secs(20);
+pub const SHARE_HITS_MIN: u32 = 3;
+/// A nudge at most this often per boss, and [`SHARE_MAX`] a fight.
+pub const SHARE_EVERY: Duration = Duration::from_secs(20);
+pub const SHARE_MAX: u32 = 6;
+
+/// One boss's facts for the share nudge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShareFacts {
+    /// This game hosts the session.
+    pub host: bool,
+    pub in_session: bool,
+    /// Live switch `boss_target_share` (with the clear and replan checked at install).
+    pub switch: bool,
+    /// The fight is on, and the boss one of its bosses.
+    pub fight_on: bool,
+    pub boss_alive: bool,
+    /// No cutscene on this game for [`CUTSCENE_QUIET`].
+    pub cutscene_quiet_1s: bool,
+    /// How long the boss has named this (living, not held) player without a break; `None` when it does not now.
+    pub held_host_for: Option<Duration>,
+    /// A living partner's copy is in the fight.
+    pub copy_alive_in_fight: bool,
+    /// That copy's hits on this boss in the last [`SHARE_HIT_WINDOW`].
+    pub copy_hits: u32,
+    /// Since this boss's last nudge (`None`: none this fight).
+    pub since_last_nudge: Option<Duration>,
+    pub nudges_this_fight: u32,
+}
+
+/// Whether the boss gets the share nudge (pure): only on the host in a session with the switch on, in the fight, the
+/// boss alive, no cutscene for a second; the boss has named the living host for [`SHARE_HELD_FOR`]; a living copy is in
+/// the fight and hit it at least [`SHARE_HITS_MIN`] times in the last [`SHARE_HIT_WINDOW`]; the last nudge
+/// [`SHARE_EVERY`] ago and fewer than [`SHARE_MAX`] this fight.
+pub fn share_nudge(s: &ShareFacts) -> bool {
+    s.host
+        && s.in_session
+        && s.switch
+        && s.fight_on
+        && s.boss_alive
+        && s.cutscene_quiet_1s
+        && s.held_host_for.is_some_and(|d| d >= SHARE_HELD_FOR)
+        && s.copy_alive_in_fight
+        && s.copy_hits >= SHARE_HITS_MIN
+        && s.since_last_nudge.is_none_or(|d| d >= SHARE_EVERY)
+        && s.nudges_this_fight < SHARE_MAX
+}
+
+/// The act with the share (pure): fix A and fix B ([`retarget`]) always come first; the nudge (the clear and replan
+/// pair) only on a boss they leave alone. `Some(Act::Clear)` = a share nudge; `None` = [`retarget`]'s act stands.
+pub fn share_act(retarget_act: Act, s: &ShareFacts) -> Option<Act> {
+    (retarget_act == Act::Leave && share_nudge(s)).then_some(Act::Clear)
+}
+
+/// Hits a boss took from each partner copy (pure apart from itself): (boss, copy, mono ms), the newest
+/// [`SHARE_HITS_KEPT`] kept.
+#[derive(Debug, Clone, Default)]
+pub struct CopyHits {
+    hits: std::collections::VecDeque<(u64, u64, u64)>,
+}
+
+/// Hits kept at most (a fight's last 20 s holds far fewer).
+pub const SHARE_HITS_KEPT: usize = 256;
+
+impl CopyHits {
+    pub const fn new() -> Self {
+        CopyHits { hits: std::collections::VecDeque::new() }
+    }
+
+    /// `copy` hit `boss` at `at_ms`.
+    pub fn note(&mut self, boss: u64, copy: u64, at_ms: u64) {
+        if self.hits.len() >= SHARE_HITS_KEPT {
+            self.hits.pop_front();
+        }
+        self.hits.push_back((boss, copy, at_ms));
+    }
+
+    /// `copy`'s hits on `boss` within [`SHARE_HIT_WINDOW`] before `now_ms` (a hit stamped after `now_ms` counts).
+    pub fn count(&self, boss: u64, copy: u64, now_ms: u64) -> u32 {
+        let from = now_ms.saturating_sub(SHARE_HIT_WINDOW.as_millis() as u64);
+        self.hits.iter().filter(|(b, c, at)| *b == boss && *c == copy && *at >= from).count() as u32
+    }
+
+    pub fn clear(&mut self) {
+        self.hits.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const S: fn(u64) -> Duration = Duration::from_secs;
+
+    fn share(held: u64, hits: u32, since: Option<u64>, nudges: u32) -> ShareFacts {
+        ShareFacts {
+            host: true,
+            in_session: true,
+            switch: true,
+            fight_on: true,
+            boss_alive: true,
+            cutscene_quiet_1s: true,
+            held_host_for: Some(S(held)),
+            copy_alive_in_fight: true,
+            copy_hits: hits,
+            since_last_nudge: since.map(S),
+            nudges_this_fight: nudges,
+        }
+    }
+
+    #[test]
+    fn nudge_waits_for_a_sticky_host_target() {
+        assert!(!share_nudge(&share(19, 10, None, 0)));
+        assert!(share_nudge(&share(20, 10, None, 0)));
+        assert!(share_nudge(&share(179, 46, None, 0)), "Godrick's build 27 fight");
+        // Not on the host now (another target, or the host dead or held: the caller passes None).
+        assert!(!share_nudge(&ShareFacts { held_host_for: None, ..share(20, 10, None, 0) }));
+        // Every other gate closes it.
+        for f in [
+            ShareFacts { host: false, ..share(30, 10, None, 0) },
+            ShareFacts { in_session: false, ..share(30, 10, None, 0) },
+            ShareFacts { switch: false, ..share(30, 10, None, 0) },
+            ShareFacts { fight_on: false, ..share(30, 10, None, 0) },
+            ShareFacts { boss_alive: false, ..share(30, 10, None, 0) },
+            ShareFacts { cutscene_quiet_1s: false, ..share(30, 10, None, 0) },
+        ] {
+            assert!(!share_nudge(&f), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn no_nudge_without_copy_hits() {
+        assert!(!share_nudge(&share(60, 0, None, 0)));
+        assert!(!share_nudge(&share(60, SHARE_HITS_MIN - 1, None, 0)));
+        assert!(share_nudge(&share(60, SHARE_HITS_MIN, None, 0)));
+        // A dead copy (or none in the fight) never counts, whatever it hit before.
+        assert!(!share_nudge(&ShareFacts { copy_alive_in_fight: false, ..share(60, 40, None, 0) }));
+        // The hit window: only the last 20 s, per boss and per copy.
+        let mut h = CopyHits::new();
+        for at in [1_000, 5_000, 21_500, 30_000, 39_999] {
+            h.note(0xB0, 0xC1, at);
+        }
+        h.note(0xB1, 0xC1, 39_000);
+        h.note(0xB0, 0xC2, 39_000);
+        assert_eq!(h.count(0xB0, 0xC1, 40_000), 3);
+        assert_eq!(h.count(0xB0, 0xC1, 41_501), 2);
+        assert_eq!(h.count(0xB1, 0xC1, 40_000), 1);
+        assert_eq!(h.count(0xB0, 0xC2, 40_000), 1);
+        assert_eq!(h.count(0xB0, 0xC1, 10_000), 5, "early in a session: everything since 0 (a later stamp counts too)");
+        for at in 0..(SHARE_HITS_KEPT as u64 + 10) {
+            h.note(0xB0, 0xC3, 100_000 + at);
+        }
+        assert_eq!(h.count(0xB0, 0xC3, 100_300), SHARE_HITS_KEPT as u32);
+        h.clear();
+        assert_eq!(h.count(0xB0, 0xC3, 100_300), 0);
+    }
+
+    #[test]
+    fn nudges_are_spaced_and_capped() {
+        assert!(!share_nudge(&share(60, 10, Some(19), 1)));
+        assert!(share_nudge(&share(60, 10, Some(20), 1)));
+        assert!(share_nudge(&share(60, 10, Some(20), SHARE_MAX - 1)));
+        assert!(!share_nudge(&share(60, 10, Some(600), SHARE_MAX)));
+        // A 3-minute fight where the boss keeps the host and the copy hits every 4 s: 6 nudges, 20 s apart. After a
+        // nudge the boss re-picks the host at once, so the held time starts again.
+        let (mut n, mut last, mut held_from) = (0u32, None::<u64>, 0u64);
+        let mut at = Vec::new();
+        for ms in (0..180_000u64).step_by(100) {
+            let f = ShareFacts {
+                held_host_for: Some(Duration::from_millis(ms - held_from)),
+                copy_hits: 5,
+                since_last_nudge: last.map(|l| Duration::from_millis(ms - l)),
+                nudges_this_fight: n,
+                ..share(0, 0, None, 0)
+            };
+            if share_nudge(&f) {
+                n += 1;
+                last = Some(ms);
+                held_from = ms;
+                at.push(ms / 1000);
+            }
+        }
+        assert_eq!(n, SHARE_MAX);
+        assert_eq!(at, vec![20, 40, 60, 80, 100, 120]);
+    }
+
+    #[test]
+    fn dead_host_keeps_fix_a() {
+        // The host dead (or held) on the boss's target with the guest alive: fix A's clear, untouched by the share.
+        let dead = base(Target::ThisPlayer);
+        assert_eq!(retarget(&dead), Act::Clear);
+        let s = share(60, 10, None, 0);
+        assert_eq!(share_act(retarget(&dead), &s), None);
+        // Fix A within its own 2 s wait: still no share in its place (the caller passes no held time for a dead host).
+        let waiting = Facts { since_last_clear: Some(Duration::from_millis(500)), ..dead };
+        assert_eq!(retarget(&waiting), Act::Leave);
+        assert_eq!(share_act(retarget(&waiting), &ShareFacts { held_host_for: None, ..s }), None);
+        // Fix B's lone replan stands too.
+        let none = Facts { this_dead_or_held: false, no_target_for: S(5), ..base(Target::Nothing) };
+        assert_eq!(retarget(&none), Act::Replan);
+        assert_eq!(share_act(retarget(&none), &s), None);
+        // A living host the boss holds: fix A leaves it, the share clears it.
+        let living = Facts { this_dead_or_held: false, ..base(Target::ThisPlayer) };
+        assert_eq!(retarget(&living), Act::Leave);
+        assert_eq!(share_act(retarget(&living), &s), Some(Act::Clear));
+        assert_eq!(share_act(retarget(&living), &ShareFacts { switch: false, ..s }), None);
+    }
 
     fn base(target: Target) -> Facts {
         Facts {

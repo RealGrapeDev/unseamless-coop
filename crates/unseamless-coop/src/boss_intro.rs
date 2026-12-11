@@ -53,6 +53,9 @@ pub(crate) const KIND_SCENE_PHASE: u8 = 64;
 pub(crate) const KIND_BOSS_STARTS: u8 = 65;
 /// Decision 7's far fight word: reserved (research 11 stopped the far fight); never sent by build 25, logged if read.
 pub(crate) const KIND_FAR_FIGHT: u8 = 66;
+/// docs/plans/2026-12-11/04 (`rest_story_scene_ask`, unused before; a build 27 game logs it as unknown and ignores it):
+/// a guest's own event 950 asks the host for its scene's 0x68 (id 950, `who` = `melina::scene_word(key, cutscene)`).
+pub(crate) const KIND_REST_STORY_SCENE: u8 = 79;
 
 /// The EMEVD bank-2002 (cutscene) instruction handler. The hook moves its first 20 bytes (the last instruction a
 /// rip-relative load of the session manager, which the hook library relocates).
@@ -116,6 +119,10 @@ static SEND_OK: AtomicBool = AtomicBool::new(false);
 static OWN_SKIP: AtomicBool = AtomicBool::new(false);
 /// The frame counter (this module's tick).
 static FRAME: AtomicU32 = AtomicU32::new(0);
+/// Spec 2026-12-11/04: when the host's own event 950 last reached its bank-2002 step (`net_watch::mono_ms`, 0: never).
+static HOST_STORY_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// Spec 2026-12-11/04: the cutscene whose skip-prompt line was written on this guest (one line a scene).
+static REST_PROMPT_SAID: AtomicU32 = AtomicU32::new(0);
 
 static DECISION_LINES: Mutex<LineBudget> = Mutex::new(LineBudget::new());
 static SKIP_LINES: Mutex<LineBudget> = Mutex::new(LineBudget::new());
@@ -296,7 +303,26 @@ struct Intro {
     refused: Vec<(u32, u32, Instant)>,
     /// Host: boss_watch's line after a guest start (since, lines written).
     probe: Option<(Instant, u32)>,
+    /// Spec 2026-12-11/04, host: ready answers to a guest's rest (guest, grace index, when, its scene sent).
+    rest_ready: Vec<(u64, u32, Instant, bool)>,
+    /// Spec 2026-12-11/04, host: the guest's 950 scene this host sent without playing it.
+    rest_scene: Option<RestScene>,
+    /// Spec 2026-12-11/04, guest: this guest's scene ask (its ready answer's time, key, cutscene, when asked).
+    scene_ask: Option<(Instant, u32, i32, Instant)>,
 }
+
+/// Spec 2026-12-11/04: a guest's 950 scene sent by the host (its follower end and skip go through the host).
+#[derive(Clone, Copy, Debug)]
+struct RestScene {
+    walker: u64,
+    cutscene: i32,
+    sent_at: Instant,
+    started: bool,
+    end_sent: bool,
+}
+
+/// Ready answers kept on the host at most.
+const REST_READY_MAX: usize = 4;
 
 /// Records kept at most (the guest's queued 0x68s and own walks).
 const QUEUED_MAX: usize = 8;
@@ -465,7 +491,11 @@ fn handler_hook(regs: *mut Registers, ori: usize) -> usize {
     let _ = catch_unwind(AssertUnwindSafe(|| crate::cutscene_watch::log_event_instruction(regs)));
     let step = catch_unwind(AssertUnwindSafe(|| step_for(r.r8 as usize))).unwrap_or(Step::Original);
     match step {
-        Step::Original => call_handler(r, ori) as usize,
+        Step::Original => {
+            let ret = call_handler(r, ori);
+            let _ = catch_unwind(AssertUnwindSafe(|| after_original(r.r8 as usize)));
+            ret as usize
+        }
         // The dispatcher reads al only (non-zero: advance).
         Step::Answer(al) => usize::from(al),
     }
@@ -731,6 +761,8 @@ fn release(id: u32, key: u32, load: u32, hold: Hold, why: ReleaseWhy) {
 }
 
 /// The host's own 0x68 for a held intro: the handler's layout {event +0x30 id and slot, +0x38 key, the cutscene id}.
+/// Also a guest's 950 scene (spec 2026-12-11/04, from flag_sync's per-frame dispatch on the game thread). The game's
+/// send goes to every member of the session.
 fn send_0x68(id: u32, key: u32, cutscene: i32) -> bool {
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 || !SEND_OK.load(Ordering::Relaxed) {
@@ -984,7 +1016,15 @@ fn wait_stored_for(id: u32, key: u32) -> bool {
 
 /// Whether this guest's read of the host's 0x68 (`readable` bytes at `data`, from `from`) is answered 0 (dropped).
 pub(crate) fn drop_0x68(from: u64, data: usize, readable: u32) -> bool {
-    if readable < 16 || data < 0x10000 || !far_none_on() || lobby() != Some(LobbyState::Client) {
+    if readable < 16 || data < 0x10000 {
+        return false;
+    }
+    // Spec 2026-12-11/04 (`rest_story_scene_ask`, whatever the intro switches say): a second 0x68 for this guest's
+    // asked 950 scene.
+    if second_story_0x68(data) {
+        return true;
+    }
+    if !far_none_on() || lobby() != Some(LobbyState::Client) {
         return false;
     }
     if crate::combat_caps::peer_caps(from) & caps::INTRO_WALKER == 0 {
@@ -1052,6 +1092,214 @@ pub(crate) fn drop_0x68(from: u64, data: usize, readable: u32) -> bool {
         st.dropped.push((id, key, load, Instant::now()));
     });
     true
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Spec 2026-12-11/04 (`rest_story_scene_ask`, switch 241): a guest's own event 950 asks the host for its scene.
+//
+// On a guest the bank-2002 step of 950 stores ONE wait and returns 1; only a host 0x68 {950, key, cutscene} resumes it
+// (the consumer matches event id and key). The host's own 950 sends one only when the host meets Melina itself, so a
+// guest resting alone at the grace waited for it (build 27, host 22:47:28.55 - 22:47:33.74). The ask goes after the
+// game's own handler stored the wait (kind 79 to the host); the host sends the 0x68 through the game's own send without
+// playing the scene, answers kind 79 (`sent` / `refused`), sends the early 0x66 at the guest's start word (a follower
+// scene's end step waits for it) and passes the guest's skip on as 0x39. The send goes to every member, so the host
+// sends only while this guest is the only other member. A second 0x68 for 950 after this guest's wait was used is
+// dropped on the guest (a 0x68 for no running event plays directly: a double play).
+
+/// After the game's own handler ran a bank-2002 step: the host's own 950 is noted (the host then refuses asks for 60 s:
+/// its own 0x68 went to every guest); a guest's own 950 asks the host for its scene.
+fn after_original(event: usize) {
+    if event < 0x10000 {
+        return;
+    }
+    let Some((id, _)) = crate::door_watch::event_of(event) else { return };
+    if id != unseamless_core::melina::STORY_EVENT {
+        return;
+    }
+    match lobby() {
+        Some(LobbyState::Host) => HOST_STORY_AT_MS.store(crate::net_watch::mono_ms().max(1), Ordering::Relaxed),
+        Some(LobbyState::Client) => guest_story_wait(event),
+        _ => {}
+    }
+}
+
+/// This guest's own 950 step just ran the game's handler (game thread): the line, and the ask when due.
+fn guest_story_wait(event: usize) {
+    use unseamless_core::melina;
+    let Some((id, key, _block, index, cutscene)) = event_view(event) else {
+        note_line(|| "boss_intro: this guest's own 950 scene step: unreadable - no ask".to_string());
+        return;
+    };
+    let stored = wait_stored_for(id, key);
+    let switch = crate::solo_rules::live_rest_story_scene_ask();
+    let ready = crate::solo_rules::rest_story_ready_since();
+    let asked_already = with_state(|st| st.scene_ask.is_some_and(|a| ready.is_some_and(|(_, at)| a.0 == at))).unwrap_or(false);
+    let due = melina::scene_ask_due(switch, true, id, ready.is_some(), asked_already, stored);
+    if due && let Some((_, ready_at)) = ready {
+        crate::progress::report(KIND_REST_STORY_SCENE, id, melina::scene_word(key, cutscene));
+        with_state_wait(|st| st.scene_ask = Some((ready_at, key, cutscene, Instant::now())));
+    }
+    let expected = if due {
+        "yes - asked the host (kind 79)"
+    } else if !switch {
+        "only from the host's own 950 (rest_story_scene_ask is off)"
+    } else if ready.is_none() {
+        "only from the host's own 950 (no ready answer to a rest of this guest)"
+    } else if asked_already {
+        "already asked for this rest"
+    } else {
+        "only from the host's own 950 (the wait is not stored for this step: no ask)"
+    };
+    let prompt = if rule_on() { "the walker prompt of boss_intro once the host sends it" } else { "none (intro_by_walker is off)" };
+    note_line(|| {
+        format!(
+            "boss_intro: this guest's own 950 2002[{index}] cutscene {cutscene} key {key:#x}: wait {}; host 0x68 expected: {expected}; skip prompt: {prompt}",
+            if stored { "stored" } else { "NOT stored" }
+        )
+    });
+}
+
+/// On a guest, from net_trace's read: whether a host 0x68 for event 950 is a second one for this guest's asked scene
+/// (its wait already used) and is dropped.
+fn second_story_0x68(data: usize) -> bool {
+    let id = peek::<u32>(data);
+    if id != unseamless_core::melina::STORY_EVENT {
+        return false;
+    }
+    let (key, cutscene) = (peek::<u32>(data + 8), peek::<i32>(data + 0xc));
+    let Some(asked) = with_state(|st| st.scene_ask.map(|a| a.3.elapsed())).flatten() else { return false };
+    let client = lobby() == Some(LobbyState::Client);
+    let stored = wait_stored_for(id, key);
+    let drop = unseamless_core::melina::second_scene_dropped(crate::solo_rules::live_rest_story_scene_ask(), client, id, Some(asked), stored);
+    if client {
+        note_line(|| {
+            format!(
+                "boss_intro: 0x68 950 key {key:#x} cutscene {cutscene} ({} ms after this guest's ask): {}",
+                asked.as_millis(),
+                if drop { "this guest's own 950 wait is already used - dropped (no second play)" } else { "vanilla" }
+            )
+        });
+    }
+    drop
+}
+
+/// The host answered a guest's rest ready (solo_rules' on_rest_story, game thread): the record kind 79 is checked against.
+pub(crate) fn rest_ready_answered(from: u64, grace: u32) {
+    with_state_wait(|st| {
+        st.rest_ready.retain(|r| r.0 != from && r.2.elapsed() <= unseamless_core::melina::SCENE_READY_KEEP);
+        if st.rest_ready.len() >= REST_READY_MAX {
+            st.rest_ready.remove(0);
+        }
+        st.rest_ready.push((from, grace, Instant::now(), false));
+    });
+}
+
+/// Kind 79 (flag_sync's dispatch, game thread): on the host a guest's ask, on a guest the host's answer.
+pub(crate) fn on_rest_story_scene(from: u64, id: u32, who: &str) {
+    let _ = catch_unwind(AssertUnwindSafe(|| match lobby() {
+        Some(LobbyState::Host) => on_scene_ask(from, id, who),
+        Some(LobbyState::Client) => on_scene_answer(id, who),
+        _ => {}
+    }));
+}
+
+fn on_scene_ask(from: u64, id: u32, who: &str) {
+    use unseamless_core::melina;
+    let Some((key, cutscene)) = melina::parse_scene_word(who) else {
+        note_line(|| format!("boss_intro: 950 scene ask from {} unreadable ({who:?}) - ignored", peer_tag(from)));
+        return;
+    };
+    let ready = with_state_wait(|st| st.rest_ready.iter().rev().find(|r| r.0 == from && !r.3).map(|r| (r.1, r.2.elapsed()))).flatten();
+    let own = HOST_STORY_AT_MS.load(Ordering::Relaxed);
+    let own_story_ago = (own != 0).then(|| Duration::from_millis(crate::net_watch::mono_ms().saturating_sub(own)));
+    let members = crate::net_watch::other_members();
+    let ask = melina::SceneAsk {
+        switch: crate::solo_rules::live_rest_story_scene_ask(),
+        host: true,
+        event: id,
+        cutscene,
+        ready_age: ready.map(|r| r.1),
+        host_scene_busy: crate::cutscene_watch::playing() || crate::cutscene_watch::scene_busy(),
+        own_story_ago,
+        only_guest: members.len() == 1 && members[0] == from,
+    };
+    let verdict = melina::scene_send(ask);
+    let sent = verdict.is_ok() && send_0x68(id, key, cutscene);
+    if verdict.is_ok() {
+        with_state_wait(|st| {
+            if let Some(r) = st.rest_ready.iter_mut().rev().find(|r| r.0 == from && !r.3) {
+                r.3 = true;
+            }
+            if sent {
+                st.rest_scene = Some(RestScene { walker: from, cutscene, sent_at: Instant::now(), started: false, end_sent: false });
+            }
+        });
+    }
+    crate::progress::report(KIND_REST_STORY_SCENE, id, melina::scene_answer_word(from, sent));
+    let grace = ready.map_or("?".to_string(), |r| (r.0 + 1).to_string());
+    let what = match verdict {
+        Ok(()) if sent => "0x68 sent, not played here".to_string(),
+        Ok(()) => "refused (the send did not run)".to_string(),
+        Err(why) => format!("refused ({})", why.text()),
+    };
+    note_line(|| format!("boss_intro: {} asks for its 950 scene {cutscene} key {key:#x} (rest at grace {grace}): {what}", peer_tag(from)));
+}
+
+fn on_scene_answer(id: u32, who: &str) {
+    let Some((to, sent)) = unseamless_core::melina::parse_scene_answer_word(who) else { return };
+    if crate::steam::self_steam_id() != Some(to) {
+        return;
+    }
+    // The host sent it: this guest controls its scene's skip (boss_intro's walker prompt) and reports its phases, so the
+    // host frees the follower end (0x66) and passes the skip on (0x39).
+    let asked = with_state_wait(|st| {
+        let (_, _, cutscene, at) = st.scene_ask?;
+        if sent && rule_on() {
+            st.mine = Some(MyControl { event: id, cutscene, at: Instant::now(), playing_seen: false, pressed: None, skip_seen: false, fallback_done: false });
+        }
+        Some((cutscene, at.elapsed()))
+    })
+    .flatten();
+    note_line(|| match asked {
+        Some((cutscene, after)) => format!(
+            "boss_intro: host answer for this guest's 950 scene {cutscene}: {} ({} ms after the ask){}",
+            if sent { "sent" } else { "refused - the meeting's safety decides" },
+            after.as_millis(),
+            if sent && !rule_on() { "; no skip control here (intro_by_walker is off)" } else { "" }
+        ),
+        None => format!("boss_intro: host answer for a 950 scene this guest did not ask for ({})", if sent { "sent" } else { "refused" }),
+    });
+}
+
+/// The host's 0x66 for a guest's 950 scene it sent (host_work, game thread): at the guest's start word, or 5 s after the
+/// 0x68 with no word; the record is forgotten after 120 s.
+fn rest_scene_step() {
+    use unseamless_core::melina;
+    let due = with_state(|st| {
+        let r = st.rest_scene.as_mut()?;
+        let since = r.sent_at.elapsed();
+        if since > melina::SCENE_RECORD_KEEP {
+            st.rest_scene = None;
+            return None;
+        }
+        if !melina::scene_end_due(r.started, r.end_sent, since) {
+            return None;
+        }
+        r.end_sent = true;
+        Some((r.cutscene, r.started, r.walker))
+    })
+    .flatten();
+    if let Some((cutscene, started, walker)) = due {
+        let sent = broadcast(MSG_END, cutscene);
+        note_line(|| {
+            format!(
+                "boss_intro: 0x66 {cutscene} for {}'s 950 scene {} ({}; frees its follower end)",
+                peer_tag(walker),
+                if sent { "sent" } else { "not sent (the send did not run)" },
+                if started { "at its start word" } else { "no start word 5 s after the 0x68" }
+            )
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1125,11 +1373,20 @@ fn prompt_answer(id_at: usize, vanilla: bool) -> Option<bool> {
     let id = peek::<i32>(id_at);
     match lobby() {
         Some(LobbyState::Client) => {
-            let controller = with_state(|st| st.mine.is_some_and(|m| m.cutscene == id || id == -1)).unwrap_or(false);
+            let (controller, rest) = with_state(|st| {
+                let m = st.mine.filter(|m| m.cutscene == id || id == -1);
+                (m.is_some(), m.is_some_and(|m| m.event == unseamless_core::melina::STORY_EVENT))
+            })
+            .unwrap_or((false, false));
             if vanilla || !controller {
                 return None;
             }
-            let answer = rule::prompt(Role::Guest, true, only_follower_failed(id));
+            let follower_only = only_follower_failed(id);
+            let answer = rule::prompt(Role::Guest, true, follower_only);
+            // Spec 2026-12-11/04: whether this guest's own 950 scene got the skip prompt (one line a scene).
+            if rest && answer != Some(true) && REST_PROMPT_SAID.swap(id as u32, Ordering::Relaxed) != id as u32 {
+                skip_line(|| format!("boss_intro: skip prompt not given for this guest's 950 scene {id} (only the follower test failed: {follower_only})"));
+            }
             if answer == Some(true) && once_per_scene(id) {
                 skip_line(|| format!("boss_intro: skip prompt given to this walker for {id}"));
             }
@@ -1220,6 +1477,15 @@ fn on_notice(from: u64, event: u32, who: &str) {
 
 fn on_skip_word(from: u64, id: u32) {
     let id = id as i32;
+    // Spec 2026-12-11/04: the skip of a guest's 950 scene this host sent (the host does not play it: 0x39 {id}).
+    if with_state(|st| st.rest_scene.is_some_and(|r| r.walker == from && r.cutscene == id)).unwrap_or(false) {
+        let act = rule::skip_act(true, true, playing_id() == Some(id));
+        let sent = act == SkipAct::Send39 && broadcast(MSG_SKIP, id);
+        skip_line(|| {
+            format!("boss_intro: skip from {} for its 950 scene {id} - {}", peer_tag(from), if sent { "0x39 sent" } else { "not sent (the host plays it, or the send did not run)" })
+        });
+        return;
+    }
     let Some((from_walker, open)) = with_state(|st| match st.control {
         Some(c) if c.cutscene == id => (c.walker == from, true),
         _ => (false, false),
@@ -1251,6 +1517,24 @@ fn on_skip_word(from: u64, id: u32) {
 
 fn on_phase(from: u64, event: u32, who: &str) {
     let Some(p) = rule::parse_phase(who) else { return };
+    // Spec 2026-12-11/04: a phase of a guest's 950 scene this host sent.
+    if event == unseamless_core::melina::STORY_EVENT
+        && let Some(Some(lag)) = with_state_wait(|st| {
+            let r = st.rest_scene.as_mut().filter(|r| r.walker == from)?;
+            match p {
+                Phase::Started => r.started = true,
+                Phase::Ended { .. } => {
+                    let lag = r.sent_at.elapsed();
+                    st.rest_scene = None;
+                    return Some(lag);
+                }
+            }
+            Some(r.sent_at.elapsed())
+        })
+    {
+        note_line(|| format!("boss_intro: 950 scene phase from {}: {} ({} ms after the host's 0x68)", peer_tag(from), rule::phase_text(p), lag.as_millis()));
+        return;
+    }
     let lag = with_state_wait(|st| {
         let h = st.hold.as_mut().filter(|h| h.walker == from && h.id == event)?;
         match p {
@@ -1417,6 +1701,10 @@ fn work() {
         }
         st.own_walks.retain(|w| w.1 == load);
         st.decisions.retain(|d| d.load == load);
+        // Spec 2026-12-11/04: a guest's scene ask is kept as long as its second-0x68 guard.
+        if st.scene_ask.is_some_and(|a| a.3.elapsed() > unseamless_core::melina::SECOND_DROP_KEEP) {
+            st.scene_ask = None;
+        }
         let old: Vec<u32> = st.queued.iter().filter(|q| q.2 == load && q.3.elapsed() > KEEP).map(|q| q.0).collect();
         st.queued.retain(|q| q.2 == load && q.3.elapsed() <= KEEP);
         old
@@ -1540,6 +1828,7 @@ fn host_left_check() {
 
 fn host_work(load: u32) {
     end_word_due();
+    rest_scene_step();
     absent_walker_check();
     probe_step();
     // The walker's skip, on the game thread.
@@ -1711,5 +2000,30 @@ mod tests {
     #[test]
     fn the_kinds_are_the_batch_numbers() {
         assert_eq!([KIND_INTRO_NOTICE, KIND_SCENE_SKIP, KIND_SCENE_PHASE, KIND_BOSS_STARTS, KIND_FAR_FIGHT], [62, 63, 64, 65, 66]);
+    }
+
+    /// Spec 2026-12-11/04: kind 79 is free (the earlier batches use 62-78).
+    #[test]
+    fn the_rest_scene_kind_is_79_and_free() {
+        assert_eq!(KIND_REST_STORY_SCENE, 79);
+        let taken = [
+            KIND_INTRO_NOTICE,
+            KIND_SCENE_SKIP,
+            KIND_SCENE_PHASE,
+            KIND_BOSS_STARTS,
+            KIND_FAR_FIGHT,
+            crate::spirit_share::KIND_SPIRIT_ROOM,
+            crate::features::summons::KIND_SPIRIT_SLOT,
+            crate::solo_rules::KIND_REST_STORY,
+            crate::solo_rules::KIND_REST_STORY_ANSWER,
+            crate::boss_start::KIND_DISTANCE_START,
+            crate::sign_watch::KIND_SIGN_AVAILABLE,
+            crate::sign_watch::KIND_REGION_IN,
+            crate::melina_mirror::KIND_MELINA_ANIM,
+            crate::spectate_items::KIND_POUCH,
+            crate::cutscene_watch::KIND_SCENE_BUSY,
+            crate::spirit_share::KIND_SPIRIT_RECORD,
+        ];
+        assert!(!taken.contains(&KIND_REST_STORY_SCENE));
     }
 }

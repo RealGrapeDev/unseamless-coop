@@ -20,6 +20,12 @@
 //!   game's dead or held player while another player lives in the fight gets the game's own 2004[16] pair, the target
 //!   clear `0x1402CA4F0` and the replan `0x1402CA830`, on the game thread; a boss with no target for 3 s gets the replan
 //!   alone (`unseamless_core::boss_target`). No target is ever written: the AI chooses again by its own rules.
+//! - **The target share** (live switch `boss_target_share`, host only; docs/plans/2026-12-11/08): a fight boss that fix
+//!   A and fix B leave alone, which has named this living, free player for 20 s while a living partner copy hit it at
+//!   least 3 times in those 20 s (combat_watch's hit record, [`note_copy_hit`]), gets the same checked clear and replan
+//!   pair, at most every 20 s and 6 times a fight (`unseamless_core::boss_target::share_nudge`); its target is read
+//!   back at +1 s and +5 s. With the switch on, each target line also names the boss's distance to the host and to each
+//!   copy, and its team type (log only).
 //! - **The guest in battle** (live switch `guest_in_battle`): reserved, not built (R2 named no game setter for the
 //!   player's battle state); one install line says so.
 //!
@@ -36,9 +42,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use eldenring::cs::{CSChrDataModule, CSChrTimeActModule, CSChrTimeActModuleAnim, CSSessionManager, ChrIns, ChrInsModuleContainer, LobbyState, WorldChrMan};
+use eldenring::cs::{
+    CSChrDataModule, CSChrPhysicsModule, CSChrTimeActModule, CSChrTimeActModuleAnim, CSSessionManager, ChrIns, ChrInsModuleContainer, LobbyState, WorldChrMan,
+};
 use fromsoftware_shared::Subclass;
-use unseamless_core::boss_target::{self, Act, Facts, Target};
+use unseamless_core::boss_target::{self, Act, CopyHits, Facts, ShareFacts, Target};
 
 use crate::door_watch::take_line;
 use crate::patch::field;
@@ -132,6 +140,9 @@ const TA_ANIM_SIZE: usize = std::mem::size_of::<CSChrTimeActModuleAnim>();
 const TA_ANIM_ID: usize = std::mem::offset_of!(CSChrTimeActModuleAnim, anim_id);
 const CHR_FLAGS_1C5: usize = std::mem::offset_of!(ChrIns, chr_flags1c5);
 const DEATH_FLAG_BIT: u8 = 0x80;
+/// A character's physics module and its position (the target lines' distances, docs/plans/2026-12-11/08).
+const MODULES_PHYSICS: usize = std::mem::offset_of!(ChrInsModuleContainer, physics);
+const PHYSICS_POSITION: usize = std::mem::offset_of!(CSChrPhysicsModule, position);
 
 /// Lines per fight: the target lines, the retarget's, the fight flags', the copies', the sprint lines.
 const TARGET_LINES_MAX: u32 = 600;
@@ -139,6 +150,7 @@ const RETARGET_LINES_MAX: u32 = 60;
 const FLAG_LINES_MAX: u32 = 100;
 const COPY_LINES_MAX: u32 = 100;
 const SPRINT_LINES_MAX: u32 = 60;
+const SHARE_LINES_MAX: u32 = 40;
 /// Lines per session: copies first seen, this guest's own type lines, unread bosses.
 const FIRST_SEEN_MAX: u32 = 100;
 const OWN_LINES_MAX: u32 = 50;
@@ -176,6 +188,21 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static READ_OK: AtomicBool = AtomicBool::new(false);
 /// The clear and replan (and their bodies, and the targeting system's clear slot) matched at install.
 static FIX_OK: AtomicBool = AtomicBool::new(false);
+
+/// The partner copies' hits on the fight's bosses (docs/plans/2026-12-11/08, the share nudge's count), fed by
+/// combat_watch's hit record on the game thread (its tick), read here.
+static COPY_HITS: Mutex<CopyHits> = Mutex::new(CopyHits::new());
+
+/// From combat_watch's hit record (game thread): another player's copy `copy` hit fight boss `boss` at `at_ms` (mono
+/// ms). Kept only with `boss_target_share` on (off: build 27, nothing kept).
+pub(crate) fn note_copy_hit(boss: u64, copy: u64, at_ms: u64) {
+    if !crate::solo_rules::live_boss_target_share() {
+        return;
+    }
+    if let Ok(mut hits) = COPY_HITS.try_lock() {
+        hits.note(boss, copy, at_ms);
+    }
+}
 
 /// The fight as boss_watch sees it: off; boss_rules' fight on (in load `load`); or kept for this player's death in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -564,7 +591,25 @@ struct Boss {
     skip_logged: bool,
     /// Same spec (decision 4): the "targets the dead guest copy" line was written while that case lasts.
     peer_logged: bool,
+    /// docs/plans/2026-12-11/08: since when it has named this living, free player without a break, its share nudges
+    /// this fight, the last one, and the open follow-up (the nudge's number and its +1 s target).
+    held_since: Option<Instant>,
+    nudges: u32,
+    last_nudge: Option<Instant>,
+    share_follow: Option<ShareFollow>,
 }
+
+/// The follow-up of one share nudge: its time and number, the target read at +1 s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShareFollow {
+    at: Instant,
+    n: u32,
+    one_s: Option<Read>,
+}
+
+/// The share's follow-up reads after a nudge.
+const SHARE_FOLLOW_FIRST: Duration = Duration::from_secs(1);
+const SHARE_FOLLOW_LAST: Duration = Duration::from_secs(5);
 
 impl Boss {
     const fn new(handle: u64) -> Self {
@@ -584,6 +629,10 @@ impl Boss {
             unread_logged: false,
             skip_logged: false,
             peer_logged: false,
+            held_since: None,
+            nudges: 0,
+            last_nudge: None,
+            share_follow: None,
         }
     }
 }
@@ -612,6 +661,7 @@ struct FightLines {
     flags: u32,
     copies: u32,
     sprint: u32,
+    share: u32,
 }
 
 /// This player's sprint in a fight: the last frame's time, ground position and stamina; the sprint seconds and the
@@ -709,12 +759,17 @@ fn frame() {
     let base = BASE.load(Ordering::Relaxed);
     let watch = crate::solo_rules::live_boss_target_watch();
     let fix = crate::solo_rules::live_boss_retarget() && FIX_OK.load(Ordering::Relaxed);
+    // docs/plans/2026-12-11/08: the share nudge uses the same checked pair, behind its own switch.
+    let share = crate::solo_rules::live_boss_target_share() && FIX_OK.load(Ordering::Relaxed);
     let Ok(mut guard) = STATE.try_lock() else { return };
     let lobby = lobby();
     let in_session = matches!(lobby, Some(LobbyState::Host | LobbyState::Client));
-    if base == 0 || !in_session || !(watch || fix) {
+    if base == 0 || !in_session || !(watch || fix || share) {
         if !in_session {
             *guard = None;
+            if let Ok(mut hits) = COPY_HITS.try_lock() {
+                hits.clear();
+            }
         }
         return;
     }
@@ -756,7 +811,7 @@ fn frame() {
         sprint_step(st, me, now);
     }
     if let (Some(p), Some(handles)) = (players.as_ref(), bosses) {
-        host_frame(st, base, p, &handles, me.as_ref(), Ctx { now, watch, fix, quiet, scene_ended, started });
+        host_frame(st, base, p, &handles, me.as_ref(), Ctx { now, watch, fix, share, quiet, scene_ended, started });
     }
 }
 
@@ -809,6 +864,7 @@ struct Ctx {
     now: Instant,
     watch: bool,
     fix: bool,
+    share: bool,
     quiet: bool,
     scene_ended: bool,
     started: bool,
@@ -868,6 +924,8 @@ fn host_frame(st: &mut State, base: usize, p: &Players, handles: &[u64; 3], me: 
         b.target = read.target;
         b.target_handle = read.handle;
         b.none_since = if read.target == Target::Nothing { Some(b.none_since.unwrap_or(cx.now)) } else { None };
+        // docs/plans/2026-12-11/08: how long it has named this living, free player without a break.
+        b.held_since = if read.target == Target::ThisPlayer && !dead && !held { Some(b.held_since.unwrap_or(cx.now)) } else { None };
         // A re-pick of the dead host within a second of a clear (counted once per clear).
         let since_clear = b.last_clear.map(|t| cx.now.saturating_duration_since(t));
         if boss_target::repicked(read.target, since_clear, b.repick_counted) {
@@ -887,7 +945,11 @@ fn host_frame(st: &mut State, base: usize, p: &Players, handles: &[u64; 3], me: 
         if cx.watch && (changed || line_due || mark.is_some() || cx.scene_ended || cx.started) {
             b.line_at = Some(cx.now);
             if fight_line(&mut lines.targets, TARGET_LINES_MAX, "boss_watch: target lines") {
-                let text = boss_text(handle, chr, &read, p, held);
+                let mut text = boss_text(handle, chr, &read, p, held);
+                if cx.share {
+                    // docs/plans/2026-12-11/08 (log only): the boss's distances to the host and each copy, its team.
+                    text.push_str(&place_text(chr, p));
+                }
                 match (mark, st.death_at) {
                     (Some(since), _) => log::info!("boss_watch: host death +{} s: {text}", since.as_secs()),
                     (None, Some(t)) if cx.scene_ended => {
@@ -904,6 +966,24 @@ fn host_frame(st: &mut State, base: usize, p: &Players, handles: &[u64; 3], me: 
             b.readback_at = None;
             if fight_line(&mut lines.retarget, RETARGET_LINES_MAX, "boss_retarget") {
                 log::info!("boss_retarget: boss {handle:#x} 1 s later: target {}", read.name());
+            }
+        }
+        // docs/plans/2026-12-11/08: a share nudge's follow-up, its target at +1 s and at +5 s.
+        if let Some(f) = b.share_follow {
+            let since = cx.now.saturating_duration_since(f.at);
+            if f.one_s.is_none() && since >= SHARE_FOLLOW_FIRST {
+                b.share_follow = Some(ShareFollow { one_s: Some(read), ..f });
+            }
+            if since >= SHARE_FOLLOW_LAST {
+                b.share_follow = None;
+                if fight_line(&mut lines.share, SHARE_LINES_MAX, "boss_share") {
+                    log::info!(
+                        "boss_share: boss {handle:#x} nudge #{}: +1 s target {}; +5 s target {}",
+                        f.n,
+                        f.one_s.map_or_else(|| "?".to_string(), |r| r.name()),
+                        read.name()
+                    );
+                }
             }
         }
         let boss_alive = chr_state(chr).is_some_and(|c| c.hp > 0);
@@ -954,6 +1034,31 @@ fn host_frame(st: &mut State, base: usize, p: &Players, handles: &[u64; 3], me: 
                 );
             }
         }
+        // docs/plans/2026-12-11/08: a boss fix A and fix B leave alone that has held the living host 20 s while a living
+        // copy kept hitting it gets the same clear and replan pair (the AI chooses again by its own rules).
+        if cx.share
+            && let Some((nudge, copy, hits, held_for)) = share_check(b, handle, boss_alive, other_alive, act, p, cx)
+            && act_allowed(chr, nudge)
+        {
+            // SAFETY: the byte-checked 2004[16] helper on a boss this frame's lookup found (EnemyIns getter checked in
+            // read_target, which named its target this frame); game thread.
+            unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> u8>(base + CLEAR_OFFSET)(chr) };
+            // SAFETY: the byte-checked 2004[20] helper on the same boss, its command block non-null; game thread.
+            unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> u8>(base + REPLAN_OFFSET)(chr) };
+            b.last_replan = Some(cx.now);
+            b.last_nudge = Some(cx.now);
+            b.nudges += 1;
+            b.held_since = None;
+            b.share_follow = Some(ShareFollow { at: cx.now, n: b.nudges, one_s: None });
+            if fight_line(&mut lines.share, SHARE_LINES_MAX, "boss_share") {
+                log::info!(
+                    "boss_share: boss {handle:#x} held the host {} s while copy #{copy} hit it {hits} times - cleared and replanned (#{})",
+                    held_for.as_secs(),
+                    b.nudges
+                );
+            }
+            continue;
+        }
         if act == Act::Leave || !act_allowed(chr, act) {
             continue;
         }
@@ -996,6 +1101,77 @@ fn host_frame(st: &mut State, base: usize, p: &Players, handles: &[u64; 3], me: 
     if cx.watch {
         flag_lines(st, handles, cx.now);
     }
+}
+
+/// The share nudge's decision for one boss this frame (docs/plans/2026-12-11/08): `Some((act, copy index, its hits, how
+/// long the host was held))` when [`boss_target::share_act`] says so. The copies are counted only once the host has
+/// been held [`boss_target::SHARE_HELD_FOR`] (the living copy with the most hits on this boss in the window).
+fn share_check(b: &Boss, handle: u64, boss_alive: bool, other_alive: bool, act: Act, p: &Players, cx: Ctx) -> Option<(Act, usize, u32, Duration)> {
+    let held_for = b.held_since.map(|t| cx.now.saturating_duration_since(t));
+    let mut best: Option<(usize, u32)> = None;
+    if held_for.is_some_and(|d| d >= boss_target::SHARE_HELD_FOR) {
+        let now_ms = crate::net_watch::mono_ms();
+        let hits = COPY_HITS.try_lock().ok()?;
+        for (i, h) in p.handles.iter().enumerate() {
+            let Some(s) = p.slots.get(i).copied().flatten() else { continue };
+            if *h == u64::MAX || s.status != 4 || !chr_state(s.chr).is_some_and(|c| c.hp > 0 && !c.dead_flag) {
+                continue;
+            }
+            let n = hits.count(handle, *h, now_ms);
+            if best.is_none_or(|(_, m)| n > m) {
+                best = Some((i, n));
+            }
+        }
+    }
+    let facts = ShareFacts {
+        host: true,
+        in_session: true,
+        switch: cx.share,
+        fight_on: true,
+        boss_alive,
+        cutscene_quiet_1s: cx.quiet,
+        held_host_for: held_for,
+        copy_alive_in_fight: best.is_some() && other_alive,
+        copy_hits: best.map_or(0, |(_, n)| n),
+        since_last_nudge: b.last_nudge.map(|t| cx.now.saturating_duration_since(t)),
+        nudges_this_fight: b.nudges,
+    };
+    let nudge = boss_target::share_act(act, &facts)?;
+    let (copy, hits) = best?;
+    Some((nudge, copy, hits, held_for.unwrap_or_default()))
+}
+
+/// A character's physics position through guarded field reads (`None`: its modules are not wired, or not a number).
+fn chr_position(chr: usize) -> Option<[f32; 3]> {
+    let modules = field::<usize>(chr, CHR_MODULES);
+    let physics = field::<usize>(modules, MODULES_PHYSICS);
+    if modules < 0x10000 || physics < 0x10000 {
+        return None;
+    }
+    let p = field::<[f32; 4]>(physics, PHYSICS_POSITION);
+    p[..3].iter().all(|v| v.is_finite()).then_some([p[0], p[1], p[2]])
+}
+
+/// The target line's tail (docs/plans/2026-12-11/08, log only): the boss's distance to this player and to each built
+/// copy at status 4, and its team type: ` | dist host {d} m, copy #i {d} m, team {t}`.
+fn place_text(chr: usize, p: &Players) -> String {
+    let dist = |other: usize| -> String {
+        match chr_position(chr).zip(chr_position(other)) {
+            Some((a, b)) => format!("{:.1}", ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()),
+            None => "?".to_string(),
+        }
+    };
+    let mut parts = vec![format!("dist host {} m", if p.main >= 0x10000 { dist(p.main) } else { "?".to_string() })];
+    for (i, slot) in p.slots.iter().enumerate() {
+        if let Some(s) = slot
+            && s.status == 4
+            && p.handles.get(i).is_some_and(|h| *h != u64::MAX)
+        {
+            parts.push(format!("copy #{i} {} m", dist(s.chr)));
+        }
+    }
+    parts.push(format!("team {}", field::<u8>(chr, TEAM_TYPE)));
+    format!(" | {}", parts.join(", "))
 }
 
 /// The last checks before a call: the boss is still run by this game's AI (the getter's result), and for the replan

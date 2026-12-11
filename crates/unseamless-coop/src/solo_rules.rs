@@ -1782,6 +1782,10 @@ pub(crate) fn on_rest_story(from: u64, grace: u32, who: &str) {
     };
     let answer = unseamless_core::melina::rest_story_answer(view);
     crate::progress::report(KIND_REST_STORY_ANSWER, grace, unseamless_core::melina::answer_word(from, answer));
+    // Spec 2026-12-11/04 (`rest_story_scene_ask`): the ready answer this guest's scene ask (kind 79) is checked against.
+    if answer == unseamless_core::melina::RestAnswer::Ready {
+        crate::boss_intro::rest_ready_answered(from, grace);
+    }
     let text = match answer {
         unseamless_core::melina::RestAnswer::Ready => "ready".to_string(),
         unseamless_core::melina::RestAnswer::Busy(why) => format!("busy({})", why.code()),
@@ -1827,6 +1831,12 @@ pub(crate) fn on_rest_story_answer(grace: u32, who: &str) {
         }
     };
     rest_story_line(|| format!("melina_story: guest rest at grace {} -> host answer {what}", grace + 1));
+}
+
+/// Spec 2026-12-11/04 (`rest_story_scene_ask`, boss_intro's guest step): this guest's ready answer for its rest, when it
+/// is still kept (grace index, when it came); its `at` names the answer, so boss_intro asks once per answer.
+pub(crate) fn rest_story_ready_since() -> Option<(usize, std::time::Instant)> {
+    REST_READY.try_lock().ok().and_then(|r| *r).filter(|r| r.at.elapsed() <= REST_READY_KEEP).map(|r| (r.grace, r.at))
 }
 
 /// A: whether event `id`'s "is my world" answers 1 on this guest now (event 950 while a ready answer holds).

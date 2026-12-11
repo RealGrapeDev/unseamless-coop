@@ -40,6 +40,55 @@ pub fn is_boss_start(ids: &[(u32, u32)]) -> bool {
     ids.contains(&BOSS_BAR) && ids.contains(&AI_ON) && ids.contains(&IN_OUT_AREA)
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Shared approach events (docs/plans/2026-12-11/07-guest-approach-gate.md, live switch `guest_approach_triggers`).
+//
+// Gostoc's gate in Stormveil (m10_00, block 0xa000000) opens from event 10003734 (2.7.2.0 dumps, both games, build 27
+// logs 22:41:32 host / 22:41:50 guest): one condition group of flag 3263 off, 10009397 on (talked to Gostoc), 10009374
+// off, 4[0] on 10000651, 3[2] "entity 10000 inside region 10002710, count 1", 4[3] "entity 10000 chr type 0, count == 1"
+// and 10009377 off, then 2003[69] sets 10009374. Entity 10000 is each game's own player, so the host's copy of the
+// event tests only the host's body; the guest's own copy can never pass (its 4[3] reads its own type 1). It has no boss
+// bar, so the boss-start rule never looks at it.
+
+/// The approach events a living partner's copy may pass on the host (the allowlist): Gostoc's gate.
+pub const SHARED_APPROACH: [u32; 1] = [10_003_734];
+/// EMEVD 4[3] IfCharacterType (the gate's "this game's player is a host-type character").
+pub const CHR_TYPE_TEST: (u32, u32) = (4, 3);
+/// The map block of the allowlisted gate (Stormveil, m10_00) and the flags its event reads and sets (10009374 set by
+/// it, 10009377 one it waits off): the 1 s flag read's place and flags (log only).
+pub const APPROACH_BLOCK: u32 = 0x0a00_0000;
+pub const APPROACH_FLAGS: [u32; 2] = [10_009_374, 10_009_377];
+
+/// Whether event `id` with instruction list `ids` is a shared approach (pure): on the allowlist, it tests a region (3[2])
+/// and this game's player's type (4[3]), and it is not a boss start (a boss start goes by the boss-start rule and its
+/// waits). A changed script (another shape under the same id) is not one.
+pub fn shared_approach(id: u32, ids: &[(u32, u32)]) -> bool {
+    SHARED_APPROACH.contains(&id) && ids.contains(&IN_OUT_AREA) && ids.contains(&CHR_TYPE_TEST) && !is_boss_start(ids)
+}
+
+/// Whether the host may open a shared approach for a partner's copy now (pure): only loaded and no cutscene for
+/// [`CUTSCENE_QUIET`] (an approach starts no fight: no join, death or hold waits). The first failing input names it.
+pub fn approach_ready(loaded: Option<bool>, cutscene_quiet_1s: Option<bool>) -> Result<(), HostWait> {
+    if loaded != Some(true) {
+        return Err(HostWait::Loading);
+    }
+    if cutscene_quiet_1s != Some(true) {
+        return Err(HostWait::Cutscene);
+    }
+    Ok(())
+}
+
+/// Whether a copy found inside an approach's region stands in the event's map block (pure): a readable copy block
+/// decides by map ([`crate::nearby::same_place`]); an unreadable one (0 or 0xFFFFFFFF, or none: whether a copy's
+/// character block is set inside a legacy dungeon is not known) falls back to the game's own region test, which already
+/// placed the copy inside the region in this game's world (`PlaceSource::Position`).
+pub fn approach_in_block(copy_block: Option<u32>, event_block: u32) -> (bool, PlaceSource) {
+    match copy_block.filter(|b| !block_unreadable(*b)) {
+        Some(b) => (crate::nearby::same_place(b, event_block), PlaceSource::Chr),
+        None => (true, PlaceSource::Position),
+    }
+}
+
 /// One `EcTestRegionSide` condition as the hook reads it after the game's own test ran.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RegionTest {
@@ -86,7 +135,8 @@ pub enum Ask {
     CopyInside(usize),
 }
 
-/// Classify one ask (pure). A living copy inside wins over an unreadable one; dead copies never count.
+/// Classify one ask (pure). A living copy inside wins over an unreadable one; dead copies never count. `boss_start`
+/// means "a recognised boss start or a [`shared_approach`]": both are asked the same way, the caller tells them apart.
 pub fn ask(host: bool, in_session: bool, boss_start: bool, test: RegionTest, copies: &[CopySeen]) -> Ask {
     if !host || !in_session || !boss_start || !test.player_inside_shape() || test.vanilla {
         return Ask::NotOurs;
@@ -931,6 +981,85 @@ pub(crate) mod tests {
         assert!(!is_boss_start(&[]));
         // A bar and an AI on with no region test is not a start a body triggers.
         assert!(!is_boss_start(&[(2003, 11), (2004, 1)]));
+    }
+
+    /// Gostoc's gate as dumped by door_watch in the build 27 logs (host 22:41:32, guest 22:41:50): the same list on both.
+    const GATE_10003734: [(u32, u32); 10] =
+        [(3, 0), (3, 0), (3, 0), (4, 0), (3, 2), (4, 3), (3, 0), (0, 0), (2003, 69), (1000, 4)];
+
+    #[test]
+    fn shared_approach_needs_listed_id_and_shape() {
+        assert!(shared_approach(10003734, &GATE_10003734));
+        // Another id with the same list is not on the allowlist.
+        assert!(!shared_approach(10003735, &GATE_10003734));
+        assert!(!shared_approach(9005800, &GATE_10003734));
+        // The listed id with a changed script: no region test, or no type test.
+        let no_region: Vec<(u32, u32)> = GATE_10003734.iter().copied().filter(|i| *i != IN_OUT_AREA).collect();
+        assert!(!shared_approach(10003734, &no_region));
+        let no_type: Vec<(u32, u32)> = GATE_10003734.iter().copied().filter(|i| *i != CHR_TYPE_TEST).collect();
+        assert!(!shared_approach(10003734, &no_type));
+        assert!(!shared_approach(10003734, &[]));
+        assert!(!is_boss_start(&GATE_10003734), "no boss bar: the boss-start rule never asks it");
+        // The block helper: a readable copy block decides by map, an unreadable one falls back to the region test.
+        assert_eq!(approach_in_block(Some(APPROACH_BLOCK), APPROACH_BLOCK), (true, PlaceSource::Chr));
+        assert_eq!(approach_in_block(Some(0x0a01_0000), APPROACH_BLOCK), (false, PlaceSource::Chr));
+        assert_eq!(approach_in_block(Some(0x3c2a_2500), APPROACH_BLOCK), (false, PlaceSource::Chr));
+        assert_eq!(approach_in_block(Some(u32::MAX), APPROACH_BLOCK), (true, PlaceSource::Position));
+        assert_eq!(approach_in_block(None, APPROACH_BLOCK), (true, PlaceSource::Position));
+        // Only loaded and quiet: a join, a death or a hold do not hold an approach back.
+        assert_eq!(approach_ready(Some(true), Some(true)), Ok(()));
+        assert_eq!(approach_ready(Some(false), Some(true)), Err(HostWait::Loading));
+        assert_eq!(approach_ready(None, Some(true)), Err(HostWait::Loading));
+        assert_eq!(approach_ready(Some(true), Some(false)), Err(HostWait::Cutscene));
+        assert_eq!(approach_ready(Some(true), None), Err(HostWait::Cutscene));
+    }
+
+    #[test]
+    fn a_boss_start_is_not_an_approach() {
+        // Even if a boss start's id were listed, its shape (bar, AI on, region) keeps it under the boss-start rule.
+        for list in [&GODRICK_10002810[..], &MARGIT_10002860[..], &CAVE_31032810[..]] {
+            assert!(is_boss_start(list));
+            assert!(!shared_approach(10003734, list));
+        }
+        let mut with_type = CAVE_31032810.to_vec();
+        with_type.push(CHR_TYPE_TEST);
+        assert!(!shared_approach(10003734, &with_type));
+        // The fog gate (no type test) is not one; a common wake-up has the same shape (3[2] and 4[3], no bar), so only
+        // the allowlist keeps it out.
+        assert!(!shared_approach(10003734, &FOG_9005800));
+        assert!(!shared_approach(90005250, &WAKE_90005250));
+    }
+
+    #[test]
+    fn ask_takes_an_approach_like_a_start() {
+        // The caller passes "boss start or shared approach" as one argument: the same answers as for a start.
+        let approach = shared_approach(10003734, &GATE_10003734);
+        assert_eq!(ask(true, true, approach, test_shape(false), &[IN]), Ask::CopyInside(0));
+        assert_eq!(ask(true, true, approach, test_shape(false), &[OUT]), Ask::NoCopyInside);
+        assert_eq!(ask(true, true, approach, test_shape(false), &[OUT, IN]), Ask::CopyInside(1));
+        assert_eq!(ask(true, true, approach, test_shape(false), &[UNREAD]), Ask::CopyUnreadable(0));
+        // The host's own body inside (vanilla true), a guest, out of a session: not ours.
+        assert_eq!(ask(true, true, approach, test_shape(true), &[IN]), Ask::NotOurs);
+        assert_eq!(ask(false, true, approach, test_shape(false), &[IN]), Ask::NotOurs);
+        assert_eq!(ask(true, false, approach, test_shape(false), &[IN]), Ask::NotOurs);
+        // Another shape of test (the gate's own is the plain one-player test).
+        assert_eq!(ask(true, true, approach, RegionTest { target: 2.0, ..test_shape(false) }, &[IN]), Ask::NotOurs);
+        // Neither a start nor an approach.
+        assert_eq!(ask(true, true, shared_approach(10003735, &GATE_10003734), test_shape(false), &[IN]), Ask::NotOurs);
+    }
+
+    #[test]
+    fn dead_copy_never_opens_an_approach() {
+        let approach = shared_approach(10003734, &GATE_10003734);
+        assert_eq!(ask(true, true, approach, test_shape(false), &[DEAD_IN]), Ask::NotOurs);
+        assert_eq!(ask(true, true, approach, test_shape(false), &[DEAD_IN, OUT]), Ask::NoCopyInside);
+        assert_eq!(ask(true, true, approach, test_shape(false), &[DEAD_IN, UNREAD]), Ask::CopyUnreadable(1));
+        // The copy-alive rule: the faded copy at its death spot, or one whose player left, is no body.
+        let live = CopyState { status: 4, update: 4, active: true, member: true, death_flag: false, hp: 1 };
+        assert!(copy_alive(live));
+        assert!(!copy_alive(CopyState { status: 2, update: 2, ..live }));
+        assert!(!copy_alive(CopyState { hp: 0, ..live }));
+        assert!(!copy_alive(CopyState { member: false, ..live }));
     }
 
     #[test]

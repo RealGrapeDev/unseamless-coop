@@ -1886,6 +1886,8 @@ mod tests {
             unseamless_core::npc_signs::KIND_REGION_IN,
             crate::cutscene_watch::KIND_SCENE_BUSY,
             crate::spirit_share::KIND_SPIRIT_RECORD,
+            // docs/plans/2026-12-11/04 (kind 79).
+            crate::boss_intro::KIND_REST_STORY_SCENE,
         ];
         assert!(!taken.contains(&KIND_MELINA_ANIM));
         assert_eq!(EVENT_ANIM_PROLOGUE.len(), 16);

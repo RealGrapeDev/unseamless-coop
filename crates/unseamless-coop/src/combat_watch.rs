@@ -1221,6 +1221,11 @@ fn report_hit(st: &mut State, hit: &Hit, bosses: &[u64], now: u64, clock: (u64, 
         });
         return;
     }
+    // docs/plans/2026-12-11/08: another player's copy hit one of the fight's bosses (boss_watch's share nudge counts it;
+    // kept only with `boss_target_share` on).
+    if hit.attacker.present && hit.attacker.player && !hit.attacker.main && hit.victim.present && bosses.contains(&hit.victim.handle) {
+        crate::boss_watch::note_copy_hit(hit.victim.handle, hit.attacker.handle, hit.at_ms);
+    }
     // docs/plans/2026-12-07/04: a hit an enemy landed (the attacker no player), for claim_watch's "hits since its anim
     // began" (kept only while a peer takes claims).
     if hit.attacker.present && !hit.attacker.main && !hit.attacker.player && hit.victim.present {

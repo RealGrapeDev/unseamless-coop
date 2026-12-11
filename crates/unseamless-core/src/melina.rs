@@ -634,6 +634,162 @@ pub fn scene_safety_due(met_for: Option<Duration>, scene_seen: bool) -> bool {
     !scene_seen && met_for.is_some_and(|d| d >= SCENE_SAFETY)
 }
 
+// ---- Spec 2026-12-11/04 (`rest_story_scene_ask`, switch 241): the guest's own 950 asks the host for its 0x68 ----
+//
+// Build 27 live (host 22:47:28.55): the guest's own 950 reached its 2002[3] (cutscene 60420005, key 0x3b6) after the
+// host's ready answer; on a guest that step stores ONE wait and returns 1, and only a host 0x68 {950, key, cutscene}
+// resumes it. The host never sends one for a guest's 950, so the guest sat at the grace until the host rested itself
+// 5.2 s later. Now the guest asks once (progress kind 79, `who` = [`scene_word`]) and the host sends the 0x68 without
+// playing it; the guest's scene is a follower scene, so the host also sends the early 0x66 (frees its end step) and
+// passes the guest's skip on as 0x39.
+
+/// Event 950's cutscenes: 6042000N, one per grace.
+pub const STORY_CUTSCENES: std::ops::RangeInclusive<i32> = 60_420_000..=60_420_007;
+/// The host sends only for a guest it answered ready this long ago at most (the guest's ready answer keeps as long).
+pub const SCENE_READY_KEEP: Duration = Duration::from_secs(60);
+/// The host's own 950 reached its scene step this recently: the host's own 0x68 already went (or goes) to every guest.
+pub const OWN_STORY_RECENT: Duration = Duration::from_secs(60);
+/// The guest drops a second 0x68 for 950 this long after its ask, once its own wait is used (no double play).
+pub const SECOND_DROP_KEEP: Duration = Duration::from_secs(60);
+/// The host's 0x66 for the guest's scene goes at the guest's start word, or this long after the 0x68 when no word came.
+pub const SCENE_END_FALLBACK: Duration = Duration::from_secs(5);
+/// The host forgets a sent scene this long after its 0x68.
+pub const SCENE_RECORD_KEEP: Duration = Duration::from_secs(120);
+
+/// Whether this guest's own event 950 step asks the host for the scene's 0x68 (pure): switch 241 on, a session's guest,
+/// event 950, a fresh ready answer for this rest, not asked yet for that answer, and the game stored its one wait for
+/// this very event (a 0x68 for a running event with no stored wait would sit at the head of the guest's queue).
+pub fn scene_ask_due(switch: bool, client: bool, event_id: u32, answered_ready: bool, already_asked: bool, wait_stored: bool) -> bool {
+    switch && client && event_id == STORY_EVENT && answered_ready && !already_asked && wait_stored
+}
+
+/// Why the host does not send a guest's scene (kind 79).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneRefuse {
+    /// Switch 241 is off on the host.
+    Off,
+    /// This game is not the host.
+    NotHost,
+    /// Not event 950, or not one of its cutscenes.
+    NotStory,
+    /// No ready answer to this guest in the last [`SCENE_READY_KEEP`], or that answer's scene was sent already.
+    NoReady,
+    /// The host plays a scene itself (its own skip and end would reach the guest's scene).
+    Scene,
+    /// The host's own 950 reached its scene step in the last [`OWN_STORY_RECENT`] (its own 0x68 went to every guest).
+    Own950,
+    /// More than this guest is in the session: the 0x68 goes to every member, and another guest's 950 would queue or
+    /// play it.
+    MoreGuests,
+}
+
+impl SceneRefuse {
+    pub fn text(self) -> &'static str {
+        match self {
+            SceneRefuse::Off => "rest_story_scene_ask is off here",
+            SceneRefuse::NotHost => "this game is not the host",
+            SceneRefuse::NotStory => "not event 950's scene",
+            SceneRefuse::NoReady => "no unused ready answer to this guest in the last 60 s",
+            SceneRefuse::Scene => "the host plays a scene",
+            SceneRefuse::Own950 => "the host's own 950 reached its scene in the last 60 s",
+            SceneRefuse::MoreGuests => "another guest is in the session (the 0x68 goes to every member)",
+        }
+    }
+}
+
+/// What the host reads when a guest's kind 79 comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneAsk {
+    pub switch: bool,
+    pub host: bool,
+    pub event: u32,
+    pub cutscene: i32,
+    /// The age of this guest's unused ready answer (None: none).
+    pub ready_age: Option<Duration>,
+    pub host_scene_busy: bool,
+    /// Since the host's own 950 last reached its scene step (None: not seen).
+    pub own_story_ago: Option<Duration>,
+    /// The asking guest is the only other member.
+    pub only_guest: bool,
+}
+
+/// The host's verdict on a guest's kind 79 (pure, checked in this order).
+pub fn scene_send(a: SceneAsk) -> Result<(), SceneRefuse> {
+    if !a.switch {
+        Err(SceneRefuse::Off)
+    } else if !a.host {
+        Err(SceneRefuse::NotHost)
+    } else if a.event != STORY_EVENT || !STORY_CUTSCENES.contains(&a.cutscene) {
+        Err(SceneRefuse::NotStory)
+    } else if a.ready_age.is_none_or(|d| d > SCENE_READY_KEEP) {
+        Err(SceneRefuse::NoReady)
+    } else if a.host_scene_busy {
+        Err(SceneRefuse::Scene)
+    } else if a.own_story_ago.is_some_and(|d| d <= OWN_STORY_RECENT) {
+        Err(SceneRefuse::Own950)
+    } else if !a.only_guest {
+        Err(SceneRefuse::MoreGuests)
+    } else {
+        Ok(())
+    }
+}
+
+/// The spec's boolean form of [`scene_send`].
+pub fn scene_send_ok(a: SceneAsk) -> bool {
+    scene_send(a).is_ok()
+}
+
+/// Kind 79's `who`: the event's key (its +0x38, which the guest's consumer matches) and the cutscene id.
+pub fn scene_word(key: u32, cutscene: i32) -> String {
+    format!("{key} {cutscene}")
+}
+
+/// Kind 79's `who` read back: (key, cutscene).
+pub fn parse_scene_word(who: &str) -> Option<(u32, i32)> {
+    let mut parts = who.split(' ');
+    let key = parts.next()?.parse().ok()?;
+    let cutscene = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((key, cutscene))
+}
+
+/// Kind 79's answer, host -> the asking guest (the same kind; a guest reads only answers, a host only asks): `sent
+/// <steam>` (the host's send ran) or `refused <steam>`.
+pub fn scene_answer_word(steam: u64, sent: bool) -> String {
+    format!("{} {steam}", if sent { "sent" } else { "refused" })
+}
+
+/// Kind 79's answer read back: (the guest it answers, sent).
+pub fn parse_scene_answer_word(who: &str) -> Option<(u64, bool)> {
+    let mut parts = who.split(' ');
+    let sent = match parts.next()? {
+        "sent" => true,
+        "refused" => false,
+        _ => return None,
+    };
+    let steam = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((steam, sent))
+}
+
+/// Whether a guest drops a host 0x68 for event 950 (pure): switch on, a guest that asked for its scene in the last
+/// [`SECOND_DROP_KEEP`], and its own wait no longer stored (the first 0x68 resumed it; a second one would find 950 not
+/// running and play the scene again, or sit queued).
+pub fn second_scene_dropped(switch: bool, client: bool, event_id: u32, asked_ago: Option<Duration>, wait_stored: bool) -> bool {
+    switch && client && event_id == STORY_EVENT && asked_ago.is_some_and(|d| d <= SECOND_DROP_KEEP) && !wait_stored
+}
+
+/// Whether the host sends the 0x66 for a guest's scene it sent (pure): once, at the guest's start word, or
+/// [`SCENE_END_FALLBACK`] after the 0x68 when no word came (an early 0x66 only sets the bit the follower's end step
+/// reads; research 3 of 2026-12-08/04).
+pub fn scene_end_due(started: bool, end_sent: bool, since_sent: Duration) -> bool {
+    !end_sent && (started || since_sent >= SCENE_END_FALLBACK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1372,5 +1528,76 @@ mod tests {
         assert!(!scene_safety_due(Some(Duration::from_secs(8)), true));
         assert!(!scene_safety_due(Some(Duration::from_secs(7)), false));
         assert!(!scene_safety_due(None, false));
+    }
+
+    /// Spec 2026-12-11/04 (switch 241): the guest's own 950 asks once per ready answer, only with its wait stored.
+    #[test]
+    fn the_guest_asks_for_its_scene_once_with_its_wait_stored() {
+        assert!(scene_ask_due(true, true, STORY_EVENT, true, false, true));
+        assert!(!scene_ask_due(false, true, STORY_EVENT, true, false, true), "switch off: build 27");
+        assert!(!scene_ask_due(true, false, STORY_EVENT, true, false, true), "the host plays its own");
+        assert!(!scene_ask_due(true, true, 10_002_810, true, false, true), "another event");
+        assert!(!scene_ask_due(true, true, STORY_EVENT, false, false, true), "no ready answer");
+        assert!(!scene_ask_due(true, true, STORY_EVENT, true, true, true), "asked already for this answer");
+        assert!(!scene_ask_due(true, true, STORY_EVENT, true, false, false), "no wait stored");
+        assert_eq!(parse_scene_word(&scene_word(0x3b6, 60_420_005)), Some((0x3b6, 60_420_005)));
+        assert_eq!(scene_word(0x3b6, 60_420_005), "950 60420005");
+        assert_eq!(parse_scene_word("950"), None);
+        assert_eq!(parse_scene_word("950 60420005 1"), None);
+        assert_eq!(parse_scene_word("x 60420005"), None);
+        // The host's answer and the guest's ask never read as each other.
+        assert_eq!(parse_scene_answer_word(&scene_answer_word(42, true)), Some((42, true)));
+        assert_eq!(parse_scene_answer_word(&scene_answer_word(42, false)), Some((42, false)));
+        assert_eq!(parse_scene_answer_word(&scene_word(950, 60_420_005)), None);
+        assert_eq!(parse_scene_word(&scene_answer_word(42, true)), None);
+        assert_eq!(parse_scene_answer_word("sent 42 x"), None);
+    }
+
+    /// Spec 2026-12-11/04: the host sends only for a fresh, unused ready answer, never over its own scene or 950, and
+    /// only with that guest alone (the 0x68 goes to every member).
+    #[test]
+    fn the_host_sends_the_scene_only_for_its_ready_guest() {
+        let ok = SceneAsk {
+            switch: true,
+            host: true,
+            event: STORY_EVENT,
+            cutscene: 60_420_005,
+            ready_age: Some(Duration::from_millis(700)),
+            host_scene_busy: false,
+            own_story_ago: None,
+            only_guest: true,
+        };
+        assert_eq!(scene_send(ok), Ok(()));
+        assert!(scene_send_ok(ok));
+        assert_eq!(scene_send(SceneAsk { switch: false, ..ok }), Err(SceneRefuse::Off));
+        assert_eq!(scene_send(SceneAsk { host: false, ..ok }), Err(SceneRefuse::NotHost));
+        assert_eq!(scene_send(SceneAsk { event: 951, ..ok }), Err(SceneRefuse::NotStory));
+        assert_eq!(scene_send(SceneAsk { cutscene: 10_000_010, ..ok }), Err(SceneRefuse::NotStory));
+        assert_eq!(scene_send(SceneAsk { ready_age: None, ..ok }), Err(SceneRefuse::NoReady));
+        assert_eq!(scene_send(SceneAsk { ready_age: Some(Duration::from_secs(61)), ..ok }), Err(SceneRefuse::NoReady));
+        assert!(scene_send_ok(SceneAsk { ready_age: Some(Duration::from_secs(60)), ..ok }));
+        assert_eq!(scene_send(SceneAsk { host_scene_busy: true, ..ok }), Err(SceneRefuse::Scene));
+        assert_eq!(scene_send(SceneAsk { own_story_ago: Some(Duration::from_secs(5)), ..ok }), Err(SceneRefuse::Own950));
+        assert!(scene_send_ok(SceneAsk { own_story_ago: Some(Duration::from_secs(61)), ..ok }));
+        assert_eq!(scene_send(SceneAsk { only_guest: false, ..ok }), Err(SceneRefuse::MoreGuests));
+        assert!(STORY_CUTSCENES.contains(&60_420_000) && STORY_CUTSCENES.contains(&60_420_007));
+    }
+
+    /// Spec 2026-12-11/04: a second 0x68 for 950 after the guest's own wait was used is dropped; the first (the wait
+    /// still stored) never is; the host's 0x66 goes once, at the start word or 5 s after the 0x68.
+    #[test]
+    fn a_second_scene_message_is_dropped_and_the_end_word_goes_once() {
+        let asked = Some(Duration::from_secs(2));
+        assert!(!second_scene_dropped(true, true, STORY_EVENT, asked, true), "the first resumes the stored wait");
+        assert!(second_scene_dropped(true, true, STORY_EVENT, asked, false));
+        assert!(!second_scene_dropped(false, true, STORY_EVENT, asked, false), "switch off: build 27");
+        assert!(!second_scene_dropped(true, false, STORY_EVENT, asked, false));
+        assert!(!second_scene_dropped(true, true, 10_002_810, asked, false));
+        assert!(!second_scene_dropped(true, true, STORY_EVENT, None, false), "this guest never asked");
+        assert!(!second_scene_dropped(true, true, STORY_EVENT, Some(Duration::from_secs(61)), false));
+        assert!(scene_end_due(true, false, Duration::from_millis(600)));
+        assert!(!scene_end_due(true, true, Duration::from_millis(600)));
+        assert!(!scene_end_due(false, false, Duration::from_millis(4900)));
+        assert!(scene_end_due(false, false, Duration::from_secs(5)));
     }
 }

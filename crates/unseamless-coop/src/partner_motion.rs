@@ -435,8 +435,43 @@ fn is_rider(chr: usize) -> bool {
     chr >= 0x10000 && RIDERS.iter().any(|r| r.load(Ordering::Relaxed) == chr)
 }
 
+/// Whether a horse (by its FieldInsHandle) carries one of this frame's remote riders in the saddle (spec 2026-12-11/06).
+fn is_ridden_horse(handle: u64) -> bool {
+    handle != 0
+        && handle != u64::MAX
+        && RIDERS.iter().zip(RIDER_HORSES.iter()).any(|(r, h)| r.load(Ordering::Relaxed) != 0 && h.load(Ordering::Relaxed) == handle)
+}
+
+// ---- docs/plans/2026-12-11/06-riding-partner.md item 2 (`ride_pair_pace`) -----------------------------------------
+//
+// The rider copy follows the player chase (slack 1.05, time base floored at entry and raised to error / 18 m/s inside),
+// its horse copy the enemy chase fed by 0x04 records (slack 1.1, a 2-frame floor, none after a 50 ms gap): two paces,
+// so the rider slides on the horse. With the switch the ridden horse gets a 3-frame floor and never the floor-off path,
+// and the rider the same 3 frames scaled by 1.1 / 1.05 (both close the same share of their error each frame), still at
+// least error / 18 m/s. The counters below feed the riding pair line (their own budget); hooks write atomics only.
+
+/// Ridden-horse snaps (the enemy chase's jump to its target), floors raised by the pair pace, and the gaps between two
+/// of its applies (under 25 / 50 / 100 ms, longer).
+static PAIR_HORSE_SNAPS: AtomicU32 = AtomicU32::new(0);
+static PAIR_HORSE_FLOORS: AtomicU32 = AtomicU32::new(0);
+static PAIR_RIDER_RAISED: AtomicU32 = AtomicU32::new(0);
+static PAIR_GAPS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// Set by the hooks when a rider sample / a ridden-horse record was applied since the last tick (taken each frame).
+static PAIR_RIDER_SEEN: AtomicBool = AtomicBool::new(false);
+static PAIR_HORSE_SEEN: AtomicBool = AtomicBool::new(false);
+/// A rider error over [`PAIR_BIG_ERROR_M`] (f32 bits; 0 = none waiting) and the time base it was left with.
+static PAIR_BIG_ERR: AtomicU32 = AtomicU32::new(0);
+static PAIR_BIG_T: AtomicU32 = AtomicU32::new(0);
+const PAIR_BIG_ERROR_M: f32 = 10.0;
+/// The riding pair lines and the large-error lines of a session.
+const PAIR_LINES_MAX: u32 = 120;
+static PAIR_LINES: AtomicU32 = AtomicU32::new(0);
+const PAIR_BIG_LINES_MAX: u32 = 40;
+static PAIR_BIG_LINES: AtomicU32 = AtomicU32::new(0);
+
 /// Inside the chase's apply (decision 3): a rider in the saddle of an active horse copy, in the per-frame apply, gets a
-/// time base of at least error / 18 m/s. Cheap: atomics, a few reads, one write at most.
+/// time base of at least error / 18 m/s; with `ride_pair_pace` also the pair's 3-frame floor ([`motion::ride_pair_time`]).
+/// Cheap: atomics, a few reads, one write at most.
 fn on_rider_chase(regs: *mut ilhook::x64::Registers) {
     // SAFETY: ilhook's saved registers at the site (read only).
     let r = unsafe { &*regs };
@@ -458,11 +493,29 @@ fn on_rider_chase(regs: *mut ilhook::x64::Registers) {
     if error.is_finite() && error >= 0.0 {
         RIDER_ERR_MAX.fetch_max(error.to_bits(), Ordering::Relaxed);
     }
-    let new = if crate::solo_rules::live_rider_no_snap() { motion::rider_time_base(error, t) } else { t };
+    PAIR_RIDER_SEEN.store(true, Ordering::Relaxed);
+    let pair = crate::solo_rules::live_ride_pair_pace();
+    let new = if pair {
+        let ewma = f32::from_bits(DT_EWMA.load(Ordering::Relaxed));
+        motion::ride_pair_time(t, ewma, motion::RIDE_PAIR_FRAMES, motion::CHASE_SLACK, motion::ENEMY_CHASE_SLACK, error)
+    } else if crate::solo_rules::live_rider_no_snap() {
+        motion::rider_time_base(error, t)
+    } else {
+        t
+    };
     if new.to_bits() != t.to_bits() {
         // SAFETY: the time field of the manipulator in rbx, read just above; the moved load reads it next.
         unsafe { (field as *mut f32).write_volatile(new) };
         RIDER_RAISED.fetch_add(1, Ordering::Relaxed);
+        if pair {
+            PAIR_RIDER_RAISED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if error.is_finite()
+        && error > PAIR_BIG_ERROR_M
+        && PAIR_BIG_ERR.compare_exchange(0, error.to_bits(), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        PAIR_BIG_T.store(new.to_bits(), Ordering::Relaxed);
     }
     if !new.is_finite() || new <= 0.0 || new > motion::SNAP_TIME || error / new > motion::SNAP_SPEED {
         RIDER_SNAP_ERR.store(error.to_bits(), Ordering::Relaxed);
@@ -477,6 +530,56 @@ struct RideWindow {
     dist_n: u32,
     dist_max: f32,
     horse: u64,
+    /// Spec 2026-12-11/06 item 2: this window's riding pair figures.
+    pair: PairStats,
+    /// Kept across windows while the rider rides: when it was first seen in the saddle of an active horse copy, its and
+    /// its horse's block words (+0x30) and when either last changed, the horse's last position and level heading.
+    linked_at: Instant,
+    blocks: Option<(u32, u32)>,
+    block_at: Option<Instant>,
+    horse_at: Option<[f32; 3]>,
+    heading: Option<[f32; 3]>,
+}
+
+impl RideWindow {
+    fn new(horse: u64) -> Self {
+        Self {
+            started: Instant::now(),
+            dist_sum: 0.0,
+            dist_n: 0,
+            dist_max: 0.0,
+            horse,
+            pair: PairStats::default(),
+            linked_at: Instant::now(),
+            blocks: None,
+            block_at: None,
+            horse_at: None,
+            heading: None,
+        }
+    }
+
+    /// The next window: the counts start again, what is kept across windows stays.
+    fn next(&mut self, horse: u64) {
+        self.started = Instant::now();
+        self.dist_sum = 0.0;
+        self.dist_n = 0;
+        self.dist_max = 0.0;
+        self.horse = horse;
+        self.pair = PairStats::default();
+    }
+}
+
+/// Spec 2026-12-11/06 item 2: one window's riding pair figures (game thread).
+#[derive(Default)]
+struct PairStats {
+    /// The rider copy's offset on its horse copy: fore-aft along the horse's heading, sideways, vertical.
+    fore: motion::MeanSpread,
+    side: motion::MeanSpread,
+    vert: motion::MeanSpread,
+    /// The horse copy's own step a frame.
+    horse_step: motion::MeanSpread,
+    /// Frames with only the rider's sample applied, only the horse's record, both, neither.
+    arrivals: [u32; 4],
 }
 
 static RIDE_WINDOW: Mutex<Option<RideWindow>> = Mutex::new(None);
@@ -493,26 +596,110 @@ fn riding_text(secs: f32, applies: u32, raised: u32, snaps: u32, err_max: f32, l
     )
 }
 
+/// The riding pair line (pure): the rider's offset on the horse (mean and spread of each part), the horse's own step,
+/// the frames by which copy got new data, the horse's apply gaps, its own snaps, and what the pair pace raised.
+fn pair_text(secs: f32, on: bool, p: &PairStats, gaps: [u32; 4], horse_snaps: u32, horse_floors: u32, rider_raised: u32) -> String {
+    let ms = |m: &motion::MeanSpread| m.get().map_or_else(|| "?".to_string(), |(mean, spread)| format!("{mean:.2}/{spread:.2}"));
+    let a = p.arrivals;
+    format!(
+        "partner_motion: riding pair {secs:.1} s (ride_pair_pace {}): rider on horse mean/spread m fore-aft {} sideways {} vertical {} ({} frames); horse step mean/spread {} m; frames with only the rider sample {}, only the horse record {}, both {}, neither {}; horse apply gaps <25/<50/<100/100+ ms {}/{}/{}/{}; horse snaps {horse_snaps}; pair floors raised: horse {horse_floors}, rider {rider_raised}",
+        if on { "on" } else { "off" },
+        ms(&p.fore),
+        ms(&p.side),
+        ms(&p.vert),
+        p.fore.count(),
+        ms(&p.horse_step),
+        a[0],
+        a[1],
+        a[2],
+        a[3],
+        gaps[0],
+        gaps[1],
+        gaps[2],
+        gaps[3]
+    )
+}
+
+/// The pair counters the hooks keep, taken (they start again).
+fn take_pair_counts() -> ([u32; 4], u32, u32, u32) {
+    let gaps = [0, 1, 2, 3].map(|i| PAIR_GAPS[i].swap(0, Ordering::Relaxed));
+    (gaps, PAIR_HORSE_SNAPS.swap(0, Ordering::Relaxed), PAIR_HORSE_FLOORS.swap(0, Ordering::Relaxed), PAIR_RIDER_RAISED.swap(0, Ordering::Relaxed))
+}
+
 /// Each frame: while a remote rider rides an active horse copy, its distance to the horse; every 5 s a riding line.
+/// Spec 2026-12-11/06 item 2 (logging only): the riding pair figures each frame, a pair line every 5 s and one line per
+/// rider error over [`PAIR_BIG_ERROR_M`].
 fn riding_tick() {
     let rider = RIDERS[0].load(Ordering::Relaxed);
     let horse_handle = RIDER_HORSES[0].load(Ordering::Relaxed);
     let Ok(mut guard) = RIDE_WINDOW.try_lock() else { return };
+    let seen = (PAIR_RIDER_SEEN.swap(false, Ordering::Relaxed), PAIR_HORSE_SEEN.swap(false, Ordering::Relaxed));
     if rider == 0 || !REMOTES.iter().any(|r| r.load(Ordering::Relaxed) == rider) {
         if guard.take().is_some() {
             let _ = (RIDER_APPLIES.swap(0, Ordering::Relaxed), RIDER_RAISED.swap(0, Ordering::Relaxed), RIDER_SNAPS.swap(0, Ordering::Relaxed));
+            let _ = take_pair_counts();
+            PAIR_BIG_ERR.store(0, Ordering::Relaxed);
         }
         return;
     }
-    let w = guard.get_or_insert_with(|| RideWindow { started: Instant::now(), dist_sum: 0.0, dist_n: 0, dist_max: 0.0, horse: horse_handle });
+    let w = guard.get_or_insert_with(|| RideWindow::new(horse_handle));
     w.horse = horse_handle;
-    if let (Some(a), Some(b)) = (chr_position(rider), crate::horse_watch::chr_by_handle(horse_handle).and_then(chr_position)) {
+    w.pair.arrivals[match seen {
+        (true, false) => 0,
+        (false, true) => 1,
+        (true, true) => 2,
+        (false, false) => 3,
+    }] += 1;
+    let horse = crate::horse_watch::chr_by_handle(horse_handle).unwrap_or(0);
+    let (rider_at, horse_at) = (chr_position(rider), chr_position(horse));
+    if let (Some(a), Some(b)) = (rider_at, horse_at) {
         let d = dist(a, b);
         if d.is_finite() {
             w.dist_sum += d;
             w.dist_n += 1;
             w.dist_max = w.dist_max.max(d);
         }
+    }
+    if let Some(b) = horse_at {
+        if let Some(prev) = w.horse_at {
+            let step = dist(prev, b);
+            if step.is_finite() && step < ORIGIN_SHIFT {
+                w.pair.horse_step.add(step);
+                let v = [b[0] - prev[0], b[1] - prev[1], b[2] - prev[2]];
+                if v[0].hypot(v[2]) > 0.01 {
+                    w.heading = Some(v);
+                }
+            }
+        }
+        w.horse_at = Some(b);
+    }
+    if let (Some(a), Some(b), Some(f)) = (rider_at, horse_at, w.heading)
+        && let Some(o) = motion::ride_offset(a, b, f)
+    {
+        w.pair.fore.add(o[0]);
+        w.pair.side.add(o[1]);
+        w.pair.vert.add(o[2]);
+    }
+    if horse >= 0x10000 {
+        let blocks = (peek::<u32>(rider + CHR_WORDS), peek::<u32>(horse + CHR_WORDS));
+        if w.blocks.is_some_and(|b| b != blocks) {
+            w.block_at = Some(Instant::now());
+        }
+        w.blocks = Some(blocks);
+    }
+    let big = PAIR_BIG_ERR.swap(0, Ordering::Relaxed);
+    if big != 0 && crate::door_watch::take_line(&PAIR_BIG_LINES, PAIR_BIG_LINES_MAX, "partner_motion: riding pair large-error lines") {
+        let snap = |chr: usize, at: Option<[f32; 3]>| if chr >= 0x10000 { Snap::of(chr, at.unwrap_or([f32::NAN; 3])).text() } else { "not found".to_string() };
+        log::info!(
+            "partner_motion: riding pair: rider error {:.2} m (time base {:.3} s, ride_pair_pace {}); rider {}; horse {}; {} ms since the rider was first seen in the saddle, {}",
+            f32::from_bits(big),
+            f32::from_bits(PAIR_BIG_T.load(Ordering::Relaxed)),
+            if crate::solo_rules::live_ride_pair_pace() { "on" } else { "off" },
+            snap(rider, rider_at),
+            snap(horse, horse_at),
+            w.linked_at.elapsed().as_millis(),
+            w.block_at.map_or_else(|| "no block change seen".to_string(), |t| format!("{} ms since the last block change", t.elapsed().as_millis()))
+        );
     }
     let secs = w.started.elapsed().as_secs_f32();
     if secs < WINDOW {
@@ -528,7 +715,11 @@ fn riding_tick() {
     if applies > 0 && crate::door_watch::take_line(&RIDING_LINES, RIDING_LINES_MAX, "partner_motion: riding lines") {
         log::info!("{}", riding_text(secs, applies, raised, snaps, err_max, last_snap, dist, horse_apply_rate(w.horse), crate::solo_rules::live_rider_no_snap()));
     }
-    *w = RideWindow { started: Instant::now(), dist_sum: 0.0, dist_n: 0, dist_max: 0.0, horse: horse_handle };
+    let (gaps, horse_snaps, horse_floors, rider_raised) = take_pair_counts();
+    if applies > 0 && crate::door_watch::take_line(&PAIR_LINES, PAIR_LINES_MAX, "partner_motion: riding pair lines") {
+        log::info!("{}", pair_text(secs, crate::solo_rules::live_ride_pair_pace(), &w.pair, gaps, horse_snaps, horse_floors, rider_raised));
+    }
+    w.next(horse_handle);
 }
 
 /// The enemy copy's record apply (its time base floor) and the move's snap test (the snap count), byte-checked. The
@@ -617,11 +808,37 @@ fn on_enemy_apply(regs: *mut ilhook::x64::Registers) {
     ENEMY_APPLIES.fetch_add(1, Ordering::Relaxed);
     // Spec 2026-12-08/03 F4: another player's horse (its FieldInsHandle at +8) follows the game's own chase rule when its
     // records come at the game's own pace; one sent every frame (a build 24 peer's fast sync) keeps the floor.
-    if let Some(slot) = remote_horse_slot(peek::<u64>(owner + 8)) {
+    let handle = peek::<u64>(owner + 8);
+    if let Some(slot) = remote_horse_slot(handle) {
         let now = crate::net_watch::mono_ms();
         let prev = HORSE_APPLY_MS[slot].swap(now + 1, Ordering::Relaxed);
         note_horse_apply(slot, now);
         let since = (prev != 0).then(|| Duration::from_millis(now.saturating_sub(prev - 1)));
+        // Spec 2026-12-11/06 item 2: a horse carrying a remote rider in the saddle is counted for the riding pair line
+        // and, with `ride_pair_pace`, paced with its rider: a 3-frame floor at any gap (never the floor-off path).
+        if is_ridden_horse(handle) {
+            PAIR_HORSE_SEEN.store(true, Ordering::Relaxed);
+            if let Some(gap) = since {
+                PAIR_GAPS[motion::ride_gap_bucket(gap.as_millis() as u64)].fetch_add(1, Ordering::Relaxed);
+            }
+            if crate::solo_rules::live_ride_pair_pace() {
+                let bucket = motion::frames_bucket(t, ewma) - 1;
+                if enemy_floored_at(peek::<i32>(owner + CHR_OMISSION)) {
+                    ENEMY_AT_FRAMES[bucket].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    ENEMY_SLOW_AT_FRAMES[bucket].fetch_add(1, Ordering::Relaxed);
+                }
+                let paced = motion::ride_pair_time(t, ewma, motion::RIDE_PAIR_FRAMES, motion::ENEMY_CHASE_SLACK, motion::ENEMY_CHASE_SLACK, 0.0);
+                if paced.to_bits() != t.to_bits() {
+                    // SAFETY: the time field of the manipulator the game passed in, read just above; the function reads it
+                    // next.
+                    unsafe { (field as *mut f32).write_volatile(paced) };
+                    ENEMY_FLOORS.fetch_add(1, Ordering::Relaxed);
+                    PAIR_HORSE_FLOORS.fetch_add(1, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
         if crate::solo_rules::live_horse_copy_vanilla_sync() {
             if flip::remote_horse_floor_off(since) {
                 HORSE_FLOOR_OFF.fetch_add(1, Ordering::Relaxed);
@@ -654,6 +871,11 @@ fn on_enemy_snap(regs: *mut ilhook::x64::Registers) {
     let manip = unsafe { (*regs).rdi } as usize;
     if manip >= 0x10000 && peek::<u8>(manip + ENEMY_SNAP) != 0 {
         ENEMY_SNAPS.fetch_add(1, Ordering::Relaxed);
+        // Spec 2026-12-11/06 item 2: the ridden horse's own snaps, apart (the owner as the apply reads it).
+        let owner = peek::<usize>(manip + MANIP_OWNER);
+        if owner >= 0x10000 && is_ridden_horse(peek::<u64>(owner + 8)) {
+            PAIR_HORSE_SNAPS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1713,6 +1935,23 @@ mod tests {
         assert!(counted(0x7000_0000, 0x7000_0000));
         assert!(!counted(0x7100_0000, 0x7000_0000), "a second other player's applies and snaps are not this line's");
         assert!(!counted(0, 0));
+    }
+
+    /// Spec 2026-12-11/06 item 2: the riding pair line names each part, with "?" for a part with no sample.
+    #[test]
+    fn the_riding_pair_line_names_every_part() {
+        let mut p = PairStats::default();
+        p.fore.add(0.2);
+        p.side.add(-0.1);
+        p.vert.add(1.2);
+        p.arrivals = [3, 4, 290, 3];
+        let text = pair_text(5.0, true, &p, [280, 10, 2, 1], 2, 250, 260);
+        assert!(text.contains("ride_pair_pace on"));
+        assert!(text.contains("fore-aft 0.20/0.00 sideways -0.10/0.00 vertical 1.20/0.00 (1 frames)"), "{text}");
+        assert!(text.contains("horse step mean/spread ? m"), "{text}");
+        assert!(text.contains("only the rider sample 3, only the horse record 4, both 290, neither 3"), "{text}");
+        assert!(text.contains("<25/<50/<100/100+ ms 280/10/2/1; horse snaps 2; pair floors raised: horse 250, rider 260"), "{text}");
+        assert!(!is_ridden_horse(0) && !is_ridden_horse(u64::MAX));
     }
 
     #[test]

@@ -37,6 +37,11 @@
 //! "another map block". The one helper [`copy_block`] reads the character's `block_id`, else its override, else its
 //! origin, compared by map (`nearby::same_place`); unreadable falls back to the guest's own word block, then the copy's
 //! position against the test's other entity. A host refusal re-arms the guest's latch for that event.
+//!
+//! Shared approaches (docs/plans/2026-12-11/07-guest-approach-gate.md, live switch `guest_approach_triggers`): an
+//! allowlisted event that is not a boss start (Gostoc's gate, 10003734) is asked the same way on the host, with only
+//! "loaded, no cutscene for 1 s" as the host's wait and the copy's block checked against the event's; nothing
+//! boss-related runs for it. Log only: the gate's flags once a second in its block, and a guest's own body inside.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -102,6 +107,10 @@ pub fn install(base: usize, on: bool) {
     if !on {
         log::info!(
             "boss_start: the region test not hooked (live switch boss_start_any_player is off in the switch file at start); only this player's body starts this game's bosses"
+        );
+        log::info!(
+            "boss_start: the shared approach path is off too (guest_approach_triggers rides on the region test hook): only this player's body opens Gostoc's gate (event {})",
+            rule::SHARED_APPROACH[0]
         );
         return;
     }
@@ -193,6 +202,11 @@ fn after_test(this: usize, event: usize) {
             // whatever order the host's notice and 0x68 come in (boss_intro keeps only ids of the host's start list, read
             // with no session read first; a host has no such list).
             crate::boss_intro::record_own_walk(id);
+            // Spec 2026-12-11/07 (log only): a guest's own body inside an allowlisted approach's region (its own copy of
+            // the event can never pass: its type test reads this guest's type 1), the first true of each load.
+            if rule::SHARED_APPROACH.contains(&id) {
+                guest_approach_edge(this, id, event);
+            }
         }
         return;
     }
@@ -204,7 +218,14 @@ fn after_test(this: usize, event: usize) {
     // The kept answer first (review 2026-12-07): the common enemy wake-ups ask "10000 inside" every frame and are never
     // boss starts; for them nothing more is read (no session read, no player-set walk). A busy memory skips this frame.
     let Some(known) = recognised(id, load) else { return };
-    if known == Some(false) || lobby() != Some(LobbyState::Host) {
+    if known == Some(false) {
+        // Spec 2026-12-11/07: an allowlisted approach (no boss bar, so "not a boss start") goes its own way.
+        if rule::SHARED_APPROACH.contains(&id) {
+            approach_test(this, test, id, event, load);
+        }
+        return;
+    }
+    if lobby() != Some(LobbyState::Host) {
         return;
     }
     // Spec 2026-12-08/04 decision 3: the host's running boss starts (event, map block) for its guests' 0x68 test.
@@ -312,6 +333,198 @@ fn after_test(this: usize, event: usize) {
 /// Whether event `id` is a recognised boss start (the kept answer for this load; None: not asked yet or busy).
 pub(crate) fn recognised_start(id: u32) -> Option<bool> {
     recognised(id, crate::world_load::seq()).flatten()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared approach events (docs/plans/2026-12-11/07-guest-approach-gate.md, live switch `guest_approach_triggers`).
+// Gostoc's gate (event 10003734) waits on one condition group that includes "entity 10000 inside region 10002710": on
+// the host that is the host's body only, and the guest's own copy of the event can never pass (its 4[3] type test reads
+// the guest's type 1), so a guest who talked to Gostoc and walked to the gate never opened it. On the host, a living
+// partner's copy inside that region (in the event's block) makes the host's region verdict true, as for a boss start but
+// with none of the boss waits: the rest of the group (the flags, 4[0], the host's own type test) is the game's own.
+
+/// Whether each allowlisted id's running script still has the approach's shape ([`rule::shared_approach`]), kept like
+/// [`BOSS_STARTS`].
+static APPROACHES: Mutex<Option<Recognised>> = Mutex::new(None);
+/// The approach lines (their own budget) and which were said in this load: (load, [(event, kind)]).
+static APPROACH_LINES: Mutex<LineBudget> = Mutex::new(LineBudget::new());
+static APPROACH_SAID: Mutex<(u32, Vec<(u32, u8)>)> = Mutex::new((u32::MAX, Vec::new()));
+const SAID_OPENED: u8 = 0;
+const SAID_OFF: u8 = 1;
+const SAID_BLOCK: u8 = 2;
+const SAID_UNREADABLE: u8 = 3;
+const SAID_WAIT_LOADING: u8 = 4;
+const SAID_WAIT_CUTSCENE: u8 = 5;
+const SAID_GUEST_INSIDE: u8 = 6;
+/// The 1 s read of the gate's flags while in its block (log only): when last read, and the last values.
+static APPROACH_FLAGS: Mutex<(Option<Instant>, [Option<bool>; 2])> = Mutex::new((None, [None; 2]));
+const APPROACH_FLAGS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the `kind` line of approach `id` is due in `load` (once per event, kind and load; busy: not due).
+fn approach_once(load: u32, id: u32, kind: u8) -> bool {
+    let Ok(mut said) = APPROACH_SAID.try_lock() else { return false };
+    if said.0 != load {
+        *said = (load, Vec::new());
+    }
+    if said.1.contains(&(id, kind)) || said.1.len() >= 64 {
+        return false;
+    }
+    said.1.push((id, kind));
+    true
+}
+
+fn approach_line(load: u32, line: impl FnOnce() -> String) {
+    say(&APPROACH_LINES, "approach", load, line);
+}
+
+/// Whether allowlisted event `id` (running at `event`) has the approach's shape: the kept answer, else read from its
+/// instruction list once. None: busy this frame.
+fn approach_shape(id: u32, event: usize, load: u32) -> Option<bool> {
+    let known = APPROACHES.try_lock().ok()?.get_or_insert_with(Recognised::default).get(id, load);
+    if let Some(known) = known {
+        return Some(known);
+    }
+    let answer = crate::door_watch::instruction_ids(event).map(|ids| rule::shared_approach(id, &ids));
+    if let Ok(mut cache) = APPROACHES.try_lock() {
+        cache.get_or_insert_with(Recognised::default).put(id, load, answer);
+    }
+    Some(answer == Some(true))
+}
+
+/// The host's region test of an allowlisted approach that its own body failed (`known` "not a boss start"): a living
+/// partner's copy inside the region and in the event's block makes the verdict true while the host is loaded and no
+/// cutscene played for 1 s. Nothing boss-related runs here (no boss_intro, no walker, no host-follows mark).
+fn approach_test(this: usize, test: RegionTest, id: u32, event: usize, load: u32) {
+    if lobby() != Some(LobbyState::Host) {
+        return;
+    }
+    // The player set before the script: with no living guest copy nothing more is read.
+    let found = copy_list();
+    if !found.iter().any(|c| c.2) {
+        return;
+    }
+    match approach_shape(id, event, load) {
+        Some(true) => {}
+        _ => return,
+    }
+    let region = peek::<u32>(this + 0x30);
+    let copies = copies(found, region);
+    let seen: Vec<CopySeen> = copies.iter().map(|c| c.seen).collect();
+    let tag = |i: usize| copies.get(i).map_or_else(|| "?".to_string(), |c| peer_tag(c.steam_id));
+    let what = || format!("approach event {id} region {region}");
+    let i = match rule::ask(true, true, true, test, &seen) {
+        Ask::CopyInside(i) => i,
+        Ask::CopyUnreadable(i) => {
+            let why = copies.get(i).map_or("?", |c| c.why);
+            if why != DEFERRED && approach_once(load, id, SAID_UNREADABLE) {
+                approach_line(load, || format!("boss_start: {}: peer copy {} unreadable ({why}) - vanilla kept", what(), tag(i)));
+            }
+            return;
+        }
+        Ask::NotOurs | Ask::NoCopyInside => return,
+    };
+    if !crate::solo_rules::live_guest_approach_triggers() {
+        if approach_once(load, id, SAID_OFF) {
+            approach_line(load, || format!("boss_start: {}: peer copy {} inside - not opened (guest_approach_triggers off)", what(), tag(i)));
+        }
+        return;
+    }
+    let event_block = peek::<u32>(event + 0x7c);
+    let copy_block = copies.get(i).and_then(|c| copy_place(c.steam_id)).and_then(|c| c.fields.used());
+    let (in_block, source) = rule::approach_in_block(copy_block, event_block);
+    if !in_block {
+        if approach_once(load, id, SAID_BLOCK) {
+            approach_line(load, || {
+                format!(
+                    "boss_start: {}: peer copy {} inside but its block {:#x} is not the event's block {event_block:#x} - not opened",
+                    what(),
+                    tag(i),
+                    copy_block.unwrap_or(0)
+                )
+            });
+        }
+        return;
+    }
+    let quiet = rule::cutscene_quiet(crate::cutscene_watch::playing_known(), Some(crate::cutscene_watch::idle_for()));
+    if let Err(why) = rule::approach_ready(host_loaded(), quiet) {
+        let kind = if why == rule::HostWait::Loading { SAID_WAIT_LOADING } else { SAID_WAIT_CUTSCENE };
+        if approach_once(load, id, kind) {
+            approach_line(load, || format!("boss_start: {}: peer copy {} inside - waits: the host is {}", what(), tag(i), why.text()));
+        }
+        return;
+    }
+    let flags = (this + 0x18) as *mut u8;
+    // SAFETY: the live condition object the game's own test just evaluated (its flags byte, bit 0 the verdict).
+    unsafe { flags.write_volatile(flags.read_volatile() | 1) };
+    if approach_once(load, id, SAID_OPENED) {
+        approach_line(load, || {
+            format!(
+                "boss_start: {}: peer copy {} inside - opened in the host's world (copy block {} by {}, event block {event_block:#x})",
+                what(),
+                tag(i),
+                copy_block.map_or_else(|| "unreadable".to_string(), |b| format!("{b:#x}")),
+                source.text()
+            )
+        });
+    }
+}
+
+/// A guest's own body made an allowlisted approach's region test true (log only, the first of each load): its own copy
+/// of the event cannot pass (the type test), so the host's game is the one that opens it.
+fn guest_approach_edge(this: usize, id: u32, event: usize) {
+    if !crate::solo_rules::live_guest_approach_triggers() || lobby() != Some(LobbyState::Client) {
+        return;
+    }
+    let load = crate::world_load::seq();
+    if !approach_once(load, id, SAID_GUEST_INSIDE) {
+        return;
+    }
+    let region = peek::<u32>(this + 0x30);
+    let block = peek::<u32>(event + 0x7c);
+    approach_line(load, || {
+        format!(
+            "boss_start: approach event {id} region {region}: this guest's own body inside (event block {block:#x}) - its own copy cannot pass the type test; the host's game opens it"
+        )
+    });
+}
+
+/// The gate's flags once a second while this game's player is in the gate's block, in a session with the switch on
+/// (log only, a line per change; the first read in the block names both).
+fn approach_flags() {
+    if !crate::solo_rules::live_guest_approach_triggers() {
+        return;
+    }
+    let Ok(mut st) = APPROACH_FLAGS.try_lock() else { return };
+    if st.0.is_some_and(|t| t.elapsed() < APPROACH_FLAGS_EVERY) {
+        return;
+    }
+    st.0 = Some(Instant::now());
+    let lobby = lobby();
+    let in_block = own_block().is_some_and(|b| unseamless_core::nearby::same_place(b, rule::APPROACH_BLOCK));
+    if !matches!(lobby, Some(LobbyState::Host | LobbyState::Client)) || !in_block {
+        st.1 = [None; 2];
+        return;
+    }
+    let now = rule::APPROACH_FLAGS.map(crate::flag_sync::read_flag);
+    if now == st.1 || now.iter().any(|v| v.is_none()) {
+        return;
+    }
+    let was = std::mem::replace(&mut st.1, now);
+    drop(st);
+    let text = |v: Option<bool>| match v {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "?",
+    };
+    let role = if lobby == Some(LobbyState::Host) { "host" } else { "guest" };
+    approach_line(crate::world_load::seq(), || {
+        let parts: Vec<String> = rule::APPROACH_FLAGS
+            .iter()
+            .zip(now.iter().zip(was.iter()))
+            .map(|(id, (n, w))| if w.is_none() { format!("{id} {}", text(*n)) } else { format!("{id} {} -> {}", text(*w), text(*n)) })
+            .collect();
+        format!("boss_start: approach flags in block {:#x} ({role}): {}", rule::APPROACH_BLOCK, parts.join(", "))
+    });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -628,9 +841,12 @@ fn refusal_text(why: rule::DistanceRefusal) -> &'static str {
     }
 }
 
-/// Every frame (game thread): a host word whose event never asked its test in time is refused (the guest is told).
+/// Every frame (game thread): a host word whose event never asked its test in time is refused (the guest is told); the
+/// shared approach's flag read (both roles, once a second).
 pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        // Spec 2026-12-11/07 (log only, both roles): Gostoc's gate flags once a second in its block.
+        approach_flags();
         if lobby() != Some(LobbyState::Host) {
             return;
         }
@@ -941,7 +1157,17 @@ fn in_region(k: usize, chr: usize, region: u32) -> Result<bool, &'static str> {
 /// state (not `playing()`, which reads unknown as not playing), the hold with a busy lock told apart, the join window
 /// from net_watch's host join count.
 fn host_ready() -> Result<(), rule::HostWait> {
-    let loaded = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
+    let loaded = host_loaded();
+    let joining = crate::net_watch::guest_join_open();
+    let quiet = rule::cutscene_quiet(crate::cutscene_watch::playing_known(), Some(crate::cutscene_watch::idle_for()));
+    let alive = crate::solo_rules::player_alive();
+    let held = crate::boss_rules::held_known().map(|held| held || crate::boss_rules::own_death_restart());
+    rule::host_ready(loaded, joining, quiet, alive, held)
+}
+
+/// This game's own player is loaded: wired, and at entry status 4 in the player set (None: no WorldChrMan).
+fn host_loaded() -> Option<bool> {
+    crate::sdk::with_instance::<WorldChrMan, _>(|wcm| {
         let Some(main) = wcm.main_player.as_ref() else { return false };
         let addr = main.as_ptr() as usize;
         if !main.superclass().chr_flags1c8.is_active() {
@@ -959,12 +1185,7 @@ fn host_ready() -> Result<(), rule::HostWait> {
             };
             chr.is_some_and(|c| c.as_ptr() as usize == addr) && status == 4
         })
-    });
-    let joining = crate::net_watch::guest_join_open();
-    let quiet = rule::cutscene_quiet(crate::cutscene_watch::playing_known(), Some(crate::cutscene_watch::idle_for()));
-    let alive = crate::solo_rules::player_alive();
-    let held = crate::boss_rules::held_known().map(|held| held || crate::boss_rules::own_death_restart());
-    rule::host_ready(loaded, joining, quiet, alive, held)
+    })
 }
 
 /// The host's own body is in a region of the fog gate's script (its own region test read true) after a guest started a

@@ -995,8 +995,12 @@ struct StartStall {
     last_try: Option<Instant>,
     waiting_said: bool,
     off_said: bool,
+    /// Spec 2026-12-11/04: the "left alone, started seen" line was written for this scene.
+    after_start_said: bool,
 }
 static START_STALL: Mutex<Option<StartStall>> = Mutex::new(None);
+/// Spec 2026-12-11/04 (switch 242): whether the current scene's started bit has been seen (per [`SCENE_SEQ`]).
+static STARTED_SEEN: Mutex<Option<cutscene::StartedSeen>> = Mutex::new(None);
 /// A guest's busy words this busy stretch and the last one's time.
 static BUSY_WORDS: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
 /// The host: each guest's busy stretch (Steam id, first word, last word).
@@ -1055,18 +1059,26 @@ fn abort_start() -> Result<i32, &'static str> {
 /// Every frame: R5 (a guest's scene stalled in its start, live switch `cutscene_start_stall`).
 fn start_stall_frame(bits: Option<u32>) {
     let Some(bits) = bits else { return };
-    if LOBBY_NOW.load(Ordering::Relaxed) != LOBBY_CLIENT || bits & 1 == 0 || bits & cutscene::STARTED_BIT != 0 {
+    if LOBBY_NOW.load(Ordering::Relaxed) != LOBBY_CLIENT || bits & 1 == 0 {
+        return;
+    }
+    let scene = SCENE_SEQ.load(Ordering::Relaxed);
+    // Spec 2026-12-11/04 (switch 242): the scene's started bit, kept for the whole scene (its Finish state 0x621 has
+    // bit 0 without it).
+    let started_seen = STARTED_SEEN.try_lock().ok().is_some_and(|mut g| g.get_or_insert_with(Default::default).observe(scene, bits));
+    if bits & cutscene::STARTED_BIT != 0 {
         return;
     }
     let Some(at) = SCENE.try_lock().ok().and_then(|s| s.play_started) else { return };
     let now = Instant::now();
-    let scene = SCENE_SEQ.load(Ordering::Relaxed);
     let waiting = now.saturating_duration_since(at);
     let host_end_ago = end_after(host_end_seen(), Some(at), now);
-    let close = cutscene::start_stalled(cutscene::StartView { role: Role::Client, bits, waiting, host_end_ago });
+    let view = cutscene::StartView { role: Role::Client, bits, waiting, host_end_ago };
+    let after_start = crate::solo_rules::live_start_stall_after_start();
+    let close = cutscene::start_stall_close(view, started_seen, after_start);
     let Ok(mut g) = START_STALL.try_lock() else { return };
     if g.as_ref().is_none_or(|s| s.scene != scene) {
-        *g = Some(StartStall { scene, attempts: 0, writes: 0, last_try: None, waiting_said: false, off_said: false });
+        *g = Some(StartStall { scene, attempts: 0, writes: 0, last_try: None, waiting_said: false, off_said: false, after_start_said: false });
     }
     let Some(st) = g.as_mut() else { return };
     let end_text = host_end_ago.map_or_else(|| "none".to_string(), |d| format!("seen {:.1} s ago", d.as_secs_f32()));
@@ -1075,6 +1087,14 @@ fn start_stall_frame(bits: Option<u32>) {
             log::info!("cutscene: start stall {:.1} s in state {bits:#x} (host end {end_text}) -> {what}", waiting.as_secs_f32());
         }
     };
+    if started_seen && after_start {
+        // Once per scene, only where build 27 would have closed it.
+        if cutscene::start_stalled(view).is_some() && !st.after_start_said {
+            st.after_start_said = true;
+            line("left alone: its started bit (0x2) was seen earlier in this scene (start_stall_after_start)");
+        }
+        return;
+    }
     let Some(close) = close else {
         if waiting >= Duration::from_secs(1) && !st.waiting_said {
             st.waiting_said = true;

@@ -224,6 +224,36 @@ pub fn start_stalled(v: StartView) -> Option<Close> {
     }
 }
 
+/// Spec 2026-12-11/04 (switch 242, `start_stall_after_start`): whether one scene's [`STARTED_BIT`] has been seen, per
+/// scene number (the cdylib's count of play starts). Live 2026-12-10 22:47:52 (guest clock): a guest following the
+/// host's skipped scene went 0x495 -> 0x8f (started) ... 0x2a3 -> 0x621 (Finish: bit 0 without 0x2), and R5 read the
+/// Finish state as a start that never came and closed it after 10.8 s, 100 ms before the host's end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StartedSeen {
+    scene: u32,
+    seen: bool,
+}
+
+impl StartedSeen {
+    /// One frame of scene `scene` with manager bits `bits`: whether this scene has shown its started bit so far.
+    pub fn observe(&mut self, scene: u32, bits: u32) -> bool {
+        if self.scene != scene {
+            *self = StartedSeen { scene, seen: false };
+        }
+        self.seen |= bits & 1 != 0 && bits & STARTED_BIT != 0;
+        self.seen
+    }
+}
+
+/// R5 with switch 242 (pure): a scene whose started bit was seen (`started_seen`) is never closed with the switch on
+/// (`after_start`); otherwise [`start_stalled`] decides (off: build 27).
+pub fn start_stall_close(v: StartView, started_seen: bool, after_start: bool) -> Option<Close> {
+    if after_start && started_seen {
+        return None;
+    }
+    start_stalled(v)
+}
+
 /// The trip-home watch: a load sitting in Finish (step 19) with no MsbLoad for this long gets a probe line a second ...
 pub const TRIP_PROBE_AFTER: Duration = Duration::from_secs(5);
 pub const TRIP_PROBE_EVERY: Duration = Duration::from_secs(1);
@@ -410,6 +440,39 @@ mod tests {
         assert_eq!(start_stalled(view(Role::Host, 0x495, 9000, Some(5000))), None);
         assert_eq!(start_stalled(view(Role::Alone, 0x495, 9000, None)), None);
         assert_eq!(start_stalled(view(Role::Client, 0x494, 9000, Some(5000))), None);
+    }
+
+    /// Spec 2026-12-11/04 (switch 242): the guest's 950 scene of 2026-12-10 (guest clock 22:47:41.6 - 22:47:52.4):
+    /// 0x1, 0x491, 0x495, then started (0x8f, 0x8b, 0xa3), the host's skip (0x2a3), Finish 0x621 (no started bit) at
+    /// 10.8 s: never closed with the switch on (build 27 closed it); a scene that never starts is still closed at 4 s.
+    #[test]
+    fn a_scene_seen_started_is_never_closed_by_r5() {
+        let frames: [(u64, u32); 9] =
+            [(0, 0x1), (520, 0x491), (780, 0x495), (1000, 0x495), (1400, 0x8f), (1410, 0x8b), (1450, 0xa3), (10_250, 0x2a3), (10_815, 0x621)];
+        let mut seen = StartedSeen::default();
+        let mut closes_on = Vec::new();
+        let mut closes_off = Vec::new();
+        for (at, bits) in frames {
+            let started = seen.observe(7, bits);
+            let v = view(Role::Client, bits, at, None);
+            closes_on.push(start_stall_close(v, started, true));
+            closes_off.push(start_stall_close(v, started, false));
+        }
+        assert!(closes_on.iter().all(Option::is_none), "{closes_on:?}");
+        assert_eq!(closes_off.last(), Some(&Some(Close::NoEnd)), "build 27's misfire, with the switch off");
+        assert!(seen.observe(7, 0x621), "the Finish state keeps the scene's started mark");
+        // The next scene starts unseen.
+        assert!(!seen.observe(8, 0x495));
+        // A scene that never starts: closed at 4 s whatever the switch.
+        let mut never = StartedSeen::default();
+        for (at, bits) in [(0u64, 0x1u32), (500, 0x491), (800, 0x495), (4000, 0x495)] {
+            let started = never.observe(3, bits);
+            let close = start_stall_close(view(Role::Client, bits, at, None), started, true);
+            assert_eq!(close, if at >= 4000 { Some(Close::NoEnd) } else { None });
+        }
+        // An idle manager (bit 0 off) with 0x2 set is not a start.
+        let mut idle = StartedSeen::default();
+        assert!(!idle.observe(1, 0x2));
     }
 
     #[test]

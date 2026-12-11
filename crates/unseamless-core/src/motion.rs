@@ -93,6 +93,92 @@ pub fn rider_time_base(error: f32, t: f32) -> f32 {
     if need > SNAP_TIME { t } else { t.max(need) }
 }
 
+/// docs/plans/2026-12-11/06 item 2 (`ride_pair_pace`): the frames of the one floor a riding partner's rider copy and
+/// its horse copy share.
+pub const RIDE_PAIR_FRAMES: u8 = 3;
+
+/// The time base of one copy of a riding pair (pure). The game's chases move a copy by error / (slack x time base) a
+/// second (the player chase's slack [`CHASE_SLACK`], the enemy chase's [`ENEMY_CHASE_SLACK`]), so a copy whose own slack
+/// is `slack_self` gets at least `frames` x the nominal frame time ([`chase_time`]'s) times `slack_other` / `slack_self`:
+/// both copies then close the same share of their error each frame. The rider's own floor `error` / [`RIDER_SPEED`]
+/// stays (0 for the horse, whose hook has no error). Left to the game (`t` unchanged): a time base that is not a finite
+/// number, is <= 0 or over [`SNAP_TIME`]; `frames` 0; a slack that is not a finite positive number; an error that would
+/// need more than [`SNAP_TIME`] at [`RIDER_SPEED`] (a real jump, which the game snaps).
+pub fn ride_pair_time(t: f32, dt_ewma: f32, frames: u8, slack_self: f32, slack_other: f32, error: f32) -> f32 {
+    if frames == 0 || !t.is_finite() || t <= 0.0 || t > SNAP_TIME {
+        return t;
+    }
+    if !(slack_self.is_finite() && slack_self > 0.0 && slack_other.is_finite() && slack_other > 0.0) {
+        return t;
+    }
+    let need = if error.is_finite() && error > 0.0 { error / RIDER_SPEED } else { 0.0 };
+    if need > SNAP_TIME {
+        return t;
+    }
+    let nominal = if dt_ewma.is_finite() && dt_ewma > 0.0 { dt_ewma.clamp(FRAME_MIN, FRAME_MAX) } else { FRAME_MIN };
+    t.max(f32::from(frames) * nominal * slack_other / slack_self).max(need)
+}
+
+/// The riding line's bucket of the gap between two applies of the ridden horse's 0x04 records (pure): 0 under 25 ms
+/// (every frame at 60 a second), 1 under 50 ms, 2 under 100 ms, 3 longer.
+pub fn ride_gap_bucket(gap_ms: u64) -> usize {
+    match gap_ms {
+        0..25 => 0,
+        25..50 => 1,
+        50..100 => 2,
+        _ => 3,
+    }
+}
+
+/// The rider copy's offset on its horse copy (pure): `rider - horse` as (fore-aft along the level direction of
+/// `forward`, sideways (positive towards +z when heading +x), vertical); `None` when `forward` has no level length or a value
+/// is not finite. Y is up, as in the game's positions.
+pub fn ride_offset(rider: [f32; 3], horse: [f32; 3], forward: [f32; 3]) -> Option<[f32; 3]> {
+    let len = forward[0].hypot(forward[2]);
+    if !len.is_finite() || len < 1e-4 {
+        return None;
+    }
+    let (fx, fz) = (forward[0] / len, forward[2] / len);
+    let d = [rider[0] - horse[0], rider[1] - horse[1], rider[2] - horse[2]];
+    let out = [d[0] * fx + d[2] * fz, d[2] * fx - d[0] * fz, d[1]];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// A running mean and spread (standard deviation) of samples, for the riding pair line (pure).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MeanSpread {
+    n: u32,
+    sum: f64,
+    sum_sq: f64,
+}
+
+impl MeanSpread {
+    /// One sample (a value that is not finite is skipped).
+    pub fn add(&mut self, v: f32) {
+        if v.is_finite() {
+            self.n += 1;
+            self.sum += f64::from(v);
+            self.sum_sq += f64::from(v) * f64::from(v);
+        }
+    }
+
+    /// The samples taken.
+    pub fn count(&self) -> u32 {
+        self.n
+    }
+
+    /// (mean, spread), `None` with no sample.
+    pub fn get(&self) -> Option<(f32, f32)> {
+        if self.n == 0 {
+            return None;
+        }
+        let n = f64::from(self.n);
+        let mean = self.sum / n;
+        let var = (self.sum_sq / n - mean * mean).max(0.0);
+        Some((mean as f32, var.sqrt() as f32))
+    }
+}
+
 /// A drop of a character's HP between two reads (pure): `Some(amount)` when both reads are real HP values and the second
 /// is lower.
 pub fn hp_drop(prev: i32, now: i32) -> Option<i32> {
@@ -876,24 +962,41 @@ pub mod flip {
         Wait,
         /// The horse copy is active: run the kept mount through the game's own receive.
         Replay,
-        /// [`MOUNT_WAIT_MAX`] ran out: the pending pair goes back (build 25's order).
+        /// [`MOUNT_WAIT_MAX`] ran out with the pending pair as the game stored it: nothing to do (build 25's order).
         GiveUp,
+        /// [`MOUNT_WAIT_MAX`] ran out with the pending pair cleared (`mount_plays_jump`): it is stored again, so the
+        /// game links the pair itself once the horse is active (build 27's order).
+        Restore,
         /// The rider or its horse is gone, or the rider is linked already (a new mount or the game's own): forget it.
         Drop,
     }
 
     /// A kept mount after `since` (pure): `present` = the rider is still in this frame's player set with the same horse,
-    /// `linked` = its ride node is in a rider state already.
-    pub fn mount_wait_step(since: Duration, present: bool, linked: bool, horse_active: bool) -> MountStep {
+    /// `linked` = its ride node is in a rider state already, `pair_cleared` = this wait cleared the game's pending pair.
+    pub fn mount_wait_step(since: Duration, present: bool, linked: bool, horse_active: bool, pair_cleared: bool) -> MountStep {
         if !present || linked {
             MountStep::Drop
         } else if horse_active {
             MountStep::Replay
         } else if since >= MOUNT_WAIT_MAX {
-            MountStep::GiveUp
+            if pair_cleared { MountStep::Restore } else { MountStep::GiveUp }
         } else {
             MountStep::Wait
         }
+    }
+
+    /// docs/plans/2026-12-11/06 item 3 (`mount_plays_jump`): whether a kept mount clears the game's pending
+    /// straight-into-the-saddle pair now (pure). `kept_kind3` = a kept mount waits, not replayed yet, with its horse copy
+    /// parked and the pair stored (rider pending 5); `summoned` = horse_watch's summon for this pending mount has run
+    /// (the summon is only made while the pair is stored, so the pair is cleared after it, never before).
+    pub fn parked_mount_clear(switch_on: bool, kept_kind3: bool, summoned: bool) -> bool {
+        switch_on && kept_kind3 && summoned
+    }
+
+    /// The mount-wait line's words for a rider linked before the replay (pure): with the pair cleared, something other
+    /// than the game's own pending pair linked it.
+    pub fn linked_text(pair_cleared: bool) -> &'static str {
+        if pair_cleared { "with the pending pair cleared (something else linked it)" } else { "before the replay" }
     }
 
     /// When a mount's finish (kind 5) read during the wait is run after the replayed mount: as long after it as it came
@@ -1789,14 +1892,108 @@ mod tests {
     #[test]
     fn a_parked_horse_mount_waits_for_the_horse() {
         use flip::MountStep::*;
-        assert_eq!(flip::mount_wait_step(ms(120), true, false, false), Wait);
-        assert_eq!(flip::mount_wait_step(ms(120), true, false, true), Replay);
-        assert_eq!(flip::mount_wait_step(flip::MOUNT_WAIT_MAX, true, false, false), GiveUp);
-        assert_eq!(flip::mount_wait_step(ms(10), false, false, true), Drop);
-        assert_eq!(flip::mount_wait_step(ms(10), true, true, true), Drop);
+        assert_eq!(flip::mount_wait_step(ms(120), true, false, false, false), Wait);
+        assert_eq!(flip::mount_wait_step(ms(120), true, false, true, false), Replay);
+        assert_eq!(flip::mount_wait_step(flip::MOUNT_WAIT_MAX, true, false, false, false), GiveUp);
+        assert_eq!(flip::mount_wait_step(ms(10), false, false, true, false), Drop);
+        assert_eq!(flip::mount_wait_step(ms(10), true, true, true, false), Drop);
         assert!(!flip::saddle_due(ms(500), ms(800)));
         assert!(flip::saddle_due(ms(800), ms(800)));
         assert!(!flip::saddle_due(ms(0), ms(0)) && flip::saddle_due(ms(1), ms(0)));
+    }
+
+    // docs/plans/2026-12-11/06-riding-partner.md (items 2 and 3).
+
+    /// Item 3: the pair is cleared only with the switch on, for a kept mount that still waits, after the summon (the
+    /// summon is made only while the pair is stored).
+    #[test]
+    fn a_parked_mount_clears_the_pair_only_after_its_summon() {
+        assert!(flip::parked_mount_clear(true, true, true));
+        assert!(!flip::parked_mount_clear(true, true, false), "before the summon: it would never be made");
+        assert!(!flip::parked_mount_clear(false, true, true), "switch off: build 27");
+        assert!(!flip::parked_mount_clear(true, false, true), "no kept mount waiting");
+        // With the pair cleared the horse going active is a replay, not a link by the game.
+        assert_eq!(flip::mount_wait_step(ms(300), true, false, true, true), flip::MountStep::Replay);
+        assert_eq!(flip::mount_wait_step(ms(300), true, false, false, true), flip::MountStep::Wait);
+    }
+
+    /// Item 3: a wait that runs out with the pair cleared puts it back; without the clear it changes nothing.
+    #[test]
+    fn a_cleared_pair_goes_back_when_the_wait_runs_out() {
+        use flip::MountStep::*;
+        assert_eq!(flip::mount_wait_step(flip::MOUNT_WAIT_MAX, true, false, false, true), Restore);
+        assert_eq!(flip::mount_wait_step(flip::MOUNT_WAIT_MAX + ms(500), true, false, false, true), Restore);
+        assert_eq!(flip::mount_wait_step(flip::MOUNT_WAIT_MAX, true, false, false, false), GiveUp);
+        assert_eq!(flip::mount_wait_step(flip::MOUNT_WAIT_MAX - ms(1), true, false, false, true), Wait);
+        // An active horse at the cap is still replayed.
+        assert_eq!(flip::mount_wait_step(flip::MOUNT_WAIT_MAX, true, false, true, true), Replay);
+    }
+
+    /// Item 3: a rider linked while the pair is cleared is dropped like any link, and the line says the pair was
+    /// cleared; a gone rider is dropped either way.
+    #[test]
+    fn a_link_with_the_pair_cleared_is_dropped_and_said() {
+        use flip::MountStep::*;
+        assert_eq!(flip::mount_wait_step(ms(200), true, true, true, true), Drop);
+        assert_eq!(flip::mount_wait_step(ms(200), true, true, false, true), Drop);
+        assert_eq!(flip::mount_wait_step(ms(200), false, false, true, true), Drop);
+        assert!(flip::linked_text(true).contains("pending pair cleared"));
+        assert_eq!(flip::linked_text(false), "before the replay");
+    }
+
+    /// Item 2: the rider (player chase, slack 1.05) and the horse (enemy chase, slack 1.1) get time bases whose slack x
+    /// time base is the same, so both close the same share of their error each frame; the rider keeps error / 18 m/s.
+    #[test]
+    fn rider_and_horse_get_the_same_effective_lag() {
+        let dt = 1.0 / 60.0;
+        let rider = ride_pair_time(0.016, dt, RIDE_PAIR_FRAMES, CHASE_SLACK, ENEMY_CHASE_SLACK, 0.5);
+        let horse = ride_pair_time(0.016, dt, RIDE_PAIR_FRAMES, ENEMY_CHASE_SLACK, ENEMY_CHASE_SLACK, 0.0);
+        assert!((horse - 3.0 / 60.0).abs() < 1e-6, "horse {horse}");
+        assert!((rider * CHASE_SLACK - horse * ENEMY_CHASE_SLACK).abs() < 1e-6, "rider {rider} horse {horse}");
+        assert!(rider > horse);
+        // A larger time base already there is kept; a large error still raises the rider to error / 18.
+        assert_eq!(ride_pair_time(0.5, dt, RIDE_PAIR_FRAMES, CHASE_SLACK, ENEMY_CHASE_SLACK, 1.0), 0.5);
+        let big = ride_pair_time(0.016, dt, RIDE_PAIR_FRAMES, CHASE_SLACK, ENEMY_CHASE_SLACK, 9.0);
+        assert!((big - 0.5).abs() < 1e-6 && 9.0 / big <= SNAP_SPEED);
+        // At 30 frames a second the floor is three 30 fps frames.
+        let slow = ride_pair_time(0.016, 1.0 / 30.0, RIDE_PAIR_FRAMES, ENEMY_CHASE_SLACK, ENEMY_CHASE_SLACK, 0.0);
+        assert!((slow - 0.1).abs() < 1e-6);
+        // Off (0 frames) and unusable slacks change nothing.
+        assert_eq!(ride_pair_time(0.016, dt, 0, CHASE_SLACK, ENEMY_CHASE_SLACK, 0.5), 0.016);
+        assert_eq!(ride_pair_time(0.016, dt, RIDE_PAIR_FRAMES, 0.0, ENEMY_CHASE_SLACK, 0.5), 0.016);
+    }
+
+    /// Item 2: a jump that would need more than 2 s at 18 m/s, a time base of 0 or less, over 2 s or not a number is
+    /// left as it is, so the game's own snap decides.
+    #[test]
+    fn a_real_jump_is_still_left_to_the_game() {
+        let dt = 1.0 / 60.0;
+        assert_eq!(ride_pair_time(0.016, dt, RIDE_PAIR_FRAMES, CHASE_SLACK, ENEMY_CHASE_SLACK, 144.0), 0.016);
+        assert_eq!(ride_pair_time(0.016, dt, RIDE_PAIR_FRAMES, CHASE_SLACK, ENEMY_CHASE_SLACK, 37.0), 0.016);
+        assert!(ride_pair_time(0.016, dt, RIDE_PAIR_FRAMES, CHASE_SLACK, ENEMY_CHASE_SLACK, 35.0) > 1.9);
+        assert_eq!(ride_pair_time(0.0, dt, RIDE_PAIR_FRAMES, CHASE_SLACK, ENEMY_CHASE_SLACK, 1.0), 0.0);
+        assert_eq!(ride_pair_time(-1.0, dt, RIDE_PAIR_FRAMES, CHASE_SLACK, ENEMY_CHASE_SLACK, 1.0), -1.0);
+        assert_eq!(ride_pair_time(2.5, dt, RIDE_PAIR_FRAMES, CHASE_SLACK, ENEMY_CHASE_SLACK, 1.0), 2.5);
+        assert!(ride_pair_time(f32::NAN, dt, RIDE_PAIR_FRAMES, CHASE_SLACK, ENEMY_CHASE_SLACK, 1.0).is_nan());
+    }
+
+    /// Item 2's lines: the rider's offset on the horse along the horse's heading, the gap buckets, mean and spread.
+    #[test]
+    fn the_riding_pair_line_splits_the_offset_and_buckets_the_gaps() {
+        let o = ride_offset([1.0, 1.2, 0.5], [0.0, 0.0, 0.0], [2.0, 0.3, 0.0]).expect("level heading");
+        assert!((o[0] - 1.0).abs() < 1e-6 && (o[1] - 0.5).abs() < 1e-6 && (o[2] - 1.2).abs() < 1e-6, "{o:?}");
+        let s = ride_offset([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("level heading");
+        assert!((s[1] - 1.0).abs() < 1e-6 && s[0].abs() < 1e-6, "{s:?}");
+        assert_eq!(ride_offset([1.0; 3], [0.0; 3], [0.0, 1.0, 0.0]), None, "no level heading");
+        assert_eq!([0, 24, 25, 49, 50, 99, 100, 5000].map(ride_gap_bucket), [0, 0, 1, 1, 2, 2, 3, 3]);
+        let mut m = MeanSpread::default();
+        assert_eq!(m.get(), None);
+        for v in [1.0, 3.0, f32::NAN] {
+            m.add(v);
+        }
+        assert_eq!(m.count(), 2);
+        let (mean, spread) = m.get().expect("two samples");
+        assert!((mean - 2.0).abs() < 1e-6 && (spread - 1.0).abs() < 1e-6);
     }
 
     // docs/plans/2026-12-09b/07-riding-copies-in-place.md (PORT item 176).

@@ -1908,6 +1908,8 @@ mod tests {
             crate::solo_rules::KIND_REST_STORY,
             crate::solo_rules::KIND_REST_STORY_ANSWER,
             crate::boss_start::KIND_DISTANCE_START,
+            // docs/plans/2026-12-11/04 (kind 79).
+            crate::boss_intro::KIND_REST_STORY_SCENE,
         ];
         assert_eq!(KIND_POUCH, 76);
         assert!(!others.contains(&KIND_POUCH));
