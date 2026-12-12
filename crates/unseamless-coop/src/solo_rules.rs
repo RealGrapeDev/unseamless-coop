@@ -3225,7 +3225,7 @@ fn whistle_for_session(in_session: bool) {
 }
 
 /// Whether this game hosts a co-op session (lobby Host).
-fn is_host() -> bool {
+pub(crate) fn is_host() -> bool {
     crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state == LobbyState::Host)
         .unwrap_or(false)
 }
@@ -6421,7 +6421,11 @@ fn reset_quiet_now() -> bool {
 }
 
 /// Run the reset of a branch: the host publishes it to its guests, a guest follows. Returns whether it ran.
+/// Spec 2026-12-11/01 (revised): a host's reset, deferred or not, is checked against the reset-drop guard here too.
 fn run_reset(base: usize, host: bool, why: &str) -> bool {
+    if host && crate::reset_drop::skip(why) {
+        return false;
+    }
     let ran = world_reset(base, why, !host);
     if ran && host {
         crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
@@ -6470,7 +6474,7 @@ fn pending_reset_tick(base: usize, host: bool) {
     match reset_due(on && reset_busy(), idle, p.load_at, load) {
         ResetStep::Wait => {}
         ResetStep::Drop => {
-            if dropped_reset_publishes(p.host) {
+            if dropped_reset_publishes(p.host) && !crate::reset_drop::skip(p.why) {
                 // Review 2026-12-05: the host's load reset its world, but the guests' copies were not; they follow it
                 // as build 20 would have had them follow the rest reset (each guest defers it for its own scene).
                 crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);

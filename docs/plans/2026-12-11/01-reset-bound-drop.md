@@ -23,3 +23,26 @@ did not help, because each rejoin was followed by another reset. Why a reset dro
 ## Unknown
 
 The cause of the drop. The new lines give the reset reason and the gap for every drop, to narrow it next play test.
+
+## Revised after review (2026-12-12)
+
+The review of the first version found four gaps, all fixed here:
+
+- **Host-only.** A guest could skip its own instant join's reset (instant_join's `rest` called the guard on any game),
+  leaving a world its host had reset. Now `unseamless_core::reset_drop::skip_reset` takes `host`, and only the host
+  skips. All five build 27 drops followed a host reset.
+- **Per partner.** The guard was armed for any partner for the rest of the run. Now the partner linked at the reset
+  (`coop::linked_peer`) is armed; a different partner's session resets as before. A partner whose link is down, or a
+  drop where no partner was read, counts as "any" (the safe side). The armed list is kept for the run, so a closed and
+  reopened session with the same partner stays guarded.
+- **The deferred reset.** A guest's rest that waited for the host's cutscene ran through `run_reset` without the guard.
+  `run_reset` now checks it for the host, and a deferred reset dropped by a load no longer tells the guests to reset
+  while the guard holds.
+- **Telling both players.** The host sends progress kind 80 (`KIND_RESET_SKIPPED`) when it skips; a guest shows the
+  same line once: "Enemies no longer come back when you rest while you play together, to keep everyone connected."
+
+Probe (logging only): at a reset-bound drop the line lists the progress words this game queued between the reset and
+the drop (`kind@ms`), the link state and whether this game hosts. The cause of the drop is still unknown.
+
+Tests: a guest never skips; an unbound drop never arms; arming is per partner; an unknown partner arms for any; arming
+survives a session reopen.

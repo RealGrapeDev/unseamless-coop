@@ -2254,6 +2254,8 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         // docs/plans/2026-12-11/04 (append-only, kind 79): a guest's own 950 asks the host for its scene's 0x68 (live
         // switch `rest_story_scene_ask`; the host decides with its own switch).
         crate::boss_intro::KIND_REST_STORY_SCENE => crate::boss_intro::on_rest_story_scene(e.from, e.id, &e.who),
+        // docs/plans/2026-12-11/01 revised (append-only, kind 80): the host skipped a world reset (reset-drop guard).
+        crate::reset_drop::KIND_RESET_SKIPPED => crate::reset_drop::on_reset_skipped(),
         crate::instant_join::KIND_REST => crate::instant_join::on_rest(&e.who),
         crate::ending::KIND_ENDING => crate::ending::on_host_ending(e.id, &e.who),
         crate::grace_map::KIND_GRACE_MAP => crate::grace_map::on_host_group(e.id, &e.who),

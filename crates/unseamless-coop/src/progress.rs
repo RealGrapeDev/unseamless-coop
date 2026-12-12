@@ -37,6 +37,8 @@ fn wakes_driver(kind: u8) -> bool {
 
 /// Game thread: report a piece of progress made by this game's player `who`.
 pub fn report(kind: u8, id: u32, who: String) {
+    // Spec 2026-12-11/01 (revised): the reset-drop probe lists the words queued in the second after a world reset.
+    crate::reset_drop::note_sent(kind);
     if let Ok(mut q) = OUTGOING.lock()
         && q.len() < MAX_QUEUED
     {

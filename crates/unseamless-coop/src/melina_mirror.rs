@@ -1888,6 +1888,8 @@ mod tests {
             crate::spirit_share::KIND_SPIRIT_RECORD,
             // docs/plans/2026-12-11/04 (kind 79).
             crate::boss_intro::KIND_REST_STORY_SCENE,
+            // docs/plans/2026-12-11/01 revised (kind 80).
+            crate::reset_drop::KIND_RESET_SKIPPED,
         ];
         assert!(!taken.contains(&KIND_MELINA_ANIM));
         assert_eq!(EVENT_ANIM_PROLOGUE.len(), 16);
