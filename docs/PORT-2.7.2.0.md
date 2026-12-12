@@ -10387,3 +10387,42 @@ below).
       `session_probe::last_load_end_ms`; logged once.
     - **Tests.** `unseamless_core::boss_reward::tests::a_guests_reward_waits_for_its_load_or_a_minute`.
     - **Still unknown:** whether a copy given after the load always shows and closes.
+
+186-189 were revised on 2026-12-12 after review (stamp `[defaults 2026-12-11b]`); each spec has a "Revised after
+review" section. 186: host-only, armed per partner, the deferred reset checked, the guests told (progress kind 80), a
+probe of the words sent after a reset. 187: any living HP, HP 0 written every frame for up to 2 s, then the game's own
+scene. 189: remembrances and gifts held too, held through a fight, one clock, a 180 s cap and a release line.
+
+190. **Melina: the host sends the scene of a guest's own event 950 (2026-12-11, built, NOT run in game; spec
+    docs/plans/2026-12-11/04-guest-rest-story-scene.md, live switch 241 `rest_story_scene_ask`, on).**
+    - **Research (logs only).** Torrent grace: the guest's own 950 waited for a 0x68 the host never sends for it.
+    - **Built.** The guest asks with progress kind 79 once its 950 wait is stored; the host sends 0x68 without playing,
+      then 0x66 at the guest's start word or 5 s after, and relays the guest's skip as 0x39. One guest only.
+    - **Still unknown:** whether the early 0x66 frees the scene's end; what held the player in the grace.
+191. **Cutscenes: no start-stall close once a scene was seen started (2026-12-11, built, NOT run in game; live switch
+    242 `start_stall_after_start`, on).** R5 closed a started scene at 0x621 after 10.8 s; now it never closes one it
+    saw start. Tests in `unseamless_core::cutscene`.
+192. **Melina removed in full (2026-12-12, built, NOT run in game; spec docs/plans/2026-12-11/05-melina-full-remove.md,
+    live switch 243 `melina_full_remove`, on).** The Roundtable grace bug (item 7). This game's own Melina after her 129
+    and a let-go mirror are removed through the controller's Remove step when not idle 5 s after the dismiss; this
+    game's own Melina standing at the session's end is removed before the in-place switch home. A press answered 0
+    lists the Melina controllers. **Still unknown:** whether the stale button candidate is Melina's (the candidate list
+    is not read).
+193. **Torrent: a parked horse's mount plays the jump-on (2026-12-11, built, NOT run in game; spec
+    docs/plans/2026-12-11/06-riding-partner.md, live switch 244 `mount_plays_jump`, on).** Root cause: the pending 5/6
+    pair was left in place, so the game linked rider and horse before the replay. It is cleared after the summon and put
+    back on a give-up or a failed replay (needs 223 `mount_after_horse`).
+194. **Torrent: a riding partner and its horse share one pace (2026-12-11, built, NOT run in game; same spec, live
+    switch 245 `ride_pair_pace`, on).** A 3-frame floor for the ridden horse and its rider, with "riding pair" and
+    "rider error" lines. Medium-low confidence that separate paces caused the stutter.
+195. **Gostoc's gate opens for the guest (2026-12-11, built, NOT run in game; spec
+    docs/plans/2026-12-11/07-guest-approach-gate.md, live switch 246 `guest_approach_triggers`, on).** Root cause:
+    event 10003734 tests entity 10000 (the host) only. The approach test also counts a living partner copy inside
+    region 10002710 in the event's block.
+196. **Godrick: a boss stuck on the host while the partner hits it is replanned (2026-12-11, built, NOT run in game;
+    spec docs/plans/2026-12-11/08-boss-target-share.md, live switch 247 `boss_target_share`, on).** Cause unknown;
+    after 20 s on the host with 3 or more partner hits, a clear and replan, at most every 20 s and 6 times a fight.
+197. **Chapel: effect 4290 vetoed with the immortality skip (2026-12-12, built, NOT run in game; spec
+    docs/plans/2026-12-11/02-chapel-floor-kill.md revised, live switch 248 `chapel_4290_veto`, on).** Builds 26 and 27
+    each turned one candidate floor off and the host was held at 1 HP both times. Build 26's byte-checked `ret` veto is
+    back, under `boss_rules::loss_veto_ok`. **Still unknown:** whether 4290 is the second floor.
