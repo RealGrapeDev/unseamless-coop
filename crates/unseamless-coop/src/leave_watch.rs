@@ -1252,6 +1252,10 @@ fn press_probe(now: Instant, in_session: bool) {
         if crate::door_watch::take_line(&PROBE_LINES, PROBE_LINES_MAX, "grace_gate press lines") {
             let block = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| wcm.main_player.as_ref().map(|p| i32::from(p.current_block_id) as u32)).flatten();
             log::info!("{}", press_probe_text(entity, dist, block, asked));
+            // docs/plans/2026-12-11/05 (`melina_full_remove`): an answer 0 (or none) lists the Melina controllers known.
+            if crate::solo_rules::live_melina_full_remove() && asked.is_none_or(|(_, _, a)| a == 0) {
+                log::info!("grace_gate: press answered 0 - Melina controllers: {}", crate::melina_mirror::controllers_text());
+            }
         }
     }
     let down = crate::travel::use_button_down();

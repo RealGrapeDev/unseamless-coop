@@ -70,7 +70,8 @@ use eldenring::cs::{
 use fromsoftware_shared::Subclass;
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::melina_mirror::{
-    self as rules, AnimDrop, AnimMsg, Arm, Create, FirstShow, Hide, Own, Own128, Ready, RemoveStep, Show, Spot, Teardown, Unarmed, Via,
+    self as rules, AnimDrop, AnimMsg, Arm, Create, FirstShow, FullRemove, Hide, Own, Own128, Ready, RemoveStep, Show, Spot, Teardown, Unarmed,
+    Via,
 };
 
 use crate::talk_sync::{
@@ -317,6 +318,17 @@ struct Leftover {
     last_update: Instant,
 }
 
+/// docs/plans/2026-12-11/05 (`melina_full_remove`): a dismissed Melina watched until her controller is idle (this game's
+/// own after her 129, or a let-go mirror), removed through the Remove step when it is not idle in
+/// [`rules::FULL_REMOVE_AFTER`]; `at` is the dismiss.
+struct Dismissed {
+    ctrl: usize,
+    ti: usize,
+    load: u32,
+    at: Instant,
+    what: &'static str,
+}
+
 #[derive(Default)]
 struct St {
     seq: u32,
@@ -325,6 +337,10 @@ struct St {
     pending: Vec<Pending>,
     mirror: Option<Mirror>,
     leftover: Option<Leftover>,
+    /// docs/plans/2026-12-11/05: this game's own Melina after her 129 (watched to idle), and the one that stood at the
+    /// session's end (removed by an in-place switch).
+    own_dismissed: Option<Dismissed>,
+    own_left: Option<Leftover>,
     /// (origin, seq) armed here or handed over: never armed again.
     done: Vec<(u64, u32)>,
     relayed: Vec<(u8, u64, u32, Instant)>,
@@ -845,7 +861,15 @@ fn gesture_step(m: &mut Mirror, ctrl: usize, now: Instant) {
 }
 
 fn busy_now(st: &St) {
-    BUSY.store(st.sent.is_some() || !st.pending.is_empty() || st.mirror.is_some() || st.leftover.is_some(), Ordering::Relaxed);
+    BUSY.store(
+        st.sent.is_some()
+            || !st.pending.is_empty()
+            || st.mirror.is_some()
+            || st.leftover.is_some()
+            || st.own_dismissed.is_some()
+            || st.own_left.is_some(),
+        Ordering::Relaxed,
+    );
     COMING.store(!st.pending.is_empty() || st.mirror.as_ref().is_some_and(|m| m.her_script.is_none()), Ordering::Relaxed);
     let grace = st.mirror.as_ref().map(|m| m.ti).or(st.sent.as_ref().map(|s| s.ti)).unwrap_or(0);
     GRACE_TI.store(grace, Ordering::Relaxed);
@@ -896,6 +920,7 @@ fn update(_script: usize, ti: usize, key: (i32, u32)) {
     // The instance's controller is read only for the instances this module follows (and a pending SHOW's script).
     sender_update(st, ti, load, now);
     leftover_update(st, ti, load, now);
+    own_update(st, ti, load, now);
     if (key.0, key.1) == (rules::MELINA_TALK_ESD, rules::MELINA_TALK_BLOCK)
         && let Some(m) = st.mirror.as_mut()
         && m.created.is_some()
@@ -949,7 +974,124 @@ fn leftover_update(st: &mut St, ti: usize, load: u32, now: Instant) {
     if ctrl != l.ctrl || (peek::<u32>(ctrl + CTRL_STATE) == 0 && peek::<usize>(ctrl + CTRL_SPAWNED) == 0) {
         line("melina_mirror: the let-go mirror is gone (her dismiss ran)");
         st.leftover = None;
+        return;
     }
+    // docs/plans/2026-12-11/05: a let-go mirror is kept HIDE_WAIT after its hide; with `melina_full_remove` it is removed
+    // from its script's next update (this player out of her range would otherwise keep her half-dismissed).
+    if crate::solo_rules::live_melina_full_remove() {
+        let (state, spawned, asked) = ctrl_read(ctrl);
+        if let Some(step) = full_remove_now(state, spawned, asked, rules::FULL_REMOVE_AFTER) {
+            remove_now(ctrl, step, "the let-go mirror");
+            st.leftover = None;
+        }
+    }
+}
+
+/// The controller's state, character and spawn request.
+fn ctrl_read(ctrl: usize) -> (u32, bool, bool) {
+    (peek::<u32>(ctrl + CTRL_STATE), peek::<usize>(ctrl + CTRL_SPAWNED) != 0, peek::<u8>(ctrl + CTRL_SPAWN_ASKED) != 0)
+}
+
+/// The Remove step due now, if any ([`rules::full_remove_step`] with the switch on).
+fn full_remove_now(state: u32, spawned: bool, asked: bool, since: Duration) -> Option<RemoveStep> {
+    match rules::full_remove_step(true, state, spawned, asked, since) {
+        FullRemove::Remove(step) => Some(step),
+        FullRemove::Done | FullRemove::Wait => None,
+    }
+}
+
+/// Runs the Remove step (or takes the spawn request back) on a controller whose talk script is updating now, on this
+/// thread (the Remove step is safe outside the controller's own update: research, PORT item 132).
+fn remove_now(ctrl: usize, step: RemoveStep, what: &str) {
+    let base = BASE.load(Ordering::Relaxed);
+    let (state, spawned, _) = ctrl_read(ctrl);
+    match step {
+        RemoveStep::Remove if base != 0 && code_reads(base + TALK_CHR_REMOVE_OFFSET, &TALK_CHR_REMOVE_PROLOGUE) => {
+            // SAFETY: the controller's own byte-checked Remove step `(controller)`, on the game thread, from the update of
+            // the talk script that owns this controller (alive while it updates).
+            unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(base + TALK_CHR_REMOVE_OFFSET)(ctrl) };
+            let (after, her, _) = ctrl_read(ctrl);
+            line(&format!(
+                "melina_mirror: {what} removed (state {state}, character {} -> state {after}, character {}) (melina_full_remove)",
+                if spawned { "set" } else { "null" },
+                if her { "set" } else { "null" }
+            ));
+        }
+        RemoveStep::Remove => line(&format!("melina_mirror: {what} not removed: the Remove step does not read as expected")),
+        RemoveStep::TakeBack => {
+            // SAFETY: the same live controller's spawn request byte (command 128 sets it), on the thread updating it.
+            unsafe { ((ctrl + CTRL_SPAWN_ASKED) as *mut u8).write_volatile(0) };
+            line(&format!("melina_mirror: {what}: spawn request taken back (melina_full_remove)"));
+        }
+        RemoveStep::Nothing => {}
+    }
+}
+
+/// docs/plans/2026-12-11/05: this game's own dismissed Melina, from her grace talk script's update: watched until her
+/// controller is idle, removed when it is not idle [`rules::FULL_REMOVE_AFTER`] after her 129. The one left standing at
+/// the session's end only has its update time kept (for the in-place switch's freshness test) until it is idle.
+fn own_update(st: &mut St, ti: usize, load: u32, now: Instant) {
+    if let Some(d) = st.own_dismissed.as_ref()
+        && d.ti == ti
+        && d.load == load
+    {
+        let ctrl = peek::<usize>(ti + TI_CONTROLLER);
+        let (ctrl_was, at, what) = (d.ctrl, d.at, d.what);
+        if ctrl != ctrl_was {
+            st.own_dismissed = None;
+        } else {
+            let (state, spawned, asked) = ctrl_read(ctrl);
+            match rules::full_remove_step(crate::solo_rules::live_melina_full_remove(), state, spawned, asked, now.saturating_duration_since(at)) {
+                FullRemove::Done => st.own_dismissed = None,
+                FullRemove::Wait => {}
+                FullRemove::Remove(step) => {
+                    remove_now(ctrl, step, what);
+                    st.own_dismissed = None;
+                }
+            }
+        }
+    }
+    if let Some(l) = st.own_left.as_mut()
+        && l.ti == ti
+        && l.load == load
+    {
+        l.last_update = now;
+        let ctrl = peek::<usize>(ti + TI_CONTROLLER);
+        let (state, spawned, _) = ctrl_read(ctrl);
+        if ctrl != l.ctrl || (state == 0 && !spawned) {
+            st.own_left = None;
+        }
+    }
+}
+
+/// leave_watch's press probe (docs/plans/2026-12-11/05): the Melina controllers this module knows, for a grace press
+/// whose env 56 answered 0 ("none" when it follows none).
+pub(crate) fn controllers_text() -> String {
+    let Ok(guard) = ST.try_lock() else { return "busy".into() };
+    let Some(st) = guard.as_ref() else { return "none".into() };
+    let mut parts = Vec::new();
+    let mut one = |what: &str, ctrl: usize| {
+        if ctrl >= 0x10000 {
+            let (state, spawned, asked) = ctrl_read(ctrl);
+            parts.push(format!("{what} {ctrl:#x} state {state} character {} asked {}", if spawned { "set" } else { "null" }, u8::from(asked)));
+        }
+    };
+    if let Some(s) = st.sent.as_ref() {
+        one("own", s.ctrl);
+    }
+    if let Some(m) = st.mirror.as_ref() {
+        one("mirror", m.ctrl);
+    }
+    if let Some(l) = st.leftover.as_ref() {
+        one("let-go mirror", l.ctrl);
+    }
+    if let Some(d) = st.own_dismissed.as_ref() {
+        one("own dismissed", d.ctrl);
+    }
+    if let Some(l) = st.own_left.as_ref() {
+        one("own left at session end", l.ctrl);
+    }
+    if parts.is_empty() { "none".into() } else { parts.join("; ") }
 }
 
 fn sender_update(st: &mut St, ti: usize, load: u32, now: Instant) {
@@ -1519,6 +1661,12 @@ pub(crate) fn on_129(rcx: usize, state: u32, anim: i32, seconds: f32) -> bool {
     let Some(st) = guard.as_mut() else { return false };
     if st.sent.as_ref().is_some_and(|s| s.ctrl == rcx) {
         let t = st.sent.as_ref().map_or(0.0, |s| s.at.elapsed().as_secs_f32());
+        // docs/plans/2026-12-11/05: her controller is watched until it is idle again (removed if it is not, in 5 s).
+        if crate::solo_rules::live_melina_full_remove()
+            && let Some(s) = st.sent.as_ref()
+        {
+            st.own_dismissed = Some(Dismissed { ctrl: s.ctrl, ti: s.ti, load: s.load, at: Instant::now(), what: "this game's own dismissed Melina" });
+        }
         send_hide(st, anim, seconds, &format!("her 129 after {t:.0} s"));
         busy_now(st);
     }
@@ -1594,6 +1742,14 @@ fn frame() {
         }
     }
     if lobby.is_none() {
+        // docs/plans/2026-12-11/05: this game's own Melina standing at the session's end is kept for the in-place
+        // switch's Remove (build 27: the guest's stood through the switch home).
+        if crate::solo_rules::live_melina_full_remove()
+            && let Some(s) = st.sent.as_ref()
+            && s.created
+        {
+            st.own_left = Some(Leftover { ctrl: s.ctrl, ti: s.ti, load: s.load, last_update: s.last_update });
+        }
         drop_sent(st);
         st.pending.clear();
         // The session's end: a mirror is hidden below through the game's own 129 from her script's next update (where
@@ -1645,6 +1801,12 @@ fn frame() {
     }
     if st.leftover.as_ref().is_some_and(|l| l.load != load) {
         st.leftover = None;
+    }
+    if st.own_left.as_ref().is_some_and(|l| l.load != load) {
+        st.own_left = None;
+    }
+    if st.own_dismissed.as_ref().is_some_and(|d| d.load != load) {
+        st.own_dismissed = None;
     }
     st.pending.retain(|p| now.saturating_duration_since(p.last_beat) < rules::STALE);
     let why = rules::unseen_reason(st.mirror.as_ref().map(|m| m.hide.is_some()));
@@ -1768,41 +1930,53 @@ pub(crate) fn remove_before_switch() {
         let Some(st) = guard.as_mut() else { return };
         // The mirror, else a let-go one whose character may still stand.
         let found = st.mirror.as_ref().map(|m| (m.ctrl, m.ti, m.load, m.last_update)).or(st.leftover.as_ref().map(|l| (l.ctrl, l.ti, l.load, l.last_update)));
-        let Some((ctrl, ti, load, last_update)) = found else { return };
-        let decision = rules::teardown(true, load == crate::world_load::seq(), last_update.elapsed());
-        forget_mirror(st);
-        st.leftover = None;
+        // docs/plans/2026-12-11/05: this game's own Melina that stood at the session's end goes too.
+        let own = st.own_left.take().filter(|_| rules::switch_removes_own(crate::solo_rules::live_melina_full_remove(), true));
+        st.own_dismissed = None;
+        if found.is_some() {
+            forget_mirror(st);
+            st.leftover = None;
+        }
         busy_now(st);
         drop(guard);
-        let base = BASE.load(Ordering::Relaxed);
-        match decision {
-            Teardown::Remove
-                if base != 0
-                    && code_reads(base + TALK_CHR_REMOVE_OFFSET, &TALK_CHR_REMOVE_PROLOGUE)
-                    && peek::<usize>(ti + TI_CONTROLLER) == ctrl =>
-            {
-                let (state, spawned, asked) = (peek::<u32>(ctrl + CTRL_STATE), peek::<usize>(ctrl + CTRL_SPAWNED), peek::<u8>(ctrl + CTRL_SPAWN_ASKED));
-                match rules::remove_step(state, spawned != 0, asked != 0) {
-                    RemoveStep::Remove => {
-                        // SAFETY: the controller's own byte-checked Remove step `(controller)`, on the game thread, on
-                        // the controller of a talk script that updated within the last 0.5 s of this load (alive until a
-                        // load).
-                        unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(base + TALK_CHR_REMOVE_OFFSET)(ctrl) };
-                        line("melina_mirror: removed before the in-place switch");
-                    }
-                    RemoveStep::TakeBack => {
-                        // SAFETY: the same live controller's own spawn request byte (command 128 sets it; the Remove
-                        // step never clears it): armed, not created, taken back so it never creates her later.
-                        unsafe { ((ctrl + CTRL_SPAWN_ASKED) as *mut u8).write_volatile(0) };
-                        line("melina_mirror: spawn request taken back before the in-place switch (armed, not created)");
-                    }
-                    RemoveStep::Nothing => line("melina_mirror: nothing to remove before the in-place switch"),
-                }
-            }
-            Teardown::Nothing => {}
-            _ => line("melina_mirror: not touched (stale)"),
+        if let Some((ctrl, ti, load, last_update)) = found {
+            teardown_one(ctrl, ti, load, last_update, "");
+        }
+        if let Some(l) = own {
+            teardown_one(l.ctrl, l.ti, l.load, l.last_update, "this game's own Melina ");
         }
     }));
+}
+
+/// One controller's Remove before the in-place switch (its talk script updated within the last 0.5 s of this load).
+fn teardown_one(ctrl: usize, ti: usize, load: u32, last_update: Instant, what: &str) {
+    let decision = rules::teardown(true, load == crate::world_load::seq(), last_update.elapsed());
+    let base = BASE.load(Ordering::Relaxed);
+    match decision {
+        Teardown::Remove
+            if base != 0 && code_reads(base + TALK_CHR_REMOVE_OFFSET, &TALK_CHR_REMOVE_PROLOGUE) && peek::<usize>(ti + TI_CONTROLLER) == ctrl =>
+        {
+            let (state, spawned, asked) = (peek::<u32>(ctrl + CTRL_STATE), peek::<usize>(ctrl + CTRL_SPAWNED), peek::<u8>(ctrl + CTRL_SPAWN_ASKED));
+            match rules::remove_step(state, spawned != 0, asked != 0) {
+                RemoveStep::Remove => {
+                    // SAFETY: the controller's own byte-checked Remove step `(controller)`, on the game thread, on
+                    // the controller of a talk script that updated within the last 0.5 s of this load (alive until a
+                    // load).
+                    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(base + TALK_CHR_REMOVE_OFFSET)(ctrl) };
+                    line(&format!("melina_mirror: {what}removed before the in-place switch"));
+                }
+                RemoveStep::TakeBack => {
+                    // SAFETY: the same live controller's own spawn request byte (command 128 sets it; the Remove
+                    // step never clears it): armed, not created, taken back so it never creates her later.
+                    unsafe { ((ctrl + CTRL_SPAWN_ASKED) as *mut u8).write_volatile(0) };
+                    line(&format!("melina_mirror: {what}spawn request taken back before the in-place switch (armed, not created)"));
+                }
+                RemoveStep::Nothing => line(&format!("melina_mirror: {what}nothing to remove before the in-place switch")),
+            }
+        }
+        Teardown::Nothing => {}
+        _ => line(&format!("melina_mirror: {what}not touched (stale)")),
+    }
 }
 
 /// From flag_sync's setter (probe, spec 2026-12-07c/07 research 4): a Talk flag set while the mirrored Melina's own talk

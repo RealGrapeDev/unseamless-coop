@@ -207,6 +207,44 @@ pub fn remove_step(state: u32, spawned: bool, spawn_asked: bool) -> RemoveStep {
     }
 }
 
+/// docs/plans/2026-12-11/05-melina-full-remove.md (live switch `melina_full_remove`): a dismissed Melina (her 129) whose
+/// controller is not back to idle (state None, no character) this long after the dismiss is removed through the
+/// controller's own Remove step. Her dismiss animation lasts 1.4 s; build 27's mirrors were idle 1.4 s after it.
+pub const FULL_REMOVE_AFTER: Duration = Duration::from_secs(5);
+
+/// One step of a dismissed Melina's watch (pure), from her grace talk script's update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullRemove {
+    /// Her controller is idle: the dismiss finished (the watch ends).
+    Done,
+    /// Still dismissing: wait.
+    Wait,
+    /// Still not idle after [`FULL_REMOVE_AFTER`]: the Remove step (or the request taken back), then the watch ends.
+    Remove(RemoveStep),
+}
+
+/// The watch's step (pure): `switch_on` (`melina_full_remove`), the controller's state and character, its spawn
+/// request, and the time since the dismiss. Off: only `Done` / `Wait` (build 27: the game's own dismiss alone).
+pub fn full_remove_step(switch_on: bool, state: u32, spawned: bool, spawn_asked: bool, since_dismiss: Duration) -> FullRemove {
+    if state == 0 && !spawned {
+        return FullRemove::Done;
+    }
+    if !switch_on || since_dismiss < FULL_REMOVE_AFTER {
+        return FullRemove::Wait;
+    }
+    match remove_step(state, spawned, spawn_asked) {
+        RemoveStep::Nothing => FullRemove::Done,
+        step => FullRemove::Remove(step),
+    }
+}
+
+/// Whether an in-place world switch also removes this game's own Melina that stood at the session's end (pure; the
+/// mirror and a let-go mirror are removed as before). Build 27 never removed the own one: the guest's Melina at
+/// Stormveil's grace (22:57:26) stood through the switch home and was dismissed there 9 s later.
+pub fn switch_removes_own(switch_on: bool, own_left: bool) -> bool {
+    switch_on && own_left
+}
+
 /// A hidden mirror whose dismiss has not finished in this long is let go (pure; review fix): her controller steps only
 /// inside its talk script's distance gate, so a receiver who walked out of range would keep the mirror (and every new
 /// SHOW waiting behind it) until the next load. The game finishes the stored dismiss when this player comes back.
@@ -1442,5 +1480,23 @@ mod tests {
             let off = place_here(Some(mixed), Some(her), [0.0; 3], None, GAME_POS, GAME_ROT).0;
             assert!((dist([off[0], off[1], off[2]], want) - 0.4).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn a_dismissed_melina_is_removed_after_five_seconds() {
+        let at = |s: u64| Duration::from_secs(s);
+        assert_eq!(full_remove_step(true, 0, false, false, at(1)), FullRemove::Done, "idle: the dismiss finished");
+        assert_eq!(full_remove_step(true, 3, true, false, at(1)), FullRemove::Wait, "still in her dismiss");
+        assert_eq!(full_remove_step(true, 3, true, false, at(6)), FullRemove::Remove(RemoveStep::Remove));
+        assert_eq!(full_remove_step(true, 0, false, true, at(6)), FullRemove::Done, "idle with a request: idle wins");
+        assert_eq!(full_remove_step(true, 2, false, false, at(6)), FullRemove::Done, "no character, nothing asked");
+        assert_eq!(full_remove_step(false, 3, true, false, at(60)), FullRemove::Wait, "switch off: build 27");
+    }
+
+    #[test]
+    fn the_switch_removes_the_own_melina_too() {
+        assert!(switch_removes_own(true, true));
+        assert!(!switch_removes_own(false, true), "switch off: build 27");
+        assert!(!switch_removes_own(true, false), "nothing stood");
     }
 }
