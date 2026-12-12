@@ -1944,6 +1944,40 @@ fn notice(text: String) {
     crate::coop_messages::show(&text);
 }
 
+/// Remembrance and NPC gift copies held by the boss reward hold (spec 2026-12-11/03 revised).
+static REWARD_HELD: Mutex<Vec<crate::progress::ProgressEvent>> = Mutex::new(Vec::new());
+
+fn hold_reward_copy(e: &crate::progress::ProgressEvent) {
+    if let Ok(mut q) = REWARD_HELD.lock()
+        && q.len() < 32
+    {
+        log::info!(
+            "flag_sync: {} copy {} from {} held - this guest's boss reward hold is on (its item-get queue stayed stuck there in build 27)",
+            kind_name(e.kind),
+            e.id,
+            e.who
+        );
+        q.push(e.clone());
+    }
+}
+
+/// One held copy a frame once the hold lifts, through the same branch as a fresh one (it checks again what this save
+/// already has).
+fn reward_held_tick(lobby: Option<LobbyState>) {
+    let Ok(mut q) = REWARD_HELD.try_lock() else { return };
+    if q.is_empty() {
+        return;
+    }
+    // Out of a session nothing is applied; the copies stay until this game is in one again (a remembrance is not lost).
+    if !matches!(lobby, Some(LobbyState::Host | LobbyState::Client)) || crate::items_both::reward_hold_now() {
+        return;
+    }
+    let e = q.remove(0);
+    drop(q);
+    log::info!("flag_sync: held {} copy {} given now - {}", kind_name(e.kind), e.id, crate::items_both::release_now_text());
+    apply(&e, lobby);
+}
+
 /// Per frame on the game thread: apply what the other games reported, the held flags' asks, a followed reset's ask and
 /// watch, and the first-frame-at-home checks.
 pub fn tick() {
@@ -1959,6 +1993,7 @@ pub fn tick() {
         for e in events {
             apply(&e, lobby);
         }
+        reward_held_tick(lobby);
         held_tick(lobby);
         reset_tick(lobby);
         own_world_tick(lobby);
@@ -2116,6 +2151,10 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
             }
             log::info!("flag_sync: applied {} flag {} from {}", kind_name(e.kind), e.id, e.who);
         }
+        // Spec 2026-12-11/03 revised (`boss_reward_after_load`): a remembrance or NPC gift copy that comes while this
+        // guest's boss reward hold is on goes through the same item-get queue that stayed stuck in build 27 (lot 10011
+        // went first into it at Godrick): it waits with the event lots and is given (checked again) when the hold lifts.
+        KIND_GIFT | KIND_REMEMBRANCE if crate::items_both::reward_hold_now() => hold_reward_copy(e),
         // A copy of a lot this save already has is not given again (live switch `melina_share`).
         KIND_GIFT if melina_share::gift_already_here(e.id, e.from) => {}
         KIND_GIFT => {

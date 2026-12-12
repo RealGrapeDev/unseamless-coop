@@ -1087,7 +1087,7 @@ fn graces_near(near: f32) -> Vec<(u32, f32)> {
 }
 
 /// The global disables (`0x140A656D0`'s three reads), each `?` when its landmark differs or its object is missing.
-fn disables_text() -> String {
+pub(crate) fn disables_text() -> String {
     let base = BASE.load(Ordering::Relaxed);
     let byte = |ok: &AtomicU8, obj: usize, at: usize| {
         if ok.load(Ordering::Relaxed) != 1 || obj < 0x10000 { "?".to_string() } else { peek::<u8>(obj + at).to_string() }

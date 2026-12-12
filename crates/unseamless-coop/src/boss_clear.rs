@@ -43,7 +43,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
@@ -139,8 +139,11 @@ struct Watch {
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 /// When this game last saw a boss defeat (any switch; stay_connected's reason).
 static LAST_BOSS: Mutex<Option<Instant>> = Mutex::new(None);
-/// This game's load count at its last boss defeat (spec 2026-12-11/03: a guest's reward copy waits for a later load).
-static LAST_BOSS_LOAD: AtomicU32 = AtomicU32::new(0);
+/// Spec 2026-12-11/03 revised: this game's last boss defeat on net_watch's monotonic clock (0: none this run), written
+/// without a lock beside the defeat count it was seen at, so a reader never gets a new count with an old time.
+static LAST_BOSS_MS: AtomicU64 = AtomicU64::new(0);
+/// The defeat count this file's tick has seen (u32::MAX: not yet).
+static SEEN_DEFEATS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// 2026-12-08 (docs/plans/2026-12-08/01, PORT item 143): the load and time of this guest's last phantom clear skip
 /// (LeaveAction1 / BlockClear2_3 on a session guest), for boss_rules' death chain gate line (P1) and probe P5.
 static PHANTOM_CLEAR: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
@@ -450,10 +453,30 @@ fn recent_at(last: Option<Instant>, now: Instant) -> bool {
     last.is_some_and(|t| now.saturating_duration_since(t) < RECENT)
 }
 
-/// This game's last boss defeat this run: when, and the load count then (None: none, or the lock is busy).
-pub(crate) fn last_defeat() -> Option<(Instant, u32)> {
-    let at = LAST_BOSS.try_lock().ok().and_then(|g| *g)?;
-    Some((at, LAST_BOSS_LOAD.load(Ordering::Relaxed)))
+/// Marks `defeats` seen when dropped (after this tick's record of a new defeat).
+struct SeenOnDrop(u32);
+impl Drop for SeenOnDrop {
+    fn drop(&mut self) {
+        SEEN_DEFEATS.store(self.0, Ordering::Relaxed);
+    }
+}
+fn scopeguard_seen(defeats: u32) -> SeenOnDrop {
+    SeenOnDrop(defeats)
+}
+
+/// Spec 2026-12-11/03 revised: this game's last boss defeat for the reward hold (items_both.rs). A defeat the game has
+/// counted that this file's tick has not recorded yet reads as Unknown (a defeat just now: hold, never free).
+pub(crate) fn last_defeat_ms() -> unseamless_core::boss_reward::LastDefeat {
+    use unseamless_core::boss_reward::LastDefeat;
+    let counted = crate::boss_rules::BOSS_DEFEATS.load(Ordering::Relaxed);
+    let seen = SEEN_DEFEATS.load(Ordering::Relaxed);
+    if seen != u32::MAX && seen != counted {
+        return LastDefeat::Unknown;
+    }
+    match LAST_BOSS_MS.load(Ordering::Relaxed) {
+        0 => LastDefeat::None,
+        at => LastDefeat::At(at),
+    }
 }
 
 /// A boss defeat seen in the last 30 s (any thread; false when the lock is busy).
@@ -626,7 +649,7 @@ fn guest_sample(secs: f32, w: &mut Watch) {
     };
     if crate::door_watch::take_line(&SAMPLE_LINES, SAMPLE_LINES_MAX, "boss_clear: samples") {
         log::info!(
-            "boss_clear: {secs:.0} s after the boss flag — PIM+0x1A1 {} +0x1A2 {}, B28 {} B29 {} B59 {}, GDM+0x8C {} +0x8D {}, {fade}, {item_dialog}, yes/no dialog {dialog}, confirm seen {} ({confirm}) reached {reached}",
+            "boss_clear: {secs:.0} s after the boss flag — PIM+0x1A1 {} +0x1A2 {}, B28 {} B29 {} B59 {}, GDM+0x8C {} +0x8D {}, {fade}, {item_dialog}, yes/no dialog {dialog}, confirm seen {} ({confirm}) reached {reached}; {}",
             field::<u8>(pim, 0x1A1),
             field::<u8>(pim, 0x1A2),
             field::<u8>(gm, 0xB28),
@@ -635,6 +658,10 @@ fn guest_sample(secs: f32, w: &mut Watch) {
             field::<u8>(gdm, 0x8C),
             field::<u8>(gdm, 0x8D),
             yes(w.press_seen),
+            // Spec 2026-12-11/03 revised: the item-get queue frees an entry only on an action-button press; the three
+            // global action-button disables, to find what held the guest's popup after a kill in build 27 (row 0x1130's
+            // own flags are not read yet).
+            crate::leave_watch::disables_text(),
         );
     }
     w.press_seen = false;
@@ -653,12 +680,14 @@ fn frame() {
     }
     let now = Instant::now();
     let defeats = crate::boss_rules::BOSS_DEFEATS.load(Ordering::Relaxed);
+    // The time is stored (below) before the count, so a reader that sees this count also sees its time.
+    let _seen = scopeguard_seen(defeats);
     let before = w.defeats.replace(defeats);
     if before.is_some_and(|b| b != defeats) {
         if let Ok(mut last) = LAST_BOSS.try_lock() {
             *last = Some(now);
         }
-        LAST_BOSS_LOAD.store(crate::world_load::seq(), Ordering::Relaxed);
+        LAST_BOSS_MS.store(crate::net_watch::mono_ms().max(1), Ordering::Relaxed);
         let open_age = w.open.map(|(from, _)| now.saturating_duration_since(from));
         if opens_window(before, defeats, crate::solo_rules::live_boss_clear_watch(), w.windows, open_age) && lobby != Lobby::None {
             w.windows += 1;
