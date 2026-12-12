@@ -247,12 +247,18 @@ impl StartedSeen {
 
 /// R5 with switch 242 (pure): a scene whose started bit was seen (`started_seen`) is never closed with the switch on
 /// (`after_start`); otherwise [`start_stalled`] decides (off: build 27).
+///
+/// Second review (2026-12-12): a started scene still sitting there [`STARTED_STALL_CAP`] after its play started is
+/// closed after all (a bound, so a scene the host left mid-way never holds the guest for good).
 pub fn start_stall_close(v: StartView, started_seen: bool, after_start: bool) -> Option<Close> {
-    if after_start && started_seen {
+    if after_start && started_seen && v.waiting < STARTED_STALL_CAP {
         return None;
     }
     start_stalled(v)
 }
+
+/// How long a started scene may sit before R5 closes it with switch 242 on.
+pub const STARTED_STALL_CAP: Duration = Duration::from_secs(60);
 
 /// The trip-home watch: a load sitting in Finish (step 19) with no MsbLoad for this long gets a probe line a second ...
 pub const TRIP_PROBE_AFTER: Duration = Duration::from_secs(5);
@@ -470,6 +476,11 @@ mod tests {
             let close = start_stall_close(view(Role::Client, bits, at, None), started, true);
             assert_eq!(close, if at >= 4000 { Some(Close::NoEnd) } else { None });
         }
+        // A started scene still in Finish 60 s after its play started: closed after all (the bound).
+        let mut stuck = StartedSeen::default();
+        assert!(stuck.observe(9, 0xa3));
+        assert_eq!(start_stall_close(view(Role::Client, 0x621, 59_000, None), true, true), None);
+        assert!(start_stall_close(view(Role::Client, 0x621, 60_000, None), true, true).is_some(), "the 60 s bound");
         // An idle manager (bit 0 off) with 0x2 set is not a start.
         let mut idle = StartedSeen::default();
         assert!(!idle.observe(1, 0x2));

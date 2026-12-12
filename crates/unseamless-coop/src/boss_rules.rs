@@ -2228,6 +2228,9 @@ static FLOOR_KILL_LINES: AtomicU32 = AtomicU32::new(0);
 /// gave up (the load (seq + 1) whose give-up line was written).
 static FLOOR_KILL_AT: AtomicU64 = AtomicU64::new(0);
 static FLOOR_KILL_GAVE_UP: AtomicU32 = AtomicU32::new(0);
+/// Second review (2026-12-12): the load (seq + 1) whose released wipe is waiting, and since when (monotonic ms).
+static WIPE_WAIT_LOAD: AtomicU32 = AtomicU32::new(0);
+static WIPE_WAIT_AT: AtomicU64 = AtomicU64::new(0);
 
 /// This game's player's data module, the byte holding the immortality bit (None: no active player or the write is
 /// not charted).
@@ -2330,6 +2333,7 @@ pub(crate) fn scripted_loss_step() -> Option<bool> {
     let first = FLOOR_KILL_LOAD.swap(load, Ordering::Relaxed) != load;
     if first && due {
         FLOOR_KILL_AT.store(now.max(1), Ordering::Relaxed);
+        FLOOR_KILL_LINES.store(0, Ordering::Relaxed);
     }
     let since = (!first).then(|| now.saturating_sub(FLOOR_KILL_AT.load(Ordering::Relaxed)));
     if !due && first {
@@ -2374,7 +2378,18 @@ pub(crate) fn scripted_loss_step() -> Option<bool> {
         wipe::Hold::Vanilla => return None,
         wipe::Hold::Hold => (1, "held (host held, partner alive)", Some(false)),
         wipe::Hold::Release(wipe::LossEnd::Won) => (2, "released (won): the game's scene for everyone", None),
-        wipe::Hold::Release(wipe::LossEnd::Wipe) => (3, "released (wipe): waits for the wipe's load, which drops it", Some(false)),
+        wipe::Hold::Release(wipe::LossEnd::Wipe) => {
+            // Second review (2026-12-12): a wipe's load comes within seconds; no load after
+            // [`wipe::WIPE_WAIT_MAX_MS`] means the host is not really dead, so the game's own scene runs (no soft lock).
+            if WIPE_WAIT_LOAD.swap(load, Ordering::Relaxed) != load {
+                WIPE_WAIT_AT.store(now.max(1), Ordering::Relaxed);
+            }
+            if wipe::wipe_still_waits(now.saturating_sub(WIPE_WAIT_AT.load(Ordering::Relaxed))) {
+                (3, "released (wipe): waits for the wipe's load, which drops it", Some(false))
+            } else {
+                (4, "released (wipe), but no load came in 20 s: the game's own scene runs (build 27)", None)
+            }
+        }
     };
     if LOSS_STEP_LOGGED.swap(code, Ordering::Relaxed) != code && loss_line() {
         log::info!("scripted_loss: {} 2002[12] {text}", wipe::LOSS_EVENT);

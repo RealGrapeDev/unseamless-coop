@@ -13,8 +13,8 @@ did not help, because each rejoin was followed by another reset. Why a reset dro
 - Each member-disconnect line now says how long after the last reset it came. A drop within 1 s
   (`unseamless_core::reset_drop::BOUND_WINDOW_MS`) of a reset is "reset-bound" and arms the guard (a warn line).
 - Once armed, the host skips world resets (its rest, a guest's rest, an instant-join reset) while another player is in
-  the session (`skip_reset`). The guest is told once: "Resting no longer resets enemies while you play together, to
-  keep everyone connected." Each skip is logged (30 a session).
+  the session (`skip_reset`). (Superseded: see "Revised after review" below for the per-partner guard and the text
+  shown now.) Each skip is logged and reported to the guests, 30 times a run at most.
 
 ## Switch
 
@@ -46,3 +46,14 @@ the drop (`kind@ms`), the link state and whether this game hosts. The cause of t
 
 Tests: a guest never skips; an unbound drop never arms; arming is per partner; an unknown partner arms for any; arming
 survives a session reopen.
+
+## Second review (2026-12-12)
+
+- **The host's death.** The host's death publish (the guests follow the host's death reset) was not guarded. It is now:
+  `publish_host_death` asks the guard first, like the deferred drop path.
+- **Still open (design risk).** On a rejoin the guest resets its own world a few ms before the host's `on_rest` reset.
+  The guest's reset is never skipped. The build 27 drops were tied to host resets by timing only, so if the guest's own
+  reset is what drops it, the loop goes on and the guard cannot stop it. The guest's log line for a drop names the
+  guest's last reset and its gap, which tells the two apart in the next play test.
+- **Low.** The 30-line cap also caps the kind 80 reports; the on-screen line is shown once a run per game, whatever
+  role the game had when it was shown.

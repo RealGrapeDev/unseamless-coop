@@ -1087,8 +1087,8 @@ fn start_stall_frame(bits: Option<u32>) {
             log::info!("cutscene: start stall {:.1} s in state {bits:#x} (host end {end_text}) -> {what}", waiting.as_secs_f32());
         }
     };
-    if started_seen && after_start {
-        // Once per scene, only where build 27 would have closed it.
+    if started_seen && after_start && waiting < cutscene::STARTED_STALL_CAP {
+        // Once per scene, only where build 27 would have closed it (second review: up to the 60 s bound).
         if cutscene::start_stalled(view).is_some() && !st.after_start_said {
             st.after_start_said = true;
             line("left alone: its started bit (0x2) was seen earlier in this scene (start_stall_after_start)");

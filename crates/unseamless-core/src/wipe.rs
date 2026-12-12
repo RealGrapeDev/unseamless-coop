@@ -416,8 +416,8 @@ pub fn scripted_loss_held(v: LossView) -> Hold {
 /// docs/plans/2026-12-11/02-chapel-floor-kill.md (live switch `chapel_floor_kill`, PORT item 187): the host held at 1 HP
 /// although its floor is off (pure). Builds 25-27: the host reached 1 HP and stayed there with 4290 vetoed (build 26) and
 /// with the immortality 2004[12] skipped (build 27): a third floor whose source is not known. 10010030 then fires by
-/// hp==1 and its scene took both players to the graveyard. Here: with the floor off in this load, the host alive at
-/// exactly 1 HP, the boss not beaten and a partner alive, the host is put down (its HP written 0), so its death is
+/// hp==1 and its scene took both players to the graveyard. Here: with the floor off in this load, the host alive (any
+/// HP of 1 or more, see below), the boss not beaten and a partner alive, the host is put down (its HP written 0), so its death is
 /// held like any boss death while the partner fights on.
 ///
 /// Revised after review (2026-12-12): any HP of 1 or more counts (the caller is 10010030's scene instruction, asked only
@@ -457,8 +457,24 @@ pub fn floor_kill_step(due: bool, since_first_ms: Option<u64>) -> FloorKill {
 /// vetoed (pure). Builds 26 and 27 each turned one of the two candidate floors off (26: 4290; 27: the immortality
 /// 2004[12]) and the host was held at 1 HP both times; they were never both off. With both switches on, 4290 is
 /// vetoed under the same conditions as the immortality skip ([`scripted_loss_veto`]).
-pub fn chapel_4290_veto(switch_on: bool, effect: i32, from_event_script: bool, veto_ok: bool) -> bool {
-    switch_on && effect == LOSS_FLOOR_EFFECT && from_event_script && veto_ok
+///
+/// Second review (2026-12-12): only on the player entities, this game's player (10000) or the players' group (20000,
+/// the target build 25 logged for 4290 at the fight's start); 4290 on any other character still applies.
+pub fn chapel_4290_veto(switch_on: bool, effect: i32, entity: u32, from_event_script: bool, veto_ok: bool) -> bool {
+    switch_on && effect == LOSS_FLOOR_EFFECT && LOSS_FLOOR_ENTITIES.contains(&entity) && from_event_script && veto_ok
+}
+
+/// The entities a 4290 veto covers: this game's player and the players' group.
+pub const LOSS_FLOOR_ENTITIES: [u32; 2] = [IMMORTALITY_ENTITY, 20_000];
+
+/// How long a released wipe waits for its load before the game's own scene runs (ms): a wipe's load comes within
+/// seconds of the last death, so a longer wait means the host is not really dead (a floor not known), and the game's
+/// scene (build 27, both to the graveyard) is better than a soft lock (second review, 2026-12-12).
+pub const WIPE_WAIT_MAX_MS: u64 = 20_000;
+
+/// Whether a released wipe still waits for its load (pure): `since_ms` is how long it has waited.
+pub fn wipe_still_waits(since_ms: u64) -> bool {
+    since_ms <= WIPE_WAIT_MAX_MS
 }
 
 /// Whether a veto is spent (pure, the loop guard): a load came after a veto in this session with the boss not beaten
@@ -850,10 +866,19 @@ mod tests {
 
     #[test]
     fn the_4290_veto() {
-        assert!(chapel_4290_veto(true, LOSS_FLOOR_EFFECT, true, true));
-        assert!(!chapel_4290_veto(false, LOSS_FLOOR_EFFECT, true, true), "switch off: build 27");
-        assert!(!chapel_4290_veto(true, 4291, true, true), "another effect");
-        assert!(!chapel_4290_veto(true, LOSS_FLOOR_EFFECT, false, true), "another caller");
-        assert!(!chapel_4290_veto(true, LOSS_FLOOR_EFFECT, true, false), "the immortality skip's conditions not met");
+        assert!(chapel_4290_veto(true, LOSS_FLOOR_EFFECT, 10_000, true, true));
+        assert!(chapel_4290_veto(true, LOSS_FLOOR_EFFECT, 20_000, true, true), "the players' group");
+        assert!(!chapel_4290_veto(true, LOSS_FLOOR_EFFECT, 10_010_800, true, true), "another character");
+        assert!(!chapel_4290_veto(false, LOSS_FLOOR_EFFECT, 10_000, true, true), "switch off: build 27");
+        assert!(!chapel_4290_veto(true, 4291, 10_000, true, true), "another effect");
+        assert!(!chapel_4290_veto(true, LOSS_FLOOR_EFFECT, 10_000, false, true), "another caller");
+        assert!(!chapel_4290_veto(true, LOSS_FLOOR_EFFECT, 10_000, true, false), "the immortality skip's conditions not met");
+    }
+
+    #[test]
+    fn a_released_wipe_stops_waiting() {
+        assert!(wipe_still_waits(0));
+        assert!(wipe_still_waits(WIPE_WAIT_MAX_MS));
+        assert!(!wipe_still_waits(WIPE_WAIT_MAX_MS + 1), "no load 20 s after the wipe: the game's scene");
     }
 }

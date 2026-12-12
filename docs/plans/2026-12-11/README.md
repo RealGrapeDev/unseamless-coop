@@ -21,8 +21,8 @@ seen within 1 s of a reset, skips world resets while another player is in the se
 
 Build 27 skipped the 2004[12] immortality bit (log line at 22:42:24.775), yet the host's HP still stopped at 1 at
 22:42:35.8 and the scripted loss event 10010030 fired from hp == 1 at 22:42:36.6. A third floor that holds the host at
-1 HP is still unknown. Spec 02 puts the host down at once when it is held at 1 HP with the floor bit off and the guest
-alive, so the event's hp == 1 test never sees it.
+1 HP is still unknown. Spec 02 puts the host down at once when the event fires with the host still alive (any HP) and the floor bit off and
+the guest alive, and (revised) vetoes effect 4290 on the players too, so the two candidate floors are off together.
 
 ### 5 and 6. The guest's item popup never closes; the guest gets a Rune Arc from Margit (high) -> spec 03
 
@@ -30,7 +30,7 @@ At 23:01:51.04 the guest's game was handed a copy of the host's reward (lot 1000
 still settling; the item-get queue went to "waiting" and never emptied, whatever the guest pressed, until the next load
 at 23:02:12. At 23:01:56.01 the guest's own game awarded lot 5410 (mode 6) from eldenring+0x5f046e: the reward the game
 gives a summoned helper, here a Rune Arc. Spec 03 vetoes that helper reward in a session (the guest gets the host's copy
-instead) and holds a guest's reward copy for 60 s after a defeat until a load has ended 2 s ago. What gates the game's
+instead) and holds a guest's reward copy for up to 180 s after a defeat (revised) until a load has ended 2 s ago. What gates the game's
 handout of the helper reward is not known (the hold bit read 0).
 
 ### 1. The guest resting at the Torrent grace got stuck in the grace (medium) -> spec 04

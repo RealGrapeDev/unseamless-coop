@@ -11,9 +11,9 @@
 
 - Helper reward veto: in `flag_sync::gate_award_lot`, a guest in a session gets no award whose caller is rva
   0x5f046e with mode 6 (`unseamless_core::boss_reward::helper_reward_vetoed`); logged.
-- Reward after load: items_both holds a guest's reward copy (not treasure pickups) while less than 60 s have passed
+- Reward after load: items_both holds a guest's reward copy (not treasure pickups) while less than 60 s (revised: 180 s) have passed
   since the boss defeat and no load has ended at least 2 s ago (`reward_waits`), and while a boss fight is on.
-  After 60 s it goes anyway. Logged once.
+  After 60 s (revised: 180 s) it goes anyway. Logged once.
 
 ## Switches
 

@@ -306,7 +306,7 @@ pub fn install(config: &unseamless_core::config::Config) {
     log::info!("solo_rules: ride_pair_pace {} (a riding partner's rider and horse copies share one 3-frame pace)", if live(Live::RidePairPace) { "on" } else { "off" });
     log::info!("solo_rules: guest_approach_triggers {} (on the host, a partner's copy inside Gostoc's gate region (event 10003734) opens it)", if live(Live::GuestApproachTriggers) { "on" } else { "off" });
     log::info!("solo_rules: boss_target_share {} (on the host, a boss held on the host 20 s while the partner hits it is cleared and replanned, every 20 s at most, 6 a fight)", if live(Live::BossTargetShare) { "on" } else { "off" });
-    log::info!("solo_rules: chapel_4290_veto {} (in the Chapel, effect 4290 is vetoed on the host too, with its scripted-loss floor)", if live(Live::Chapel4290Veto) { "on" } else { "off" });
+    log::info!("solo_rules: chapel_4290_veto {} (in the Chapel, effect 4290 on the players is vetoed in the host's game too, with its scripted-loss floor)", if live(Live::Chapel4290Veto) { "on" } else { "off" });
     install_retn("this game's own session id", base + LOCAL_ID_OFFSET, &LOCAL_ID_PROLOGUE, gate_local_id);
     install_retn("rest respawn wait", base + REST_WAIT_STEP_OFFSET, &REST_WAIT_STEP_PROLOGUE, gate_rest_wait);
     install_retn("warp core (a guest stays in the session)", base + WARP_CORE_OFFSET, &WARP_CORE_PROLOGUE, gate_warp_core);
@@ -562,9 +562,12 @@ fn note_floor_apply(id: i32, caller: usize, entity: u32, ret_ok: bool) -> bool {
     if id == unseamless_core::wipe::LOSS_FLOOR_EFFECT && from_event {
         crate::boss_rules::note_loss_floor_seen();
     }
-    if !ret_ok || !unseamless_core::wipe::chapel_4290_veto(live_chapel_4290_veto(), id, from_event, crate::boss_rules::loss_veto_ok()) {
+    if !ret_ok || !unseamless_core::wipe::chapel_4290_veto(live_chapel_4290_veto(), id, entity, from_event, crate::boss_rules::loss_veto_ok()) {
         return false;
     }
+    // Second review (2026-12-12): the veto marks this load as vetoed too, so the floor kill and the loop guard follow
+    // it even when the immortality 2004[12] is not skipped.
+    crate::boss_rules::take_loss_veto();
     if VETO_4290_LINES.fetch_add(1, Ordering::Relaxed) < VETO_4290_LINES_MAX {
         log::info!("scripted_loss: effect 4290 vetoed for entity {entity} (with the immortality skip; partner alive, boss not beaten)");
     }
@@ -4466,7 +4469,7 @@ const LIVE_NAMES: [(&str, &str); 249] = [
     ("ride_pair_pace", "while a partner rides, its rider copy and its horse copy are paced together (one 3-frame floor for both, no floor-off for the horse) so the rider stops sliding on the horse; riding lines add the rider's offset on the horse and the horse's own snaps; off: build 27 (separate pacing) (partner_motion.rs)"),
     ("guest_approach_triggers", "on the host, an approach event whose region test checks only this game's player (Gostoc's gate, event 10003734) also passes when a living partner's copy is inside the region in the same block, so the guest's approach opens the gate in the host's world; needs boss_start_any_player at start; off: build 27 (only the host's body) (boss_start.rs)"),
     ("boss_target_share", "on the host, a boss that has held the host as its target for 20 s while a partner's copy hit it at least 3 times in those 20 s has its target cleared and replanned (at most every 20 s, 6 times a fight), with lines that show what it picks next; off: build 27 (boss_watch.rs)"),
-    ("chapel_4290_veto", "in the Chapel fight with the host's scripted-loss floor skipped (scripted_loss_host_dies), effect 4290 is vetoed on the host too, because the two floors were never both off in builds 26 and 27 and 4290 is the likely second floor; off: build 27 (4290 applied) (solo_rules.rs)"),
+    ("chapel_4290_veto", "in the Chapel fight with the host's scripted-loss floor skipped (scripted_loss_host_dies), effect 4290 on the players (entities 10000 and 20000) is vetoed in the host's game too, because the two floors were never both off in builds 26 and 27 and 4290 is the likely second floor; off: build 27 (4290 applied) (solo_rules.rs)"),
 ];
 
 static LIVE_ON: [AtomicBool; 249] = [
@@ -6393,6 +6396,10 @@ fn host_death_resets(session: Option<LobbyState>) {
 static HOST_DEATH_PUBLISH_WAITS: AtomicBool = AtomicBool::new(false);
 
 fn publish_host_death(when: &str) {
+    // Review 2026-12-12: the guests' follow is a world reset too, so the reset-bound guard holds it back as well.
+    if crate::reset_drop::skip("the host's death, the guests' follow") {
+        return;
+    }
     crate::steam::WORLD_RESETS_TO_PUBLISH.fetch_add(1, Ordering::Relaxed);
     log::info!("solo_rules: the host respawned after its death (its world was reset) — the guests reset theirs{when}");
 }

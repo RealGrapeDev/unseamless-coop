@@ -1227,7 +1227,9 @@ fn on_scene_ask(from: u64, id: u32, who: &str) {
     let sent = verdict.is_ok() && send_0x68(id, key, cutscene);
     if verdict.is_ok() {
         with_state_wait(|st| {
-            if let Some(r) = st.rest_ready.iter_mut().rev().find(|r| r.0 == from && !r.3) {
+            // Second review (2026-12-12): the ready answer is used up only when the 0x68 went (a failed send can be
+            // asked again for the same rest).
+            if sent && let Some(r) = st.rest_ready.iter_mut().rev().find(|r| r.0 == from && !r.3) {
                 r.3 = true;
             }
             if sent {

@@ -52,3 +52,17 @@ Roundtable offer) and the grace's own press is answered 0 except where the grace
 - The ActionButtonParam row is still not read.
 
 Off: build 27 (the game's own dismiss only).
+
+## Second review (2026-12-12)
+
+- **Dismissed just before the switch.** An own Melina dismissed less than 5 s before the in-place switch was dropped
+  from the watch without a Remove. The switch now removes it too (her talk script's last update is kept for the
+  freshness test).
+- **The switch before the session end is seen.** `own_left` is set only when `frame()` sees the lobby gone, and the
+  in-place switch reads another signal. The switch now falls back to the Melina this game is still sending (created).
+- **A new talk.** A new own 128 on a dismissed controller clears the 5 s removal, so a re-summon is never removed mid
+  talk.
+- **Doc fix.** With state 0 and no character the controller counts as idle (`Done`), so the "taken back" case above
+  does not happen in the 5 s watch; only the in-place switch's teardown takes a spawn request back.
+- **Low, not changed.** The controller listing on a grace press runs only in a session; presses after the switch home
+  are not logged.

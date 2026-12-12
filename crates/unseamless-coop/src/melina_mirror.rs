@@ -326,6 +326,8 @@ struct Dismissed {
     ti: usize,
     load: u32,
     at: Instant,
+    /// Her talk script's last update here (the in-place switch's freshness test; second review, 2026-12-12).
+    last_update: Instant,
     what: &'static str,
 }
 
@@ -1031,10 +1033,11 @@ fn remove_now(ctrl: usize, step: RemoveStep, what: &str) {
 /// controller is idle, removed when it is not idle [`rules::FULL_REMOVE_AFTER`] after her 129. The one left standing at
 /// the session's end only has its update time kept (for the in-place switch's freshness test) until it is idle.
 fn own_update(st: &mut St, ti: usize, load: u32, now: Instant) {
-    if let Some(d) = st.own_dismissed.as_ref()
+    if let Some(d) = st.own_dismissed.as_mut()
         && d.ti == ti
         && d.load == load
     {
+        d.last_update = now;
         let ctrl = peek::<usize>(ti + TI_CONTROLLER);
         let (ctrl_was, at, what) = (d.ctrl, d.at, d.what);
         if ctrl != ctrl_was {
@@ -1580,6 +1583,10 @@ pub(crate) fn on_128(rcx: usize, is_script_ctrl: bool, state: u32, script: usize
     invitation_probe("a grace talk's command 128");
     let Ok(mut guard) = ST.try_lock() else { return };
     let st = guard.get_or_insert_with(St::default);
+    // Second review (2026-12-12): a new own 128 on a dismissed controller is a new talk; the 5 s removal is off for it.
+    if st.own_dismissed.as_ref().is_some_and(|d| d.ctrl == rcx) {
+        st.own_dismissed = None;
+    }
     if step == Own128::HandOver {
         line(&format!("melina_mirror: own 128 while mirrored (state {state}) - handed over"));
         forget_mirror(st);
@@ -1665,7 +1672,14 @@ pub(crate) fn on_129(rcx: usize, state: u32, anim: i32, seconds: f32) -> bool {
         if crate::solo_rules::live_melina_full_remove()
             && let Some(s) = st.sent.as_ref()
         {
-            st.own_dismissed = Some(Dismissed { ctrl: s.ctrl, ti: s.ti, load: s.load, at: Instant::now(), what: "this game's own dismissed Melina" });
+            st.own_dismissed = Some(Dismissed {
+                ctrl: s.ctrl,
+                ti: s.ti,
+                load: s.load,
+                at: Instant::now(),
+                last_update: s.last_update,
+                what: "this game's own dismissed Melina",
+            });
         }
         send_hide(st, anim, seconds, &format!("her 129 after {t:.0} s"));
         busy_now(st);
@@ -1930,8 +1944,16 @@ pub(crate) fn remove_before_switch() {
         let Some(st) = guard.as_mut() else { return };
         // The mirror, else a let-go one whose character may still stand.
         let found = st.mirror.as_ref().map(|m| (m.ctrl, m.ti, m.load, m.last_update)).or(st.leftover.as_ref().map(|l| (l.ctrl, l.ti, l.load, l.last_update)));
-        // docs/plans/2026-12-11/05: this game's own Melina that stood at the session's end goes too.
-        let own = st.own_left.take().filter(|_| rules::switch_removes_own(crate::solo_rules::live_melina_full_remove(), true));
+        // docs/plans/2026-12-11/05: this game's own Melina that stood at the session's end goes too. Second review
+        // (2026-12-12): else one still being sent (the switch can come before frame() saw the session end), else one
+        // dismissed less than 5 s ago (not yet removed). teardown_one's Remove step still needs her created and fresh.
+        let own = st
+            .own_left
+            .take()
+            .map(|l| (l.ctrl, l.ti, l.load, l.last_update))
+            .or_else(|| st.sent.as_ref().filter(|s| s.created).map(|s| (s.ctrl, s.ti, s.load, s.last_update)))
+            .or_else(|| st.own_dismissed.as_ref().map(|d| (d.ctrl, d.ti, d.load, d.last_update)))
+            .filter(|_| rules::switch_removes_own(crate::solo_rules::live_melina_full_remove(), true));
         st.own_dismissed = None;
         if found.is_some() {
             forget_mirror(st);
@@ -1942,8 +1964,8 @@ pub(crate) fn remove_before_switch() {
         if let Some((ctrl, ti, load, last_update)) = found {
             teardown_one(ctrl, ti, load, last_update, "");
         }
-        if let Some(l) = own {
-            teardown_one(l.ctrl, l.ti, l.load, l.last_update, "this game's own Melina ");
+        if let Some((ctrl, ti, load, last_update)) = own {
+            teardown_one(ctrl, ti, load, last_update, "this game's own Melina ");
         }
     }));
 }

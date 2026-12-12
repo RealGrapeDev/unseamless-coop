@@ -1958,6 +1958,9 @@ fn hold_reward_copy(e: &crate::progress::ProgressEvent) {
             e.who
         );
         q.push(e.clone());
+    } else {
+        // Second review (2026-12-12): a full (or busy) hold is said, not silent.
+        log::warn!("flag_sync: {} copy {} from {} not held (the hold is full) - dropped", kind_name(e.kind), e.id, e.who);
     }
 }
 
@@ -2129,7 +2132,8 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
                     );
                 }
             }
-            if flag_value(e.id) != Some(true) {
+            let newly_set = flag_value(e.id) != Some(true);
+            if newly_set {
                 set_flag(e.id);
                 if let Ok(mut m) = LAST_APPLIED.lock() {
                     m.get_or_insert_with(HashMap::new).insert(e.from, std::time::Instant::now());
@@ -2142,7 +2146,11 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
             // on any path; the game's own felled banner covers it (game_banner.rs gives it to a player whose game did
             // not show it).
             if e.kind == KIND_BOSS {
-                boss_defeated();
+                // Second review (2026-12-12): a copy of a boss flag this game already has (a late copy, or the flags
+                // sent again at a join) is not a new defeat, so held reward copies keep their count.
+                if newly_set {
+                    boss_defeated();
+                }
                 log::info!(
                     "flag_sync: {}'s boss flag {} applied (the game's banner covers it)",
                     unseamless_core::diagnostics::peer_tag(e.from),

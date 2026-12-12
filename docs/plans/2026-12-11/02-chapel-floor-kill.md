@@ -40,3 +40,15 @@ The review found the first version could miss or lock up:
 Logging: the first write names the HP read and the immortality bit; later writes and a give-up have their own lines;
 each 4290 veto names the entity. No read of the host's active SpEffect list exists in the mod, so the list is not
 logged; whether 4290 is the second floor is still unconfirmed until the next Chapel play test.
+
+## Second review (2026-12-12)
+
+- **Which characters.** The 4290 veto now covers only the player entities: this game's player (10000) and the players'
+  group (20000, the target build 25 logged for 4290 at the fight's start). 4290 on another character still applies.
+- **The veto marks the load.** A 4290 veto marks this load as vetoed (`take_loss_veto`), so the floor kill and the
+  loop guard follow it even when the 2004[12] skip did not happen.
+- **No soft lock at a wipe.** HP 0 is not the game's death state. If a floor not known keeps the host standing at HP 0
+  and the partner then dies, the released wipe would wait for a load that never comes. A released wipe now waits at
+  most 20 s (`WIPE_WAIT_MAX_MS`) for its load, then the game's own scene runs (build 27: both to the graveyard).
+- **Low.** The "still alive" lines are counted again for each attempt.
+- **Not confirmed.** That 10010030 fires by hp==1 without 4290 after the put-back (partner down first).
