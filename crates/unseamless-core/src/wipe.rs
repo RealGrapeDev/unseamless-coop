@@ -419,8 +419,46 @@ pub fn scripted_loss_held(v: LossView) -> Hold {
 /// hp==1 and its scene took both players to the graveyard. Here: with the floor off in this load, the host alive at
 /// exactly 1 HP, the boss not beaten and a partner alive, the host is put down (its HP written 0), so its death is
 /// held like any boss death while the partner fights on.
+///
+/// Revised after review (2026-12-12): any HP of 1 or more counts (the caller is 10010030's scene instruction, asked only
+/// once the event fired, so a living host there is held by some floor whatever its HP reads), and the kill is one step
+/// of [`floor_kill_step`]: HP 0 written every frame for up to [`FLOOR_KILL_MAX_MS`], then the game's own scene (build 27,
+/// never a soft lock). A partner down first makes this false (nobody to fight on): the game's own loss.
 pub fn floor_kill_due(switch_on: bool, v: LossView, hp: Option<i32>) -> bool {
-    switch_on && floor_off(v) && v.own_alive && hp == Some(1) && v.others_alive > 0 && !v.boss_beaten
+    switch_on && floor_off(v) && v.own_alive && hp.is_some_and(|h| h >= 1) && v.others_alive > 0 && !v.boss_beaten
+}
+
+/// How long the floor kill writes HP 0 before it gives up and lets the game's own scene play (ms).
+pub const FLOOR_KILL_MAX_MS: u64 = 2_000;
+
+/// One frame of the floor kill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloorKill {
+    /// Not due: the other rules decide.
+    Off,
+    /// Write HP 0 again and hold the scene this frame.
+    Write,
+    /// The host stayed alive past [`FLOOR_KILL_MAX_MS`]: run the game's own scene (both to the graveyard, build 27).
+    GiveUp,
+}
+
+/// The floor kill's step (pure): `since_first_ms` is how long ago this load's first write was (`None`: this is it).
+pub fn floor_kill_step(due: bool, since_first_ms: Option<u64>) -> FloorKill {
+    if !due {
+        return FloorKill::Off;
+    }
+    match since_first_ms {
+        Some(ms) if ms > FLOOR_KILL_MAX_MS => FloorKill::GiveUp,
+        _ => FloorKill::Write,
+    }
+}
+
+/// docs/plans/2026-12-11/02 revised (live switch `chapel_4290_veto`): whether the event script's apply of 4290 is
+/// vetoed (pure). Builds 26 and 27 each turned one of the two candidate floors off (26: 4290; 27: the immortality
+/// 2004[12]) and the host was held at 1 HP both times; they were never both off. With both switches on, 4290 is
+/// vetoed under the same conditions as the immortality skip ([`scripted_loss_veto`]).
+pub fn chapel_4290_veto(switch_on: bool, effect: i32, from_event_script: bool, veto_ok: bool) -> bool {
+    switch_on && effect == LOSS_FLOOR_EFFECT && from_event_script && veto_ok
 }
 
 /// Whether a veto is spent (pure, the loop guard): a load came after a veto in this session with the boss not beaten
@@ -438,7 +476,7 @@ mod tests {
         let v = LossView { switch_on: true, host: true, loss_map: true, others_alive: 1, own_alive: true, vetoed: true, ..LossView::default() };
         assert!(floor_kill_due(true, v, Some(1)));
         assert!(!floor_kill_due(false, v, Some(1)), "switch off: build 27");
-        assert!(!floor_kill_due(true, v, Some(2)), "not at the floor");
+        assert!(floor_kill_due(true, v, Some(2)), "revised: any living HP once the event fired");
         assert!(!floor_kill_due(true, LossView { vetoed: false, ..v }, Some(1)), "the floor is the game's (alone or spent)");
         assert!(!floor_kill_due(true, LossView { restored: true, ..v }, Some(1)), "put back: the loss is the game's");
         assert!(!floor_kill_due(true, LossView { others_alive: 0, ..v }, Some(1)), "nobody else alive");
@@ -789,5 +827,33 @@ mod tests {
         }
         assert!(!down_or_out(false, false, true));
         assert!(down_or_out(false, true, true));
+    }
+
+    #[test]
+    fn floor_kill_writes_for_two_seconds_then_gives_up() {
+        assert_eq!(floor_kill_step(false, None), FloorKill::Off);
+        assert_eq!(floor_kill_step(true, None), FloorKill::Write, "the first write");
+        assert_eq!(floor_kill_step(true, Some(16)), FloorKill::Write, "every frame after it");
+        assert_eq!(floor_kill_step(true, Some(FLOOR_KILL_MAX_MS)), FloorKill::Write, "the edge still writes");
+        assert_eq!(floor_kill_step(true, Some(FLOOR_KILL_MAX_MS + 1)), FloorKill::GiveUp, "never a soft lock");
+    }
+
+    #[test]
+    fn floor_kill_needs_a_living_host_and_partner() {
+        let v = LossView { switch_on: true, host: true, loss_map: true, others_alive: 1, own_alive: true, vetoed: true, ..LossView::default() };
+        assert!(floor_kill_due(true, v, Some(1)));
+        assert!(floor_kill_due(true, v, Some(37)));
+        assert!(!floor_kill_due(true, v, Some(0)), "already down");
+        assert!(!floor_kill_due(true, v, None), "no player read");
+        assert!(!floor_kill_due(true, LossView { others_alive: 0, ..v }, Some(1)), "the partner died first: the game's loss");
+    }
+
+    #[test]
+    fn the_4290_veto() {
+        assert!(chapel_4290_veto(true, LOSS_FLOOR_EFFECT, true, true));
+        assert!(!chapel_4290_veto(false, LOSS_FLOOR_EFFECT, true, true), "switch off: build 27");
+        assert!(!chapel_4290_veto(true, 4291, true, true), "another effect");
+        assert!(!chapel_4290_veto(true, LOSS_FLOOR_EFFECT, false, true), "another caller");
+        assert!(!chapel_4290_veto(true, LOSS_FLOOR_EFFECT, true, false), "the immortality skip's conditions not met");
     }
 }

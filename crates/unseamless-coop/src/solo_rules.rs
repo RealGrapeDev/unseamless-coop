@@ -545,13 +545,30 @@ static SPEFFECT_LOGS: AtomicU32 = AtomicU32::new(0);
 const SPEFFECT_LOGS_OLD_CAP: u32 = 600;
 /// The event script's (EMEVD 2004:8) call of the apply, its return address (spec 2026-12-09/06's R1 param line).
 const SET_SPEFFECT_EVENT_RETURN_OFFSET: usize = 0x1_4056_98c2 - 0x1_4000_0000;
+/// Spec 2026-12-11/02 revised (`chapel_4290_veto`; build 26's veto, spec 2026-12-09/06): the apply's `ret` (its last
+/// byte). A vetoed apply jumps there at the entry, before anything is pushed, so the caller gets its return at once
+/// (the event script's caller ignores rax and advances).
+const SET_SPEFFECT_RET_OFFSET: usize = 0x1_405e_2ec7 - 0x1_4000_0000;
+const SET_SPEFFECT_RET_PROLOGUE: [u8; 1] = [0xC3];
+/// The 4290 veto lines a session.
+static VETO_4290_LINES: AtomicU32 = AtomicU32::new(0);
+const VETO_4290_LINES_MAX: u32 = 10;
 
-/// Spec 2026-12-09/06: an apply of 4290 by the event script (R1's param line). docs/plans/2026-12-09b/02 (PORT item
-/// 171): it is no longer vetoed (4290 has no HP role; the floor is the host's immortality, skipped in draw_watch).
-fn note_floor_apply(id: i32, caller: usize) {
-    if id == unseamless_core::wipe::LOSS_FLOOR_EFFECT && caller == SET_SPEFFECT_EVENT_RETURN_OFFSET {
+/// Spec 2026-12-09/06: an apply of 4290 by the event script (R1's param line). Spec 2026-12-11/02 revised: with
+/// `chapel_4290_veto` on it is vetoed again under the immortality skip's conditions (builds 26 and 27 each turned only
+/// one of the two off, and the host was held at 1 HP both times). Returns whether the apply is vetoed.
+fn note_floor_apply(id: i32, caller: usize, entity: u32, ret_ok: bool) -> bool {
+    let from_event = caller == SET_SPEFFECT_EVENT_RETURN_OFFSET;
+    if id == unseamless_core::wipe::LOSS_FLOOR_EFFECT && from_event {
         crate::boss_rules::note_loss_floor_seen();
     }
+    if !ret_ok || !unseamless_core::wipe::chapel_4290_veto(live_chapel_4290_veto(), id, from_event, crate::boss_rules::loss_veto_ok()) {
+        return false;
+    }
+    if VETO_4290_LINES.fetch_add(1, Ordering::Relaxed) < VETO_4290_LINES_MAX {
+        log::info!("scripted_loss: effect 4290 vetoed for entity {entity} (with the immortality skip; partner alive, boss not beaten)");
+    }
+    true
 }
 
 fn install_speffect_log(base: usize) {
@@ -560,21 +577,31 @@ fn install_speffect_log(base: usize) {
         log::warn!("solo_rules: the event SpEffect apply at {site:#x} does not read as expected; not logged");
         return;
     }
+    // Spec 2026-12-11/02 revised: the 4290 veto needs the apply's `ret` where charted; without it the hook only logs.
+    let ret_ok = code_reads(base + SET_SPEFFECT_RET_OFFSET, &SET_SPEFFECT_RET_PROLOGUE);
+    if !ret_ok {
+        log::warn!("solo_rules: the event SpEffect apply's ret does not read as expected; chapel_4290_veto vetoes nothing");
+    }
     // SAFETY: a byte-checked function entry whose stolen bytes (17 to the call at +0x14) hold no relative
-    // instruction; the callback reads the arguments and logs, and returns the moved original (build 26's 4290 veto,
-    // which returned the apply's `ret`, is gone: docs/plans/2026-12-09b/02).
+    // instruction; the callback reads the arguments and logs, and returns the moved original, or (the 4290 veto, spec
+    // 2026-12-11/02 revised, as build 26's) the function's own byte-checked `ret` with the entry's stack untouched.
     let hook = unsafe {
         crate::hook::place_jmp(
             "solo_rules: SET_SPEFFECT_OFFSET",
             site,
             move |regs: *mut Registers, ori: usize| -> usize {
-                let _ = catch_unwind(AssertUnwindSafe(|| {
+                let vetoed = catch_unwind(AssertUnwindSafe(|| {
                     let r = &*regs;
                     let base = IMAGE_BASE.load(Ordering::Relaxed);
-                    if base != 0 {
-                        note_floor_apply(r.rdx as i32, peek::<usize>(r.rsp as usize).wrapping_sub(base));
+                    base != 0 && {
+                        let entity = if r.rcx as usize >= 0x10000 { peek::<u32>(r.rcx as usize) } else { 0 };
+                        note_floor_apply(r.rdx as i32, peek::<usize>(r.rsp as usize).wrapping_sub(base), entity, ret_ok)
                     }
-                }));
+                }))
+                .unwrap_or(false);
+                if vetoed {
+                    return IMAGE_BASE.load(Ordering::Relaxed) + SET_SPEFFECT_RET_OFFSET;
+                }
                 let _ = catch_unwind(AssertUnwindSafe(|| {
                     let r = &*regs;
                     // stamina_watch (spec 05): per (effect, entity) with count lines and a cap line, not a silent cap.

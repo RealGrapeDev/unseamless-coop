@@ -108,7 +108,7 @@
 //! host's move: held as build 22, released quietly by the host's "H|".
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, PoisonError};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState, SoloParamRepository, SpEffectParam, WorldChrMan, WorldChrManDbg};
@@ -2183,9 +2183,16 @@ fn floor_vetoed() -> bool {
     wipe::floor_off(loss_view(false))
 }
 
-/// solo_rules' SpEffect hook: an apply of 4290 by the event script (R1's param line is due; it is no longer vetoed).
+/// solo_rules' SpEffect hook: an apply of 4290 by the event script (R1's param line is due).
 pub(crate) fn note_loss_floor_seen() {
     LOSS_FLOOR_SEEN.store(true, Ordering::Relaxed);
+}
+
+/// Spec 2026-12-11/02 revised (`chapel_4290_veto`): whether the immortality skip's conditions hold now (this frame's
+/// [`wipe::scripted_loss_veto`]), so solo_rules' SpEffect hook vetoes 4290 too. Read only: the veto's load is marked
+/// by the immortality skip alone.
+pub(crate) fn loss_veto_ok() -> bool {
+    LOSS_VETO_OK.load(Ordering::Relaxed)
 }
 
 // docs/plans/2026-12-09b/02-chapel-immortality-skipped.md (PORT item 171). R b (static, read-only): 2004[12]'s setter
@@ -2217,6 +2224,10 @@ static LOSS_FIRED_LOGGED: AtomicU32 = AtomicU32::new(0);
 /// Spec 2026-12-11/02: the load (seq + 1) whose floor kill was written, and the lines after it.
 static FLOOR_KILL_LOAD: AtomicU32 = AtomicU32::new(0);
 static FLOOR_KILL_LINES: AtomicU32 = AtomicU32::new(0);
+/// Spec 2026-12-11/02 revised: when this load's first floor-kill write was (net_watch's monotonic ms), and whether it
+/// gave up (the load (seq + 1) whose give-up line was written).
+static FLOOR_KILL_AT: AtomicU64 = AtomicU64::new(0);
+static FLOOR_KILL_GAVE_UP: AtomicU32 = AtomicU32::new(0);
 
 /// This game's player's data module, the byte holding the immortality bit (None: no active player or the write is
 /// not charted).
@@ -2310,24 +2321,53 @@ pub(crate) fn scripted_loss_step() -> Option<bool> {
         };
         log::info!("scripted_loss: {} fired by {by}", wipe::LOSS_EVENT);
     }
-    // Spec 2026-12-11/02 (`chapel_floor_kill`): the floor is off, yet the host is held at 1 HP (a floor not known): put
-    // it down and hold the scene; from the next frame its death is held like any boss death.
+    // Spec 2026-12-11/02 (`chapel_floor_kill`, revised 2026-12-12): the floor is off, yet the host is held alive (a
+    // floor not known): HP 0 is written every frame for up to 2 s while the scene is held; from the frame its death
+    // shows, it is held like any boss death. Still alive after 2 s: the game's own scene (build 27), never a soft lock.
     let hp = crate::solo_rules::own_hp();
-    if wipe::floor_kill_due(crate::solo_rules::live_chapel_floor_kill(), view, hp) {
-        if FLOOR_KILL_LOAD.swap(load, Ordering::Relaxed) != load {
-            let immortal = host_immortal().map_or("?", |on| if on { "on" } else { "off" });
+    let due = wipe::floor_kill_due(crate::solo_rules::live_chapel_floor_kill(), view, hp);
+    let now = crate::net_watch::mono_ms();
+    let first = FLOOR_KILL_LOAD.swap(load, Ordering::Relaxed) != load;
+    if first && due {
+        FLOOR_KILL_AT.store(now.max(1), Ordering::Relaxed);
+    }
+    let since = (!first).then(|| now.saturating_sub(FLOOR_KILL_AT.load(Ordering::Relaxed)));
+    if !due && first {
+        // Not due on this load's first ask: the next due frame starts the window.
+        FLOOR_KILL_LOAD.store(0, Ordering::Relaxed);
+    }
+    match wipe::floor_kill_step(due, since) {
+        wipe::FloorKill::Off => {}
+        wipe::FloorKill::Write => {
             let written = crate::sdk::with_active_main_player(|p| {
                 p.superclass_mut().modules.data.hp = 0;
             })
             .is_some();
-            log::info!(
-                "scripted_loss: the host is held at 1 HP with its floor off (immortality bit {immortal}; partner alive, boss not beaten) - {}",
-                if written { "its HP written 0: its death is held while the partner fights on" } else { "no active player to write" }
-            );
-        } else if FLOOR_KILL_LINES.fetch_add(1, Ordering::Relaxed) < 3 {
-            log::info!("scripted_loss: the host is still at 1 HP after its HP was written 0 this load - the scene stays held");
+            if first {
+                let immortal = host_immortal().map_or("?", |on| if on { "on" } else { "off" });
+                log::info!(
+                    "scripted_loss: the host is held alive at {} HP with its floor off (immortality bit {immortal}; partner alive, boss not beaten) - {}",
+                    hp.unwrap_or(-1),
+                    if written { "its HP written 0 (every frame for up to 2 s): its death is held while the partner fights on" } else { "no active player to write" }
+                );
+            } else if FLOOR_KILL_LINES.fetch_add(1, Ordering::Relaxed) < 3 {
+                log::info!(
+                    "scripted_loss: the host is still alive ({} HP, {} ms after the first write) - written 0 again, the scene stays held",
+                    hp.unwrap_or(-1),
+                    since.unwrap_or(0)
+                );
+            }
+            return Some(false);
         }
-        return Some(false);
+        wipe::FloorKill::GiveUp => {
+            if FLOOR_KILL_GAVE_UP.swap(load, Ordering::Relaxed) != load {
+                log::warn!(
+                    "scripted_loss: the host stayed alive ({} HP) for 2 s of HP 0 writes - the game's own scene runs (build 27: both to the graveyard)",
+                    hp.unwrap_or(-1)
+                );
+            }
+            return None;
+        }
     }
     let step = wipe::scripted_loss_held(view);
     let (code, text, answer) = match step {
