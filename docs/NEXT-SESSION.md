@@ -1,3 +1,6 @@
+> **Stale (build 13).** For the current state, build 28 (branch `build-28`), read
+> [docs/plans/2026-12-11/HANDOFF.md](plans/2026-12-11/HANDOFF.md) first.
+
 # Next test session (prepared 2026-12-02)
 
 Build 13 (DLL bc200601, published 2026-12-02, PORT items 71-73: the door prompt is logged with its reason (door_watch), the follow offer is the game's own Yes/No dialog with the grace's name, the game's network thread ticks every 8 ms instead of 33, logging no longer costs the game thread, slow frames are counted). Test first: the host alone at the Stranded Graveyard exit door (does the prompt show?), then in a session. Build 12 (DLL 1a091653, published 2026-12-02 after the second two-PC run, PORT item 70: doors no longer shut again by stale flags, an instant join's start-up is not shared or written home, no summon motion on a guest's loads, the Steam link state is logged during joins). Before it: build 11 (c6a6dd7f, item 69). Everything a test needs is on by default; nothing to switch by hand. Off by
