@@ -129,6 +129,13 @@ fn menu_string_text(ms: usize) -> String {
     String::from_utf16_lossy(&out)
 }
 
+/// For a profiling session, in which this module's hooks are not placed: only [`show`] can work (it checks the bytes of
+/// the functions it calls itself).
+#[cfg(feature = "profile-session")]
+pub fn show_only(base: usize) {
+    BASE.store(base, Ordering::Relaxed);
+}
+
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     type Body = fn(*mut Registers, usize) -> usize;

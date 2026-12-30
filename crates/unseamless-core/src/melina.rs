@@ -465,11 +465,10 @@ pub fn finish(role: Role, share: bool, guest_first: bool, from_guest: bool, took
     Finish { host_notice: ours, pass_on: ours && role == Role::Host }
 }
 
-// ---- A guest's rest starts Melina's first meeting (docs/plans/2026-12-09b/11, PORT item 180, live switch
-// `guest_rest_story`). On a guest, event 950 fails only "is my world" when joined in place (A), and after a load as a
-// Client it never starts: common event 0 ends at its own-world guard (index 60) before its 2000[0] of 950 (index 156).
-// B answers that guard "own world" on a client load and skips every other 2000[0] of event 0 after the guard; A answers
-// 950's own "is my world" once the host said it is ready (kinds 70 / 71), until the followed world reset + 3 s.
+// ---- A guest's load into another's world still starts event 950 (docs/plans/2026-12-09b/11, PORT item 180; the scene itself
+// is own_scene.rs, PORT item 192). On a load as a Client 950 never starts: common event 0 ends at its own-world guard (index
+// 60) before its 2000[0] of 950 (index 156). That guard is answered "own world" there, and every other 2000[0] of event 0
+// after it but 950's counters is skipped. The host still answers a build 27 guest's rest (kinds 70 / 71).
 
 /// Melina's first-meeting event.
 pub const STORY_EVENT: u32 = 950;
@@ -477,17 +476,6 @@ pub const STORY_EVENT: u32 = 950;
 pub const COMMON_EVENT: u32 = 0;
 /// The slot word 950's init uses in common event 0.
 pub const STORY_SLOT: u32 = 0;
-/// A rest counts within this distance (m) of one of 950's graces (its own 3[3] radius).
-pub const REST_REACH: f32 = 2.0;
-/// After the followed world reset, event 950's "is my world" keeps answering 1 this long (the event waits 3 s).
-pub const HELD_AFTER_RESET: Duration = Duration::from_secs(3);
-/// A ready answer with no world reset after it holds this long at most.
-pub const HELD_NO_RESET: Duration = Duration::from_secs(20);
-/// After 951 came on for a held meeting, a scene must have started within this long (else the safety clears 9001 and
-/// 9021 and tells the player).
-pub const SCENE_SAFETY: Duration = Duration::from_secs(8);
-/// The flags the safety clears (event 950's 2003[66] list, without 951 / 953, which stay the game's).
-pub const SAFETY_CLEARS: [u32; 2] = [9001, 9021];
 
 /// Whether common event 0's own-world guard (1003[14] "is my world (now)", operand 1, block -1) is answered "own world"
 /// on this game (B, pure): switch 209 on, a session's guest, its own 951 read off, and the game's own answer "end"
@@ -500,24 +488,6 @@ pub fn client_load_answer(switch: bool, client: bool, met: Option<bool>, event: 
 /// the inits after it start only in own-world loads; those before it (900, 910, 1400-1403, 1600, 3040) start on clients
 /// too.
 pub const GUARD_END_INDEX: usize = 61;
-
-/// Whether the 2000[0] (slot word, started event) that an event instance runs now at instruction `index` is skipped
-/// (pure): only in a load where B answered common event 0's guard (`armed`), only that instance (event 0, block -1),
-/// only an init positioned after the guard (`index` > [`GUARD_END_INDEX`]; unread: never), and never (slot 0, event
-/// 950). Any other event's 2000 and every pre-guard init run.
-pub fn story_init_skip(event: u32, block: u32, index: Option<usize>, slot: u32, init_event: u32, armed: bool) -> bool {
-    armed
-        && event == COMMON_EVENT
-        && block == u32::MAX
-        && index.is_some_and(|i| i > GUARD_END_INDEX)
-        && !(slot == STORY_SLOT && init_event == STORY_EVENT)
-}
-
-/// Whether a guest's rest at one of 950's graces asks the host (kind 70, pure): switch on, a guest, its own 951 read
-/// off (951 on: 950 ends at its first instruction, nothing to start), within [`REST_REACH`].
-pub fn rest_story_asks(switch: bool, client: bool, met: Option<bool>, distance: f32) -> bool {
-    switch && client && met == Some(false) && distance.is_finite() && distance <= REST_REACH
-}
 
 /// Why the host cannot let a guest's meeting start now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -535,20 +505,6 @@ impl RestBusy {
             RestBusy::Loading => "loading",
             RestBusy::Scene => "scene",
             RestBusy::Fight => "fight",
-        }
-    }
-
-    pub fn from_code(code: &str) -> Option<RestBusy> {
-        [RestBusy::Dead, RestBusy::Loading, RestBusy::Scene, RestBusy::Fight].into_iter().find(|b| b.code() == code)
-    }
-
-    /// The guest's message after "Melina cannot come now: ".
-    pub fn text(self) -> &'static str {
-        match self {
-            RestBusy::Dead => "your host has fallen",
-            RestBusy::Loading => "your host is travelling",
-            RestBusy::Scene => "your host is watching a scene",
-            RestBusy::Fight => "your host is in battle",
         }
     }
 }
@@ -585,12 +541,7 @@ pub fn rest_story_answer(v: HostView) -> RestAnswer {
     }
 }
 
-/// Kind 70's `who`: the rest's distance to the grace (the id is the grace's index in 950's list).
-pub fn rest_word(distance: f32) -> String {
-    format!("{distance:.2}")
-}
-
-/// Kind 70's `who` read back (None: not a distance).
+/// Kind 70's `who`: the rest's distance to the grace in m (None: not a distance).
 pub fn parse_rest_word(who: &str) -> Option<f32> {
     who.parse::<f32>().ok().filter(|d| d.is_finite() && *d >= 0.0)
 }
@@ -601,37 +552,6 @@ pub fn answer_word(steam: u64, answer: RestAnswer) -> String {
         RestAnswer::Ready => format!("ready {steam}"),
         RestAnswer::Busy(why) => format!("busy {steam} {}", why.code()),
     }
-}
-
-/// Kind 71's `who` read back: (the guest it answers, the answer).
-pub fn parse_answer_word(who: &str) -> Option<(u64, RestAnswer)> {
-    let mut parts = who.split(' ');
-    let kind = parts.next()?;
-    let steam = parts.next()?.parse().ok()?;
-    let answer = match kind {
-        "ready" => RestAnswer::Ready,
-        "busy" => RestAnswer::Busy(RestBusy::from_code(parts.next()?)?),
-        _ => return None,
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((steam, answer))
-}
-
-/// Whether a ready answer still holds event 950's "is my world" at 1 (pure, A): until the followed world reset +
-/// [`HELD_AFTER_RESET`], or [`HELD_NO_RESET`] after the answer when no reset came.
-pub fn held_rest_verdict(ready_for: Duration, since_reset: Option<Duration>) -> bool {
-    match since_reset {
-        Some(d) => d <= HELD_AFTER_RESET,
-        None => ready_for <= HELD_NO_RESET,
-    }
-}
-
-/// Whether the meeting's safety acts (pure): 951 came on [`SCENE_SAFETY`] ago or longer and no scene started on this
-/// game since the ready answer.
-pub fn scene_safety_due(met_for: Option<Duration>, scene_seen: bool) -> bool {
-    !scene_seen && met_for.is_some_and(|d| d >= SCENE_SAFETY)
 }
 
 #[cfg(test)]
@@ -1294,31 +1214,6 @@ mod tests {
         assert!(guest.pending.is_none());
     }
 
-    /// Spec 2026-12-09b/11 decision 2 (B): on a client load common event 0 starts only 950 (slot 0); every other init
-    /// of event 0 is skipped, and nothing is skipped in a load where the guard was not answered.
-    #[test]
-    fn only_950_starts_from_event_0_on_a_client() {
-        let after = Some(156);
-        assert!(!story_init_skip(COMMON_EVENT, u32::MAX, after, 0, 950, true), "950 starts");
-        assert!(story_init_skip(COMMON_EVENT, u32::MAX, after, 0, 970, true), "a post-guard init is skipped");
-        assert!(story_init_skip(COMMON_EVENT, u32::MAX, Some(GUARD_END_INDEX + 1), 0, 970, true), "the first after the guard");
-        assert!(story_init_skip(COMMON_EVENT, u32::MAX, after, 1, 950, true), "another slot of 950 is not its init");
-        assert!(!story_init_skip(1, u32::MAX, after, 0, 970, true), "another event's 2000 runs");
-        assert!(!story_init_skip(COMMON_EVENT, 0x0A00_0000, after, 0, 970, true), "a map block's event 0 runs");
-        assert!(!story_init_skip(COMMON_EVENT, u32::MAX, after, 0, 970, false), "B not answered in this load");
-    }
-
-    /// Spec 2026-12-09b/11 (PORT item 180 review): the inits before common event 0's guard (indices 0-59: 900, 910,
-    /// 1400-1403, 1600, 3040, which vanilla starts on clients) are never skipped, nor the guard's own instructions, nor
-    /// an instruction whose position could not be read.
-    #[test]
-    fn a_pre_guard_init_is_never_skipped() {
-        for index in 0..=GUARD_END_INDEX {
-            assert!(!story_init_skip(COMMON_EVENT, u32::MAX, Some(index), 0, 900, true), "index {index}");
-        }
-        assert!(!story_init_skip(COMMON_EVENT, u32::MAX, None, 0, 970, true), "position unread");
-    }
-
     /// Spec 2026-12-09b/11: an own-world load (the game answers the guard 0), the host, another event or operand, and
     /// switch 209 off stay vanilla.
     #[test]
@@ -1330,47 +1225,29 @@ mod tests {
         assert!(!client_load_answer(true, true, Some(false), 0, 0x0A00_0000, 1, true), "a map block's copy");
         assert!(!client_load_answer(true, true, Some(false), 0, u32::MAX, 0, true), "another operand");
         assert!(!client_load_answer(true, true, Some(false), 920, u32::MAX, 1, true), "another event");
-        assert!(!story_init_skip(COMMON_EVENT, u32::MAX, Some(156), 0, 970, false));
     }
 
-    /// Spec 2026-12-09b/11 decision 5: a guest whose own 951 is on (or unread) neither asks the host nor answers the
-    /// client load's guard.
+    /// Spec 2026-12-09b/11 decision 5: a guest whose own 951 is on (or unread) does not answer the client load's guard.
     #[test]
     fn met_951_on_never_arms() {
-        assert!(rest_story_asks(true, true, Some(false), 0.88));
-        assert!(!rest_story_asks(true, true, Some(true), 0.88));
-        assert!(!rest_story_asks(true, true, None, 0.88));
-        assert!(!rest_story_asks(true, true, Some(false), 2.5), "out of the grace's reach");
-        assert!(!rest_story_asks(true, false, Some(false), 0.5), "the host rests by itself");
         assert!(!client_load_answer(true, true, Some(true), 0, u32::MAX, 1, true));
         assert!(!client_load_answer(true, true, None, 0, u32::MAX, 1, true));
     }
 
-    /// Spec 2026-12-09b/11 decision 1 (A): a ready answer holds 950's "is my world" at 1 until the followed reset + 3 s
-    /// (20 s with no reset); the host's answer and both words round-trip.
+    /// The host's answer to a build 27 guest's rest, in that build's words.
     #[test]
-    fn ready_answers_950s_my_world_until_the_reset() {
-        assert!(held_rest_verdict(Duration::from_millis(400), None));
-        assert!(held_rest_verdict(Duration::from_secs(19), None));
-        assert!(!held_rest_verdict(Duration::from_secs(21), None));
-        assert!(held_rest_verdict(Duration::from_secs(5), Some(Duration::from_millis(2900))));
-        assert!(!held_rest_verdict(Duration::from_secs(5), Some(Duration::from_millis(3100))));
+    fn a_build_27_guest_still_gets_its_answer() {
         let fine = HostView { alive: true, ..HostView::default() };
         assert_eq!(rest_story_answer(fine), RestAnswer::Ready);
         assert_eq!(rest_story_answer(HostView { fight: true, ..fine }), RestAnswer::Busy(RestBusy::Fight));
         assert_eq!(rest_story_answer(HostView { alive: false, ..fine }), RestAnswer::Busy(RestBusy::Dead));
         assert_eq!(rest_story_answer(HostView { loading: true, alive: false, ..fine }), RestAnswer::Busy(RestBusy::Loading));
         assert_eq!(rest_story_answer(HostView { scene: true, ..fine }), RestAnswer::Busy(RestBusy::Scene));
-        for a in [RestAnswer::Ready, RestAnswer::Busy(RestBusy::Scene), RestAnswer::Busy(RestBusy::Dead)] {
-            assert_eq!(parse_answer_word(&answer_word(42, a)), Some((42, a)));
-        }
-        assert_eq!(parse_answer_word("busy 42 nap"), None);
-        assert_eq!(parse_answer_word("ready 42 x"), None);
-        assert_eq!(parse_rest_word(&rest_word(0.876)), Some(0.88));
+        assert_eq!(answer_word(42, RestAnswer::Ready), "ready 42");
+        assert_eq!(answer_word(42, RestAnswer::Busy(RestBusy::Scene)), "busy 42 scene");
+        assert_eq!(answer_word(42, RestAnswer::Busy(RestBusy::Dead)), "busy 42 dead");
+        assert_eq!(parse_rest_word("0.88"), Some(0.88));
         assert_eq!(parse_rest_word("x"), None);
-        assert!(scene_safety_due(Some(Duration::from_secs(8)), false));
-        assert!(!scene_safety_due(Some(Duration::from_secs(8)), true));
-        assert!(!scene_safety_due(Some(Duration::from_secs(7)), false));
-        assert!(!scene_safety_due(None, false));
+        assert_eq!(parse_rest_word("-1"), None);
     }
 }

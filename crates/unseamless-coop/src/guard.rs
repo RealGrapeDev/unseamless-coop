@@ -25,6 +25,15 @@ pub fn fatal(message: &str) -> ! {
     let text = HSTRING::from(message);
     unsafe {
         let _ = MessageBoxW(None, &text, w!("unseamless-coop"), MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+    }
+    end_now()
+}
+
+/// Kill the process at once, without a word on screen: for a profiling session, whose script says why. While a message
+/// box waits for its OK, the game's own threads go on, and could open the player's real save.
+pub fn end_now() -> ! {
+    // SAFETY: ends our own process; nothing after it runs.
+    unsafe {
         let _ = TerminateProcess(GetCurrentProcess(), 1);
     }
     std::process::abort();

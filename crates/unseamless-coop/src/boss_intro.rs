@@ -30,6 +30,13 @@
 //!   (kind 63), its scene's phases go to the host (kind 64);
 //! - on a guest: a first walk into a boss fog whose block the host has not loaded is refused (decision 7's last resort:
 //!   the vanilla phantom fog and "This boss wakes only while the host is in this area", [`refuse_fog`]).
+//!
+//! A guest's own rest scene (docs/plans/2026-12-28/07-a-guests-rest-plays-its-own-scene.md, PORT item 192, live switch
+//! `guest_rest_story`; the rules are `unseamless_core::own_scene`): events 950 and 3041 are told "this is your world" on a
+//! guest, so their scene step does not store a wait for a 0x68 nobody sends; it makes the call of the handler's solo branch,
+//! `0x140573C60(bank, &played id, time, event, index, args, 1)`, which plays the scene and registers the event's wait for its
+//! end ([`own_step`]). The skip prompt and the skip are this player's, as in solo; a 0x68 for the scene it has just seen is
+//! dropped. The end is cutscene_watch.rs's.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -45,6 +52,8 @@ use unseamless_core::boss_start::{LineBudget, Take};
 use unseamless_core::combat::caps;
 use unseamless_core::diagnostics::peer_tag;
 use unseamless_core::nearby::{self, Near};
+use unseamless_core::own_scene::{self, OwnStart};
+use unseamless_core::party_loss as loss;
 
 /// Progress kinds (README "Shared numbers" of the 2026-12-08 batch: 62-66).
 pub(crate) const KIND_INTRO_NOTICE: u8 = 62;
@@ -73,6 +82,13 @@ const SCENE_MATCH_PROLOGUE: [u8; 11] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B
 /// The session manager's send to every member `(session manager, type, &data, len)` (the scene end's 0x39 / 0x66).
 const BROADCAST_OFFSET: usize = 0x1_40cb_2450 - 0x1_4000_0000;
 const BROADCAST_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18];
+/// The scene handler's own play `(bank, &played id, xmm2 time, event, instruction index, arguments, 1 = the event waits for
+/// the end) -> bool` (three callers, all in the handler and its 0x68 entry).
+const PLAY_SCENE_OFFSET: usize = 0x1_4057_3c60 - 0x1_4000_0000;
+const PLAY_SCENE_PROLOGUE: [u8; 16] = [0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20, 0x48, 0x89, 0x50, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54];
+/// Where an instruction's arguments are `(script context, offset) -> pointer or 0`, as the handler asks it.
+const SCRIPT_ARGS_OFFSET: usize = 0x1_40ce_3a30 - 0x1_4000_0000;
+const SCRIPT_ARGS_PROLOGUE: [u8; 13] = [0x48, 0x8B, 0x41, 0x08, 0x48, 0x85, 0xC0, 0x74, 0x11, 0x48, 0x8B, 0x48, 0x78];
 /// The game's skip and end messages (4 bytes: the cutscene id).
 const MSG_SKIP: u32 = 0x39;
 const MSG_END: u32 = 0x66;
@@ -88,8 +104,6 @@ const STARTS_AGAIN: Duration = Duration::from_secs(30);
 const CONTROL_NO_SCENE: Duration = Duration::from_secs(10);
 /// The host's control record ends after this long whatever happens (a safety).
 const CONTROL_MAX: Duration = Duration::from_secs(300);
-/// The running event lists are walked at most this far.
-const EVENTS_MAX: usize = 8192;
 /// Kept decisions and records.
 const DECISIONS_MAX: usize = 32;
 const DROPS_MAX: usize = 16;
@@ -107,6 +121,8 @@ static SKIP_HOOKED: AtomicBool = AtomicBool::new(false);
 /// unreadable event during the hold answers 0, never the game's own handler); `u64::MAX` when none.
 static HOLD_EVENT: AtomicU64 = AtomicU64::new(u64::MAX);
 static HOLD_LOAD: AtomicU32 = AtomicU32::new(0);
+/// The two functions of [`own_step`] read as expected.
+static OWN_PLAY_OK: AtomicBool = AtomicBool::new(false);
 /// The scene match and the broadcast send read as expected (the prompt's re-check, the 0x39 / 0x66 sends).
 static MATCH_OK: AtomicBool = AtomicBool::new(false);
 static BROADCAST_OK: AtomicBool = AtomicBool::new(false);
@@ -364,7 +380,9 @@ pub fn install(base: usize) {
     // Review fix (switch off = build 24's code path): `intro_by_walker` off in the switch file at start installs none of
     // the three replacing hooks; cutscene_watch then puts back build 24's log-only hooks on the free sites.
     if crate::solo_rules::intro_by_walker_off_at_start() {
-        log::info!("boss_intro: not hooked (live switch intro_by_walker is off in the switch file at start); build 24's cutscene hooks");
+        log::info!(
+            "boss_intro: not hooked (live switch intro_by_walker is off in the switch file at start); build 24's cutscene hooks, no rest scene of a guest's own"
+        );
         return;
     }
     BASE.store(base, Ordering::Relaxed);
@@ -376,6 +394,12 @@ pub fn install(base: usize) {
     }
     if !MATCH_OK.load(Ordering::Relaxed) {
         log::warn!("boss_intro: the scene id match does not read as expected; the walker's skip prompt is not given");
+    }
+    let own_play = crate::door_watch::code_matches(base + PLAY_SCENE_OFFSET, &PLAY_SCENE_PROLOGUE)
+        && crate::door_watch::code_matches(base + SCRIPT_ARGS_OFFSET, &SCRIPT_ARGS_PROLOGUE);
+    OWN_PLAY_OK.store(own_play, Ordering::Relaxed);
+    if !own_play {
+        log::warn!("boss_intro: the scene handler's own play does not read as expected; a guest's rest starts no scene of its own");
     }
     let handler = base + CUTSCENE_EVENT_OFFSET;
     if crate::door_watch::code_matches(handler, &CUTSCENE_EVENT_PROLOGUE) {
@@ -439,6 +463,12 @@ pub(crate) fn handler_taken() -> bool {
     HANDLER_HOOKED.load(Ordering::Relaxed)
 }
 
+/// Whether a guest's rest event can play its scene here from start to end; without it no such event is told "this is your
+/// world" (solo_rules), never one half without the other.
+pub(crate) fn own_scene_ready() -> bool {
+    handler_taken() && OWN_PLAY_OK.load(Ordering::Relaxed) && crate::cutscene_watch::own_scene_can_end()
+}
+
 /// Whether boss_intro took the skip request's site (cutscene_watch then installs no log hook there).
 pub(crate) fn skip_taken() -> bool {
     SKIP_HOOKED.load(Ordering::Relaxed)
@@ -462,8 +492,13 @@ fn call_handler(r: &Registers, ori: usize) -> u64 {
 fn handler_hook(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
+    // A frame of the arrival's wait, before the instruction's log line (it is asked every frame).
+    if catch_unwind(AssertUnwindSafe(|| arrival_waits(r.r8 as usize))).unwrap_or(false) {
+        return 0;
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| crate::cutscene_watch::log_event_instruction(regs)));
-    let step = catch_unwind(AssertUnwindSafe(|| step_for(r.r8 as usize))).unwrap_or(Step::Original);
+    let own = catch_unwind(AssertUnwindSafe(|| own_step(r))).unwrap_or(None);
+    let step = own.unwrap_or_else(|| catch_unwind(AssertUnwindSafe(|| step_for(r.r8 as usize))).unwrap_or(Step::Original));
     match step {
         Step::Original => call_handler(r, ori) as usize,
         // The dispatcher reads al only (non-zero: advance).
@@ -492,12 +527,61 @@ fn event_view(event: usize) -> Option<(u32, u32, u32, u32, i32)> {
     Some((id, peek::<u32>(event + 0x38), peek::<u32>(event + 0x7c), peek::<u32>(ins + 4), cutscene))
 }
 
-fn step_for(event: usize) -> Step {
-    // Spec 2026-12-09/06 (`scripted_loss_host_dies`, whatever the intro switches say): the Chapel's loss scene waits on
-    // the host while it is held with its floor vetoed and a partner fights on.
-    if let Some(step) = scripted_loss_step(event) {
-        return step;
+/// The handler's solo branch.
+type PlayFn = extern "win64" fn(u64, *mut u32, f32, usize, u32, usize, u8) -> u8;
+
+/// A guest's rest event runs its scene instruction: played here, as in its own world (None: not such an event). With its
+/// arguments unreadable the step is done with no scene: the event goes on, clears its lock and Melina still comes. The host's
+/// 0x68 may have started the same scene here a moment before (two players resting at one grace): it is taken over, the step
+/// waits for its end and nothing is played a second time.
+fn own_step(r: &Registers) -> Option<Step> {
+    let event = r.r8 as usize;
+    let (id, _slot) = crate::door_watch::event_of(event)?;
+    if !own_scene::own_scene_event(id) || lobby() != Some(LobbyState::Client) || !own_scene_ready() {
+        return None;
     }
+    let Some((_, _, _, index, cutscene)) = event_view(event) else {
+        crate::cutscene_watch::own_line(|| format!("{id}: its scene's arguments cannot be read; no scene"));
+        return Some(Step::Answer(true));
+    };
+    match crate::cutscene_watch::own_start(cutscene) {
+        OwnStart::Play => {}
+        OwnStart::Wait => return Some(Step::Answer(false)),
+        OwnStart::TakeOver => {
+            crate::cutscene_watch::own_scene_started(id, cutscene);
+            crate::cutscene_watch::own_line(|| format!("{id} scene {cutscene} plays here already (the host's 0x68); now this player's own"));
+            return Some(Step::Answer(false));
+        }
+        OwnStart::Done => {
+            crate::cutscene_watch::own_line(|| format!("{id} scene {cutscene} was just seen here; not played again"));
+            return Some(Step::Answer(true));
+        }
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    let mut args = peek::<usize>(event + 0xd8);
+    if args == 0 {
+        // SAFETY: the byte-checked leaf the handler asks itself, with the event's script context and its instruction's argument
+        // offset (both just read by `event_view`).
+        let find: extern "win64" fn(usize, u64) -> usize = unsafe { std::mem::transmute(base + SCRIPT_ARGS_OFFSET) };
+        args = find(peek::<usize>(event + 0xc8), peek::<u64>(peek::<usize>(event + 0xd0) + 0x10));
+    }
+    if args < 0x10000 {
+        return Some(Step::Answer(true));
+    }
+    let mut played = u32::MAX;
+    // SAFETY: the byte-checked play, called as the handler's solo branch calls it: the handler's own bank and time (xmm1), the
+    // running event, its instruction's index and arguments, "the event waits for the end"; on the game thread, inside the
+    // event's own step.
+    let play: PlayFn = unsafe { std::mem::transmute(base + PLAY_SCENE_OFFSET) };
+    let done = play(r.rcx, &mut played, f32::from_bits(r.xmm1 as u32), event, index, args, 1) != 0;
+    if done {
+        crate::cutscene_watch::own_scene_started(id, cutscene);
+    }
+    crate::cutscene_watch::own_line(|| format!("{id} scene {cutscene} played here (answer {}); sync bit off", u8::from(done)));
+    Some(Step::Answer(done))
+}
+
+fn step_for(event: usize) -> Step {
     if !rule_on() || event < 0x10000 {
         return Step::Original;
     }
@@ -508,23 +592,63 @@ fn step_for(event: usize) -> Step {
     }
 }
 
-/// Spec 2026-12-09/06 (PORT item 163): the host's step of the scripted loss's scene instruction (10010030's 2002[12],
-/// cutscene 10010000): `Some(Answer(false))` holds it (no 0x68 goes out, so the guests' copies wait too); `None` leaves
-/// it to the rest of this hook (the game's own handler).
-fn scripted_loss_step(event: usize) -> Option<Step> {
-    if event < 0x10000 || lobby() != Some(LobbyState::Host) {
-        return None;
+/// The arrival scene's wait in this load: (load, since when, over).
+static ARRIVAL: Mutex<Option<(u32, Instant, bool)>> = Mutex::new(None);
+
+/// Spec 2026-12-28/05 decision 6 (PORT item 190): after a wipe in the Chapel both games restart into the Stranded Graveyard,
+/// each at its own pace, and the arrival scene (18000020's 2002[3], in the host's world only) reaches a guest only if its game
+/// stands there when the host sends it. So the host's step answers 0 (asked again next frame, as the host-far hold) until
+/// every player that comes along is there, at most [`loss::ARRIVAL_WAIT`]. Whether this frame waits.
+fn arrival_waits(event: usize) -> bool {
+    if crate::door_watch::event_of(event).is_none_or(|(id, _)| id != loss::ARRIVAL_EVENT) || lobby() != Some(LobbyState::Host) {
+        return false;
     }
-    let (id, _, _, _, cutscene) = event_view(event)?;
-    if !loss_scene(id, cutscene) {
-        return None;
+    if event_view(event).is_none_or(|(_, _, _, _, scene)| scene != loss::ARRIVAL_SCENE) {
+        return false;
     }
-    crate::boss_rules::scripted_loss_step().map(Step::Answer)
+    // Only a death restart brings the players here one by one; the loss's own scene moves them together.
+    let restarted = crate::solo_rules::last_load_kind() == crate::leave_watch::Arm::DeathLoad || crate::solo_rules::death_restart_ran_this_load();
+    if !crate::solo_rules::live_scripted_loss_host_dies() || !restarted {
+        return false;
+    }
+    let load = crate::world_load::seq();
+    let mut state = ARRIVAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = state.is_none_or(|(l, _, _)| l != load);
+    if first {
+        *state = Some((load, Instant::now(), false));
+    }
+    let Some((_, since, over)) = state.as_mut() else { return false };
+    if *over {
+        return false;
+    }
+    let missing = still_to_come();
+    let waits = loss::arrival_waits(missing, since.elapsed());
+    if waits && first {
+        note_line(|| format!("boss_intro: {} 2002[3] waits for {missing} player(s)", loss::ARRIVAL_EVENT));
+    } else if !waits {
+        *over = true;
+        let ms = since.elapsed().as_millis();
+        note_line(|| format!("boss_intro: {} 2002[3] runs after {ms} ms ({missing} player(s) not here)", loss::ARRIVAL_EVENT));
+    }
+    waits
 }
 
-/// Whether an instruction is the scripted loss's scene (pure).
-fn loss_scene(event: u32, cutscene: i32) -> bool {
-    event == unseamless_core::wipe::LOSS_EVENT && cutscene == unseamless_core::wipe::LOSS_CUTSCENE
+/// How many players come along to the graveyard and do not stand there yet, as this game sees them (a busy roster: one).
+fn still_to_come() -> usize {
+    let Some(roster) = crate::combat_caps::roster_now() else { return 1 };
+    let here: Vec<u64> = crate::boss_start::copy_list()
+        .into_iter()
+        .filter(|&(chr, _, alive)| {
+            // SAFETY: a living copy of the player set at the in-world status, read just now (its block fields are part of the
+            // ChrIns).
+            alive && crate::boss_start::copy_block(unsafe { &*(chr as *const PlayerIns) }).is_none_or(|b| b >> 16 == loss::ARRIVAL_MAP >> 16)
+        })
+        .map(|(_, steam, _)| steam)
+        .collect();
+    roster
+        .iter()
+        .filter(|id| !here.contains(id) && loss::comes_along(crate::respawn_target::spot_from(**id).map(|(s, _)| (s.alive, s.block))))
+        .count()
 }
 
 /// The guest's own 2002 step (decision 3's orphan guard): a 0x68 this game dropped for this event -> 1, no wait.
@@ -953,38 +1077,34 @@ pub(crate) fn another_world(event: usize, id: u32) -> bool {
 // ---------------------------------------------------------------------------------------------------------------
 // The guest's 0x68 (decision 3), from net_trace's per-member read.
 
-/// The event system's running events with this id and key (lists at `[sys+0]` and `[sys+8]`, linked through +0x28).
+/// The running event with this id and key.
 fn find_running(id: u32, key: u32) -> Option<usize> {
-    let base = BASE.load(Ordering::Relaxed);
-    let sys = peek::<usize>(base + crate::cutscene_watch::CUTSCENE_WAIT_SYSTEM_OFFSET);
-    if base == 0 || sys < 0x10000 {
-        return None;
+    match crate::cutscene_watch::find_running(id, key) {
+        crate::cutscene_watch::Running::At(event) => Some(event),
+        _ => None,
     }
-    for head in [sys, sys + 8] {
-        let mut node = peek::<usize>(head);
-        let mut n = 0;
-        while node >= 0x10000 && node.is_multiple_of(8) && n < EVENTS_MAX {
-            let Some((nid, _)) = crate::door_watch::event_of(node) else { break };
-            if nid == id && peek::<u32>(node + 0x38) == key {
-                return Some(node);
-            }
-            node = peek::<usize>(node + 0x28);
-            n += 1;
-        }
-    }
-    None
 }
 
-/// The stored cutscene wait names this event (event system +0xE0 id, +0xE8 key, +0xFC the instruction, -1 empty).
-fn wait_stored_for(id: u32, key: u32) -> bool {
-    let base = BASE.load(Ordering::Relaxed);
-    let sys = peek::<usize>(base + crate::cutscene_watch::CUTSCENE_WAIT_SYSTEM_OFFSET);
-    sys >= 0x10000 && peek::<u32>(sys + 0xe0) == id && peek::<u32>(sys + 0xe8) == key && peek::<u32>(sys + 0xfc) != u32::MAX
+/// The host's own Melina meeting, when this player's own at the same grace plays or has just ended: not watched twice.
+fn second_scene(event: u32, cutscene: i32) -> bool {
+    let own = crate::cutscene_watch::own_scene_run();
+    let drop = own_scene::drop_second(own, event, cutscene);
+    if drop {
+        let when = own.and_then(|(_, over)| over).map_or("playing".to_string(), |d| format!("{} s ago", d.as_secs()));
+        crate::cutscene_watch::own_line(|| format!("0x68 for {cutscene} dropped (own scene {when})"));
+    }
+    drop
 }
 
 /// Whether this guest's read of the host's 0x68 (`readable` bytes at `data`, from `from`) is answered 0 (dropped).
 pub(crate) fn drop_0x68(from: u64, data: usize, readable: u32) -> bool {
-    if readable < 16 || data < 0x10000 || !far_none_on() || lobby() != Some(LobbyState::Client) {
+    if readable < 16 || data < 0x10000 || lobby() != Some(LobbyState::Client) {
+        return false;
+    }
+    if second_scene(peek::<u32>(data), peek::<i32>(data + 0xc)) {
+        return true;
+    }
+    if !far_none_on() {
         return false;
     }
     if crate::combat_caps::peer_caps(from) & caps::INTRO_WALKER == 0 {
@@ -1018,7 +1138,7 @@ pub(crate) fn drop_0x68(from: u64, data: usize, readable: u32) -> bool {
         Anchor68::Walker(w) => (w, format!("the walker {}", peer_tag(w))),
         Anchor68::Host(h) => (h, "the host".to_string()),
     };
-    if wait_stored_for(id, key) {
+    if crate::cutscene_watch::stored_wait() == Some((id, key)) {
         note_line(|| format!("boss_intro: 0x68 {id} key {key:#x} cutscene {cutscene}: this game's own start already waits for it - vanilla"));
         return false;
     }
@@ -1057,7 +1177,7 @@ pub(crate) fn drop_0x68(from: u64, data: usize, readable: u32) -> bool {
 // ---------------------------------------------------------------------------------------------------------------
 // The skip (decision 6).
 
-/// The cutscene manager (`[[0x143D75AE8]+8]`) and its current scene's id (`[[manager+0xB0]]+0x10` +0xB8), when read.
+/// The cutscene manager (`[[0x143D75AE8]+8]`), when read.
 fn manager() -> Option<usize> {
     let base = BASE.load(Ordering::Relaxed);
     let remo = peek::<usize>(base + crate::cutscene_watch::REMO_OFFSET);
@@ -1065,18 +1185,19 @@ fn manager() -> Option<usize> {
     (base != 0 && remo >= 0x10000 && man >= 0x10000).then_some(man)
 }
 
-fn current_scene(man: usize) -> Option<usize> {
-    let list = peek::<usize>(man + 0xb0);
-    let first = peek::<usize>(list);
-    (list >= 0x10000 && first >= 0x10000).then(|| first + 0x10)
-}
-
+/// The id of the scene that plays.
 fn playing_id() -> Option<i32> {
-    let man = manager()?;
-    if peek::<u32>(man + 0x14c) & 1 == 0 {
+    if peek::<u32>(manager()? + 0x14c) & 1 == 0 {
         return None;
     }
-    current_scene(man).map(|s| peek::<i32>(s + 0xb8))
+    crate::cutscene_watch::current_ins().ok().map(|ins| peek::<i32>(ins + crate::cutscene_watch::INS_ID))
+}
+
+/// Sets the manager's "skip" bit: what the game's skip does in solo, and what a guest's game does at the host's 0x39.
+fn set_skip(man: usize) {
+    let at = (man + 0x14c) as *mut u32;
+    // SAFETY: the live cutscene manager's state word, on the game thread (its own skip sets the same bit).
+    unsafe { at.write_volatile(at.read_volatile() | rule::SKIP_BIT) };
 }
 
 /// Whether only the follower test failed for `id` (decision 6): the manager's +0xB8, a scene, the id match and bit 1
@@ -1090,7 +1211,7 @@ fn only_follower_failed(id: i32) -> bool {
     if peek::<u64>(man + 0xb8) == 0 || peek::<u32>(man + 0x14c) & 2 == 0 {
         return false;
     }
-    let Some(scene) = current_scene(man) else { return false };
+    let Ok(scene) = crate::cutscene_watch::current_ins() else { return false };
     // SAFETY: the byte-checked, read-only id match with a live scene of the live manager and a local id.
     let f: extern "win64" fn(usize, *const i32) -> u8 = unsafe { std::mem::transmute(base + SCENE_MATCH_OFFSET) };
     f(scene, &id) != 0
@@ -1119,10 +1240,24 @@ fn prompt_hook(regs: *mut Registers, ori: usize) -> usize {
 }
 
 fn prompt_answer(id_at: usize, vanilla: bool) -> Option<bool> {
-    if !rule_on() || id_at < 0x10000 {
+    if id_at < 0x10000 {
         return None;
     }
+    // The key guide asks for -1, the current scene.
     let id = peek::<i32>(id_at);
+    if let Some(own) = own_scene_now(id) {
+        if vanilla {
+            return None;
+        }
+        let answer = rule::prompt(Role::Guest, true, only_follower_failed(id));
+        if answer == Some(true) && once_per_scene(own) {
+            skip_line(|| format!("boss_intro: skip prompt given to this player for its own scene {own}"));
+        }
+        return answer;
+    }
+    if !rule_on() {
+        return None;
+    }
     match lobby() {
         Some(LobbyState::Client) => {
             let controller = with_state(|st| st.mine.is_some_and(|m| m.cutscene == id || id == -1)).unwrap_or(false);
@@ -1147,6 +1282,11 @@ fn prompt_answer(id_at: usize, vanilla: bool) -> Option<bool> {
     }
 }
 
+/// This guest's own rest scene, when `id` (-1: the current scene) names it.
+fn own_scene_now(id: i32) -> Option<i32> {
+    crate::cutscene_watch::own_scene_playing().filter(|own| id == *own || (id == -1 && playing_id() == Some(*own)))
+}
+
 static PROMPT_SAID: AtomicU32 = AtomicU32::new(0);
 
 fn once_per_scene(id: i32) -> bool {
@@ -1163,12 +1303,28 @@ fn skip_hook(regs: *mut Registers, ori: usize) -> usize {
     call_two(r, ori) as usize
 }
 
-/// A skip press on this game: a walker guest's press for its scene goes to the host (kind 63).
+/// A skip press on this game: this guest's own rest scene is skipped here; a walker guest's press for its scene goes to the
+/// host (kind 63). The skip key asks with -1, the current scene (`0x1408BDC9C`).
 fn on_press(id_at: usize, rsp: usize) {
-    if !rule_on() || id_at < 0x10000 || lobby() != Some(LobbyState::Client) || crate::cutscene_watch::skip_is_map_exit(rsp) {
+    if id_at < 0x10000 || crate::cutscene_watch::skip_is_map_exit(rsp) {
         return;
     }
     let id = peek::<i32>(id_at);
+    if let Some(own) = own_scene_now(id) {
+        // As the game's skip outside a session: the scene can be skipped now. Its own call after this one only marks a guest's
+        // scene; out of the session it sets the same bit itself.
+        if only_follower_failed(id)
+            && let Some(man) = manager()
+        {
+            set_skip(man);
+            crate::cutscene_watch::own_line(|| format!("skip by this player ({own})"));
+        }
+        return;
+    }
+    if !rule_on() || lobby() != Some(LobbyState::Client) {
+        return;
+    }
+    let id = if id == -1 { playing_id().unwrap_or(-1) } else { id };
     let mine = with_state(|st| match st.mine.as_mut() {
         Some(m) if m.cutscene == id && m.pressed.is_none() => {
             m.pressed = Some(Instant::now());
@@ -1273,6 +1429,11 @@ fn on_starts(from: u64, who: &str) {
             st.host_block = Some((b, Instant::now()));
         }
     });
+}
+
+/// The host's map block as its start list last said (kind 65: sent on change and every 30 s); None: no fresh word.
+pub(crate) fn host_block() -> Option<u32> {
+    with_state(|st| st.host_block.filter(|(_, at)| at.elapsed() <= KEEP).map(|(b, _)| b)).flatten().filter(|b| *b != 0)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1662,9 +1823,7 @@ fn guest_work() {
     if let Some((id, after)) = fallback
         && let Some(man) = manager()
     {
-        let at = (man + 0x14c) as *mut u32;
-        // SAFETY: the live cutscene manager's state word (its own skip sets the same bit on the master).
-        unsafe { at.write_volatile(at.read_volatile() | rule::SKIP_BIT) };
+        set_skip(man);
         skip_line(|| format!("boss_intro: this player skipped {id} - no skip state after {} ms; set its own skip", after.as_millis()));
     }
 }
@@ -1672,14 +1831,6 @@ fn guest_work() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Spec 2026-12-09/06: only the Chapel's loss scene (10010030, cutscene 10010000) is the scripted loss's hold.
-    #[test]
-    fn only_the_chapel_loss_scene_is_held() {
-        assert!(loss_scene(10_010_030, 10_010_000));
-        assert!(!loss_scene(10_010_030, 10_010_001));
-        assert!(!loss_scene(10_000_800, 10_010_000));
-    }
 
     /// The prompt and skip guards are the moved run: three plain instructions, 18 bytes, no relative operand.
     #[test]
@@ -1706,6 +1857,20 @@ mod tests {
         assert_eq!(HOLD_EVENT.load(Ordering::Relaxed), hold_word(2, 20));
         clear_hold_atomic_for(2, 20);
         assert_eq!(HOLD_EVENT.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    /// Spec 2026-12-28/07: the two rest events never reach the branch that stores a wait for the host's 0x68, on a guest whose
+    /// game reads as expected; without the reading they are not told "this is your world" at all.
+    #[test]
+    fn an_own_scene_never_stores_a_wait() {
+        assert!(!own_scene_ready(), "nothing is hooked in a test");
+        assert!(own_scene::OWN_SCENE_EVENTS.iter().all(|e| own_scene::own_scene_event(*e)));
+        // A second scene is judged before the intro rules: a host with no such capability sends 950's 0x68 too.
+        crate::cutscene_watch::own_scene_started(950, 60_420_005);
+        assert!(second_scene(950, 60_420_005));
+        assert!(!second_scene(950, 60_420_004));
+        assert!(!second_scene(10_010_020, 60_420_005));
+        assert_eq!(crate::cutscene_watch::own_scene_playing(), Some(60_420_005));
     }
 
     #[test]

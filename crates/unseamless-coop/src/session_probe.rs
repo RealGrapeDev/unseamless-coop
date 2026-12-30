@@ -3065,7 +3065,9 @@ fn log_member_left(_name: &'static str, regs: *mut Registers) {
         .unwrap_or_default();
         // Spec 2026-12-08 02: on the host, the P2P close callers of the last 2 s and its block.
         let host = crate::boss_clear::session_manager().is_some_and(|sm| peek::<u32>(sm + 0xc) == 3);
-        let extra = if host && crate::solo_rules::live_session_drop_watch() { member_left_context() } else { String::new() };
+        let mut extra = if host && crate::solo_rules::live_session_drop_watch() { member_left_context() } else { String::new() };
+        // Spec 2026-12-28 01: a drop right after a world reset was this game's own send limit.
+        extra.push_str(&crate::send_budget::left_text(crate::net_watch::last_reset_age()));
         log::info!(
             "session-probe: ★ MEMBER-LEFT — 0x140cb71e0 told {} left (r8={:#x}) caller rva={caller_rva:#x} | {state}{extra}",
             unseamless_core::diagnostics::peer_tag(id),
@@ -6239,6 +6241,11 @@ fn host_dest() -> Option<(i32, f32, f32, f32, f32)> {
     let z = it.next()?.parse().ok()?;
     let yaw = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     Some((block, x, y, z, yaw))
+}
+
+/// The host's map block as its lobby named it at this game's join (temp_life.rs, until the host's own words come).
+pub(crate) fn host_dest_block() -> Option<u32> {
+    host_dest().map(|d| d.0 as u32)
 }
 
 /// Frames between driven join attempts (fork, 2026-12-01: ~20 s at 60 fps). A join that ends back at

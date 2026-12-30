@@ -2037,8 +2037,8 @@ pub(crate) fn region_test(this: usize, event: usize) {
     if id != ns::SIGN_EVENT {
         return;
     }
-    let Some(row) =
-        unseamless_core::boss_start::distance_row(peek::<u8>(this + 0x29) != 0, peek::<u32>(this + 0x2c), peek::<u32>(this + 0x30), peek::<f32>(this + 0x34))
+    let inside = peek::<u8>(this + 0x29) != 0;
+    let Some(row) = unseamless_core::boss_start::distance_row(peek::<u32>(this + 0x2c), peek::<u32>(this + 0x30), peek::<f32>(this + 0x34)).filter(|_| inside)
     else {
         return;
     };
@@ -2088,7 +2088,7 @@ pub(crate) fn region_test(this: usize, event: usize) {
     let Some((from, block, age)) = found else { return };
     let flags = (this + 0x18) as *mut u8;
     // SAFETY: the live condition object the game's own test just evaluated (its flags byte, bit 0 the verdict), as
-    // boss_start's distance start writes it.
+    // party_view writes it.
     unsafe { flags.write_volatile(flags.read_volatile() | 1) };
     if first && crate::door_watch::take_line(&MIRROR_LOGS, MIRROR_LOG_MAX, "sign_watch: sign_area") {
         log::info!(

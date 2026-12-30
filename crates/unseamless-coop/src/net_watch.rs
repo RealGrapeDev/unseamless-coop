@@ -947,6 +947,7 @@ pub(crate) fn link_brief(peer: u64) -> String {
 /// Every frame on the game thread.
 pub fn tick() {
     let _ = catch_unwind(AssertUnwindSafe(quick_net_tick));
+    let _ = catch_unwind(AssertUnwindSafe(|| crate::send_budget::tick(last_reset_age())));
     let _ = catch_unwind(AssertUnwindSafe(hook_tick));
     let _ = catch_unwind(AssertUnwindSafe(frame));
     let _ = catch_unwind(AssertUnwindSafe(unread_guard_tick));
@@ -968,11 +969,11 @@ pub fn tick() {
 /// of it: only the game's own bring-up `0x140CAD600` sets it to 1, and this mod calls the establish handler
 /// itself, so a walk that asked for it never reached the manager (until 2026-12-04 the period never changed).
 ///
-/// The settled rule ([`unsettled`], [`wanted_period`]): the period is [`NET_TICK_MS`] only while the session
-/// is settled (lobby Host or Client, protocol 6, two or more players, this game not loading, no instant join
-/// running, no other player loading ([`KIND_LOADING`]), every other player's character in this game) and has been
-/// for [`NET_SETTLE`], counted again from every world reset this mod runs; it is 33 again on the frame that stops
-/// being true. A join, this game's own loads (from the moment it leaves the in-world step) and another player's
+/// The settled rule ([`unsettled`], [`wanted_period`]; its one exception is a world reset, below): the period is
+/// [`NET_TICK_MS`] only while the session is settled (lobby Host or Client, protocol 6, two or more players, this game
+/// not loading, no instant join running, no other player loading ([`KIND_LOADING`]), every other player's character in
+/// this game) and has been for [`NET_SETTLE`], counted again from every world reset this mod runs; it is 33 again on the
+/// frame that stops being true. A join, this game's own loads (from the moment it leaves the in-world step) and another player's
 /// loads keep the game's 33 ms. A host has no join stage of its own, and a guest's blocks may be
 /// waited for as long as the settle time itself, so on a host a guest's join counts as running from the
 /// roster's growth to the world reset the host runs for it ([`joins_open`]; given up after
@@ -981,6 +982,11 @@ pub fn tick() {
 /// its session and is never touched after it ([`put_back`], [`put_back_case`]). Only the values 33 and 8 are
 /// ever replaced, and never by 0 (the sleep is skipped then and the thread spins). Live switch
 /// `quick_net_tick`; off puts 33 back.
+///
+/// A world reset runs on the short tick whatever the settle clock says ([`reset_fast`], docs/plans/2026-12-28/01, PORT
+/// item 186, live switch `reset_fast_tick`): from just before the reset ([`note_world_reset`]) until 3 s after it. It
+/// sends about 330 messages at once, and only a tick of the network thread frees what the game counts against a
+/// partner; the reset a guest's join runs always fell into the 10 s this rule holds 33 ms.
 ///
 /// Lines: the `now sleeps` lines (two per load of either player) and the session's own lines (reachable or
 /// not, the put-back, the 60 s note, a foreign period) each have a budget of [`NET_TICK_LOG_MAX`] lines per
@@ -1235,9 +1241,24 @@ fn unsettled(
     }
 }
 
-/// The period wanted now: 8 ms only with the switch on and the session settled for [`NET_SETTLE`].
-fn wanted_period(switch_on: bool, settled_for: Option<Duration>) -> u32 {
-    if switch_on && settled_for >= Some(NET_SETTLE) { NET_TICK_MS } else { NET_TICK_VANILLA }
+/// The period wanted now: 8 ms only with the switch on, and the session settled for [`NET_SETTLE`] or a world reset
+/// running ([`reset_fast`]).
+fn wanted_period(switch_on: bool, settled_for: Option<Duration>, reset_fast: bool) -> u32 {
+    if switch_on && (reset_fast || settled_for >= Some(NET_SETTLE)) { NET_TICK_MS } else { NET_TICK_VANILLA }
+}
+
+/// Whether a world reset `since_ms` ago holds the short tick (`on`: its live switch): in a session that is up, with
+/// another player in it.
+fn reset_fast(on: bool, in_session: bool, protocol: u32, players: usize, since_ms: Option<u64>) -> bool {
+    on && in_session && protocol == 6 && players >= 2 && unseamless_core::send_budget::reset_window(since_ms)
+}
+
+/// When this game's last world reset started (monotonic ms + 1; 0: none yet).
+static LAST_RESET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The age of this game's last world reset in ms.
+pub(crate) fn last_reset_age() -> Option<u64> {
+    LAST_RESET.load(Ordering::Relaxed).checked_sub(1).map(|at| mono_ms().saturating_sub(at))
 }
 
 /// How many guests' joins a host still waits on. The roster's growth (`was` -> `players`) opens one per new
@@ -1420,7 +1441,7 @@ struct NetTick {
     /// This function wrote 8 (or found 8) in the manager `fast_mgr` and has not taken it back.
     holding_fast: bool,
     fast_mgr: usize,
-    /// 8 ms was reached at least once in this session.
+    /// The settle rule reached 8 ms at least once in this session.
     was_fast: bool,
     chain_seen: Option<Result<(), Link>>,
     /// The last foreign period logged (0: none).
@@ -1487,7 +1508,9 @@ fn quick_net_tick() {
         }
         t.joins_open = joins_open(t.joins_open, t.last_players, players, reset);
         t.last_players = players;
-        if t.joins_open > 0 && t.join_since.is_none_or(|s| at.saturating_duration_since(s) >= NET_JOIN_WAIT) {
+        // The guest's word came and the reset waits for this game's own scene: the join stays open until it ran.
+        let word_came = crate::solo_rules::join_reset_waits();
+        if t.joins_open > 0 && !word_came && t.join_since.is_none_or(|s| at.saturating_duration_since(s) >= NET_JOIN_WAIT) {
             t.joins_open = 0;
             net_note(&mut t.session_lines, at, || {
                 format!(
@@ -1512,7 +1535,9 @@ fn quick_net_tick() {
     };
     t.two_players_since = if in_session && players >= 2 { t.two_players_since.or(Some(at)) } else { None };
     let switch_on = crate::solo_rules::live_quick_net_tick();
-    let want = wanted_period(switch_on, t.settled_since.map(|s| s.elapsed()));
+    let settled = t.settled_since.is_some_and(|s| s.elapsed() >= NET_SETTLE);
+    let for_reset = !settled && reset_fast(crate::solo_rules::live_reset_fast_tick(), in_session, protocol, players, last_reset_age());
+    let want = wanted_period(switch_on, t.settled_since.map(|s| s.elapsed()), for_reset);
     // The walk: on a lobby change, when the period has to change, and about once a second (a re-init writes the
     // period back).
     let changed = lobby_word != t.last_lobby;
@@ -1578,13 +1603,17 @@ fn quick_net_tick() {
             unsafe { ((mgr + 0x6C) as *mut u32).write_volatile(want) };
             let reason = if want == NET_TICK_MS { "the session has been settled for 10 s" } else { why_33 };
             net_note(&mut t.period_lines, at, || {
-                format!("the session's network thread ({mgr:#x}) now sleeps {want} ms per tick (was {now} ms): {reason}")
+                if for_reset {
+                    format!("network thread {want} ms for a world reset (was {now} ms)")
+                } else {
+                    format!("the session's network thread ({mgr:#x}) now sleeps {want} ms per tick (was {now} ms): {reason}")
+                }
             });
             t.holding_fast = want == NET_TICK_MS;
         }
     }
     t.fast_mgr = if t.holding_fast { mgr } else { 0 };
-    t.was_fast |= t.holding_fast;
+    t.was_fast |= t.holding_fast && !for_reset;
     if !t.wait_noted && !t.was_fast && switch_on && t.two_players_since.is_some_and(|s| s.elapsed() >= NET_WAIT_NOTE) {
         let here = crate::show_players::others_here();
         net_note(&mut t.session_lines, at, || {
@@ -2318,8 +2347,12 @@ fn kill_watch_on() -> bool {
     crate::solo_rules::live_net_watch() && matches!(session(), Some((LobbyState::Host | LobbyState::Client, _)))
 }
 
-/// This game ran a world reset (solo_rules::world_reset).
+/// This game runs a world reset next (solo_rules::world_reset, instant_join::rest; the game thread): the network
+/// thread gets its short tick before the reset's messages, not on the next frame.
 pub(crate) fn note_world_reset() {
+    LAST_RESET.store(mono_ms() + 1, Ordering::Relaxed);
+    crate::send_budget::world_reset();
+    let _ = catch_unwind(AssertUnwindSafe(quick_net_tick));
     if crate::solo_rules::live_net_watch() {
         kill_watch(|w| w.reset(Instant::now()));
     }
@@ -2408,9 +2441,13 @@ pub(crate) enum HookSlot {
     CombatHit,
     /// enemy_sync's timer check (docs/plans/2026-12-07/03-fast-enemy-sync.md).
     EnemyTimer,
+    /// party_view's place tests (docs/plans/2026-12-28/04).
+    Place,
+    /// party_view's dead and HP tests of this player (docs/plans/2026-12-28/05).
+    Life,
 }
 
-const HOOK_SLOTS: usize = 9;
+const HOOK_SLOTS: usize = 11;
 
 impl HookSlot {
     const ALL: [HookSlot; HOOK_SLOTS] = [
@@ -2423,6 +2460,8 @@ impl HookSlot {
         HookSlot::OsAsk,
         HookSlot::CombatHit,
         HookSlot::EnemyTimer,
+        HookSlot::Place,
+        HookSlot::Life,
     ];
 
     fn text(self) -> &'static str {
@@ -2436,6 +2475,8 @@ impl HookSlot {
             HookSlot::OsAsk => "OS memory asks",
             HookSlot::CombatHit => "combat hit",
             HookSlot::EnemyTimer => "enemy sync timer",
+            HookSlot::Place => "place tests",
+            HookSlot::Life => "dead and HP tests",
         }
     }
 }
@@ -3143,11 +3184,32 @@ mod tests {
 
     #[test]
     fn the_fast_period_needs_the_switch_and_ten_settled_seconds() {
-        assert_eq!(wanted_period(false, Some(Duration::from_secs(11))), NET_TICK_VANILLA);
-        assert_eq!(wanted_period(true, None), NET_TICK_VANILLA);
-        assert_eq!(wanted_period(true, Some(Duration::from_millis(9_900))), NET_TICK_VANILLA);
-        assert_eq!(wanted_period(true, Some(Duration::from_secs(10))), NET_TICK_MS);
+        assert_eq!(wanted_period(false, Some(Duration::from_secs(11)), false), NET_TICK_VANILLA);
+        assert_eq!(wanted_period(true, None, false), NET_TICK_VANILLA);
+        assert_eq!(wanted_period(true, Some(Duration::from_millis(9_900)), false), NET_TICK_VANILLA);
+        assert_eq!(wanted_period(true, Some(Duration::from_secs(10)), false), NET_TICK_MS);
         assert_eq!((NET_TICK_VANILLA, NET_TICK_MS), (33, 8));
+    }
+
+    /// The reset 2-3 s after a guest's rejoin (the four drops after Godrick): the session is not settled, the tick is short.
+    #[test]
+    fn a_reset_runs_on_the_short_tick() {
+        assert!(reset_fast(true, true, 6, 2, Some(0)));
+        assert_eq!(wanted_period(true, None, true), NET_TICK_MS);
+        assert_eq!(wanted_period(true, Some(Duration::from_secs(2)), true), NET_TICK_MS);
+        // Not with its switch off, out of a session, during the bring-up, or alone; quick_net_tick off keeps 33.
+        assert!(!reset_fast(false, true, 6, 2, Some(0)));
+        assert!(!reset_fast(true, false, 6, 2, Some(0)));
+        assert!(!reset_fast(true, true, 5, 2, Some(0)));
+        assert!(!reset_fast(true, true, 6, 1, Some(0)));
+        assert_eq!(wanted_period(false, None, true), NET_TICK_VANILLA);
+    }
+
+    #[test]
+    fn the_window_ends_after_3_s() {
+        assert!(reset_fast(true, true, 6, 2, Some(2_999)));
+        assert!(!reset_fast(true, true, 6, 2, Some(3_000)));
+        assert!(!reset_fast(true, true, 6, 2, None));
     }
 
     #[test]

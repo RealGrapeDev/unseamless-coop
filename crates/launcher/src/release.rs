@@ -42,7 +42,8 @@
 //! `<drive>:\Users\` shape, the builder's own profile folder, or the bare user name), in single-byte
 //! text or UTF-16: such a file was built from the cargo home in the user profile, and every panic
 //! message and C++ assert in it would name the builder. `publish.ps1` builds from a mirror of the
-//! cargo registry outside the profile (docs/plans/2026-12-04/03-log-privacy.md).
+//! cargo registry outside the profile (docs/plans/2026-12-04/03-log-privacy.md). It also refuses a DLL with the
+//! profiling session in it (cargo feature `profile-session`: [`no_profiling`]).
 //!
 //! **Scrub.** `scrub <in> --out <dir>` walks `<in>` and writes every `.log` and `.txt` file, passed
 //! line by line through the privacy scrub (`unseamless_core::scrub`), to the same relative path under
@@ -441,6 +442,17 @@ fn release_gate(files: &[(&str, &[u8])]) -> Result<String, String> {
     Ok(line)
 }
 
+/// Refuse a DLL built with the profiling session (cargo feature `profile-session`, for the owner's own measurements only): it
+/// can hold the game's threads and hand out its memory. Its environment variable is a literal that only such a build holds
+/// (docs/plans/2026-12-28/17-render-fixes-in-the-co-op-dll.md).
+fn no_profiling(dll: &[u8]) -> Result<(), String> {
+    const SESSION: &[u8] = b"UNSEAMLESS_PROFILE_DIR";
+    if dll.windows(SESSION.len()).any(|w| w == SESSION) {
+        return Err("release gate: unseamless_coop.dll has the profiling session in it (feature profile-session): build it without; nothing was written".to_string());
+    }
+    Ok(())
+}
+
 // ---- scrubbing logs ------------------------------------------------------------------------------
 
 /// What `scrub` adds up over the files it handles.
@@ -703,6 +715,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     let dll = std::fs::read(bin.join("unseamless_coop.dll")).map_err(|e| format!("unseamless_coop.dll: {e}"))?;
     // The release gate: neither shipped file may name the builder (before anything is written).
     println!("{}", release_gate(&[("unseamless_coop.dll", &dll), (update::LAUNCHER, &launcher)])?);
+    no_profiling(&dll)?;
     let password = group_password(&config)?;
 
     // What every friend's config gets, checked against the config the friend zip starts from.
@@ -955,6 +968,13 @@ mod tests {
         let refused = release_gate(&[("one.dll", clean), ("two.exe", &dirty)]).unwrap_err();
         assert!(refused.starts_with("release gate: two.exe holds 1 profile path string(s) (utf-8 1, utf-16 0): "), "{refused}");
         assert!(refused.ends_with("(nothing was written)"), "{refused}");
+    }
+
+    #[test]
+    fn a_dll_with_the_profiling_session_is_refused() {
+        assert!(no_profiling(b"USC-STAMP release=29 id=abc;").is_ok());
+        let why = no_profiling(b"\0UNSEAMLESS_PROFILE_DIR\0").unwrap_err();
+        assert!(why.contains("nothing was written"), "{why}");
     }
 
     #[test]

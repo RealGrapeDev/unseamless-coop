@@ -82,6 +82,12 @@ fn items_file() -> Option<std::path::PathBuf> {
     Some(crate::logger::active_log_dir()?.parent()?.join("handin-items.txt"))
 }
 
+/// An item each player gives a merchant for itself (docs/plans/2026-12-28/13, live switch `story_flags_kept`): a bell bearing, a
+/// scroll, a prayer book. Never a quest hand-in here, also when this file or a partner learned it as one.
+fn each_its_own(goods: u32) -> bool {
+    crate::solo_rules::live_story_flags_kept() && story_class::hand_in_goods(goods)
+}
+
 fn npc_block_of(id: u32) -> Option<u32> {
     (3_100..5_000).contains(&id).then(|| id - (id - 3_100) % 20)
 }
@@ -171,7 +177,7 @@ fn answer(item: u32, own: i32) -> i32 {
     let Some(s) = guard.as_mut() else {
         return own;
     };
-    if !s.items.contains_key(&goods) {
+    if !s.items.contains_key(&goods) || each_its_own(goods) {
         return own;
     }
     let Some(&(_, my_mask)) = s.own.get(&goods) else {
@@ -239,6 +245,9 @@ pub(super) fn handed_in(category: i32, id: i32, n: i32) {
         return;
     }
     let goods = id as u32;
+    if each_its_own(goods) {
+        return;
+    }
     let session = in_session() && live();
     let _ = with_state(|s| match s.items.get(&goods).copied() {
         None => {
@@ -344,7 +353,7 @@ pub(super) fn on_count(e: &crate::progress::ProgressEvent) {
         p.name = name.to_string();
         p.at = Instant::now();
         p.items.insert(e.id, (c, m));
-        if npc_block_of(block) == Some(block) && !s.items.contains_key(&e.id) {
+        if npc_block_of(block) == Some(block) && !s.items.contains_key(&e.id) && !each_its_own(e.id) {
             s.items.insert(e.id, block);
             return true;
         }
@@ -371,8 +380,8 @@ pub(super) fn on_handin(e: &crate::progress::ProgressEvent) {
     // Review of build 23: as in on_count.
     crate::privacy::learn_name(name);
     let goods = e.id;
-    if !live() || category as u32 != GOODS || npc_block_of(block) != Some(block) || n <= 0 {
-        log::info!("flag_sync: {name} handed in item {goods} — not taken here (switch off or not a quest item)");
+    if !live() || category as u32 != GOODS || npc_block_of(block) != Some(block) || n <= 0 || each_its_own(goods) {
+        log::info!("flag_sync: {name} handed in item {goods} — not taken here (switch off, not a quest item, or one each player hands in for itself)");
         return;
     }
     // The step before this frame's messages (a step message may have moved it already) or now.

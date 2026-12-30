@@ -22,8 +22,9 @@
 //!
 //! An event goes out as session message 0x0e, 16 bytes: family (u32, 0x36 for these), event id (u32), two arguments.
 //! The sender `0x140595510` (event context in rcx) queues the event on its own game first (the context's +0x30) and sends
-//! it to the other games only when the context's byte +0x73 is set: the guest's departure keeps its own game's copy
-//! (build 22's behaviour there, which may be what freed the guest at K+11) and only its network copy is held back.
+//! it to the other games only when the context's byte +0x73 is set. A guest that stays has no departure at all (spec
+//! 2026-12-28/02 decision 4): the local copy fades entity 10001, which on a guest is the HOST's character (player number
+//! 0), until a load.
 
 use std::time::{Duration, Instant};
 
@@ -54,8 +55,8 @@ pub enum Handler {
     Reward,
     /// `BlockClear2_3`: the phantom's return home.
     Return,
-    /// `BlockClear_LeaveAction1`: the departure event's network copy (its own game's copy always runs).
-    DepartureSend,
+    /// `BlockClear_LeaveAction1`: the departure event, on the other games and on its own.
+    Departure,
 }
 
 /// Whether a chain function runs.
@@ -65,13 +66,13 @@ pub enum Gate {
     Skip,
 }
 
-/// Whether a chain function runs on this game (pure): the return and the departure's network copy are skipped only on a
+/// Whether a chain function runs on this game (pure): the return and the departure are skipped only on a
 /// session guest in another's world, with the switch on; the reward always runs; anything else runs.
 pub fn chain_gate(armed: bool, lobby: Lobby, remote_world: bool, h: Handler) -> Gate {
     match h {
         Handler::Reward => Gate::Run,
-        Handler::Return | Handler::DepartureSend if armed && lobby == Lobby::Client && remote_world => Gate::Skip,
-        Handler::Return | Handler::DepartureSend => Gate::Run,
+        Handler::Return | Handler::Departure if armed && lobby == Lobby::Client && remote_world => Gate::Skip,
+        Handler::Return | Handler::Departure => Gate::Run,
     }
 }
 
@@ -246,7 +247,7 @@ mod tests {
 
     #[test]
     fn only_a_session_guest_skips_the_return_and_the_departure() {
-        for h in [Handler::Return, Handler::DepartureSend] {
+        for h in [Handler::Return, Handler::Departure] {
             for lobby in LOBBIES {
                 for remote in [false, true] {
                     for armed in [false, true] {

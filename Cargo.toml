@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/unseamless-core", "crates/unseamless-coop", "crates/harness", "crates/launcher", "crates/dx12-harness"]
+members = ["crates/unseamless-core", "crates/unseamless-coop", "crates/harness", "crates/launcher", "crates/dx12-harness", "crates/render-tune", "crates/render-tune-dll", "crates/cpu-sampler", "crates/offline-kit"]
 
 [workspace.package]
 version = "0.12.0"
@@ -24,6 +24,12 @@ opt-level = "z"
 codegen-units = 1
 lto = true
 strip = true
+
+# The sampler holds the game's threads for a few microseconds and the replay times game functions: built for speed.
+[profile.release.package.cpu-sampler]
+opt-level = 3
+[profile.release.package.offline-kit]
+opt-level = 3
 
 # `cargo build --profile diag` — a debugging build: keeps symbols and turns on debug assertions
 # so panic backtraces are readable and `cfg!(debug_assertions)` reports the diag profile. Use it

@@ -277,7 +277,14 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("boss_rules: death step (guest)", 4, 3),
     ("boss_rules: rune add", 4, 3),
     // The condition-group caller passes three (the condition, a scratch pointer, the asking event).
-    ("boss_start: the region test", 4, 3),
+    ("party_view: the region test", 4, 3),
+    // Spec 2026-12-28/04: the immediate region test (rcx event, rdx &entity, r8 &region, r9b side; on the stack an f32 count
+    // and a byte "ratio"); al answers.
+    ("party_view: the region test now", 6, 6),
+    // Spec 2026-12-28/05: the dead, HP and HP rate conditions, asked as the region test is.
+    ("party_view: the dead test", 4, 3),
+    ("party_view: the HP test", 4, 3),
+    ("party_view: the HP rate test", 4, 3),
     // Spec 2026-12-08/04: the dispatcher passes rcx, xmm1 (forwarded as an f32 in the second position) and r8; the
     // prompt check and the skip take rcx and rdx.
     ("boss_intro: the bank-2002 handler", 4, 3),
@@ -299,6 +306,8 @@ pub(crate) const RETN_ARITY: &[(&str, usize, usize)] = &[
     ("boot volume: the settings copy", 4, 2),
     ("grace_map: the map pin open test", 1, 1),
     ("instant_leave: OnLeave_Limit", 4, 3),
+    // Spec 2026-12-28/14: rcx a role row on the caller's stack, edx the role; al answers.
+    ("guest_body: a player's team", 4, 2),
     ("items_both: the map pickup", 4, 1),
     ("objact_watch: the ObjAct finder", 4, 1),
     ("objact_watch: the ObjAct reach test", 4, 2),
@@ -420,6 +429,11 @@ mod tests {
             ("coop_messages: co-op message queue (row)", crate::coop_messages::CALL_ORIGINAL_FORWARDS),
             ("coop_messages: co-op message queue (fixed)", crate::coop_messages::CALL_ORIGINAL_FORWARDS),
             ("net_trace: the per-member read", crate::net_trace::READ_FORWARDS),
+            ("party_view: the region test", crate::party_view::CALL_ORIGINAL_FORWARDS),
+            ("party_view: the region test now", 4 + crate::party_view::NOW_STACK_SLOTS),
+            ("party_view: the dead test", crate::party_view::CALL_ORIGINAL_FORWARDS),
+            ("party_view: the HP test", crate::party_view::CALL_ORIGINAL_FORWARDS),
+            ("party_view: the HP rate test", crate::party_view::CALL_ORIGINAL_FORWARDS),
             ("sign_watch: the NPC sign add", 4 + crate::sign_watch::ADD_STACK_SLOTS),
             ("talk_sync: talk command 129 (dismiss)", crate::talk_sync::DISMISS_FORWARDS),
             ("sign_watch: the sign context", 4 + crate::sign_watch::CONTEXT_STACK_SLOTS),

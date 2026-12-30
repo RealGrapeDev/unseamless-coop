@@ -6,11 +6,18 @@
 //!   (2002[3], no warp) and only the host's game runs the boss, the bar, the banner and the cutscene with a warp.
 //! - A world test (1003[12] skip / 1003[13] goto / 1003[14] end) whose covered range plays a cutscene keeps its true
 //!   answer in a script that stays a hand interaction ([`covers_cutscene`], [`keeps_true`]).
-//! - The cooperator fog 9005801 ([`coop_fog_shape`], [`phantom_yes`]) and the guest-first boss fog 9005800
-//!   ([`fog_forced`]): the guest may follow a host that is through.
-//! - The event parameters (X0, X4, ...) as the game substitutes them ([`ParamEntry`], [`param_word`]).
+//! - The boss fogs (docs/plans/2026-12-28/12-every-boss-fog-lets-both-players-in.md, PORT item 197): the owner's half is found
+//!   by what its script does ([`owner_fog`]) and answers a guest as its owner up to the guard before the entry
+//!   ([`fog_forced`]); the visitor's half is a script that asks for a co-op phantom alone (`party_place::OwnType::Helper`).
+//! - The event parameters (X0, X4, ...) as the game substitutes them ([`ParamEntry`], [`filled`]).
 //!
-//! An instruction is `(bank, index)` as the game's script data holds it (`door_watch::instruction_ids`).
+//! An instruction is `(bank, index)` as the game's script data holds it (`door_watch::instruction_ids`), or a [`Raw`] one with
+//! its argument words (`door_watch::whole_script`).
+
+use crate::party_place::{Known, known};
+
+/// One instruction with its argument words.
+pub type Raw = crate::temp_flags::Ins;
 
 /// One EMEVD instruction id: (bank, index).
 pub type Ins = (u32, u32);
@@ -166,65 +173,57 @@ pub fn end_runs_commands_first(ids: &[Ins], at: usize) -> Option<Ins> {
     after[..scene].iter().find(|i| i.0 >= 2000).copied()
 }
 
-/// The cooperator boss fog (common event 9005801, the summon's walk through a fog the host went through).
-pub const COOP_FOG_EVENT: u32 = 9005801;
-/// 9005801 as the game ran it in build 23 (door_watch dumps, every guest log of 2026-12-08: 18 instructions): the end
-/// on the defeat flag (1), "defeat flag off" (2) and "X12 on" (3), "entity 10000 is a co-op phantom" (4[3] at 4 and 9),
-/// the action button (5), the walk 2004[14] anim 60060 (8), the region and the 3 s (10, 11), the flag set (16).
-pub const COOP_FOG_SHAPE: [Ins; 18] = [
-    (2000, 2),
-    (1003, 2),
-    (3, 0),
-    (3, 0),
-    (4, 3),
-    (3, 24),
-    (0, 0),
-    (2010, 11),
-    (2004, 14),
-    (4, 3),
-    (3, 2),
-    (1, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (1000, 8),
-    (2003, 66),
-    (1000, 4),
-];
-/// Where 9005801's X12 is substituted: the flag of its 3[0] "X12 on" test (instruction 3, argument byte 4).
-pub const COOP_FOG_X12_AT: (u32, u64) = (3, 4);
-/// Where 9005800's X12 is substituted: the flag of its 2003[69] SetNetworkconnectedEventFlag (instruction 48, argument
-/// byte 4; the byte layout of 2003[66] / [69]: type, flag, state).
-pub const BOSS_FOG_X12_AT: (u32, u64) = (48, 4);
 /// The local player's entity id in a script.
 pub const LOCAL_PLAYER: u32 = 10000;
-/// The co-op (white) phantom chr type 9005801 asks for.
+/// The co-op (white) phantom chr type a visitor's own scripts ask for.
 pub const COOP_PHANTOM_TYPE: i8 = 1;
+/// The animation of the walk through a fog (2004[14], the player turned to the region behind it).
+const FOG_WALK_ANIM: u32 = 60060;
 
-/// Whether a script is 9005801 with its pinned shape.
-pub fn coop_fog_shape(ids: &[Ins]) -> bool {
-    ids == COOP_FOG_SHAPE
+/// The first walk through a fog at or after `from`.
+pub(crate) fn fog_walk(ins: &[Known], from: usize) -> Option<usize> {
+    let walks = |i: &Known| i.is(2004, 14) && i.word(0) == Some(LOCAL_PLAYER) && i.word(2) == Some(FOG_WALK_ANIM);
+    (from..ins.len()).find(|k| walks(&ins[*k]))
 }
 
-/// Whether a chr-type test is answered "yes, a co-op phantom" (decision 3): on a guest in a session, asked by 9005801
-/// with its pinned shape, about entity 10000 and type 1, compared with `== 1.0`.
-#[allow(clippy::too_many_arguments)]
-pub fn phantom_yes(guest: bool, in_session: bool, event_id: u32, shape_ok: bool, entity: u32, chr_type: i8, op: u32, target: f32) -> bool {
-    guest
-        && in_session
-        && event_id == COOP_FOG_EVENT
-        && shape_ok
-        && entity == LOCAL_PLAYER
-        && chr_type == COOP_PHANTOM_TYPE
-        && op == 0
-        && target == 1.0
+/// The world owner's half of a boss fog, by its instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OwnerFog {
+    /// The action button at the fog (3[24]; its asset is word 2).
+    pub button: usize,
+    /// The world test before the entry steps (1003[13], another world goes past them).
+    pub guard: usize,
+    /// The networked "somebody is through" flag X12 (2003[69]; the flag is word 1).
+    pub started: usize,
 }
 
-/// Whether the guest-first boss fog 9005800 gets "own world" on this game (decision 4): a guest, `guest_boss_fog_first`
-/// on, the script's shape as pinned; with `guest_fog_follow` on only while the fog's X12 reads off. X12 unread (None)
-/// keeps build 23's answer (forced).
-pub fn fog_forced(guest: bool, switch_first: bool, shape_ok: bool, x12_on: Option<bool>, follow_on: bool) -> bool {
-    guest && switch_first && shape_ok && !(follow_on && x12_on == Some(true))
+impl OwnerFog {
+    /// Whether an immediate world test at `at` answers "my world" on a guest (pure): up to the guard. The guard and
+    /// everything after it keep the game's answer: only the host's game takes the boss's authority.
+    pub fn own_world_at(self, at: usize) -> bool {
+        at < self.guard
+    }
+}
+
+/// The owner's half of a boss fog (pure): the button, the walk through, then a world test, the entry steps of the boss
+/// room (2009[6], 2004[28] or 2009[4]) and the "somebody is through" flag. The common event 9005800 and its eight copies
+/// with numbers of their own; nothing else in the game's scripts.
+pub fn owner_fog(list: &[Raw], params: &[ParamEntry]) -> Option<OwnerFog> {
+    let ins = known(list, params);
+    let first = |from: usize, which: &[Ins]| (from..ins.len()).find(|k| which.iter().any(|(b, i)| ins[*k].is(*b, *i)));
+    let button = first(0, &[(3, 24)])?;
+    let walk = fog_walk(&ins, button)?;
+    let entry = first(walk, &[(2009, 6), (2004, 28), (2009, 4)])?;
+    let world = |i: &Known| i.is(1003, 12) || i.is(1003, 13) || i.is(1003, 14);
+    let guard = (walk..entry).rev().find(|k| world(&ins[*k])).filter(|k| ins[*k].byte(1) == Some(1))?;
+    Some(OwnerFog { button, guard, started: first(entry, &[(2003, 69)])? })
+}
+
+/// Whether an owner's boss fog gives a guest "own world" (pure): with `guest_boss_fog_first` on, while its X12 reads off
+/// (nobody is through), and after that as long as no visitor's fog offers the way in at the same button (`offered`). X12
+/// unread (None): forced. `follow_on`, live switch `guest_fog_follow`; off: always forced (build 23).
+pub fn fog_forced(guest: bool, switch_first: bool, x12_on: Option<bool>, offered: bool, follow_on: bool) -> bool {
+    guest && switch_first && !(follow_on && x12_on == Some(true) && offered)
 }
 
 /// One parameter entry of an event (the script data's parameter table, 0x20 bytes each: +0 instruction index, +8
@@ -244,6 +243,23 @@ pub fn param_word(entries: &[ParamEntry], params: &[u8], instruction: u32, targe
     let at = usize::try_from(e.source).ok()?;
     let bytes = params.get(at..at.checked_add(4)?)?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// A script's instructions with its caller's parameters filled in, as the game does it when each one runs (bytes past the
+/// caller's own read as 0).
+pub fn filled(list: &[Raw], entries: &[ParamEntry], params: &[u8]) -> Vec<Raw> {
+    let mut out = list.to_vec();
+    for e in entries {
+        let Some((_, _, words)) = out.get_mut(e.instruction as usize) else { continue };
+        for k in 0..u64::from(e.count.min(256)) {
+            let at = (e.target.saturating_add(k)) as usize;
+            let Some(word) = words.get_mut(at / 4) else { break };
+            let byte = params.get(e.source.saturating_add(k) as usize).copied().unwrap_or(0);
+            let shift = at % 4 * 8;
+            *word = (*word & !(0xff << shift)) | (u32::from(byte) << shift);
+        }
+    }
+    out
 }
 
 /// The parameter bytes as little-endian u32 words (the log line; a short tail is dropped).
@@ -419,84 +435,140 @@ mod tests {
         assert!(!is_interaction(&trip) && is_interaction_build23(&trip));
     }
 
-    #[test]
-    fn coop_fog_shape_pins_9005801() {
-        // 9005801 as dumped (guest runs 1-4, 2026-12-08).
-        let ids: Vec<Ins> = COOP_FOG_SHAPE.to_vec();
-        assert!(coop_fog_shape(&ids));
-        assert_eq!(ids[4], (4, 3));
-        assert_eq!(ids[9], (4, 3));
-        assert_eq!(ids[8], (2004, 14));
-        assert_eq!(ids[16], (2003, 66));
-        assert_eq!(ids[COOP_FOG_X12_AT.0 as usize], (3, 0));
-        let mut other = ids.clone();
-        other[9] = (4, 2);
-        assert!(!coop_fog_shape(&other));
-        assert!(!coop_fog_shape(&ids[..17]));
-        let mut longer = ids.clone();
-        longer.push((1000, 4));
-        assert!(!coop_fog_shape(&longer));
-        // 9005801 holds the action button and nothing owner-only: it was and stays a hand interaction (it asks no
-        // world question, so its class changes nothing).
-        assert!(is_interaction(&ids) && is_interaction_build23(&ids));
+    /// A script of `len` instructions that holds these (index, bank, id, words); the rest are labels.
+    fn sparse(len: usize, held: &[(usize, u32, u32, &[u32])]) -> Vec<Raw> {
+        let mut list: Vec<Raw> = vec![(1014, 99, Vec::new()); len];
+        for (at, bank, index, words) in held {
+            list[*at] = (*bank, *index, words.to_vec());
+        }
+        list
+    }
+
+    /// Words of a world test: skip / goto / end `first`, "another world" (1) or "my world" (0).
+    fn asks(first: u32, other: u32) -> u32 {
+        first | other << 8
+    }
+
+    /// An owner's fog as its script holds it: the button, the walk, the guard, the entry steps, X12 (the first one networked).
+    fn owner(id: u32, len: usize, button: usize, walk: usize, guard: usize, x12: usize, gotos: [usize; 2]) -> (u32, Vec<Raw>, OwnerFog) {
+        let mut held: Vec<(usize, u32, u32, Vec<u32>)> = vec![
+            (gotos[0], 1003, 13, vec![asks(3, 1)]),
+            (gotos[1], 1003, 13, vec![asks(2, 1)]),
+            (button, 3, 24, vec![3, 10000, 1]),
+            (walk, 2004, 14, vec![10000, 2, 60060, 1]),
+            (walk + 2, 2004, 14, vec![10000, 2, 60060, 0]),
+            (guard, 1003, 13, vec![asks(2, 1)]),
+            (x12 - 1, 2009, 4, vec![5]),
+            (x12, 2003, 69, vec![0, 7, 1]),
+            (x12 + 1, 1003, 14, vec![asks(0, 1)]),
+            (x12 + 4, 1003, 14, vec![asks(0, 1)]),
+            (len - 3, 2004, 14, vec![10000, 2, 60060, 1]),
+        ];
+        held.sort();
+        let list = sparse(len, &held.iter().map(|(a, b, i, w)| (*a, *b, *i, &w[..])).collect::<Vec<_>>());
+        (id, list, OwnerFog { button, guard, started: x12 })
+    }
+
+    /// The common fog and its eight copies (indexes as read from the 2.7.2.0 scripts).
+    fn owners() -> [(u32, Vec<Raw>, OwnerFog); 9] {
+        [
+            owner(9005800, 63, 18, 26, 43, 48, [15, 22]),
+            owner(30052870, 63, 18, 26, 43, 48, [15, 22]),
+            owner(31192845, 63, 18, 26, 43, 48, [15, 22]),
+            owner(31002830, 64, 19, 27, 44, 49, [16, 23]),
+            owner(31002870, 64, 19, 27, 44, 49, [16, 23]),
+            owner(31102815, 63, 17, 25, 42, 48, [14, 21]),
+            owner(31212815, 63, 17, 25, 42, 48, [14, 21]),
+            owner(16002846, 66, 18, 26, 46, 51, [15, 22]),
+            owner(12022869, 61, 18, 25, 42, 46, [15, 22]),
+        ]
     }
 
     #[test]
-    fn phantom_yes_table() {
-        for guest in [false, true] {
-            for event in [COOP_FOG_EVENT, 9005800, 10002810] {
-                for chr_type in [0i8, 1, 17] {
-                    for shape in [false, true] {
-                        let yes = phantom_yes(guest, true, event, shape, 10000, chr_type, 0, 1.0);
-                        assert_eq!(yes, guest && event == COOP_FOG_EVENT && chr_type == 1 && shape, "{guest} {event} {chr_type} {shape}");
-                    }
-                }
+    fn the_owner_fogs_are_found_and_nothing_else() {
+        for (id, list, fog) in owners() {
+            assert_eq!(owner_fog(&list, &[]), Some(fog), "{id}");
+        }
+        // 12032830: its button and walk come after the entry steps (the owner gets in another way).
+        let other = sparse(
+            51,
+            &[(30, 1003, 13, &[asks(2, 1)]), (31, 2009, 6, &[0]), (35, 2003, 69, &[0, 7, 1]), (45, 3, 24, &[10, 10000, 1]), (47, 2004, 14, &[10000, 2, 60060, 1])],
+        );
+        assert_eq!(owner_fog(&other, &[]), None);
+        // 11002503: a button, a walk, no entry. 9005801, the visitor's half: no entry either.
+        assert_eq!(owner_fog(&sparse(12, &[(0, 1003, 14, &[asks(0, 1)]), (5, 3, 24, &[1, 10000, 1]), (10, 2004, 14, &[10000, 2, 60060, 1])]), &[]), None);
+        // The walk of another character, or a turn with another animation, is none.
+        for (word, value) in [(0, 20_010_700), (2, 0)] {
+            let (_, mut list, _) = owner(9005800, 63, 18, 26, 43, 48, [15, 22]);
+            for i in list.iter_mut().filter(|i| i.0 == 2004) {
+                i.2[word] = value;
             }
+            assert_eq!(owner_fog(&list, &[]), None);
         }
-        // Outside a session, another entity, another comparison or target: no.
-        assert!(!phantom_yes(true, false, COOP_FOG_EVENT, true, 10000, 1, 0, 1.0));
-        assert!(!phantom_yes(true, true, COOP_FOG_EVENT, true, 10001, 1, 0, 1.0));
-        assert!(!phantom_yes(true, true, COOP_FOG_EVENT, true, 10000, 1, 1, 1.0));
-        assert!(!phantom_yes(true, true, COOP_FOG_EVENT, true, 10000, 1, 0, 0.0));
+        assert_eq!(owner_fog(&[], &[]), None);
+    }
+
+    /// 9005800 gets exactly the answers builds 20 to 27 gave it by its pinned indexes.
+    #[test]
+    fn the_common_fog_answers_as_before() {
+        let (_, list, fog) = owners()[0].clone();
+        // Its flag X12 comes from the caller: the word is a parameter's, the place is the same.
+        let entry = ParamEntry { instruction: 48, target: 4, source: 12, count: 4 };
+        assert_eq!(owner_fog(&list, &[entry]), Some(fog));
+        let tests: Vec<usize> = (0..list.len()).filter(|k| list[*k].0 == 1003).collect();
+        assert_eq!(tests, vec![15, 22, 43, 49, 52]);
+        assert_eq!(tests.into_iter().filter(|at| fog.own_world_at(*at)).collect::<Vec<_>>(), vec![15, 22]);
     }
 
     #[test]
-    fn fog_forced_table() {
-        // X12 off -> forced; on -> not (the host is through); unread -> build 23 (forced).
-        assert!(fog_forced(true, true, true, Some(false), true));
-        assert!(!fog_forced(true, true, true, Some(true), true));
-        assert!(fog_forced(true, true, true, None, true));
+    fn the_guard_and_the_entry_keep_the_true_answer() {
+        for (id, list, fog) in owners() {
+            assert!(!fog.own_world_at(fog.guard), "{id}: the boss's authority stays the host's");
+            assert!((fog.guard..list.len()).all(|at| !fog.own_world_at(at)));
+            assert!(fog.own_world_at(fog.button));
+        }
+        // A guard that asks for "my world" is another script.
+        let (_, mut list, fog) = owners()[0].clone();
+        list[fog.guard].2[0] = asks(2, 0);
+        assert_eq!(owner_fog(&list, &[]), None);
+    }
+
+    #[test]
+    fn a_started_fog_without_a_visitors_half_stays_open() {
+        // Nobody through -> forced; somebody through and the visitor's fog offers -> the game's; unread -> forced.
+        assert!(fog_forced(true, true, Some(false), false, true) && fog_forced(true, true, Some(false), true, true));
+        assert!(!fog_forced(true, true, Some(true), true, true));
+        assert!(fog_forced(true, true, None, true, true));
+        // 31002870 has no visitor's half; that of 31102815 waits for a flag of its own first.
+        assert!(fog_forced(true, true, Some(true), false, true));
         // guest_fog_follow off: build 23, forced whatever X12 reads.
-        assert!(fog_forced(true, true, true, Some(true), false));
-        assert!(fog_forced(true, true, true, Some(false), false));
-        // Not a guest, guest-first off, another shape: never.
+        assert!(fog_forced(true, true, Some(true), true, false) && fog_forced(true, true, Some(false), true, false));
+        // Not a guest, or guest-first off: never.
         for x12 in [None, Some(false), Some(true)] {
-            assert!(!fog_forced(false, true, true, x12, true));
-            assert!(!fog_forced(true, false, true, x12, true));
-            assert!(!fog_forced(true, true, false, x12, true));
+            assert!(!fog_forced(false, true, x12, false, true) && !fog_forced(true, false, x12, false, true));
         }
     }
 
     #[test]
-    fn a_parameter_word_comes_from_its_entry() {
-        // 9005800 at Godrick: X0 10000800, X4 10001800, X8 10002800, X12 10002805 (as the map's init would pass them).
-        let params: Vec<u8> = [10_000_800u32, 10_001_800, 10_002_800, 10_002_805, 10_000_801, 10_000]
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
+    fn a_callers_parameters_are_filled_in() {
+        // 9005800 at Godrick: X0 10000800, X12 10002805, and two bytes into the middle of a word.
+        let params: Vec<u8> = [10_000_800u32, 10_001_800, 10_002_800, 10_002_805, 0xBBAA].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list: Vec<Raw> = vec![(1003, 101, vec![266, 0]), (2003, 69, vec![0, 0, 1]), (2005, 13, vec![0x11223344])];
         let entries = [
             ParamEntry { instruction: 0, target: 4, source: 0, count: 4 },
-            ParamEntry { instruction: 48, target: 4, source: 12, count: 4 },
-            ParamEntry { instruction: 49, target: 0, source: 20, count: 2 },
-            ParamEntry { instruction: 50, target: 0, source: 22, count: 4 },
+            ParamEntry { instruction: 1, target: 4, source: 12, count: 4 },
+            ParamEntry { instruction: 2, target: 1, source: 16, count: 2 },
+            // Past the script, past the words, past the caller's bytes.
+            ParamEntry { instruction: 9, target: 0, source: 0, count: 4 },
+            ParamEntry { instruction: 1, target: 12, source: 0, count: 4 },
         ];
-        assert_eq!(param_word(&entries, &params, BOSS_FOG_X12_AT.0, BOSS_FOG_X12_AT.1), Some(10_002_805));
-        assert_eq!(param_word(&entries, &params, 0, 4), Some(10_000_800));
-        // No entry, a short entry, a source past the bytes: none.
-        assert_eq!(param_word(&entries, &params, 48, 0), None);
-        assert_eq!(param_word(&entries, &params, 49, 0), None);
-        assert_eq!(param_word(&entries, &params, 50, 0), None);
-        assert_eq!(param_word(&[], &params, 48, 4), None);
+        let out = filled(&list, &entries, &params);
+        assert_eq!(out, vec![(1003, 101, vec![266, 10_000_800]), (2003, 69, vec![0, 10_002_805, 1]), (2005, 13, vec![0x11BBAA44])]);
+        let short = [ParamEntry { instruction: 1, target: 4, source: 18, count: 4 }];
+        assert_eq!(filled(&list, &short, &params)[1].2, vec![0, 0, 1], "a caller that passes fewer reads 0");
+        assert_eq!(filled(&list, &[], &[]), list);
+        assert_eq!((param_word(&entries, &params, 1, 4), param_word(&short, &params, 1, 4)), (Some(10_002_805), None));
+        assert_eq!(param_word(&entries, &params, 2, 1), None, "two bytes are no word");
         assert_eq!(param_words(&params[..10]), vec![10_000_800, 10_001_800]);
     }
 }

@@ -1,29 +1,22 @@
 //! Either player's body starts the host's boss: the pure decisions behind the cdylib's hook in `boss_start.rs`
 //! (docs/plans/2026-12-07c/03-boss-starts-for-either-player.md, PORT item 128, live switch `boss_start_any_player`).
 //!
-//! Static analysis of 2.7.2.0 (read-only; addresses and words only): every boss start waits on EMEVD 3[2]
-//! IfInoutsideArea(group, inside, entity 10000, the start region, 1), and entity 10000 is each game's own player, so on
-//! the host only the host's body could start the real boss; a guest walking in first only set the fog's "traversed"
-//! flag. The condition is `CS::EcTestRegionSide` (vtable `0x142A62818`): its test (`0x140582390`, vtable slot 1) asks
-//! `0x140582310`, which counts the entity's characters inside (`0x1405E2930`: a single entity goes through
-//! `0x1405F21B0` -> `0x1405F21E0(chr, &region)`, the game's own "is this character in this region") and compares the
-//! count with the float target. Mode 0 (the plain test) writes `count >= target` into bit 0 of `+0x18`.
+//! Static analysis of 2.7.2.0 (read-only; addresses and words only): every boss start waits on "entity 10000 inside the
+//! start region" (or within a distance of the boss), and entity 10000 is each game's own player, so on the host only the
+//! host's body could start the real boss; a guest walking in first only set the fog's "traversed" flag.
 //!
-//! On the host in a session, for a recognised boss start's plain "entity 10000 inside, count 1" test that the host's own
-//! body fails, the hook asks the same helper for every living guest copy: one inside makes the verdict true, but only
-//! while the host is ready (loaded, no guest's join open, no cutscene for 1 s, alive, not held). Otherwise the game's own false stands and the
-//! start script re-asks next frame: the start waits, never refuses.
+//! Since build 29 a boss start is one class of the party's place rule ([`crate::party_place`], PORT item 189): this module
+//! keeps what is its own, the host's readiness, the waits and their lines, which copies count as a living body, and the
+//! host's own walk through the fog. A guest's body inside makes the host's test true only while the host is ready (loaded, no
+//! guest's join open, no cutscene for 1 s; with the intro still to come, [`scene_follows`], also alive and not held). Otherwise
+//! the game's own false stands and the start script asks again next frame: the start waits, never refuses. The start regions
+//! are strips a guest crosses in under a second, so a guest that went on into the fight still counts as inside
+//! ([`StartLog::walked_in`], [`crate::fight_mark::Presence`]): the wait outlives its walk through.
 
 use std::time::{Duration, Instant};
 
-/// EMEVD 2003[11] DisplayBossHealthBar.
-pub const BOSS_BAR: (u32, u32) = (2003, 11);
-/// EMEVD 2004[1] SetCharacterAI (the boss's AI on).
-pub const AI_ON: (u32, u32) = (2004, 1);
-/// EMEVD 3[2] IfInoutsideArea.
-pub const IN_OUT_AREA: (u32, u32) = (3, 2);
-/// The entity id every script uses for its own game's player.
-pub const LOCAL_PLAYER: u32 = 10000;
+use crate::party_place::{Ask, LOCAL_PLAYER};
+
 /// How long no cutscene must have played on the host before a guest may start its boss.
 pub const CUTSCENE_QUIET: Duration = Duration::from_secs(1);
 /// "Peer copy outside" lines per load (the first events that asked).
@@ -32,90 +25,13 @@ pub const OUTSIDE_LINES_PER_LOAD: u32 = 10;
 pub const LINES_PER_LOAD: u32 = 20;
 pub const LINES_PER_SESSION: u32 = 100;
 
-/// Whether an event's instruction list is a boss start (pure): it shows a boss bar (2003[11]), turns a character's AI
-/// on (2004[1]) and tests a region (3[2]). Every logged dump with these three is a boss start (31032810 the cave,
-/// 10002810 Godrick, 10002860 Margit, 10012810, 32012810); the fog gate 9005800 has no bar and no 2004[1], the common
-/// enemy wake-ups 90005250/90005260/90005261 no bar.
-pub fn is_boss_start(ids: &[(u32, u32)]) -> bool {
-    ids.contains(&BOSS_BAR) && ids.contains(&AI_ON) && ids.contains(&IN_OUT_AREA)
-}
-
-/// One `EcTestRegionSide` condition as the hook reads it after the game's own test ran.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RegionTest {
-    /// `+0x28`: 0 the plain test (the verdict is the answer now); 1-3 the edge modes.
-    pub mode: u8,
-    /// `+0x29`: 1 "inside", 0 "outside".
-    pub inside: bool,
-    /// `+0x2C`: the entity (10000 = this game's player).
-    pub entity: u32,
-    /// `+0x34`: the count compared with (1.0 for "one character").
-    pub target: f32,
-    /// `+0x38`: the count is a ratio of the group.
-    pub ratio: bool,
-    /// Bit 0 of `+0x18` after the game's own test.
-    pub vanilla: bool,
-}
-
-impl RegionTest {
-    /// The shape a boss start asks: the plain test, inside, entity 10000, one character, not a ratio.
-    pub fn player_inside_shape(&self) -> bool {
-        self.mode == 0 && self.inside && self.entity == LOCAL_PLAYER && self.target == 1.0 && !self.ratio
-    }
-}
-
 /// Another player's copy in this game's player set, as the hook saw it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopySeen {
     /// Loaded (entry status 2 or 4), not dead, HP above 0.
     pub alive: bool,
-    /// The game's own region test for this copy; `None` when a read on the way was refused.
+    /// The game's own place test for this copy; `None` when a read on the way was refused.
     pub inside: Option<bool>,
-}
-
-/// What one ask of a region test is, for this rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ask {
-    /// Not a host in a session, not a boss start, another shape, the host's own body inside, or no living copy.
-    NotOurs,
-    /// Every living copy is outside the region.
-    NoCopyInside,
-    /// No living copy is inside, and this one (index in the list) could not be read: the game's answer stands.
-    CopyUnreadable(usize),
-    /// This living copy (index in the list) is inside the region.
-    CopyInside(usize),
-}
-
-/// Classify one ask (pure). A living copy inside wins over an unreadable one; dead copies never count.
-pub fn ask(host: bool, in_session: bool, boss_start: bool, test: RegionTest, copies: &[CopySeen]) -> Ask {
-    if !host || !in_session || !boss_start || !test.player_inside_shape() || test.vanilla {
-        return Ask::NotOurs;
-    }
-    let living: Vec<(usize, Option<bool>)> = copies.iter().enumerate().filter(|(_, c)| c.alive).map(|(i, c)| (i, c.inside)).collect();
-    if living.is_empty() {
-        return Ask::NotOurs;
-    }
-    if let Some((i, _)) = living.iter().find(|(_, inside)| *inside == Some(true)) {
-        return Ask::CopyInside(*i);
-    }
-    match living.iter().find(|(_, inside)| inside.is_none()) {
-        Some((i, _)) => Ask::CopyUnreadable(*i),
-        None => Ask::NoCopyInside,
-    }
-}
-
-/// The spec's summary of [`ask`] with the switch (pure): `Some(true)` = a guest's body would start the boss (the hook
-/// writes it when the host is ready), `Some(false)` = this rule's case with every living copy outside, `None` = the
-/// game's answer stands with no decision (not this rule's case, the switch off, or a copy unreadable).
-pub fn any_player_starts(host: bool, in_session: bool, switch: bool, boss_start: bool, test: RegionTest, copies: &[CopySeen]) -> Option<bool> {
-    if !switch {
-        return None;
-    }
-    match ask(host, in_session, boss_start, test, copies) {
-        Ask::CopyInside(_) => Some(true),
-        Ask::NoCopyInside => Some(false),
-        Ask::NotOurs | Ask::CopyUnreadable(_) => None,
-    }
 }
 
 /// Why a guest-started boss start waits on the host.
@@ -146,19 +62,32 @@ impl HostWait {
     }
 }
 
-/// Whether the host may have its boss started by a guest now (pure), in this order: loaded (no load running, its player
-/// at entry status 4), no guest's join open (`joining` false), no cutscene for [`CUTSCENE_QUIET`], alive, not held (no
-/// spectator hold, no death restart pending). An unreadable input (`None`) is "not ready" for its own reason.
-pub fn host_ready(loaded: Option<bool>, joining: Option<bool>, cutscene_quiet_1s: Option<bool>, alive: Option<bool>, held: Option<bool>) -> Result<(), HostWait> {
+/// Whether the host's own world runs (pure), in this order: loaded (no load running, its player at entry status 4), and no
+/// guest's join open (`joining` false). An unreadable input (`None`) is "not ready" for its own reason.
+fn host_in_world(loaded: Option<bool>, joining: Option<bool>) -> Result<(), HostWait> {
     if loaded != Some(true) {
         return Err(HostWait::Loading);
     }
     if joining != Some(false) {
         return Err(HostWait::Joining);
     }
+    Ok(())
+}
+
+/// [`host_in_world`], and no cutscene for [`CUTSCENE_QUIET`].
+fn host_quiet(loaded: Option<bool>, joining: Option<bool>, cutscene_quiet_1s: Option<bool>) -> Result<(), HostWait> {
+    host_in_world(loaded, joining)?;
     if cutscene_quiet_1s != Some(true) {
         return Err(HostWait::Cutscene);
     }
+    Ok(())
+}
+
+/// Whether the host may have its boss started by a guest now (pure): its world runs and no scene does ([`host_quiet`]), then
+/// alive, not held (no spectator hold, no death restart pending). An unreadable input (`None`) is "not ready" for its own
+/// reason.
+pub fn host_ready(loaded: Option<bool>, joining: Option<bool>, cutscene_quiet_1s: Option<bool>, alive: Option<bool>, held: Option<bool>) -> Result<(), HostWait> {
+    host_quiet(loaded, joining, cutscene_quiet_1s)?;
     if alive != Some(true) {
         return Err(HostWait::Dead);
     }
@@ -167,6 +96,41 @@ pub fn host_ready(loaded: Option<bool>, joining: Option<bool>, cutscene_quiet_1s
         Some(true) => Err(HostWait::Held),
         None => Err(HostWait::HoldUnknown),
     }
+}
+
+/// The host's own state as the cdylib read it (the inputs of [`host_ready`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostState {
+    pub loaded: Option<bool>,
+    pub joining: Option<bool>,
+    pub cutscene_quiet: Option<bool>,
+    pub alive: Option<bool>,
+    pub held: Option<bool>,
+}
+
+impl HostState {
+    /// Its world runs: enough for a gate or an ambush.
+    pub fn in_world(self) -> Result<(), HostWait> {
+        host_in_world(self.loaded, self.joining)
+    }
+
+    /// Its world runs and no scene plays: enough for a fight whose start moves nobody.
+    pub fn quiet(self) -> Result<(), HostWait> {
+        host_quiet(self.loaded, self.joining, self.cutscene_quiet)
+    }
+
+    /// Ready for a boss's intro.
+    pub fn ready(self) -> Result<(), HostWait> {
+        host_ready(self.loaded, self.joining, self.cutscene_quiet, self.alive, self.held)
+    }
+}
+
+/// Whether a scene still comes after the wait a boss start stands at (pure): a cutscene instruction (bank 2002) behind
+/// instruction `at`. The scripts only go forward: the first encounter's wait stands before its intro, the later encounters'
+/// behind it (every boss start of the game's files read). A place or a list that cannot be read: it may.
+pub fn scene_follows(ids: Option<&[(u32, u32)]>, at: Option<usize>) -> bool {
+    let (Some(ids), Some(at)) = (ids, at) else { return true };
+    ids.iter().skip(at + 1).any(|(bank, _)| *bank == 2002)
 }
 
 /// Whether the cutscene input reads quiet (pure): nothing plays now and nothing played for [`CUTSCENE_QUIET`]. `None` for
@@ -207,7 +171,7 @@ pub fn copy_alive(c: CopyState) -> bool {
     c.status == STATUS_IN_WORLD && c.update == UPDATE_DRAWN && c.active && c.member && !c.death_flag && c.hp > 0
 }
 
-/// Whether an event id's boss-start answer may be kept for the session (pure): event ids name the same script in every
+/// Whether what an event id's script is may be kept for the session (pure): event ids name the same script in every
 /// load, except the map start-up scripts 0 and 50 (a different script in every block), which are kept for the load only.
 pub fn kept_for_session(id: u32) -> bool {
     id != 0 && id != 50
@@ -216,19 +180,25 @@ pub fn kept_for_session(id: u32) -> bool {
 /// Answers kept for the session at most (more: the session's map starts over).
 pub const RECOGNISED_KEPT: usize = 4096;
 
-/// The recogniser's memory (pure apart from itself): an id's answer from its instruction list is kept for the session
+/// The recogniser's memory (pure apart from itself): what an id's instruction list says is kept for the session
 /// (ids are stable), a start-up script's or a list that could not be read only for the load (review 2026-12-07: one read
 /// per id and load cost several OS memory questions on the first in-world frame of every load with a guest present).
-#[derive(Clone, Debug, Default)]
-pub struct Recognised {
-    session: std::collections::HashMap<u32, bool>,
+#[derive(Clone, Debug)]
+pub struct Recognised<T> {
+    session: std::collections::HashMap<u32, T>,
     load: u32,
-    this_load: std::collections::HashMap<u32, bool>,
+    this_load: std::collections::HashMap<u32, T>,
 }
 
-impl Recognised {
+impl<T> Default for Recognised<T> {
+    fn default() -> Self {
+        Recognised { session: Default::default(), load: 0, this_load: Default::default() }
+    }
+}
+
+impl<T: Copy> Recognised<T> {
     /// The kept answer for `id` in `load` (None: not asked yet).
-    pub fn get(&mut self, id: u32, load: u32) -> Option<bool> {
+    pub fn get(&mut self, id: u32, load: u32) -> Option<T> {
         if self.load != load {
             self.load = load;
             self.this_load.clear();
@@ -236,21 +206,21 @@ impl Recognised {
         self.session.get(&id).or_else(|| self.this_load.get(&id)).copied()
     }
 
-    /// Keep `answer` (None: the list could not be read, kept as "no" for this load only).
-    pub fn put(&mut self, id: u32, load: u32, answer: Option<bool>) {
+    /// Keep `answer` (None: the list could not be read, kept as `unread` for this load only).
+    pub fn put(&mut self, id: u32, load: u32, answer: Option<T>, unread: T) {
         if self.load != load {
             self.load = load;
             self.this_load.clear();
         }
         match answer {
-            Some(yes) if kept_for_session(id) => {
+            Some(answer) if kept_for_session(id) => {
                 if self.session.len() >= RECOGNISED_KEPT {
                     self.session.clear();
                 }
-                self.session.insert(id, yes);
+                self.session.insert(id, answer);
             }
             other => {
-                self.this_load.insert(id, other.unwrap_or(false));
+                self.this_load.insert(id, other.unwrap_or(unread));
             }
         }
     }
@@ -349,6 +319,8 @@ struct EventLog {
     /// is outside again (review 2026-12-07), so a later start reports only its own wait.
     waiting_since: Option<Instant>,
     reasons: Vec<HostWait>,
+    /// The players that were inside while the start waited (Steam ids), until every copy is out of the region and the fight.
+    walkers: Vec<u64>,
     /// The reasons whose "waits" line was written in this load (once per reason per event per load, across waits).
     wait_said: Vec<HostWait>,
     started: bool,
@@ -411,6 +383,7 @@ impl StartLog {
             Ask::NotOurs => {}
             Ask::NoCopyInside => {
                 let e = self.entry(load, event);
+                e.walkers.clear();
                 if !e.started
                     && let Some(since) = e.waiting_since.take()
                 {
@@ -452,6 +425,20 @@ impl StartLog {
             },
         }
         out
+    }
+
+    /// `player` (a Steam id) stood inside the start region of `event` while the start waited for the host.
+    pub fn note_walker(&mut self, load: u32, event: u32, player: u64) {
+        let e = self.entry(load, event);
+        if e.waiting_since.is_some() && !e.walkers.contains(&player) {
+            e.walkers.push(player);
+        }
+    }
+
+    /// Whether `player` was inside while the start of `event` waited for the host. An answered start asks on while another
+    /// condition of its group is still open (the fog's flag comes from the walker's game a second later).
+    pub fn walked_in(&self, load: u32, event: u32, player: u64) -> bool {
+        self.load == load && self.events.iter().any(|e| e.event == event && e.walkers.contains(&player))
     }
 
     /// Whether a host-follows line may still be due in `load` (a cheap gate before the script's place is read): a guest
@@ -532,45 +519,18 @@ impl LineBudget {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Distance starts by any player (docs/plans/2026-12-09/02-a-guest-walks-in-on-margit.md, PORT item 159, live switch
-// `boss_start_distance`, built in build 26 by decision A).
-//
-// Static (2.7.2.0, the dumps of 10002860 in the build 25 logs, both games): Margit's start waits on group 1 = "is my
-// world" (3[26]) AND 3[3] "entity 10000850 within 25.0 m of entity 10000" (instruction 20), OR'd with 3[23] on 10000850
-// (instruction 22), AND flag 10000850 off (3[0], instruction 24); the host/guest split 1003[12] comes after (instruction
-// 27). On a guest "is my world" is 0, so the guest's own game never starts it, but its 3[3] condition is still a
-// condition object with its own verdict (bit 0 of +0x18): the guest's game reports that verdict and the host's game
-// starts the fight on it.
-
-/// EMEVD 3[3] IfEntityInoutsideRadiusOfEntity.
-pub const IN_OUT_RADIUS: (u32, u32) = (3, 3);
-/// How long the host keeps a guest's distance word waiting for its own test (and for the host to be ready).
-pub const DISTANCE_WORD_KEEP: Duration = Duration::from_secs(30);
-/// Words kept by the host at most (one per event).
-pub const DISTANCE_WORDS_MAX: usize = 8;
-/// Event-and-load latches a guest keeps at most.
-pub const DISTANCE_LATCHES_MAX: usize = 64;
-
-/// Whether an event's instruction list is a boss start a distance test can start (pure): it shows a boss bar
-/// (2003[11]), turns a character's AI on (2004[1]) and tests an entity's distance (3[3]). Margit (10002860) is one; the
-/// fog gate 9005800 and the common enemy wake-ups are not (no bar).
-pub fn is_distance_start(ids: &[(u32, u32)]) -> bool {
-    ids.contains(&BOSS_BAR) && ids.contains(&AI_ON) && ids.contains(&IN_OUT_RADIUS)
-}
-
-/// One `EcTestDistance` condition that is this rule's shape: an inside test with 10000 (this game's player) as one
-/// entity, `other` the other entity, `radius` the start distance.
+/// One `EcTestDistance` condition (EMEVD 3[3]) between this game's player and something else.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DistanceRow {
+    /// The other entity.
     pub other: u32,
     pub radius: f32,
 }
 
-/// The rule's row of one distance test (pure): `inside` (+0x29 = 1), entity A (+0x2C), entity B (+0x30), the radius
-/// (+0x34). None: an outside test, neither entity 10000, both 10000, or a radius that is not a finite positive number.
-pub fn distance_row(inside: bool, a: u32, b: u32, radius: f32) -> Option<DistanceRow> {
-    if !inside || !radius.is_finite() || radius <= 0.0 {
+/// The row of one distance test (pure): entity A (+0x2C), entity B (+0x30), the radius (+0x34). None: neither is entity
+/// 10000, both are, or the radius is not a finite positive number.
+pub fn distance_row(a: u32, b: u32, radius: f32) -> Option<DistanceRow> {
+    if !radius.is_finite() || radius <= 0.0 {
         return None;
     }
     let other = match (a == LOCAL_PLAYER, b == LOCAL_PLAYER) {
@@ -579,192 +539,6 @@ pub fn distance_row(inside: bool, a: u32, b: u32, radius: f32) -> Option<Distanc
         _ => return None,
     };
     Some(DistanceRow { other, radius })
-}
-
-/// What one guest-side distance verdict is for the latch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Edge {
-    /// Not an edge (the same verdict as last time, or false).
-    None,
-    /// A false->true edge (`first` = the first verdict of this event in this load was already true: "load") that sends
-    /// the word (the first in this load for this event).
-    Send { first: bool },
-    /// A false->true edge after the word of this load went (logged, not sent again).
-    Again,
-}
-
-/// A guest's per event-and-load latch (pure apart from itself): one word per event per load, every edge seen.
-#[derive(Clone, Debug, Default)]
-pub struct DistanceLatch {
-    /// (event, load, the last verdict, the word sent).
-    seen: Vec<(u32, u32, bool, bool)>,
-}
-
-impl DistanceLatch {
-    pub const fn new() -> Self {
-        DistanceLatch { seen: Vec::new() }
-    }
-
-    /// One verdict of event `event`'s distance test in `load`.
-    pub fn step(&mut self, event: u32, load: u32, verdict: bool) -> Edge {
-        self.seen.retain(|s| s.1 == load);
-        let at = match self.seen.iter().position(|s| s.0 == event) {
-            Some(at) => at,
-            None => {
-                if self.seen.len() >= DISTANCE_LATCHES_MAX {
-                    self.seen.remove(0);
-                }
-                self.seen.push((event, load, false, false));
-                if verdict {
-                    let last = self.seen.len() - 1;
-                    self.seen[last].2 = true;
-                    self.seen[last].3 = true;
-                    return Edge::Send { first: true };
-                }
-                return Edge::None;
-            }
-        };
-        let s = &mut self.seen[at];
-        let was = s.2;
-        s.2 = verdict;
-        if !verdict || was {
-            return Edge::None;
-        }
-        if s.3 {
-            return Edge::Again;
-        }
-        s.3 = true;
-        Edge::Send { first: false }
-    }
-
-    /// A host refusal of event `event`'s word (docs/plans/2026-12-09b/03 decision 4): its word of this load is spent no
-    /// more, so the next false->true edge sends again (a guest still inside sends again only after stepping out and
-    /// back in: no word loop while it stands there). False when this latch holds no sent word for that event.
-    pub fn rearm(&mut self, event: u32) -> bool {
-        match self.seen.iter_mut().find(|s| s.0 == event && s.3) {
-            Some(s) => {
-                s.3 = false;
-                true
-            }
-            None => false,
-        }
-    }
-}
-
-/// The guest's distance word (kind 72's `who`): the other entity, the radius, this guest's map block.
-pub fn distance_word(other: u32, radius: f32, block: u32) -> String {
-    format!("{other} {radius:.1} {block:#x}")
-}
-
-/// The word read back (pure): (other entity, radius, block). None for anything else (the host's refusal starts with
-/// "refused").
-pub fn parse_distance_word(who: &str) -> Option<(u32, f32, u32)> {
-    let mut parts = who.split(' ');
-    let other = parts.next()?.parse().ok()?;
-    let radius: f32 = parts.next()?.parse().ok()?;
-    let block = u32::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok()?;
-    if parts.next().is_some() || !radius.is_finite() {
-        return None;
-    }
-    Some((other, radius, block))
-}
-
-/// The host's refusal word to one guest (kind 72's `who` from the host): `refused <steam> <why>`.
-pub fn refusal_word(steam: u64, why: DistanceRefusal) -> String {
-    format!("refused {steam} {}", why.code())
-}
-
-/// The refusal read back (pure): (the guest it is for, why).
-pub fn parse_refusal(who: &str) -> Option<(u64, DistanceRefusal)> {
-    let mut parts = who.split(' ');
-    if parts.next()? != "refused" {
-        return None;
-    }
-    let steam = parts.next()?.parse().ok()?;
-    let why = DistanceRefusal::from_code(parts.next()?)?;
-    Some((steam, why))
-}
-
-/// Why the host refuses a guest's distance start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DistanceRefusal {
-    /// The event is not a boss start the host recognises (or its list could not be read).
-    NotABossStart,
-    /// The sender's copy is not a living session member in this game's world.
-    NotAlive,
-    /// The sender's copy stands in another map block than the host's running event.
-    OtherBlock,
-    /// The word waited longer than [`DISTANCE_WORD_KEEP`], or the host loaded since it came.
-    Stale,
-    /// The host waited for itself too long ([`HostWait`]).
-    HostBusy(HostWait),
-}
-
-impl DistanceRefusal {
-    pub fn text(self) -> &'static str {
-        match self {
-            DistanceRefusal::NotABossStart => "not a boss start here",
-            DistanceRefusal::NotAlive => "the walker's copy is not alive here",
-            DistanceRefusal::OtherBlock => "the walker's copy is in another map block",
-            DistanceRefusal::Stale => "the word is stale",
-            DistanceRefusal::HostBusy(w) => w.text(),
-        }
-    }
-
-    fn code(self) -> &'static str {
-        match self {
-            DistanceRefusal::NotABossStart => "start",
-            DistanceRefusal::NotAlive => "alive",
-            DistanceRefusal::OtherBlock => "block",
-            DistanceRefusal::Stale => "stale",
-            DistanceRefusal::HostBusy(HostWait::Loading) => "loading",
-            DistanceRefusal::HostBusy(HostWait::Joining) => "joining",
-            DistanceRefusal::HostBusy(HostWait::Cutscene) => "cutscene",
-            DistanceRefusal::HostBusy(HostWait::Dead) => "dead",
-            DistanceRefusal::HostBusy(HostWait::Held) => "held",
-            DistanceRefusal::HostBusy(HostWait::HoldUnknown) => "hold",
-        }
-    }
-
-    fn from_code(code: &str) -> Option<Self> {
-        Some(match code {
-            "start" => DistanceRefusal::NotABossStart,
-            "alive" => DistanceRefusal::NotAlive,
-            "block" => DistanceRefusal::OtherBlock,
-            "stale" => DistanceRefusal::Stale,
-            "loading" => DistanceRefusal::HostBusy(HostWait::Loading),
-            "joining" => DistanceRefusal::HostBusy(HostWait::Joining),
-            "cutscene" => DistanceRefusal::HostBusy(HostWait::Cutscene),
-            "dead" => DistanceRefusal::HostBusy(HostWait::Dead),
-            "held" => DistanceRefusal::HostBusy(HostWait::Held),
-            "hold" => DistanceRefusal::HostBusy(HostWait::HoldUnknown),
-            _ => return None,
-        })
-    }
-}
-
-/// Which source placed the walker's copy (docs/plans/2026-12-09b/03, PORT item 172).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlaceSource {
-    /// The copy's own block (`ChrIns.block_id`, else its override, else its origin).
-    Chr,
-    /// The copy's block unreadable: the guest's own word block.
-    Word,
-    /// Both unreadable: the copy's position against the event's other entity (within the radius).
-    Position,
-    /// Nothing readable.
-    None,
-}
-
-impl PlaceSource {
-    pub fn text(self) -> &'static str {
-        match self {
-            PlaceSource::Chr => "chr",
-            PlaceSource::Word => "word",
-            PlaceSource::Position => "position",
-            PlaceSource::None => "none",
-        }
-    }
 }
 
 /// A block read that means "not set" (0 or 0xFFFFFFFF).
@@ -779,95 +553,13 @@ pub fn copy_block_of(block_id: u32, block_id_override: u32, block_origin: u32) -
     [block_id, block_id_override, block_origin].into_iter().find(|b| !block_unreadable(*b))
 }
 
-/// The position fallback's slack (m) over the test's radius: a copy trails its player's own body by a few metres.
-pub const POSITION_SLACK_M: f32 = 5.0;
-
-/// Where the host sees the walker's copy for a distance word (decision 2): the copy's own block (`copy`), the guest's
-/// word block (`word`, 0 when unknown) and the running event's block (`event`); `near_entity` the position fallback's
-/// answer (None: not asked or not readable).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CopyPlace {
-    pub copy: Option<u32>,
-    pub word: u32,
-    pub event: u32,
-    pub near_entity: Option<bool>,
-}
-
-impl CopyPlace {
-    /// Whether the copy stands at the event, and which source said so (pure): a readable copy block decides by map
-    /// ([`crate::nearby::same_place`], not raw equality); unreadable is not "another block": the word block decides
-    /// next, then the position. None: nothing readable (refused as another block).
-    pub fn at_event(self) -> (Option<bool>, PlaceSource) {
-        if let Some(block) = self.copy.filter(|b| !block_unreadable(*b)) {
-            return (Some(crate::nearby::same_place(block, self.event)), PlaceSource::Chr);
-        }
-        if !block_unreadable(self.word) {
-            return (Some(crate::nearby::same_place(self.word, self.event)), PlaceSource::Word);
-        }
-        match self.near_entity {
-            Some(near) => (Some(near), PlaceSource::Position),
-            None => (None, PlaceSource::None),
-        }
-    }
-
-    /// The position fallback (pure): the copy's physics position within the test's radius of the other entity's (both in
-    /// this game's one physics frame), with [`POSITION_SLACK_M`] for the copy trailing the guest's own body. A position
-    /// that is not a number is not read (None).
-    pub fn near_by_position(copy: [f32; 3], entity: [f32; 3], radius: f32) -> Option<bool> {
-        let d = crate::nearby::distance(copy, entity);
-        d.is_finite().then_some(d <= radius + POSITION_SLACK_M)
-    }
-
-    /// Whether the position fallback is needed (both blocks unreadable).
-    pub fn needs_position(self) -> bool {
-        self.copy.is_none_or(block_unreadable) && block_unreadable(self.word)
-    }
-}
-
-/// The host's verdict on a guest's distance word at its own test of that event (pure), in this order: the word is fresh
-/// (`age` within [`DISTANCE_WORD_KEEP`], and no load since it came: `word_load == load`), the event is a recognised boss
-/// start (`recognised`: None = the list unreadable), the sender's copy is a living member (`alive`), it stands at the
-/// event's map block (`place`, [`CopyPlace::at_event`]: an unreadable copy block falls back to the word block, then the
-/// position; nothing readable is refused), and the host is ready (`ready`; a not-ready host waits while the word is
-/// fresh: `Ok(false)`). `Ok(true)` = start now.
-pub fn accept_distance_word(
-    age: Duration,
-    word_load: u32,
-    load: u32,
-    recognised: Option<bool>,
-    alive: bool,
-    place: CopyPlace,
-    ready: Result<(), HostWait>,
-) -> Result<bool, DistanceRefusal> {
-    let same_block = place.at_event().0;
-    if word_load != load {
-        return Err(DistanceRefusal::Stale);
-    }
-    if recognised != Some(true) {
-        return Err(DistanceRefusal::NotABossStart);
-    }
-    if !alive {
-        return Err(DistanceRefusal::NotAlive);
-    }
-    if same_block != Some(true) {
-        return Err(DistanceRefusal::OtherBlock);
-    }
-    match ready {
-        Ok(()) if age <= DISTANCE_WORD_KEEP => Ok(true),
-        Ok(()) => Err(DistanceRefusal::Stale),
-        Err(why) if age > DISTANCE_WORD_KEEP => Err(DistanceRefusal::HostBusy(why)),
-        Err(_) => Ok(false),
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
-    // The instruction lists as dumped by door_watch in the 2026-12-08 logs (bank, index; at most the first 80).
-    // 31032810 the cave (3[26] own world and Inside(10000, 31032800), then 2003[69], 2004[1], 2003[11]); 10002810 Godrick
-    // (two Inside(10000, 10002800) waits: the first encounter with the intro 2002[11], the repeat); 10002860 Margit; 9005800
-    // the fog gate (two 3[2] on 10000, no bar, no 2004[1]).
+    // The instruction lists as dumped by door_watch in the 2026-12-08 logs (bank, index), for boss_intro's tests: 10002860
+    // Margit, and 10002810 Godrick (two Inside(10000, 10002800) waits: the first encounter with the intro 2002[11], the
+    // repeat).
     pub(crate) const MARGIT_10002860: [(u32, u32); 49] = [
         (1003, 101), (2004, 5), (2004, 39), (2004, 4), (1000, 4), (1014, 0), (2004, 1), (1003, 12), (2003, 66),
         (4, 3), (4, 31), (4, 31), (4, 31), (4, 31), (1000, 2), (1003, 101), (1003, 101), (2004, 5), (2004, 73),
@@ -885,107 +577,8 @@ pub(crate) mod tests {
         (2003, 69), (1000, 103), (1014, 1), (2005, 3), (2005, 3), (2005, 3), (2005, 3), (2005, 3), (2004, 41), (3, 0),
         (3, 2), (0, 0), (1014, 2), (2004, 1), (2004, 34), (2003, 11),
     ];
-    const FOG_9005800: [(u32, u32); 63] = [
-        (1003, 101), (1001, 1), (1000, 108), (1003, 101), (1000, 10), (3, 2), (3, 0), (0, 0), (3, 26), (0, 0), (3, 0),
-        (0, 0), (1003, 2), (1000, 103), (1014, 0), (1003, 13), (3, 26), (3, 0), (3, 24), (3, 0), (0, 0), (0, 0),
-        (1003, 13), (1003, 2), (2010, 11), (1004, 0), (2004, 14), (1000, 3), (2004, 14), (1014, 3), (1003, 101),
-        (1, 0), (3, 2), (0, 0), (0, 0), (3, 26), (3, 0), (0, 0), (3, 0), (0, 0), (1003, 2), (1000, 8), (1014, 1),
-        (1003, 13), (2009, 6), (2004, 28), (1014, 2), (2009, 4), (2003, 69), (1003, 14), (1000, 4), (1014, 10),
-        (1003, 14), (3, 26), (3, 0), (3, 6), (3, 6), (0, 0), (3, 24), (0, 0), (2004, 14), (2009, 8), (1000, 4),
-    ];
-    const CAVE_31032810: [(u32, u32); 23] = [
-        (1003, 101), (2004, 5), (2004, 39), (2004, 4), (1000, 4), (1014, 0), (2004, 1), (2004, 39), (2003, 18),
-        (3, 26), (3, 2), (0, 0), (0, 0), (2003, 69), (1000, 103), (1014, 1), (1014, 2), (2004, 1), (2004, 39),
-        (2004, 34), (2003, 11), (1001, 0), (2003, 18),
-    ];
-
-    /// The common enemy wake-up 90005250 as dumped: an AI on after a region test on 10000, no bar.
-    const WAKE_90005250: [(u32, u32); 53] = [
-        (1003, 2), (2004, 1), (4, 3), (4, 5), (0, 0), (4, 3), (4, 3), (4, 3), (3, 2), (4, 5), (4, 5), (4, 5), (4, 5),
-        (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5),
-        (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (4, 5), (0, 0), (3, 23), (4, 34), (4, 34), (4, 34), (4, 34), (4, 34),
-        (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (2003, 69), (1000, 107), (1001, 0), (1000, 5),
-        (2003, 18), (1014, 1), (2004, 1),
-    ];
-
-    fn test_shape(vanilla: bool) -> RegionTest {
-        RegionTest { mode: 0, inside: true, entity: LOCAL_PLAYER, target: 1.0, ratio: false, vanilla }
-    }
-
-    const IN: CopySeen = CopySeen { alive: true, inside: Some(true) };
-    const OUT: CopySeen = CopySeen { alive: true, inside: Some(false) };
-    const DEAD_IN: CopySeen = CopySeen { alive: false, inside: Some(true) };
-    const UNREAD: CopySeen = CopySeen { alive: true, inside: None };
-
-    #[test]
-    fn recognises_the_cave_and_godrick_starts() {
-        assert!(is_boss_start(&CAVE_31032810));
-        assert!(is_boss_start(&GODRICK_10002810));
-        assert!(is_boss_start(&MARGIT_10002860));
-    }
-
-    #[test]
-    fn not_9005800_nor_a_plain_region_event() {
-        assert!(!is_boss_start(&FOG_9005800));
-        assert!(!is_boss_start(&WAKE_90005250));
-        assert!(!is_boss_start(&[]));
-        // A bar and an AI on with no region test is not a start a body triggers.
-        assert!(!is_boss_start(&[(2003, 11), (2004, 1)]));
-    }
-
-    #[test]
-    fn only_the_plain_one_player_inside_shape_is_ours() {
-        assert!(test_shape(false).player_inside_shape());
-        for t in [
-            RegionTest { mode: 1, ..test_shape(false) },
-            RegionTest { inside: false, ..test_shape(false) },
-            RegionTest { entity: 10001, ..test_shape(false) },
-            RegionTest { target: 2.0, ..test_shape(false) },
-            RegionTest { ratio: true, ..test_shape(false) },
-        ] {
-            assert!(!t.player_inside_shape(), "{t:?}");
-            assert_eq!(ask(true, true, true, t, &[IN]), Ask::NotOurs);
-        }
-    }
-
-    #[test]
-    fn any_player_starts_table() {
-        // (host, boss start, copy, vanilla) -> with the switch on.
-        let rows: [(bool, bool, CopySeen, bool, Option<bool>); 12] = [
-            (true, true, IN, false, Some(true)),
-            (true, true, OUT, false, Some(false)),
-            (true, true, DEAD_IN, false, None),
-            (true, true, IN, true, None),
-            (true, false, IN, false, None),
-            (true, false, OUT, false, None),
-            (false, true, IN, false, None),
-            (false, true, OUT, false, None),
-            (false, false, IN, false, None),
-            (true, true, OUT, true, None),
-            (false, true, DEAD_IN, false, None),
-            (true, false, DEAD_IN, true, None),
-        ];
-        for (host, boss, copy, vanilla, want) in rows {
-            assert_eq!(any_player_starts(host, true, true, boss, test_shape(vanilla), &[copy]), want, "{host} {boss} {copy:?} {vanilla}");
-            // Out of a session, or with the switch off: never a decision.
-            assert_eq!(any_player_starts(host, false, true, boss, test_shape(vanilla), &[copy]), None);
-            assert_eq!(any_player_starts(host, true, false, boss, test_shape(vanilla), &[copy]), None);
-        }
-        // Two copies: one inside is enough; a dead one inside never is.
-        assert_eq!(ask(true, true, true, test_shape(false), &[OUT, IN]), Ask::CopyInside(1));
-        assert_eq!(ask(true, true, true, test_shape(false), &[DEAD_IN, OUT]), Ask::NoCopyInside);
-        // No copy at all: not a session with a live member.
-        assert_eq!(ask(true, true, true, test_shape(false), &[]), Ask::NotOurs);
-        assert_eq!(ask(true, true, true, test_shape(false), &[DEAD_IN]), Ask::NotOurs);
-    }
-
     #[test]
     fn unreadable_copy_keeps_vanilla() {
-        assert_eq!(ask(true, true, true, test_shape(false), &[UNREAD]), Ask::CopyUnreadable(0));
-        assert_eq!(any_player_starts(true, true, true, true, test_shape(false), &[UNREAD]), None);
-        // Another copy inside still starts it; an unreadable one beside copies outside keeps the game's answer.
-        assert_eq!(ask(true, true, true, test_shape(false), &[UNREAD, IN]), Ask::CopyInside(1));
-        assert_eq!(ask(true, true, true, test_shape(false), &[OUT, UNREAD]), Ask::CopyUnreadable(1));
         let mut log = StartLog::default();
         let out = log.step(1, 31032810, true, Ask::CopyUnreadable(0), Ok(()), Instant::now());
         assert!(!out.write && out.unreadable_line);
@@ -1057,10 +650,10 @@ pub(crate) mod tests {
     fn the_recogniser_keeps_ids_for_the_session() {
         let mut r = Recognised::default();
         assert_eq!(r.get(10002810, 1), None);
-        r.put(10002810, 1, Some(true));
-        r.put(90005250, 1, Some(false));
-        r.put(0, 1, Some(true));
-        r.put(31032810, 1, None);
+        r.put(10002810, 1, Some(true), false);
+        r.put(90005250, 1, Some(false), false);
+        r.put(0, 1, Some(true), false);
+        r.put(31032810, 1, None, false);
         assert_eq!(r.get(10002810, 1), Some(true));
         assert_eq!(r.get(31032810, 1), Some(false), "unreadable: no for this load");
         assert_eq!(r.get(0, 1), Some(true));
@@ -1157,6 +750,36 @@ pub(crate) mod tests {
         assert_eq!(log.step(1, 7, true, Ask::NoCopyInside, Ok(()), t0).wait_ended, None);
     }
 
+    /// The later encounters' waits stand behind the intro; the first one's before it.
+    #[test]
+    fn only_the_first_encounters_wait_has_a_scene_to_come() {
+        let follows = |ids: &[(u32, u32)], at| scene_follows(Some(ids), Some(at));
+        assert!(follows(&GODRICK_10002810, 32) && !follows(&GODRICK_10002810, 68));
+        assert!(follows(&MARGIT_10002860, 21) && follows(&MARGIT_10002860, 25) && !follows(&MARGIT_10002860, 41));
+        assert!(scene_follows(None, Some(68)) && scene_follows(Some(&GODRICK_10002810), None), "unreadable: the host has to be ready");
+    }
+
+    /// The guest crosses the strip while the host is busy: the wait remembers it until nobody of the fight is left.
+    #[test]
+    fn who_walked_in_during_the_wait_is_remembered() {
+        let mut log = StartLog::default();
+        let t0 = Instant::now();
+        log.note_walker(1, 10002810, 7);
+        assert!(!log.walked_in(1, 10002810, 7), "no wait: nothing to remember");
+        log.step(1, 10002810, true, Ask::CopyInside(0), Err(HostWait::Cutscene), t0);
+        log.note_walker(1, 10002810, 7);
+        assert!(log.walked_in(1, 10002810, 7) && !log.walked_in(1, 10002810, 8) && !log.walked_in(1, 10002860, 7) && !log.walked_in(2, 10002810, 7));
+        // Past the strip and still in the fight, the cdylib asks on with that copy; the first ready frame starts the boss.
+        let out = log.step(1, 10002810, true, Ask::CopyInside(0), Ok(()), t0 + Duration::from_secs(20));
+        assert!(out.write && out.start_line == Some(Some((Duration::from_secs(20), vec![HostWait::Cutscene]))));
+        assert!(log.walked_in(1, 10002810, 7), "the group may still wait for the fog's flag");
+        // It left the fight instead: the wait and the memory end.
+        log.step(1, 7, true, Ask::CopyInside(0), Err(HostWait::Loading), t0);
+        log.note_walker(1, 7, 7);
+        assert!(log.step(1, 7, true, Ask::NoCopyInside, Ok(()), t0).wait_ended.is_some());
+        assert!(!log.walked_in(1, 7, 7));
+    }
+
     /// Review 2026-12-07: the host's fog script read true before its prompt (the host only at the fog) is its own line,
     /// and does not use up the line for going through.
     #[test]
@@ -1217,102 +840,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_distance_row_is_recognised() {
-        // Margit's 3[3]: entity A 10000850, entity B 10000, 25.0 m, inside.
-        assert_eq!(distance_row(true, 10000850, LOCAL_PLAYER, 25.0), Some(DistanceRow { other: 10000850, radius: 25.0 }));
-        assert_eq!(distance_row(true, LOCAL_PLAYER, 10000850, 25.0), Some(DistanceRow { other: 10000850, radius: 25.0 }));
-        assert_eq!(distance_row(false, 10000850, LOCAL_PLAYER, 25.0), None, "an outside test");
-        assert_eq!(distance_row(true, 10000850, 10000851, 25.0), None, "no 10000");
-        assert_eq!(distance_row(true, LOCAL_PLAYER, LOCAL_PLAYER, 25.0), None);
-        assert_eq!(distance_row(true, 10000850, LOCAL_PLAYER, f32::NAN), None);
-        assert_eq!(distance_row(true, 10000850, LOCAL_PLAYER, 0.0), None);
-        assert!(is_distance_start(&MARGIT_10002860));
-        assert!(!is_distance_start(&FOG_9005800));
-        assert!(!is_distance_start(&WAKE_90005250));
-        assert!(!is_distance_start(&CAVE_31032810), "a region start with no 3[3]");
-        // The word goes there and back.
-        let w = distance_word(10000850, 25.0, 0x0a00_0000);
-        assert_eq!(parse_distance_word(&w), Some((10000850, 25.0, 0x0a00_0000)));
-        assert_eq!(parse_distance_word("refused 5 dead"), None);
-        let r = refusal_word(77, DistanceRefusal::HostBusy(HostWait::Cutscene));
-        assert_eq!(parse_refusal(&r), Some((77, DistanceRefusal::HostBusy(HostWait::Cutscene))));
-        assert_eq!(parse_refusal(&w), None);
-    }
-
-    #[test]
-    fn one_word_per_edge_per_load() {
-        let mut l = DistanceLatch::new();
-        assert_eq!(l.step(10002860, 3, false), Edge::None);
-        assert_eq!(l.step(10002860, 3, false), Edge::None);
-        assert_eq!(l.step(10002860, 3, true), Edge::Send { first: false });
-        assert_eq!(l.step(10002860, 3, true), Edge::None, "still inside");
-        assert_eq!(l.step(10002860, 3, false), Edge::None);
-        assert_eq!(l.step(10002860, 3, true), Edge::Again, "a second edge in the load is logged, not sent");
-        // Another event has its own latch; a new load sends again, and a first verdict that is true already counts.
-        assert_eq!(l.step(10002800, 3, true), Edge::Send { first: true });
-        assert_eq!(l.step(10002860, 4, true), Edge::Send { first: true });
-        assert_eq!(l.step(10002860, 4, true), Edge::None);
-    }
-
-    /// The copy place of the old tests: the event block 0x0A000000, the copy there (Some(true)), elsewhere (Some(false))
-    /// or unreadable with no word block (None).
-    fn at(same: Option<bool>) -> CopyPlace {
-        let copy = match same {
-            Some(true) => Some(0x0A00_0000),
-            Some(false) => Some(0x0A01_0000),
-            None => None,
-        };
-        CopyPlace { copy, word: 0, event: 0x0A00_0000, near_entity: None }
-    }
-
-    #[test]
-    fn a_stale_load_is_refused() {
-        let ok = Ok(());
-        let s = Duration::from_secs(1);
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, at(Some(true)), ok), Ok(true));
-        assert_eq!(accept_distance_word(s, 3, 4, Some(true), true, at(Some(true)), ok), Err(DistanceRefusal::Stale), "the host loaded since");
-        assert_eq!(accept_distance_word(DISTANCE_WORD_KEEP + s, 3, 3, Some(true), true, at(Some(true)), ok), Err(DistanceRefusal::Stale));
-        assert_eq!(accept_distance_word(s, 3, 3, None, true, at(Some(true)), ok), Err(DistanceRefusal::NotABossStart));
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), false, at(Some(true)), ok), Err(DistanceRefusal::NotAlive));
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, at(Some(false)), ok), Err(DistanceRefusal::OtherBlock));
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, at(None), ok), Err(DistanceRefusal::OtherBlock));
-        // A busy host waits while the word is fresh, then refuses with its reason.
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, at(Some(true)), Err(HostWait::Cutscene)), Ok(false));
-        assert_eq!(
-            accept_distance_word(DISTANCE_WORD_KEEP + s, 3, 3, Some(true), true, at(Some(true)), Err(HostWait::Cutscene)),
-            Err(DistanceRefusal::HostBusy(HostWait::Cutscene))
-        );
-    }
-
-    /// docs/plans/2026-12-09b/03 (build 26 live: the copy's current_block_id read 0xFFFFFFFF, refused as "another map
-    /// block"): an unreadable copy block with the word block at the event is accepted on the word; a readable copy block
-    /// in another map is refused; a large-tile id against the m60 event block is the same map.
-    #[test]
-    fn an_unreadable_copy_block_falls_back_to_the_word() {
-        let ok = Ok(());
-        let s = Duration::from_secs(1);
-        let margit = CopyPlace { copy: None, word: 0x0A00_0000, event: 0x0A00_0000, near_entity: None };
-        assert_eq!(margit.at_event(), (Some(true), PlaceSource::Word));
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, margit, ok), Ok(true));
-        assert_eq!(copy_block_of(u32::MAX, 0, u32::MAX), None, "nothing set reads unreadable");
-        let elsewhere = CopyPlace { copy: Some(0x0B00_0000), ..margit };
-        assert_eq!(elsewhere.at_event(), (Some(false), PlaceSource::Chr));
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, elsewhere, ok), Err(DistanceRefusal::OtherBlock));
-        let tile = CopyPlace { copy: Some(0x3C0A_0902), word: 0, event: 0x3C2A_2500, near_entity: None };
-        assert_eq!(tile.at_event(), (Some(true), PlaceSource::Chr));
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, tile, ok), Ok(true));
-        // The word block of a guest really elsewhere with an unreadable copy is refused on the word.
-        let word_elsewhere = CopyPlace { copy: Some(u32::MAX), word: 0x0A01_0000, ..margit };
-        assert!(!word_elsewhere.needs_position());
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, word_elsewhere, ok), Err(DistanceRefusal::OtherBlock));
-        // Both unreadable: the position decides; not read: refused.
-        let none = CopyPlace { copy: None, word: 0, event: 0x0A00_0000, near_entity: None };
-        assert!(none.needs_position());
-        assert_eq!(none.at_event(), (None, PlaceSource::None));
-        assert_eq!(CopyPlace { near_entity: Some(true), ..none }.at_event(), (Some(true), PlaceSource::Position));
-        assert_eq!(accept_distance_word(s, 3, 3, Some(true), true, CopyPlace { near_entity: Some(false), ..none }, ok), Err(DistanceRefusal::OtherBlock));
-        assert_eq!(CopyPlace::near_by_position([0.0; 3], [29.0, 0.0, 0.0], 25.0), Some(true), "within the radius and slack");
-        assert_eq!(CopyPlace::near_by_position([0.0; 3], [31.0, 0.0, 0.0], 25.0), Some(false));
-        assert_eq!(CopyPlace::near_by_position([f32::NAN, 0.0, 0.0], [0.0; 3], 25.0), None);
+        // Margit's 3[3]: entity A 10000850, entity B 10000, 25.0 m.
+        assert_eq!(distance_row(10000850, LOCAL_PLAYER, 25.0), Some(DistanceRow { other: 10000850, radius: 25.0 }));
+        assert_eq!(distance_row(LOCAL_PLAYER, 10000850, 25.0), Some(DistanceRow { other: 10000850, radius: 25.0 }));
+        assert_eq!(distance_row(10000850, 10000851, 25.0), None, "no 10000");
+        assert_eq!(distance_row(LOCAL_PLAYER, LOCAL_PLAYER, 25.0), None);
+        assert_eq!(distance_row(10000850, LOCAL_PLAYER, f32::NAN), None);
+        assert_eq!(distance_row(10000850, LOCAL_PLAYER, 0.0), None);
     }
 
     #[test]
@@ -1320,21 +854,5 @@ pub(crate) mod tests {
         assert_eq!(copy_block_of(0x0A00_0000, 0x0B00_0000, 0x0C00_0000), Some(0x0A00_0000));
         assert_eq!(copy_block_of(u32::MAX, 0x0B00_0000, 0x0C00_0000), Some(0x0B00_0000));
         assert_eq!(copy_block_of(0, u32::MAX, 0x0C00_0000), Some(0x0C00_0000));
-    }
-
-    /// docs/plans/2026-12-09b/03 decision 4 (build 26 live: "already sent this load" after a refusal): a refusal re-arms
-    /// the event's latch; the next edge sends again, standing inside sends nothing.
-    #[test]
-    fn a_refusal_rearms_the_latch() {
-        let mut l = DistanceLatch::new();
-        assert!(!l.rearm(10002860), "no word sent yet");
-        assert_eq!(l.step(10002860, 3, true), Edge::Send { first: true });
-        assert!(l.rearm(10002860));
-        assert!(!l.rearm(10002860), "spent once");
-        assert_eq!(l.step(10002860, 3, true), Edge::None, "still inside: no loop");
-        assert_eq!(l.step(10002860, 3, false), Edge::None);
-        assert_eq!(l.step(10002860, 3, true), Edge::Send { first: false }, "the next edge sends again");
-        assert_eq!(l.step(10002860, 3, false), Edge::None);
-        assert_eq!(l.step(10002860, 3, true), Edge::Again);
     }
 }

@@ -1,0 +1,50 @@
+[package]
+name = "render-tune"
+description = "Frame timing and rendering fixes for ELDEN RING 2.7.2.0: measurements plus byte-checked fixes, each of which can be undone. No Direct3D or DXGI hooks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "render_tune"
+
+[features]
+# The profiling session: CPU sampler, memory snapshots, the autopilot, the 120 fps part. Only scripts/win/profile-session.ps1's
+# own build has it (`--features unseamless-coop/profile-session`); no crate of this workspace may switch it on, or the DLL
+# friends get would carry it too (cargo builds the workspace's shared crates once, with every feature any member asks for).
+profile-session = ["dep:cpu-sampler", "dep:offline-kit"]
+
+[dependencies]
+# Only for the privacy scrub every written line passes (scrub.rs).
+unseamless-core = { path = "../unseamless-core" }
+# Only for a profiling session (profile.rs).
+cpu-sampler = { path = "../cpu-sampler", optional = true }
+offline-kit = { path = "../offline-kit", default-features = false, optional = true }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+toml = "0.8"
+
+# The game side (src/game/). The pure rules above it build and test on any host.
+[target.'cfg(windows)'.dependencies]
+# Same commit as unseamless-coop: mixing revisions is silent UB (AGENTS.md).
+eldenring = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "57023153d786c4b13fe95d9170e6dcd9d35093ea" }
+fromsoftware-shared = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "57023153d786c4b13fe95d9170e6dcd9d35093ea" }
+windows = { version = "0.62", features = [
+    "Wdk_Graphics_Direct3D",            # video memory and GPU time of this process, from the kernel (no DXGI object)
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",   # ReadProcessMemory on ourselves: a read that cannot fault
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",              # patch: the one page near the game and the protection of a replaced call
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",   # auto: how long nobody has used the PC
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",  # QueryThreadCycleTime
+    "Win32_UI_Input_KeyboardAndMouse",  # auto: a person at the keyboard pauses the session that plays itself
+    "Win32_UI_WindowsAndMessaging",     # auto: the game's window to the front, and its end
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# One ignored test takes video memory itself to check the kernel's numbers against it.
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }

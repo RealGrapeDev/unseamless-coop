@@ -11,10 +11,10 @@
 //!   respawn-target change, no go-home, no leave);
 //! - the departure `BlockClear_LeaveAction1` (`0x140598E70`) is a thunk: it loads the event id 0xFD3 and tail-jumps to the
 //!   event sender `0x140592E90` -> `0x140595510` (event context in rcx), which queues the event on its own game (the
-//!   context's +0x30) and sends it to the others only when the context's byte +0x73 is set. Its entry is hooked: on a
-//!   session guest the byte is cleared for that one call and put back, so only the network copy is held back; the
-//!   guest's own game still runs its copy (`BlockClear_LeaveAction2`'s local branch, entity 10001), as in build 22,
-//!   where the guest walked again within half a second of it (review: R4 is not charted, so nothing may change there);
+//!   context's +0x30) and sends it to the others only when the context's byte +0x73 is set. Its entry is hooked: a session
+//!   guest has no departure (spec 2026-12-28/02 decision 4, PORT item 187): neither copy runs. Its own game's copy
+//!   (`BlockClear_LeaveAction2`'s local branch) fades entity 10001, which `0x140509480` finds as player number 0, the
+//!   HOST's character here, until a load. With `kept_guest_prompts` off it runs whole and the other games drop it;
 //! - the reward `BlockClear2_1` (`0x140598910`) is not hooked: its first bytes hold a relative call. Its done-mark
 //!   (PartyMemberInfo+0x1A1) is sampled; no reader of it was found, so it is never put back.
 //!
@@ -31,11 +31,11 @@
 //! Probe (`boss_clear_watch`): for 30 s after each boss defeat (`boss_rules::BOSS_DEFEATS`), at most 3 windows a session,
 //! one line a second: on the host each copy's draw bit, alphas, fade speed and fade bit, ChrCtrl+0xE8 bit 5, set entry
 //! state, warp fade entry and the last reads of its 0x01 and 0x18 (net_trace); on a guest PIM+0x1A1/+0x1A2, GameMan+0xB28
-//! +0xB29 +0xB59, GameDataMan+0x8C +0x8D, the guest's own fade marks that LeaveAction1's local copy writes (alpha +0x240,
-//! fade speed +0x244, +0x1C7 bit 7, ChrCtrl+0xE8 bit 5; the +0x308 slot is not read: its layout is not charted), the item
-//! dialog (item_popup.rs: current, the popup job, the replaced list, the item list, the item-get queue with its busy flag
-//! and hold bit), the popup menu's yes/no dialog and whether a confirm press was seen (the pad through input.rs's XInput
-//! capture, installed for this on a guest's first window when the overlay has not; the keyboard's E, Enter, Space and the
+//! +0xB29 +0xB59, GameDataMan+0x8C +0x8D, the guest's own fade marks (alpha +0x240, fade speed +0x244, +0x1C7 bit 7,
+//! ChrCtrl+0xE8 bit 5), the action buttons' gates (the going-home lock and the proxy's +0x88, the HUD gate, the three
+//! global disables), the item dialog (item_popup.rs: current, the popup job, the replaced list, the item list, the
+//! item-get queue with its busy flag and hold bit), the popup menu's yes/no dialog and whether a confirm press was seen
+//! (the pad through input.rs's XInput capture, installed for this on a guest's first window when the overlay has not; the keyboard's E, Enter, Space and the
 //! left mouse button while this game is in front) and whether the dialog closed after it. A kill counts once: the
 //! partner's message for the same kill (it lands a few frames later) keeps the open window.
 //!
@@ -61,21 +61,6 @@ const BOSS_RETURN_PROLOGUE: [u8; 14] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48
 const BOSS_LEAVE_ACTION_OFFSET: usize = 0x1_4059_8e70 - 0x1_4000_0000;
 /// mov rcx,rdx; xor r9d,r9d; mov edx,0FD3h; xor r8d,r8d (14 bytes, no relative instruction; the tail jump follows).
 const BOSS_LEAVE_ACTION_PROLOGUE: [u8; 14] = [0x48, 0x8B, 0xCA, 0x45, 0x33, 0xC9, 0xBA, 0xD3, 0x0F, 0x00, 0x00, 0x45, 0x33, 0xC0];
-/// Landmarks of the departure's send path (static, read-only): the thunk's tail jump to the event sender
-/// `0x140592E90`, that sender's call of `0x140595510`, and in it the test of the context's network byte
-/// (`cmp byte [rdi+0x73], 0; je`), with rdi the context (`mov rdi, rcx`).
-const BOSS_LEAVE_JUMP_OFFSET: usize = 0x1_4059_8e7e - 0x1_4000_0000;
-const BOSS_LEAVE_JUMP_PROLOGUE: [u8; 5] = [0xE9, 0x0D, 0xA0, 0xFF, 0xFF];
-const BOSS_SEND_CALL_OFFSET: usize = 0x1_4059_2ea4 - 0x1_4000_0000;
-const BOSS_SEND_CALL_PROLOGUE: [u8; 5] = [0xE8, 0x67, 0x26, 0x00, 0x00];
-const BOSS_SEND_CONTEXT_OFFSET: usize = 0x1_4059_5539 - 0x1_4000_0000;
-const BOSS_SEND_CONTEXT_PROLOGUE: [u8; 3] = [0x48, 0x8B, 0xF9];
-const BOSS_SEND_NET_FLAG_OFFSET: usize = 0x1_4059_559f - 0x1_4000_0000;
-const BOSS_SEND_NET_FLAG_PROLOGUE: [u8; 6] = [0x80, 0x7F, 0x73, 0x00, 0x74, 0x19];
-/// The event context's network byte: set, the sender also sends the event as message 0x0e.
-const CONTEXT_NET_FLAG: usize = 0x73;
-/// The send path reads as the landmarks say (else the departure runs whole: build 22).
-static SEND_PATH_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// GameMan's static pointer (its +0xD90 is PartyMemberInfo, +0xB28 the byte the return handler sets).
 const BOSS_GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
 /// GameDataMan's static pointer (its +0x8C is the byte the return handler sets first).
@@ -184,7 +169,7 @@ fn gate_line(what: &str, skipped: bool, rva: usize) {
         if skipped {
             log::info!("boss_clear: the guest's helper-going-home step skipped ({what}, caller rva {rva:#x}) — in a session");
         } else {
-            log::info!("boss_clear: the guest's helper-going-home step would skip (boss_clear_stays off) ({what}, caller rva {rva:#x})");
+            log::info!("boss_clear: the guest's helper-going-home step would skip (boss_clear_stays or kept_guest_prompts off) ({what}, caller rva {rva:#x})");
         }
     }
 }
@@ -212,49 +197,30 @@ fn gate_return(regs: *mut Registers, ori: usize) -> usize {
     call_original(r, ori)
 }
 
-/// `BlockClear_LeaveAction1` on a session guest: its departure event 0xFD3 is not sent to the other games (the context's
-/// network byte cleared for this one call, then put back); its own game's copy still runs, as in build 22.
+/// Whether `BlockClear_LeaveAction1` does not run at all (pure): a session guest in another's world stays, so it has no
+/// departure (`stays`: `boss_clear_stays`; `prompts`: `kept_guest_prompts`).
+fn leave_action_skipped(stays: bool, prompts: bool, lobby: Lobby, remote_world: bool) -> bool {
+    prompts && chain_gate(stays, lobby, remote_world, Handler::Departure) == Gate::Skip
+}
+
+/// `BlockClear_LeaveAction1`: on a session guest the departure event 0xFD3 is neither sent nor run here.
 fn gate_leave_action(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook's saved registers at the function's entry (rsp = the return address, on the live stack).
     let (r, ret) = unsafe { (&*regs, (*regs).get_stack(0) as usize) };
-    let ctx = r.rdx as usize;
-    let (gate, would) = catch_unwind(|| gates(Handler::DepartureSend)).unwrap_or((Gate::Run, Gate::Run));
-    if gate == Gate::Skip && ctx >= 0x10000 && SEND_PATH_OK.load(Ordering::Relaxed) {
-        let flag = (ctx + CONTEXT_NET_FLAG) as *mut u8;
-        // SAFETY: the event context the dispatcher passed (live for this call, the thunk hands it to the sender as rcx);
-        // its network byte, which the sender reads once (landmarks checked at install), put back right after the call on
-        // this same thread unless the call changed it.
-        let before = unsafe { flag.read_volatile() };
-        unsafe { flag.write_volatile(0) };
-        let out = call_original(r, ori);
-        unsafe {
-            if flag.read_volatile() == 0 {
-                flag.write_volatile(before);
-            }
-        }
-        let _ = catch_unwind(|| {
-            let what = if before != 0 {
-                "BlockClear_LeaveAction1, its departure event 0xfd3 to the other games; its own game's copy ran"
-            } else {
-                "BlockClear_LeaveAction1: nothing was to go out (network byte 0); its own game's copy ran"
-            };
-            gate_line(what, true, caller_rva(ret));
-        });
+    let (skip, would) = catch_unwind(|| {
+        let (stays, prompts) = (crate::solo_rules::live_boss_clear_stays(), crate::solo_rules::live_kept_guest_prompts());
+        let (lobby, remote) = (lobby(), crate::flag_sync::this_world_type() != 0);
+        (leave_action_skipped(stays, prompts, lobby, remote), leave_action_skipped(true, true, lobby, remote))
+    })
+    .unwrap_or((false, false));
+    if skip {
+        let _ = catch_unwind(|| gate_line("BlockClear_LeaveAction1, the departure event 0xfd3 on the other games and here", true, caller_rva(ret)));
         let obj = r.rcx as usize;
         let _ = catch_unwind(|| phantom_clear(obj, "LeaveAction1"));
-        return out;
+        return 0;
     }
-    if would == Gate::Skip {
-        let _ = catch_unwind(|| {
-            if gate != Gate::Skip {
-                gate_line("BlockClear_LeaveAction1, its departure event 0xfd3 to the other games", false, caller_rva(ret));
-            } else if crate::door_watch::take_line(&GATE_LINES, GATE_LINES_MAX, "boss_clear: gate lines") {
-                log::info!(
-                    "boss_clear: the guest's departure (BlockClear_LeaveAction1) ran whole: its send path differs or no context (caller rva {:#x}); the other games drop it at the read",
-                    caller_rva(ret)
-                );
-            }
-        });
+    if would {
+        let _ = catch_unwind(|| gate_line("BlockClear_LeaveAction1, the departure event 0xfd3; the other games drop it at the read", false, caller_rva(ret)));
     }
     call_original(r, ori)
 }
@@ -408,17 +374,6 @@ fn hook(name: &str, site: usize, prologue: &[u8], body: fn(*mut Registers, usize
 
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
-    let landmarks: [(usize, &[u8]); 4] = [
-        (BOSS_LEAVE_JUMP_OFFSET, &BOSS_LEAVE_JUMP_PROLOGUE),
-        (BOSS_SEND_CALL_OFFSET, &BOSS_SEND_CALL_PROLOGUE),
-        (BOSS_SEND_CONTEXT_OFFSET, &BOSS_SEND_CONTEXT_PROLOGUE),
-        (BOSS_SEND_NET_FLAG_OFFSET, &BOSS_SEND_NET_FLAG_PROLOGUE),
-    ];
-    let path_ok = landmarks.iter().all(|(offset, bytes)| crate::door_watch::code_matches(base + offset, bytes));
-    SEND_PATH_OK.store(path_ok, Ordering::Relaxed);
-    if !path_ok {
-        log::warn!("boss_clear: the departure's send path differs; a guest's departure runs whole (build 22)");
-    }
     hook("the return handler (BlockClear2_3)", base + BOSS_RETURN_OFFSET, &BOSS_RETURN_PROLOGUE, gate_return);
     hook("the leave action (BlockClear_LeaveAction1)", base + BOSS_LEAVE_ACTION_OFFSET, &BOSS_LEAVE_ACTION_PROLOGUE, gate_leave_action);
     hook("the close to joiners (0x140CB16C0)", base + CLOSE_TO_JOINERS_OFFSET, &CLOSE_TO_JOINERS_PROLOGUE, gate_close_to_joiners);
@@ -561,8 +516,8 @@ fn host_sample(secs: f32) {
     }
 }
 
-/// The marks LeaveAction1's local copy writes on this game's own player (PORT items 121 and 131): alpha +0x240, fade
-/// speed +0x244, +0x1C7 bit 7, and ChrCtrl+0xE8 bit 5 (None: no ChrCtrl). The same reads as the host's samples of a copy.
+/// This game's own player's fade marks (PORT items 121 and 131): alpha +0x240, fade speed +0x244, +0x1C7 bit 7, and
+/// ChrCtrl+0xE8 bit 5 (None: no ChrCtrl). The same reads as the host's samples of a copy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OwnFade {
     alpha: f32,
@@ -611,6 +566,9 @@ fn guest_sample(secs: f32, w: &mut Watch) {
     let (seen, confirm) = confirm_text(w.pad_seen, w.key_seen);
     w.press_seen = seen;
     let reached = confirm_reached(w.press_seen, w.last_popup, popup);
+    // The action buttons' gates (spec 2026-12-28/02): the popup is closed through one, so a gate that stays shut names
+    // itself here.
+    let buttons = format!("{}, disables {}", crate::leave_lock::sample_text(), crate::leave_watch::disables_text());
     let dialog = match crate::travel::popup_up() {
         Some(true) => "up",
         Some(false) => "down",
@@ -618,7 +576,7 @@ fn guest_sample(secs: f32, w: &mut Watch) {
     };
     if crate::door_watch::take_line(&SAMPLE_LINES, SAMPLE_LINES_MAX, "boss_clear: samples") {
         log::info!(
-            "boss_clear: {secs:.0} s after the boss flag — PIM+0x1A1 {} +0x1A2 {}, B28 {} B29 {} B59 {}, GDM+0x8C {} +0x8D {}, {fade}, {item_dialog}, yes/no dialog {dialog}, confirm seen {} ({confirm}) reached {reached}",
+            "boss_clear: {secs:.0} s after the boss flag — PIM+0x1A1 {} +0x1A2 {}, B28 {} B29 {} B59 {}, GDM+0x8C {} +0x8D {}, {buttons}, {fade}, {item_dialog}, yes/no dialog {dialog}, confirm seen {} ({confirm}) reached {reached}",
             field::<u8>(pim, 0x1A1),
             field::<u8>(pim, 0x1A2),
             field::<u8>(gm, 0xB28),
@@ -758,7 +716,7 @@ mod tests {
         assert_eq!(CONFIRM_KEYS, [0x45, 0x0D, 0x20, 0x01]);
     }
 
-    /// The guest's own fade marks (LeaveAction1's local copy): every field, an unread ChrCtrl, no player.
+    /// The guest's own fade marks: every field, an unread ChrCtrl, no player.
     #[test]
     fn the_guest_sample_names_its_own_fade_marks() {
         assert_eq!(own_fade_text(None), "own fade unread (no active player)");
@@ -788,15 +746,19 @@ mod tests {
         assert!(unseamless_core::boss_clear::BLOCK_CLEAR_FUNCTIONS.contains(&BOSS_LEAVE_ACTION_OFFSET));
         // The departure thunk loads the event id the host drops.
         assert_eq!(u32::from_le_bytes(BOSS_LEAVE_ACTION_PROLOGUE[7..11].try_into().unwrap()), unseamless_core::boss_clear::EVENT_LEAVE_ACTION);
-        // The send path: the thunk's jump lands on the event sender, whose call lands on the queue-and-send function, which
-        // tests the context's byte +0x73 (rdi = the context).
-        let rel = |b: &[u8]| i32::from_le_bytes(b[1..5].try_into().unwrap()) as isize;
-        assert_eq!((BOSS_LEAVE_JUMP_OFFSET as isize + 5 + rel(&BOSS_LEAVE_JUMP_PROLOGUE)) as usize, 0x59_2E90);
-        assert_eq!((BOSS_SEND_CALL_OFFSET as isize + 5 + rel(&BOSS_SEND_CALL_PROLOGUE)) as usize, 0x59_5510);
-        assert_eq!(BOSS_LEAVE_JUMP_OFFSET, BOSS_LEAVE_ACTION_OFFSET + BOSS_LEAVE_ACTION_PROLOGUE.len());
-        assert_eq!(BOSS_SEND_NET_FLAG_PROLOGUE[2] as usize, CONTEXT_NET_FLAG);
         // Spec 2026-12-08 02: the kill's close to joiners.
         assert_eq!(CLOSE_TO_JOINERS_OFFSET, 0xCB_16C0);
+    }
+
+    /// Spec 2026-12-28/02 decision 4: neither copy of the departure runs on a guest that stays; anyone else's runs whole.
+    #[test]
+    fn leave_action_does_not_run_on_a_kept_guest() {
+        assert!(leave_action_skipped(true, true, Lobby::Client, true));
+        assert!(!leave_action_skipped(true, false, Lobby::Client, true), "kept_guest_prompts off");
+        assert!(!leave_action_skipped(false, true, Lobby::Client, true), "boss_clear_stays off: the guest goes home");
+        assert!(!leave_action_skipped(true, true, Lobby::Client, false), "its own world");
+        assert!(!leave_action_skipped(true, true, Lobby::Host, false));
+        assert!(!leave_action_skipped(true, true, Lobby::None, true));
     }
 
     /// Only the other players' arriving entries count (this game's own entry never).

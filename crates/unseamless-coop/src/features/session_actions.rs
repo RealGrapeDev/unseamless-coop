@@ -54,12 +54,12 @@ impl SessionActionsTick {
         timed("cutscene_watch", crate::cutscene_watch::tick);
         // A boss intro by its walker: the host's hold and skip, the guest's phases (docs/plans/2026-12-08/04).
         timed("boss_intro", crate::boss_intro::tick);
-        // A guest's distance start word the host's test never reached is refused (docs/plans/2026-12-09/02).
-        timed("boss_start", crate::boss_start::tick);
         // Packets per player, Steam's link state, frame stalls (log only).
         timed("net_watch", crate::net_watch::tick);
         // Every session message by type (summary; each one while a load is near).
         timed("net_trace", crate::net_trace::tick);
+        // The going-home button lock goes when this game stays (docs/plans/2026-12-28/02).
+        timed("leave_lock", crate::leave_lock::tick);
         // A boss clear keeps the session: its 1 s samples for 30 s after a boss defeat (log only).
         timed("boss_clear", crate::boss_clear::tick);
         // Rune count changes (log; shared runes build on it).
@@ -104,12 +104,16 @@ impl SessionActionsTick {
         timed("door_watch", crate::door_watch::tick);
         // The character names this game knows, masked in what leaves the PC (spec 2026-12-07b/04 item 4).
         timed("privacy", crate::privacy::tick);
+        // A guest inside a started boss fight is marked as in it, and so are the copies (docs/plans/2026-12-28/06).
+        timed("fight_mark", crate::fight_mark::tick);
         // Who each boss fights (probe), the dead host's boss turned back to the living (docs/plans/2026-12-07c/04).
         timed("boss_watch", crate::boss_watch::tick);
         // The item dialog and the popup menu after an award (log only, live switch `item_dialog_watch`).
         timed("item_popup", crate::item_popup::tick);
         // Melina at a grace on both screens: received SHOW / HIDE, relays, heartbeats (spec 2026-12-07c/07).
         timed("melina_mirror", crate::melina_mirror::tick);
+        // A guest's temporary map flags end with their map (docs/plans/2026-12-28/03); before world_mirror asks.
+        timed("temp_life", crate::temp_life::tick);
         // The host's NPC spot flags and quest blocks in a guest's view of its world (spec 2026-12-07c/08).
         timed("world_mirror", crate::world_mirror::tick);
         // Gold summon signs: the host's verdicts and answers, the guest's asks, requests and field-sign copies (spec

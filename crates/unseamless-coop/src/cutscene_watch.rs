@@ -48,6 +48,14 @@
 //! dropped. This module logs each bank-2002 instruction (arguments, lobby) and, on the guest, each 0x68 read with the
 //! wait slot at the read and when it next changes (at most 3 s); event 950's messages also log this game's Melina
 //! flags (flag_sync.rs).
+//!
+//! A guest's own rest scene (docs/plans/2026-12-28/07-a-guests-rest-plays-its-own-scene.md, PORT item 192; started by
+//! boss_intro.rs). Its finish step `0x140AA81E0` sets +0xBC bit 0x10 on every guest and then waits (`0x140AA8420`) for bit
+//! 0x40, the host's end word; `0x140AA7FE0(scene)` sets it (the 0x66 reader's own call). Nobody sends that word for a scene of
+//! this player's own, so [`own_scene_frame`] makes that call, whatever the lobby says by then. The same call ends a finish
+//! wait of any guest scene older than 10 s (docs/plans/2026-12-28/08, PORT item 193).
+//!
+//! The one stored scene wait of the event system: [`stored_wait`], [`event_waits`], [`empty_wait`] (rest_lock.rs).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -58,6 +66,7 @@ use eldenring::cs::{CSFade, CSSessionManager, LobbyState, WorldChrMan};
 use fromsoftware_shared::Subclass;
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::cutscene::{self, Chain, EndWait, HoldClass, Role, Rule, Session};
+use unseamless_core::own_scene;
 
 use crate::door_watch::{Known, take_line};
 
@@ -77,6 +86,20 @@ const CUTSCENE_SEND_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x
 // whole moved run, 18 bytes; build 24 checked 13).
 /// The event system singleton's slot (`[0x143D6EC60]`): its +0xE0..+0x100 hold the guest's one stored cutscene wait.
 pub(crate) const CUTSCENE_WAIT_SYSTEM_OFFSET: usize = 0x1_43d6_ec60 - 0x1_4000_0000;
+/// Empties that wait `(event system)`.
+const EMPTY_WAIT_OFFSET: usize = 0x1_4058_9040 - 0x1_4000_0000;
+const EMPTY_WAIT_PROLOGUE: [u8; 13] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0x91, 0xF0, 0x00, 0x00, 0x00];
+/// Takes the first message off the 0x68 queue `(event system + 0x100)`: its list at +8, its count at +0x10; a node holds the
+/// message at +0x10 (event, slot, key, cutscene).
+const POP_QUEUED_OFFSET: usize = 0x1_4058_ba90 - 0x1_4000_0000;
+const POP_QUEUED_PROLOGUE: [u8; 24] = [
+    0x48, 0x8B, 0x41, 0x08, 0x48, 0x8B, 0x10, 0x4C, 0x8B, 0x42, 0x08, 0x48, 0x8B, 0x02, 0x49, 0x89, 0x00, 0x48, 0x8B, 0x42, 0x08, 0x4C, 0x8B, 0x02,
+];
+/// Marks a scene's finish wait as over `(scene)`: the whole function (+0xBC: with 0x10, sets 0x40).
+const END_WORD_OFFSET: usize = 0x1_40aa_7fe0 - 0x1_4000_0000;
+const END_WORD_PROLOGUE: [u8; 24] = [
+    0x8B, 0x81, 0xBC, 0x00, 0x00, 0x00, 0xA8, 0x10, 0x74, 0x0D, 0xA8, 0x40, 0x75, 0x09, 0x83, 0xC8, 0x40, 0x89, 0x81, 0xBC, 0x00, 0x00, 0x00, 0xC3,
+];
 /// Melina's first meeting (common event 950).
 const MELINA_EVENT: u32 = 950;
 /// Event 950's cutscenes: 6042000N, one per grace (build 20's dump: 2002[3] 60420000 + the grace's group).
@@ -109,6 +132,8 @@ struct WaitRead {
     key: u32,
     cutscene: i32,
     before: Option<WaitSlot>,
+    /// An event with this id and key runs here and waits for a scene.
+    waits: bool,
     at: Instant,
 }
 
@@ -296,6 +321,74 @@ fn read_wait_slot() -> Option<WaitSlot> {
     })
 }
 
+/// The event system object.
+pub(crate) fn event_system() -> Option<usize> {
+    let base = BASE.load(Ordering::Relaxed);
+    let sys = if base == 0 { 0 } else { peek::<usize>(base + CUTSCENE_WAIT_SYSTEM_OFFSET) };
+    (sys >= 0x10000).then_some(sys)
+}
+
+/// An event instance looked up by its id and key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Running {
+    At(usize),
+    No,
+    /// The lists could not be walked to their end.
+    Unknown,
+}
+
+/// The running event lists are walked at most this far.
+const EVENTS_MAX: usize = 8192;
+
+/// The running event with this id and key: the 0x68 reader's own walk (the event system's lists at +0 and +8, linked through
+/// +0x28; an event that ended is not in them).
+pub(crate) fn find_running(id: u32, key: u32) -> Running {
+    let Some(sys) = event_system() else { return Running::Unknown };
+    for head in [sys, sys + 8] {
+        let mut node = peek::<usize>(head);
+        let mut n = 0;
+        while node != 0 {
+            if node < 0x10000 || !node.is_multiple_of(8) || n >= EVENTS_MAX {
+                return Running::Unknown;
+            }
+            if peek::<u32>(node + 0x30) == id && peek::<u32>(node + 0x38) == key {
+                return Running::At(node);
+            }
+            node = peek::<usize>(node + 0x28);
+            n += 1;
+        }
+    }
+    Running::No
+}
+
+/// Whether the event with this id and key runs and waits for a scene (its byte +0xE8: set by the scene handler, cleared when
+/// the wait passes; a restarted instance has it clear). None: not known.
+pub(crate) fn event_waits(id: u32, key: u32) -> Option<bool> {
+    match find_running(id, key) {
+        Running::At(event) => Some(peek::<u8>(event + 0xe8) != 0),
+        Running::No => Some(false),
+        Running::Unknown => None,
+    }
+}
+
+/// The event (id, key) the stored scene wait names, when one is stored.
+pub(crate) fn stored_wait() -> Option<(u32, u32)> {
+    read_wait_slot().filter(slot_waiting).map(|s| (s.event, s.key))
+}
+
+/// Empty the stored scene wait with the game's own function (game thread). False: its code differs, or no event system.
+pub(crate) fn empty_wait() -> bool {
+    let base = BASE.load(Ordering::Relaxed);
+    let Some(sys) = event_system() else { return false };
+    if !code_reads(base + EMPTY_WAIT_OFFSET, &EMPTY_WAIT_PROLOGUE) {
+        return false;
+    }
+    // SAFETY: the byte-checked function that frees the slot's argument copy and marks it empty (its other callers: the store of
+    // a new wait and the 0x68 reader), with the live event system, on the game thread.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(base + EMPTY_WAIT_OFFSET)(sys) };
+    true
+}
+
 /// Whether a wait is stored (pure): the consumer's own test is the argument copy at +0xF0.
 fn slot_waiting(s: &WaitSlot) -> bool {
     s.args != 0
@@ -309,15 +402,16 @@ fn slot_text(s: Option<WaitSlot>) -> String {
     }
 }
 
-/// What the guest's consumer does with a 0x68 for (event, key) given the wait slot at the read (pure; static reading of
-/// `0x14058A4B0`, see the module notes).
-fn read_outcome(slot: Option<WaitSlot>, event: u32, key: u32) -> &'static str {
+/// What the guest's consumer does with a 0x68 for (event, key) given the wait slot at the read and whether that event waits
+/// (pure; static reading of `0x14058A4B0`, see the module notes).
+fn read_outcome(slot: Option<WaitSlot>, event: u32, key: u32, waits: bool) -> &'static str {
     match slot {
         None => "the event system was not readable",
         Some(s) if !slot_waiting(&s) => {
             "no wait stored: queued while an event with this id and key runs (until it waits), else the cutscene plays directly"
         }
-        Some(s) if s.event == event && s.key == key => "the stored wait matches: the waiting event resumes",
+        Some(s) if s.event == event && s.key == key && waits => "the stored wait matches: the waiting event resumes",
+        Some(s) if s.event == event && s.key == key => "the stored wait names this event, which waits no more: the scene plays, no event resumes",
         Some(_) => "another event's wait is stored: dropped if an event with this id and key runs, else the cutscene plays directly",
     }
 }
@@ -338,7 +432,7 @@ fn wait_read_text(read: &WaitRead, after: Option<WaitSlot>, elapsed: Duration) -
         slot_text(read.before),
         slot_text(after),
         elapsed.as_millis(),
-        read_outcome(read.before, read.event, read.key)
+        read_outcome(read.before, read.event, read.key, read.waits)
     )
 }
 
@@ -347,11 +441,13 @@ pub(crate) fn on_cutscene_read(data: usize, readable: u32) {
     if !crate::solo_rules::live_melina_watch() || readable < 16 || data < 0x10000 {
         return;
     }
+    let (event, key) = (peek::<u32>(data), peek::<u32>(data + 8));
     let read = WaitRead {
-        event: peek::<u32>(data),
-        key: peek::<u32>(data + 8),
+        event,
+        key,
         cutscene: peek::<i32>(data + 0xc),
         before: read_wait_slot(),
+        waits: event_waits(event, key) == Some(true),
         at: Instant::now(),
     };
     if read.event == MELINA_EVENT {
@@ -437,6 +533,11 @@ type LogHook = (&'static str, usize, &'static [u8], fn(*mut Registers));
 
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Relaxed);
+    let end_word = code_reads(base + END_WORD_OFFSET, &END_WORD_PROLOGUE);
+    END_WORD_OK.store(end_word, Ordering::Relaxed);
+    if !end_word {
+        log::warn!("cutscene_watch: the scene's end word does not read as expected; a guest's rest scene stays the host's, a finish wait is not released");
+    }
     install_end_wait(base);
     // The skip request and the bank-2002 handler: boss_intro.rs's hooks (build 25), which call this module's lines; a
     // site it did not take gets build 24's log-only hook (spec 2026-12-08/04 review fix: switch off = build 24's path).
@@ -539,7 +640,13 @@ fn watch() {
     track_scene(busy, view.map(|(bits, _)| bits));
     // docs/plans/2026-12-09b/06: R5 (a guest's scene stalled in its start), the busy word and the host's pause, the
     // 950 read line (each under its own switch).
-    start_stall_frame(view.map(|(bits, _)| bits));
+    let bits = view.map(|(bits, _)| bits);
+    own_scene_frame(bits);
+    shown_frame(bits);
+    drop_queued_second();
+    start_stall_frame(bits);
+    let playing = bits.is_some_and(|b| b & 1 != 0);
+    let _ = catch_unwind(AssertUnwindSafe(|| crate::scene_drain::frame(playing, own_scene_playing().is_some())));
     busy_pause_frame(busy);
     if crate::solo_rules::live_melina_watch() {
         melina_read_line();
@@ -965,8 +1072,15 @@ fn rescue_calm(in_lobby: bool, session_ingame: bool, player: bool, in_load: bool
 /// abort. The skip `0x140A9E5D0` acts only once bit 0x2 is on (research 2), so a scene still in its start is ended by
 /// the abort flag. +0x40 is the step index (logged).
 const REMO_INS_VTABLE_OFFSET: usize = 0x1_42b5_7058 - 0x1_4000_0000;
+/// The scene's cutscene id.
+pub(crate) const INS_ID: usize = 0xb8;
 const INS_FLAGS: usize = 0xbc;
+/// The object's fields read here end before this.
+const INS_LEN: usize = 0x144;
 const INS_ABORT: u32 = 0x2;
+/// Set by its Play_Wait step when it plays, cleared by its finish.
+const INS_STATE: usize = 0x130;
+const INS_STARTED: u32 = 0x2;
 const INS_STEP: usize = 0x40;
 /// Abort writes a scene, one a second; attempts (with unreadable pointers) a scene.
 const R5_WRITES: u32 = 3;
@@ -987,9 +1101,17 @@ static MELINA_READ_LINES: AtomicU32 = AtomicU32::new(0);
 /// The host pauses its forced enemy 0x04 (enemy_sync reads it).
 static SENDS_PAUSED: AtomicBool = AtomicBool::new(false);
 
-/// R5 and the busy word, per scene ([`SCENE_SEQ`]) and busy stretch.
+/// R5 and the finish wait of one scene: a play count ([`SCENE_SEQ`]) and the scene object (a queued scene follows without the
+/// playing bit going off).
 struct StartStall {
     scene: u32,
+    ins: usize,
+    /// When it became the current scene.
+    at: Instant,
+    /// It started to play: R5 is out.
+    started: bool,
+    /// Since when its finish waits for the host's end.
+    finish: Option<Instant>,
     attempts: u32,
     writes: u32,
     last_try: Option<Instant>,
@@ -997,6 +1119,10 @@ struct StartStall {
     off_said: bool,
 }
 static START_STALL: Mutex<Option<StartStall>> = Mutex::new(None);
+/// The pointers from CSRemo to the current scene, each checked once per pointer.
+static SCENE_KNOWN: Mutex<Known<5>> = Mutex::new(Known::new());
+/// The scene's end word function reads as expected.
+static END_WORD_OK: AtomicBool = AtomicBool::new(false);
 /// A guest's busy words this busy stretch and the last one's time.
 static BUSY_WORDS: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
 /// The host: each guest's busy stretch (Steam id, first word, last word).
@@ -1013,38 +1139,47 @@ fn end_after(end: Option<Instant>, from: Option<Instant>, now: Instant) -> Optio
     (end >= from).then(|| now.saturating_duration_since(end))
 }
 
-/// Sets the current scene's abort flag (game thread). Ok(step index), or why not.
-fn abort_start() -> Result<i32, &'static str> {
+/// The current scene (a CSRemoIns): the object of the queue's head node, `[[[manager+0xB0]]+0x10]`, while the manager's +0xB8
+/// counts one; else why there is none.
+pub(crate) fn current_ins() -> Result<usize, &'static str> {
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 {
         return Err("no image base");
     }
+    let mut known = SCENE_KNOWN.try_lock().map_err(|_| "busy")?;
+    let mut check = |i, ptr, len| known.check(i, ptr, len, 0, crate::door_watch::readable);
     let remo = peek::<usize>(base + REMO_OFFSET);
-    if remo < 0x10000 || !crate::door_watch::readable(remo, 0x10) {
+    if !check(0, remo, 0x10) {
         return Err("CSRemo not readable");
     }
     let man = peek::<usize>(remo + 8);
-    if man < 0x10000 || !crate::door_watch::readable(man, 0x150) {
+    if !check(1, man, 0x150) {
         return Err("the manager not readable");
     }
     if peek::<u64>(man + 0xb8) == 0 {
         return Err("no queued scene");
     }
     let queue = peek::<usize>(man + 0xb0);
-    if queue < 0x10000 || !crate::door_watch::readable(queue, 8) {
+    if !check(2, queue, 8) {
         return Err("the queue not readable");
     }
     let node = peek::<usize>(queue);
-    if node < 0x10000 || !crate::door_watch::readable(node, 0x18) {
+    if !check(3, node, 0x18) {
         return Err("the queue's head not readable");
     }
     let ins = peek::<usize>(node + 0x10);
-    if ins < 0x10000 || !ins.is_multiple_of(8) || !crate::door_watch::readable(ins, INS_FLAGS + 4) {
+    if !ins.is_multiple_of(8) || !check(4, ins, INS_LEN) {
         return Err("the scene not readable");
     }
     if peek::<usize>(ins) != base + REMO_INS_VTABLE_OFFSET {
         return Err("the head is not a CSRemoIns");
     }
+    Ok(ins)
+}
+
+/// Sets the current scene's abort flag (game thread). Ok(step index), or why not.
+fn abort_start() -> Result<i32, &'static str> {
+    let ins = current_ins()?;
     let step = peek::<i32>(ins + INS_STEP);
     // SAFETY: a readable, aligned u32 field of the game's live scene object, checked by its vtable; one atomic OR of the
     // flag its own start steps test (the game sets the same bit itself). Game thread.
@@ -1052,23 +1187,238 @@ fn abort_start() -> Result<i32, &'static str> {
     Ok(step)
 }
 
-/// Every frame: R5 (a guest's scene stalled in its start, live switch `cutscene_start_stall`).
-fn start_stall_frame(bits: Option<u32>) {
+/// Ends the finish wait of the scene `ins` ([`current_ins`]; game thread).
+fn give_end_word(ins: usize) -> bool {
+    if !END_WORD_OK.load(Ordering::Relaxed) {
+        return false;
+    }
+    let site = BASE.load(Ordering::Relaxed) + END_WORD_OFFSET;
+    // SAFETY: the byte-checked leaf that sets one bit of its argument, the live scene object just checked by its vtable.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(site)(ins) };
+    true
+}
+
+// ---- a guest's own rest scene (docs/plans/2026-12-28/07, PORT item 192) ----
+
+/// The scene this guest's rest event started here.
+struct OwnScene {
+    event: u32,
+    cutscene: i32,
+    load: u32,
+    at: Instant,
+    hp: Option<i32>,
+    playing_seen: bool,
+    /// When its finish was let go.
+    finish: Option<Instant>,
+    /// When it was over.
+    over: Option<Instant>,
+}
+static OWN: Mutex<Option<OwnScene>> = Mutex::new(None);
+static OWN_LINES: AtomicU32 = AtomicU32::new(0);
+const OWN_LINES_MAX: u32 = 100;
+/// An own scene that did not start to play within this long is forgotten (R5 closes a stalled one at 4 s).
+const OWN_START_MAX: Duration = Duration::from_secs(10);
+
+pub(crate) fn own_line(text: impl FnOnce() -> String) {
+    if take_line(&OWN_LINES, OWN_LINES_MAX, "own_scene: lines") {
+        log::info!("own_scene: {}", text());
+    }
+}
+
+/// Whether an own scene can be ended here (else no rest event is told "this is your world").
+pub(crate) fn own_scene_can_end() -> bool {
+    END_WORD_OK.load(Ordering::Relaxed)
+}
+
+/// boss_intro played `cutscene` here for this guest's own rest event.
+pub(crate) fn own_scene_started(event: u32, cutscene: i32) {
+    let mut own = OWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *own = Some(OwnScene {
+        event,
+        cutscene,
+        load: crate::world_load::seq(),
+        at: Instant::now(),
+        hp: crate::solo_rules::own_hp(),
+        playing_seen: false,
+        finish: None,
+        over: None,
+    });
+}
+
+/// This guest's own scene and how long ago it ended (None: it plays, or is about to).
+pub(crate) fn own_scene_run() -> Option<own_scene::OwnRun> {
+    OWN.lock().ok()?.as_ref().map(|o| (o.cutscene, o.over.map(|t| t.elapsed())))
+}
+
+/// The last scene a guest's game showed, whoever started it.
+struct Shown {
+    cutscene: i32,
+    load: u32,
+    /// It started to play.
+    started: bool,
+    over: Option<Instant>,
+}
+static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+
+/// What this guest's own rest event does at the instruction that plays `cutscene` (game thread, inside the event's step). The
+/// current scene is read now: a 0x68 of this frame may have started it.
+pub(crate) fn own_start(cutscene: i32) -> own_scene::OwnStart {
+    let load = crate::world_load::seq();
+    let own = OWN.lock().ok().and_then(|o| o.as_ref().filter(|o| o.load == load).map(|o| (o.cutscene, o.over.map(|t| t.elapsed()))));
+    let shown = match current_ins() {
+        Ok(ins) if peek::<i32>(ins + INS_ID) == cutscene => Some((cutscene, None)),
+        // Asked again next frame.
+        Err("busy") => return own_scene::OwnStart::Wait,
+        _ => SHOWN
+            .lock()
+            .ok()
+            .and_then(|s| s.as_ref().filter(|s| s.load == load).and_then(|s| s.over.map(|t| (s.cutscene, Some(t.elapsed()))))),
+    };
+    own_scene::own_start(own, shown, cutscene)
+}
+
+/// Every frame, a guest: which scene plays, and when one that had started was over.
+fn shown_frame(bits: Option<u32>) {
     let Some(bits) = bits else { return };
-    if LOBBY_NOW.load(Ordering::Relaxed) != LOBBY_CLIENT || bits & 1 == 0 || bits & cutscene::STARTED_BIT != 0 {
+    if LOBBY_NOW.load(Ordering::Relaxed) != LOBBY_CLIENT {
         return;
     }
-    let Some(at) = SCENE.try_lock().ok().and_then(|s| s.play_started) else { return };
+    let Ok(mut shown) = SHOWN.try_lock() else { return };
+    match (bits & 1 != 0).then(current_ins) {
+        Some(Ok(ins)) => {
+            let (cutscene, load) = (peek::<i32>(ins + INS_ID), crate::world_load::seq());
+            let started = peek::<u32>(ins + INS_STATE) & INS_STARTED != 0;
+            match shown.as_mut().filter(|s| s.cutscene == cutscene && s.load == load && s.over.is_none()) {
+                Some(s) => s.started |= started,
+                None => *shown = Some(Shown { cutscene, load, started, over: None }),
+            }
+        }
+        // Not readable this frame.
+        Some(Err(_)) => {}
+        None => {
+            if shown.as_ref().is_some_and(|s| s.over.is_none() && !s.started) {
+                *shown = None;
+            } else if let Some(s) = shown.as_mut() {
+                s.over.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+}
+
+/// The cutscene id of this guest's own scene while it plays.
+pub(crate) fn own_scene_playing() -> Option<i32> {
+    own_scene_run().filter(|(_, over)| over.is_none()).map(|(id, _)| id)
+}
+
+/// A 0x68 the host's own meeting sent before this player's began waits in the event system's queue (its event runs here and
+/// stores no wait) and would play the same scene once more after it: taken off the queue by the drop rule of the read.
+fn drop_queued_second() {
+    let Some(run) = own_scene_run() else { return };
+    let Some(sys) = event_system() else { return };
+    if peek::<u64>(sys + 0x110) == 0 {
+        return;
+    }
+    let node = peek::<usize>(peek::<usize>(sys + 0x108));
+    let (event, cutscene) = (peek::<u32>(node + 0x10), peek::<i32>(node + 0x1c));
+    let base = BASE.load(Ordering::Relaxed);
+    if !own_scene::drop_second(Some(run), event, cutscene) || !code_reads(base + POP_QUEUED_OFFSET, &POP_QUEUED_PROLOGUE) {
+        return;
+    }
+    // SAFETY: the byte-checked function the reader itself ends each message with, on the live, non-empty queue, on the game
+    // thread.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(base + POP_QUEUED_OFFSET)(sys + 0x100) };
+    own_line(|| format!("waiting 0x68 for {cutscene} dropped (own scene)"));
+}
+
+/// For the end wait's rules: an own scene has no host's end to wait for; its own finish counts as that (`since`: this end wait).
+fn own_scene_finish(since: Instant) -> Option<Instant> {
+    OWN.try_lock().ok()?.as_ref().filter(|o| o.over.is_none()).map(|o| o.finish.unwrap_or(since))
+}
+
+/// Every frame: the own scene's finish is let go at once, whatever the lobby says, and its end is noted.
+fn own_scene_frame(bits: Option<u32>) {
+    let Some(bits) = bits else { return };
+    let Ok(mut guard) = OWN.try_lock() else { return };
+    let Some(own) = guard.as_mut() else { return };
+    if own.load != crate::world_load::seq() {
+        *guard = None;
+        return;
+    }
+    if own.over.is_some() {
+        return;
+    }
+    match (bits & 1 != 0).then(current_ins) {
+        Some(Ok(ins)) if peek::<i32>(ins + INS_ID) == own.cutscene => {
+            own.playing_seen = true;
+            if own_scene::waits_for_end(peek::<u32>(ins + INS_FLAGS)) && give_end_word(ins) {
+                own.finish = Some(Instant::now());
+                own_line(|| "end released".to_string());
+            }
+            return;
+        }
+        // Not readable this frame.
+        Some(Err(_)) if own.playing_seen => return,
+        // Idle, or another scene is the current one.
+        _ => {}
+    }
+    if !own.playing_seen && own.at.elapsed() < OWN_START_MAX {
+        return;
+    }
+    own.over = Some(Instant::now());
+    let (event, id, secs, before) = (own.event, own.cutscene, own.at.elapsed().as_secs_f32(), own.hp);
+    let played = own.playing_seen;
+    drop(guard);
+    own_line(|| {
+        let hp = |v: Option<i32>| v.map_or("?".to_string(), |v| v.to_string());
+        let what = if played { "over" } else { "did not start; forgotten" };
+        format!("{event} scene {id} {what} after {secs:.1} s (this player's HP {} -> {})", hp(before), hp(crate::solo_rules::own_hp()))
+    });
+}
+
+/// Every frame, a guest: R5 (a scene that plays but never starts) and the finish wait that nobody ends (live switch
+/// `cutscene_start_stall`).
+fn start_stall_frame(bits: Option<u32>) {
+    let Some(bits) = bits else { return };
+    if LOBBY_NOW.load(Ordering::Relaxed) != LOBBY_CLIENT || bits & 1 == 0 {
+        return;
+    }
+    let Some(asked) = SCENE.try_lock().ok().and_then(|s| s.play_started) else { return };
     let now = Instant::now();
     let scene = SCENE_SEQ.load(Ordering::Relaxed);
-    let waiting = now.saturating_duration_since(at);
-    let host_end_ago = end_after(host_end_seen(), Some(at), now);
-    let close = cutscene::start_stalled(cutscene::StartView { role: Role::Client, bits, waiting, host_end_ago });
+    let ins = current_ins().unwrap_or(0);
     let Ok(mut g) = START_STALL.try_lock() else { return };
-    if g.as_ref().is_none_or(|s| s.scene != scene) {
-        *g = Some(StartStall { scene, attempts: 0, writes: 0, last_try: None, waiting_said: false, off_said: false });
+    let next = g.as_ref().is_none_or(|s| s.scene != scene);
+    if next || g.as_ref().is_some_and(|s| ins != 0 && s.ins != 0 && s.ins != ins) {
+        let at = if next { asked } else { now };
+        *g = Some(StartStall {
+            scene,
+            ins,
+            at,
+            started: false,
+            finish: None,
+            attempts: 0,
+            writes: 0,
+            last_try: None,
+            waiting_said: false,
+            off_said: false,
+        });
     }
     let Some(st) = g.as_mut() else { return };
+    if ins != 0 {
+        st.ins = ins;
+        finish_wait(st, ins, now);
+    }
+    // The scene's own "started" bit, which the manager's shows one update later.
+    let started = if ins != 0 { peek::<u32>(ins + INS_STATE) & INS_STARTED != 0 } else { bits & cutscene::STARTED_BIT != 0 };
+    st.started |= started;
+    if st.started {
+        return;
+    }
+    let waiting = now.saturating_duration_since(st.at);
+    // A scene of this player's own has nothing to do with the end of the host's.
+    let host_end_ago = if own_scene_playing().is_some() { None } else { end_after(host_end_seen(), Some(st.at), now) };
+    let view = cutscene::StartView { role: Role::Client, bits, waiting, started_seen: st.started, host_end_ago };
+    let close = cutscene::start_stalled(view);
     let end_text = host_end_ago.map_or_else(|| "none".to_string(), |d| format!("seen {:.1} s ago", d.as_secs_f32()));
     let line = |what: &str| {
         if take_line(&R5_LINES, R5_LINES_MAX, "cutscene: start stall lines") {
@@ -1107,6 +1457,23 @@ fn start_stall_frame(bits: Option<u32>) {
             line(&format!("closed by R5 (abort, {why}; the scene's step {step}, write {})", st.writes));
         }
         Err(e) => line(&format!("not closed: {e} (try {})", st.attempts)),
+    }
+}
+
+/// A finished scene that has waited [`cutscene::FINISH_WAIT_MAX`] for the end of the host's: let go, with no message (it is
+/// over).
+fn finish_wait(st: &mut StartStall, ins: usize, now: Instant) {
+    let flags = peek::<u32>(ins + INS_FLAGS);
+    if !own_scene::waits_for_end(flags) {
+        st.finish = None;
+        return;
+    }
+    let waited = now.saturating_duration_since(*st.finish.get_or_insert(now));
+    if cutscene::finish_release(flags, waited) && crate::solo_rules::live_cutscene_start_stall() && give_end_word(ins) {
+        st.finish = None;
+        if take_line(&R5_LINES, R5_LINES_MAX, "cutscene: start stall lines") {
+            log::info!("cutscene: finish wait {:.1} s released", waited.as_secs_f32());
+        }
     }
 }
 
@@ -1469,7 +1836,7 @@ fn after_end_wait(base: usize, area: usize, passed: bool) -> bool {
     let class = unseamless_core::cutscene::hold_class(player, peek::<u32>(area + 0x118), chain, pending);
     h.class = class;
     let held = now.saturating_duration_since(h.since);
-    let end_age = unseamless_core::cutscene::host_end_age(host_end_seen(), started, now);
+    let end_age = unseamless_core::cutscene::host_end_age(own_scene_finish(h.since).or_else(host_end_seen), started, now);
     let exit = crate::join_speed::map_exit_state().unwrap_or(0);
     let released = RELEASED_SCENE.load(Ordering::Relaxed) == scene;
     let action = unseamless_core::cutscene::end_wait_action(role, session, class, held, end_age, exit, released);
@@ -1800,11 +2167,13 @@ mod tests {
     /// The guest consumer's four cases (static reading of 0x14058A4B0).
     #[test]
     fn a_read_is_matched_against_the_one_stored_wait() {
-        assert_eq!(read_outcome(None, 950, 7), "the event system was not readable");
-        assert!(read_outcome(Some(slot(0, 0, false)), 950, 7).starts_with("no wait stored: queued"));
-        assert_eq!(read_outcome(Some(slot(950, 7, true)), 950, 7), "the stored wait matches: the waiting event resumes");
-        assert!(read_outcome(Some(slot(950, 8, true)), 950, 7).starts_with("another event's wait is stored"));
-        assert!(read_outcome(Some(slot(951, 7, true)), 950, 7).starts_with("another event's wait is stored"));
+        assert_eq!(read_outcome(None, 950, 7, false), "the event system was not readable");
+        assert!(read_outcome(Some(slot(0, 0, false)), 950, 7, false).starts_with("no wait stored: queued"));
+        assert_eq!(read_outcome(Some(slot(950, 7, true)), 950, 7, true), "the stored wait matches: the waiting event resumes");
+        // 2026-12-10: a world reset had ended the event, and the line still said it resumes.
+        assert!(read_outcome(Some(slot(950, 7, true)), 950, 7, false).contains("waits no more"));
+        assert!(read_outcome(Some(slot(950, 8, true)), 950, 7, true).starts_with("another event's wait is stored"));
+        assert!(read_outcome(Some(slot(951, 7, true)), 950, 7, true).starts_with("another event's wait is stored"));
     }
 
     /// A read's line waits for the slot to change, at most 3 s.
@@ -1820,7 +2189,7 @@ mod tests {
 
     #[test]
     fn the_read_line_reads_as_specified() {
-        let read = WaitRead { event: 950, key: 7, cutscene: 60420005, before: Some(slot(950, 7, true)), at: Instant::now() };
+        let read = WaitRead { event: 950, key: 7, cutscene: 60420005, before: Some(slot(950, 7, true)), waits: true, at: Instant::now() };
         let line = wait_read_text(&read, Some(slot(0, 0, false)), Duration::from_millis(17));
         assert_eq!(
             line,

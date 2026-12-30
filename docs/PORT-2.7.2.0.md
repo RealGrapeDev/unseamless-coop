@@ -6019,7 +6019,8 @@ below).
       block the host has not loaded is refused on the guest (decision 7's last resort).
 128. **Either player's body starts the host's boss: a guest that walks in first starts the real fight (2026-12-07,
     built, NOT run in game; spec docs/plans/2026-12-07c/03-boss-starts-for-either-player.md, owner decision 8 "Pull the
-    host in").**
+    host in").** Since build 29 one class of the party's place rule: the hook and the recogniser moved to party_view.rs and
+    `unseamless_core::party_place` (item 189); the host's readiness, waits, lines and walker record stay here.
     - **Why (live, 2026-12-08 session).** Every boss start waits for EMEVD 3[2] "entity 10000 inside the start region"
       and 10000 is each game's own player: on the host (which runs every boss) only the host's body started the real
       fight. Report 11 (the cave, m31_03): X12 31032805 reached the host at H 01:48:41.79, nothing started until the
@@ -9340,7 +9341,8 @@ below).
       meeting's steps run by the mod from the guest's rest (the scene, the warp, the flags), each a new design.
 159. **A guest walking up to Margit starts the fight: distance starts by any player (2026-12-09, built, NOT run in game;
     spec docs/plans/2026-12-09/02-a-guest-walks-in-on-margit.md, live switch 195 `boss_start_distance`, reserved in
-    build 25, built now; no new index or stamp of its own).**
+    build 25, built now; no new index or stamp of its own).** REMOVED in build 29 (item 189): the host asks the guest's copy
+    itself; kind 72 is no longer sent and is dropped when read, 195 gates nothing.
     - **The owner's report (build 25).** "Margit's first encounter never starts when the guest walks in; only the host's
       body triggers it".
     - **Research (2026-12-09, read-only).**
@@ -9527,7 +9529,8 @@ below).
       bosses.
 163. **The Chapel's scripted loss: a host who drops while the guest fights on dies like the guest (2026-12-09, built,
     NOT run in game; spec docs/plans/2026-12-09/06-chapel-loss-for-both.md, live switch 214 `scripted_loss_host_dies`,
-    stamp `[defaults 2026-12-09e]`).**
+    stamp `[defaults 2026-12-09e]`).** REPLACED in build 29 (item 190): the scene's hold, the veto / restore / spent latches and
+    the 4290 param line are gone; the decision itself asks the party.
     - **The owner's decision.** The host who drops first really dies and spectates while the guest fights on.
     - **Research (static + the build 25 log).** The event SpEffect apply `0x1405E2E80(&entity, id)` is a small
       function ending in its `ret` at `0x1405E2EC7`; its callers are EMEVD 2004:8 (return `0x1405698C2`, rax unused)
@@ -9706,7 +9709,8 @@ below).
       sequences by the shared clock show whether her animation changes at all on the sender).
 168. **A riding partner: the dismount plays, the mount waits for the horse, the rider never snaps (2026-12-09, built,
     NOT run in game; spec docs/plans/2026-12-09/11-a-riding-partner-looks-right.md, live switches 222 `dismount_waits`,
-    223 `mount_after_horse`, 224 `rider_no_snap`, stamp `[defaults 2026-12-09j]`).**
+    223 `mount_after_horse`, 224 `rider_no_snap`, stamp `[defaults 2026-12-09j]`).** The mount's wait order was REPLACED in
+    build 29 (item 194: the pending pair goes first; r2 is answered there), the rider's time base rule too (item 195).
     - **Research (static, read-only).** r1: `0x14065ACB0` as horse_watch calls it (mount byte 0) places the horse,
       clears its backread and plays its summon event 20000; it never touches the pending pair. r2 (what resolves the
       pending pair once the horse is active): not found; the mount-wait lines answer it. r3: the 0x12 receive
@@ -9809,7 +9813,8 @@ below).
     - **Still unknown:** R2's title step; R3 live; the destroyed object (not needed if the leave comes first).
 171. **The Chapel: the host's immortality, not 4290, is what is skipped (2026-12-09, built, NOT run in game; spec
     docs/plans/2026-12-09b/02-chapel-immortality-skipped.md, live switch 214 `scripted_loss_host_dies` kept: same
-    index, no stamp).**
+    index, no stamp).** The setter's facts stand; since build 29 (item 190) the skip and the put-back follow the party's gate and
+    `chapel_immortality_skip`, `take_loss_veto` and the loop guard are gone.
     - **Research (static, read-only).** R a: the bank 2004 handler `0x140569740` answers al = 1 when it ran an
       instruction (0 for an unknown index); case 12 (`0x140569B25`) resolves the target, calls the setter
       `0x1405E2BD0(target, enabled)` and the common tail (bookkeeping); draw_watch's Retn probe can answer 1 without the
@@ -9832,7 +9837,8 @@ below).
       runs and is harmless).
 172. **A guest's walk-in on a distance boss: the copy's block from a field the game keeps for copies (2026-12-09, built,
     NOT run in game; spec docs/plans/2026-12-09b/03-margit-reads-the-copy-block.md, live switch 195
-    `boss_start_distance` kept: same index, no stamp).**
+    `boss_start_distance` kept: same index, no stamp).** The words, refusals and the block compare were REMOVED in build 29
+    (item 189); `boss_start::copy_block` stays.
     - **Research.** R1 (live, answered by the probe line, which ships): whether a remote copy's `ChrIns.block_id` /
       `block_id_override` is set inside a legacy dungeon (m10). Known: build 26 read the copy's
       `PlayerIns.current_block_id` as 0xffffffff on the host (the field is kept for the main player only; the host's
@@ -9935,7 +9941,8 @@ below).
     pauses its forced enemy sync for a guest still in a scene (2026-12-09, built, NOT run in game; spec
     docs/plans/2026-12-09b/06-melina-scene-stall-and-trip-home.md, live switches 229 `cutscene_start_stall`, 230
     `trip_home_watch`, 231 `scene_busy_pause`, all on, stamp `[defaults 2026-12-09n]`; report: the guest's black screen,
-    the dropped link and Alt+F4 at the first Melina meeting).**
+    the dropped link and Alt+F4 at the first Melina meeting).** Played 2026-12-10: R5 closed five guest scenes that had played
+    to their end. Since build 29 (item 193) a scene that started is never closed by it.
     - **Research 1 (static, read-only).** The manager's update `0x140AAD0B0` runs the scene at the head of its queue
       (`[[[man+0xB0]]+0x10]` while +0xB8 counts one; it first ORs the scene's +0xBC with 4 at `0x140AA80A0`) and sets
       the manager's bits from the scene's +0x130 (0x2 = +0x130 bit 1). The scene is a `CS::CSRemoIns` (vtable
@@ -10002,7 +10009,9 @@ below).
     alternating flip is seen, the whistle given in the world is explained (2026-12-09, built, NOT run in game; spec
     docs/plans/2026-12-09b/07-riding-copies-in-place.md, live switches 232 `horse_origin_fix`, 233
     `whistle_after_share`, both on, stamp `[defaults 2026-12-09o]`; 191 `copy_flip_rebuild` stays reserved; report:
-    the guest and Torrent invisible and stuttering, no whistle answer, "two of me").**
+    the guest and Torrent invisible and stuttering, no whistle answer, "two of me").** The origin fix and the far horse's ride
+    end were REMOVED in build 29 (item 195: the records use ChrIns +0x80, which the block-change step leaves alone); the flip
+    watch and the whistle lines stay.
     - **R1 (static, read-only).** A character's block words (+0x30/+0x34, +0x38/+0x3C) and its chunk (the re-base through
       its vtable +0x170) are written only by the block-change step `0x1403F67E0(chr, ground hit)`. The hit a character
       stands on is named by its +0x2C0 (a 64-bit id; low word -1 = none; the step stores the hit's id there) and resolved
@@ -10134,7 +10143,9 @@ below).
 180. **A guest's rest starts Melina's first meeting: event 0 starts only 950 on a client load, and the rest handshake
     answers 950's "is my world" (2026-12-09, built, NOT run in game; spec
     docs/plans/2026-12-09b/11-guest-rest-starts-the-story.md, live switch 209 `guest_rest_story` reserved -> built, same
-    index, name and default, no stamp; open since build 25, PORT item 158).**
+    index, name and default, no stamp; open since build 25, PORT item 158).** Played 2026-12-10: the scene never came and the
+    guest sat for two minutes. REPLACED in build 29 (item 192): B stays, with 950's counters; the handshake (A), its hold and its
+    8 s safety are gone. A build 27 guest is still answered.
     - **Research (static, read-only).** The bank 2000 handler `0x140575BB0` (from the dispatcher `0x140569040`'s bank
       0x7D0 branch) takes the 2004 handler's arguments (r8 = the running event; instruction at `[r8+0xD0]`, index +4;
       arguments from the `+0xD8` override, else the resolver `0x140CE3A30`); index 0 reads a u16 slot at +0 and the event
@@ -10337,6 +10348,639 @@ below).
       `a_stale_hold_hides_the_pouch`, `no_pouch_message_masks_the_own_button`, `the_switch_off_is_build_26`;
       `spectate_items::tests::the_pouch_slots_are_the_steps_loop`, `the_pouch_progress_kind_is_free`,
       `the_pouch_landmarks_cover_the_shown_byte`; `progress::tests::only_the_parry_words_wake_the_driver` (kind 76
-      added); `solo_rules::live_default_tests::spectate_pouch_ends_the_table`.
+      added); `solo_rules::live_default_tests::spectate_pouch_sits_after_melina_face_here`.
     - **Still unknown:** the gate `0x140E581D0` (Arxan-wrapped); whether the HUD's "Auto" display keeps the panel faded;
       the d-pad direction of each Item_i (fallback B only).
+186. **A world reset no longer closes the partner: the session's send limit and pools, the short tick at a reset
+    (2026-12-28, built, NOT run in game; spec docs/plans/2026-12-28/01-a-world-reset-no-longer-drops-the-guest.md, live
+    switches 237 `send_budget`, 238 `reset_fast_tick`, 239 `recv_pool_large`, all on, stamp `[defaults 2026-12-28a]`).**
+    - **Cause (live + static).** Five drops of the guest on 2026-12-10, each 168-310 ms after a world reset of the host,
+      the network thread at 33 ms. The network library's send `0x142641700` refuses a message when the chunks in flight on
+      the connection (`+0xF0`) plus its own pass `[socket+0x58]` = 256 (compare `0x14264178B`, the field's one reader); for
+      a reliable message `0x1423F7C60` then closes that player (reason 0x8101000100000000, written only at `0x1423F7CC7`).
+      Only the network thread gives chunks back, once a tick; a reset sends about 330 chunks at once.
+    - **R1 (static): the plan's pool number was wrong.** The builder `0x140CAF360` writes chunk 128, pool 4096, limit 256,
+      but `0x140CB4F00`, which both the create `0x140CB4DA0` and the join `0x140CB52A0` call right after it, writes over
+      them: slots (settings +0x24) = player limit - 1 (`CSSessionManager+0x25C` when above 1), pool (+0x2C) = slots * 256
+      (`0x140CB4FB8`), receive pool (+0x38) = 2048 (`0x140CB504F`; the builder's is 512), rings (+0x3C / +0x40) 256 KiB. So
+      a 6-player session has 5 slots and 1280 shared chunks, not 4096: a test for 4096 would never have acted, and a
+      limit from 3840 would have promised chunks that are not there. The path to the socket: settings copied to session
+      +0x60 (`0x1423FE2D0`), `0x1423FFA00`, `0x1426402C0` -> socket +0x50 chunk, +0x54 pool, +0x58 limit, +0x5C / +0x60
+      receive chunk and count, +0x78 slots. The 17 bytes at `0x1423F7CC0` are entered only from above (the function's jumps
+      go to `0x1423F7CDD` and `0x1423F7CE2`).
+    - **R2 (static): the allocator is a fixed heap that can be asked.** The pools (send: `0x142642D6E`; receive:
+      `0x142043260`, for every slot at once when the session is set up, `0x14263DEB0`, not per arriving partner) come from
+      the library's allocator, which `0x140CAD140` sets to `[0x143D8E3F8]`: `CS::CSNetworkAllocator` (vtable
+      `0x142BE3CD0`) over the NETWORK heap, one block of 0xF00000 bytes made at boot (`0x140E1CE8E`; size table
+      `0x143B4B710`, the same in all 22 rows). Slot 5 answers its free bytes, slot 6 its largest free block, both under
+      the heap's lock; a block of 1 MiB or more goes through another slot (`0x140E20C80`). How full the heap is in play is not
+      known offline: the set-up line now writes it.
+    - **R3.** Moot: nothing of a running session is written any more.
+    - **Built.** `unseamless_core::send_budget` (rules) and `send_budget.rs`: a register-preserving hook at `0x140CB5084`,
+      after `0x140CB4F00`'s last write of these numbers and before the session allocates anything. With the game's own
+      numbers in place and a largest heap block that holds the game's whole session (estimated high: 1.25 MiB a slot + 0.5
+      MiB), the growth, and 1 MiB more: limit = clamp(6144 / slots, 256, 1536) and pool = limit * slots (5 slots: 1228 and
+      6140), so no partner can use up another one's share; then the receive pool 4096. Without that room the limit alone
+      grows, to half of the pool the game makes (5 slots: 640 of 1280). 1536 stays under the 2048-chunk receive pool of an
+      older build. `reset_fast_tick`: net_watch's `wanted_period` answers 8 from just before a world reset
+      (`note_world_reset`, also from `instant_join::rest`; the period is written before the reset's own messages) until 3 s
+      after it, in a session at protocol 6 with another player. Log-only hooks: the library's send (atomics; the peak in
+      the 2 s after a reset) and the refused close `0x1423F7CC0`.
+    - **Differences from the spec.** The numbers are changed in the settings, not at the send test and the pool set-up: no
+      write from two threads, no lowering, no return-address test, no `Retn` hook (so no RETN_ARITY row), and pool and limit
+      cannot disagree. The limit follows the slots, not the partners present. 237 and 239 are read when a session is
+      made. `reset_fast_tick` needs `quick_net_tick` on.
+    - **Lines.** `send_budget: limit 256 -> {B} chunks a partner ({n} partner(s) at most; shared pool {p} -> {q}; network heap
+      {f} KiB free, largest block {l} KiB)`, `net: receive pool set up with {n} chunks` (each session made);
+      `send_budget: peak {n} of {B} chunks in flight in the 2 s around a world reset` (60 a run);
+      `net: network thread 8 ms for a world reset (was 33 ms)`; `send_budget: a reliable 0x{type} was REFUSED ({n} of {B}
+      chunks, {len} bytes{; under its limit: the shared pool was empty}): the game closes this partner` (must never
+      appear); MEMBER-LEFT ends with the last world reset's age and the limit.
+    - **Checks.** check-source: the nine byte guards of send_budget.rs, the heap's vtable slots 5 and 6, the network
+      set-up's read of the heap pointer.
+    - **Tests.** `unseamless_core::send_budget::tests` (8), `send_budget::tests` (3), `net_watch::tests::
+      a_reset_runs_on_the_short_tick`, `the_window_ends_after_3_s`,
+      `solo_rules::live_default_tests::the_send_budget_switches_sit_after_spectate_pouch`.
+    - **Still unknown:** the chunk count at a real refusal and the heap's fill in play (the peak and set-up lines answer
+      both).
+187. **The "going home" button lock ends when the guest stays, and the guest gets no helper's reward (2026-12-28, built,
+    NOT run in game; spec docs/plans/2026-12-28/02-the-going-home-lock-and-the-helper-reward.md, live switches 240
+    `kept_guest_prompts`, 241 `role_reward_veto`, both on, stamp `[defaults 2026-12-28b]`; answers the reserved 168
+    `grace_gate_clear` and 169 `award_one_at_a_time`).**
+    - **Cause (static + live).** `0x140595E80` sets the event proxy's (`[[0x143D6EED8]+8]`) +0x75 and bit 0 of its +0x88.
+      `0x140596290` copies +0x75 to ActionButtonMan+0x85 every frame (`0x140596390`); `0x140A656D0` then refuses every action
+      button, the one that closes the reward popup (row 4400) included. Its callers: BlockClear2 (helper branch),
+      BlockClear2Start, Failed_BossAreaMission, two FinishDmyMulti steps and the loss handler `0x14058E880`. The only clear is
+      the proxy's constructor `0x1405920F0`, a load. We cancel the load and kept the lock.
+    - **R1 (static): the bits of +0x88 by the Lua names that set them.** 0 and 1 (and 3): the boss clear and ceremony steps;
+      2: a lost network, its message shown; 4: the death steps; 5-8: `Lua_BonfireLoopAnimBegin` / `_1` / `End`, the seat
+      animation at a grace; 9: `OnKickOut`; 10: a leave by the player; 11: `RegistReturnTitle`; 12: the network error's return
+      to the title (`0x140604B04`); 13-16: summon and mission texts. Bits 5-8 can be set in a session that goes on and through
+      a return in place (a player who sits): cleared halfway the seat's end step would never run. So the join's end clears
+      0x203 only (the spec's fallback), and the return keeps 0x19E0 (title 0x800, error title 0x1000, seat 0x1E0) instead of
+      0x800 alone.
+    - **R2 (static): yes.** `BlockClear_LeaveAction2`'s local branch fades entity 10001; `0x1405EF480` turns 10001 + n into
+      `0x140509480(WorldChrMan, n)`, the player whose PlayerGameData +8 (player number) is n: 0 is the host. Live: the guest's
+      own alpha stayed 1.00 through K+11..15.
+    - **Built.** `unseamless_core::leave_lock` and `leave_lock.rs`: every frame in the world, with the lock on, it is written
+      0 for a guest that stays (Client, protocol 6, world type not 0, another member in the roster) or at home (world type 0,
+      no leave in place between its switch and its end); never in a load, a ceremony or a return to the title. After a return
+      or join in place the proxy is put as said above (again when the game's queued trip home is skipped).
+      `gate_leave_action` does not call the original on a guest that stays; the network-byte juggling and its four landmarks
+      are gone. flag_sync's award hook gives nothing for an award on a guest that returns to rva 0x5F046E, the one award in
+      `0x1405F0400` (RoleParam +0x3C; a tail jump `0x14055DC70` keeps the return address).
+    - **Lines.** `leave_lock: the game's going-home button lock released (kept guest | home); proxy +0x88 {word}`;
+      `leave_lock: proxy after an in-place {return|join}: +0x75 {a} -> 0, +0x88 {w} -> {v}`; `items: role reward lot {id}
+      (from 0x5F046E) not given: ...`; boss_clear's guest sample gains `lock {0|1}, proxy+0x88, HUD hidden {0|1}` (the HUD gate
+      `0x14076F390`: `[[0x143D72910]+0x18]+0x92` bits 0-1) and the three global disables.
+    - **Checks.** check-source: the five byte guards of leave_lock.rs. No new hook.
+    - **Tests.** `unseamless_core::leave_lock::tests` (7), `leave_lock::tests::the_landmarks_name_the_fields`,
+      `boss_clear::tests::leave_action_does_not_run_on_a_kept_guest`,
+      `solo_rules::live_default_tests::the_leave_lock_and_temp_flag_switches_sit_after_recv_pool_large`.
+    - **Still unknown:** ActionButtonMan+0x85 was not read inside the two kill windows; the sample line reads it now.
+188. **A guest's temporary map flags live and end with the map (2026-12-28, built, NOT run in game; spec
+    docs/plans/2026-12-28/03-temporary-flags-end-when-their-map-is-left.md, live switch 242 `temp_flags_follow_map`, on,
+    stamp `[defaults 2026-12-28c]`).**
+    - **Cause (static + live).** Flags of a map whose thousands digit is 2, 3 or 5 are zeroed by the game at the map's unload
+      (`0x1405FCC80` -> `0x1405D2F40`) and at every load (`0x1406205B0` -> `0x1405D2E90`), not while flag manager +0x7C is
+      set. `0x1405D20C0` sets it for another's world, `0x1405D2AE0` clears it only in mode 0. 11102790 ("this player is in
+      the Roundtable") came to the guest by the game's sync when the HOST went there and stayed on through five loads; the
+      common grace script then asks for rows 6102 / 6103 instead of 6100 / 6101.
+    - **Static, found while building.** `0x1405D2F40` on a larger open-world tile (low digit 1 or 2) ends every small tile
+      under it; scripts exist only for small tiles (587 files: low digit 0; `_10` is a variant with the same flags). So a flag's
+      map is loaded when its small tile, any variant, is.
+    - **R1 (every script read again).** 65 script-to-other-map uses of temporary flags. The common events that read one (916,
+      921, 1420, 3050, 3279, 3699, 4139, 4339, 4600-4602) all end at instruction 0 in another's world, so none runs on a
+      guest. The rest are a tile beside a tile (both loaded together, or asked for at arrival) and maps that read a flag of a
+      map the reader's player just came from or goes to, off in single player too. No extra block is asked for.
+    - **R2.** The order holds: 11100790 sets the flag as its map's scripts start, before the host's player is active; the ask
+      runs after the guest's own load.
+    - **Built.** `unseamless_core::temp_flags`, `temp_life.rs`. Incoming (flag_sync's setter hook, state argument to 0): an "on"
+      from a flag packet for a map not loaded here while the host stands in it; the same in flag_sync's own applies (map,
+      object, boss, death flags, held answers, non-NPC steps, a reset's answers). Swept with the game's setter, quietly: a map that
+      left the loaded list; at a load's end every map with a temporary flag seen on that is not loaded; when the host's map
+      changes, the maps it left and entered that are not loaded here. Arriving: world_mirror asks at once for digits 2 and 5 of
+      the maps that arrived, not of one loaded again by a death or reload in place (existing ask kind; the host answers, never pushes them, and leaves out empty groups); only the ons
+      are taken, never over the guest's own scripts. Presence: an event whose whole script is "end if not my world, set one
+      temporary flag of its own map on, end" has the flag set here when its first test ends it. Home in place:
+      `0x1405D2AE0`, then `0x1405D2F40` for the maps loaded at the join, or seen since, that are not loaded now.
+    - **Differences from the spec.** The sweep on a change of the host's place also covers the map it ENTERED: the flag comes
+      while the host still loads, before its new place is known here. "The host stands in" counts the neighbouring
+      tiles. The answers about a block this game claimed (`0x140C9CC0A`, `0x140C9CD1D`) are never refused: that block is
+      loading. A guest that joined through a load has no list of the maps loaded at the join.
+    - **Lines.** `temp_flags: {id} from the host refused, block {b} not loaded here` (20 a load); `left block {b}, cleared {n}
+      [ids]`; `load end: cleared {n} of unloaded blocks [ids]`; `the host's place changed, block {b} not loaded here, cleared
+      {n} [ids]`; `presence flag {id} set for this game (block {b})`; `home in place: ...`; `grace_gate: press -> env 56 asked by
+      script .. row {6101}, flag 11102790 {on|off}, lock {0|1}, .., answer {a}`.
+    - **Checks.** check-source: the two byte guards of temp_life.rs. No new hook.
+    - **Tests.** `unseamless_core::temp_flags::tests` (7), `wipe::tests::flags_belong_to_their_map_block` (area 61 added),
+      `temp_life::tests` (2), `world_mirror::tests::an_arrival_asks_at_once_and_loses_nothing`,
+      `the_host_answers_only_spot_quest_and_temporary_groups`, `flag_sync::drift_tests::only_a_flag_packet_can_be_refused`,
+      `leave_watch::tests::a_press_names_its_row_and_the_flag_that_picks_it`.
+    - **Still unknown:** one failed press at G 22:52:31. Disproof line: answer 0 with flag 11102790 off, lock 0, within 1.5 m.
+189. **Where a world script asks "where is the player", any party member counts (2026-12-28, built, NOT run in game; spec
+    docs/plans/2026-12-28/04-any-party-member-counts-where-a-script-asks-where-the-player-is.md, live switches 243
+    `party_place`, 244 `guest_own_type`, 245 `networked_flags_now`, all on, stamp `[defaults 2026-12-28d]`; 195
+    `boss_start_distance` retired, 161 `boss_start_any_player` kept for the boss class).**
+    - **Cause (static + live).** 10003726 (Gostoc's gate) runs in the host's world only (1003[14]) and waits for entity 10000 in
+      region 10000755; 10000 is each game's own body (`0x1405EF480`). The game shares a passed wait itself (0x31), but only
+      between copies that run on both games. Second hole, ours: `no_coop_phantoms` told a guest it is no phantom, so the
+      wake-ups that ask "type 0, 17 or 1" never passed on it.
+    - **R1 (the class list, `party_place::classify` over the 587 files against the investigator's `scope()`; instances /
+      scripts).** boss 123 / 123 (122 / 122 since item 190: 13002811 left it), party 336 / 110, party with a ready host 8 / 7, party-out 17 / 14. Every difference:
+      - boss + 31102810, 31152810, 31212810 (a bar and "inside", no 2004[1]); - 90005882 (its only place test is "outside 12
+        m", ten evergaols): personal, the game's answer;
+      - 2049430830 and 2052400202 (field bosses' bars, 2003[11] and "inside") are NOT boss starts: their first instruction
+        2000[2] 0 keeps them out of the sharing, each game shows its own bar;
+      - party + 16002620 (its "my world" sits in the group the place's group is folded into by 0[0]) and 2046402500;
+      - party + 30102445, 30102450, 30102455, 30102460 and 1043312443: "type 2 and effect 3710" (an invader with that effect,
+        the common wake-ups' first lines) is no test of the player's own state.
+      No event id has two classes in two maps. 1037542810 reads "party with a ready host" but nothing starts it.
+    - **R2.** 2004[49] (`0x14056B306` -> `0x1405E3110(&character, &id)`): a character's patrol route. All 115 uses name an
+      enemy, never 10000, with an id of the xxxx3xxx range or 0. The four scripts are party events.
+    - **R3 (the cost).** Loaded instances that count the party: Stormveil 23, m18_00 31 (the most), a 3 x 3 window of open-world
+      tiles at most 17, round Gatefront 9. Each asks its place at most once or a few times a frame while it waits, for at most 5
+      copies. So the copies are read at the ask, not kept for the frame (a kept list could outlive one). hook_timing has a
+      slot of its own ("place tests").
+    - **Static, found while building.** Both region tests and the distance test read a character's place from
+      `[[[[chr+0x58]+0x10]+0x190]+0x68]+0x70`; the distance compare `0x1405F1060` is "three axes, at most the radius". For side
+      "outside" the count is of characters outside. The immediate test `0x140582070` keeps its two stack arguments at
+      `[rsp+0x28]` (f32) and `[rsp+0x30]` (byte).
+    - **Built.** `unseamless_core::party_place` (classes, own-type rule, `ask`, `may_answer`, `has_place`, `within`) and
+      `party_view.rs`: the region test (moved from boss_start.rs), the immediate region test (new hook), the distance test
+      (solo_rules' hook calls it). After the game's own answer: "inside" no becomes yes and "outside" yes becomes no while a
+      living copy (`boss_start::copy_list`'s rule) is inside; on the host for party and boss events, on every game for
+      party-out. A gate needs the host loaded and no join open, a boss start and an own-type script the full `host_ready`;
+      "somebody is still inside" needs nothing. A copy that stands in a dungeon or castle map this game has not loaded has no
+      place here. boss_start.rs keeps the copies, the readiness, the waits and lines, the walker; its distance words,
+      refusals, latch, probe and tick are gone.
+    - **Own type.** On a guest 340 scripts get the game's own answer for entity 10000: the 337 that ask types 0 and 1, and
+      1037542220, 1040372200 and 30072341, which say "my world, or type 1" in one group. 90005502 and 90015502 (a lever for
+      type 0) read "yes" for type 0.
+    - **Networked flags.** A set from `0x14056D262` / `0x14056D3FC` of a map-block flag whose digit is not 2, 3 or 5 is sent
+      at the change: on as kind 10 (map block flag), off as kind 9. Not within 10 s of a load or a reset, not for a known or
+      learned NPC group; a batch off waits two frames for the step it may start. The learned temporary list does not apply
+      (it exists because offs were not sent). 934 flags of 307 scripts are of this kind; the 474 that scripts switch
+      both on and off are mostly lifts (90005500, 90005505) that both games' scripts set anyway: the receiver leaves a flag its own scripts changed in the last 90 s.
+    - **Lines.** `party_place: event {id} class {..}` (first ask); `party_place: event {id} region {r} | distance {d} m of {e}:
+      peer copy {n} inside, this player outside - answered yes | waits: the host is {..}`; `.. this player outside, peer copy
+      {n} still inside - everyone out only when {n} leaves` (each once per event and load, 40 a load); on a guest `party_place:
+      host-only event {id} in block {b} ended here; the host is in another map, its game does not run this one` (once per block
+      and load); `solo_rules: own type kept for event {id} (asks types 0 and 1)`; `flag_sync: networked flag {id} {on|off} sent
+      at once`.
+    - **Checks.** check-source: `REGION_NOW_PROLOGUE`, `ENTITY_PLACE_PROLOGUE`, `REGION_SIDE_TEST_PROLOGUE`,
+      `IN_REGION_PROLOGUE`, the vtable slot, and the arity row `party_view: the region test now` (three callers, 6 passed).
+    - **Tests.** `unseamless_core::party_place::tests` (15), `party_view::tests` (2),
+      `solo_rules::live_default_tests::{the_party_place_switches_sit_after_temp_flags_follow_map, own_type_kept_only_when_both_are_asked,
+      the_region_tests_are_unhooked_only_when_both_switches_are_off}`,
+      `flag_sync::tests::a_networked_digit_9_flag_goes_at_once`.
+    - **Review (2026-12-28): a boss start outlives the guest's walk through its region.** The start regions are the strips of item
+      191 (1 to 7 m deep), crossed in about a second. A start that had to wait (the host dead, held, in a scene), or whose fog flag
+      X12 came later than the walk (live, host log 1796716391, 08:23:27.96-29.18: 1.2 s, the guest just still inside), found
+      nobody in the strip any more and was lost; a held host cannot come back while the guest lives. Now a living copy also counts
+      as inside when item 191's `Presence` has it in the started fight of the gate with that region (`fight_mark::in_fight`), or
+      when it was inside while this start waited and is in a started fight (regions that are no gate's X8: a dozen bosses). It ends
+      with its death, its way out past the fog, or the fight's restart. The copies are followed for it on a host with
+      `fight_copy_mark` off too.
+    - **Review: a dead or held host blocks only a start with a scene to come.** `boss_start::scene_follows`: a bank 2002 instruction
+      behind the wait the script stands at (`[event+0xD0]`). Over the 587 files ten boss scripts have one behind their first
+      wait and none behind the later encounters' (10002810: waits 32 and 68). Without one a boss start needs the host loaded, no
+      join open and no scene for 1 s. The first encounter still waits for a living host: its intro moves it.
+      Lines: `.. peer copy {n} past it, in the fight - started | waits: ..`. Tests: `party_place::tests::
+      a_held_host_does_not_block_a_later_encounter`, `boss_start::tests::{only_the_first_encounters_wait_has_a_scene_to_come,
+      who_walked_in_during_the_wait_is_remembered}`, `fight_mark::tests::a_boss_start_finds_who_is_in_the_fight`.
+    - **Still unknown:** a map only the guest has loaded (its line above); the block a remote copy reports in a legacy
+      dungeon has not been seen live (unknown counts as "here").
+190. **The Chapel's loss, and a boss's next step, ask the whole party, not the host's body (2026-12-28, built, NOT run in game;
+    spec docs/plans/2026-12-28/05-the-loss-asks-the-whole-party.md, live switches 214 `scripted_loss_host_dies` kept (same
+    index and default, new text) and 246 `held_host_alive`, on, stamp `[defaults 2026-12-28e]`).**
+    - **Cause (static + live).** 10010030 (own world only) waits for "10000 dead" or "boss HP above 0 and 10000's HP == 1".
+      When it passes on the host, message 0x31 makes the guest's copy pass too. On 2026-12-10 three hits took the host from
+      455 HP to exactly 1 (124 + 165 + 165) with its immortality already off. Every earlier fix changed what follows the
+      decision; the dead arm would have lost the fight for both as well.
+    - **The conditions (static).** `CS::EcTestChrDead` `0x140579300` (vtable `0x142A602F8`): +0x28 mode, +0x29 dead or alive,
+      +0x2C entity, +0x30 how the count is compared, +0x34 count, +0x38 ratio. `CS::EcTestChrHpVal` `0x140579970` (`0x142A60460`)
+      and `CS::EcTestChrHpRate` `0x1405797E0` (`0x142A603E8`): +0x28 entity, +0x2C comparison (0 =, 1 not, 2 more, 3 less, 4 at
+      least, 5 at most, `0x140578290`), +0x30 value, +0x34 / +0x38 / +0x3C as above. Verdict: bit 0 of +0x18, r8 = the event,
+      both each frame and at registration (`0x140584B20`). The dead test reads `[[chr+0x58]+0xC8]+0x24` bit 0, the mark the
+      game sets at the END of the death animation, 2.7-6 s after 0 HP.
+    - **R1 (live).** A held host's restart beside a living guest in the same legacy map: host log 1796694012, Godrick,
+      02:25:19.65 "the boss was defeated", 02:25:24.96 "the host's respawn goes next to a living player: block 0xa000000", the
+      session stayed. The Chapel takes the same path; its own point 10012020 (set by 10010020) stays in GameMan +0xB60, and
+      the dead arm is not asked while the death is covered. No fallback needed.
+    - **R2 (live).** A held dead HOST has already played a phase scene: same log, 02:23:23.23, 10002811 ran 2002[3] on the host
+      46 s into its hold, sent the 0x68, was skipped at 02:23:26.68, and the hold and the spectating camera went on until the
+      kill at 02:25:19. Not seen live: 2002[11], which also moves the player inside the same map. No fallback needed.
+    - **R3 (live + code).** Host log 1796716391: the host's death at 07:56:57.29 set its point 18002020 at 57.31, the guest's
+      copy of the event set the guest's in the same moment (its log 56:57.92, own clock); a go-home comes 5-8 s after a
+      death. The guest's reload also reads the host's place message: "everyone is down" takes the grace in it, which is the
+      host's +0xB60, sent every second.
+    - **The sweep (`party_loss::dead_step` over the 587 files).** Exactly 13002811, 16002811, 1252382800 and 19002800. The
+      shape in the spec alone would also have taken 900 and 910 (a player's own scene after a boss); the rule therefore also
+      asks for a test of another character's state (bank 4 on somebody else than 10000).
+    - **Built.** `unseamless_core::party_loss` (gate, latch, floor, shape, answers). party_view.rs: three returning hooks on the
+      tests above, the original first, nothing done unless the entity is 10000. boss_rules.rs: `loss_tick` decides once a
+      frame; another player stands while it counts for a held death (`wipe::counts_for_hold`), until it is seen down (at once)
+      or missing for 3 s. With it: both tests of 10010030 read "no" on the host, 10010031's 2004[12] is not run, and when the
+      answer changes the setter's own bit is written on this player. A death that began under the gate stays covered (from 0
+      HP) after the win, until this player is up again, a load ran, or nobody stands. A held host waits 3 s for the others
+      like at any boss (it waited 60 s in the Chapel). On a guest 10010031's 2004[12] (10000, on) is always skipped: 10000
+      there is the host's copy. boss_intro.rs: after a death restart the host's 18000020 answers 0 at its 2002[3] (60430000)
+      until each player that comes along stands in m18_00, at most 15 s.
+    - **`held_host_alive`.** While the host is at 0 HP and a guest carries the fight (held, or in the seconds before the hold
+      begins), a script of that shape reads it alive, at full HP, and not inside a region.
+    - **Review (2026-12-28): Godrick's 10002811 is judged stop by stop.** Its jump (instructions 8-10, label 15) is only for a host
+      dead INSIDE region 10002156; 5-7 end it for one dead outside, so a held host in the courtyard still lost the phase change (no
+      scene 10000030, no 10002802, no 14750). A script that ends for "dead and outside R" and jumps for "dead and inside R" now
+      reads the held host inside R, and still dead (`DeadStep::Inside`): it takes its own branch, the one that ran live under R2. Over
+      the 587 files that is 10002811 alone; the other four are as before. Line: `held_host_alive: event 10002811 asked 10000 place ->
+      inside the arena`. Test `party_loss::tests::godricks_phase_reads_a_host_dead_outside_as_inside`.
+    - **Differences from the spec.** The latch starts at 0 HP, not at the first masked dead test: that test turns true seconds
+      later, and a win in between would have let the loss through. Region tests of such a step are answered too: 13002811 also
+      ends for "in the pit below the arena" (region 13002815), where a fallen host lies. For the same reason 13002811 is no
+      longer a "boss start" of item 189 (its place test belongs to an "end if", so a guest falling there would have ended the
+      second phase): boss 122 scripts instead of 123, nothing else moved. The Chapel visited again (flag 101 on) has no loss
+      of the game's own, so a host's death there is held like at any boss. A held death counts the boss defeats from 0 HP on,
+      not from the hold's start (all bosses, both games): a boss that fell in between left the dead player watching until
+      somebody rested. The floor is written when it differs from what the gate asks, never on a dead player or outside the
+      Chapel (18000020 switches it off itself).
+    - **Lines.** `scripted_loss: gate {on|off} (standing by {copy|place|none}, boss {..}, 101 {..})`; `scripted_loss: 10010030
+      {hp==1|dead} true, masked (host hp {n})`; `scripted_loss: 10010030 passes by {hp==1|dead}, others {down|gone|none}`;
+      `scripted_loss: floor {on|off} with the gate`; `scripted_loss: 2004[12] on the host's copy skipped` (guest);
+      `scripted_loss: host restart after the win at {point}, block {b}`; `held_host_alive: event {id} asked 10000 {dead|hp} ->
+      alive` (`place -> not there`); `boss_intro: 18000020 2002[3] waits for {n} player(s)`, `.. runs after {ms} ms`.
+    - **Checks.** check-source: `DEAD_TEST_PROLOGUE`, `HP_TEST_PROLOGUE`, `HP_RATE_TEST_PROLOGUE`, their three vtable slots
+      and three arity rows (no direct caller); `SET_SPEFFECT_EVENT_RETURN_OFFSET` is gone with the 4290 line. hook_timing has a
+      slot "dead and HP tests".
+    - **Tests.** `unseamless_core::party_loss::tests` (10), `party_view::tests` (3), `party_place::tests::
+      the_three_bosses_without_ai_on_are_boss_starts` (13002811 added), `solo_rules::live_default_tests::
+      held_host_alive_sits_after_networked_flags_now` (the end pin until item 191).
+    - **Still unknown:** 2002[11] on a dead host (Maliketh, Rykard); whether Radahn's defeat was really lost for want of a
+      living host (inferred from the script).
+191. **A guest inside a started boss fight is marked as in it, so Godrick sees it (2026-12-28, built, NOT run in game; spec
+    docs/plans/2026-12-28/06-the-guest-is-marked-as-in-the-boss-fight.md, live switches 247 `fight_entered_step` and 248
+    `fight_copy_mark`, both on, stamp `[defaults 2026-12-28f]`).**
+    - **Cause (static + live).** The exe names 20 bosses (`0x142A055C0`, the same at `0x142A28940`; Godrick 10000800 is one,
+      Margit is not). The set-up of their AI (`0x1402C2D80`, byte `0x1402C2EA4`) sets AI +0xD9C1, and every update of a target
+      entry (`0x14033997E`-`0x1403399FC`) erases another player's character without SpEffect 4260. That effect has one giver, the
+      tail of `CSWorldAiManagerImp::Update` (`0x14037ED9A`-`0x14037EECB`): a visitor's own game, while flag
+      `boss / 10 * 10 + 2006` is on. Only the visitor's fog 9005801 sets that flag (instruction 16, X16), after its action button;
+      `guest_boss_fog_first` walks the guest in through the owner's fog 9005800. Live: 179 of 179 target reads of Godrick named
+      the host, with 46 hits by the guest's copy; no log has a "...2806 on" line.
+    - **R1: the flag does travel, by us (live + code).** Set by the game's own button path (10002856, guest log 1796776887,
+      2026-12-09 01:06:23), flag_sync sent it 20 s later as a map block flag, the host applied it (host log 1796776885,
+      01:06:39) and the guest wrote it into its own save. It says "this game's own player entered", so with a third player it
+      would mark somebody who stands outside. Now the flags of the learned gates are neither sent, nor taken from another game,
+      nor mirrored, nor written home. The set itself is quiet (the setter's 5th argument 0: not on the game's own list).
+    - **R2: applied at once (static).** `0x1403E8DC0(chr, id, 1)` -> `0x1403E8E70`: with "do not send" it goes straight to
+      `0x1403FB0A0` (`0x1403E8F10`), whoever's character it is, and skips the send `0x1403F6000`. The insert `0x1404FB790` has no
+      test for another player's character. No fallback needed.
+    - **X8 is not the room (map files, all 128 gates).** It is a strip 1 to 7 m deep just inside the fog. "Inside X8 for a second"
+      is never true in a fight, so each living player is followed instead (`fight_mark::Presence`): in the fight = in the strip in
+      the 10 s before the start or at any time since; or, for a second, past the fog (the strip's side of it) within 40 m and 10 m
+      of height of the boss (a scene, a warp, a copy built again). Out = seen on the outer side of the fog within 15 m, dead, or
+      gone for 5 s. For the 20 bosses the boss stands on the strip's side, 28 to 105 m in.
+    - **Built.** `unseamless_core::fight_mark` (gate, flag formula, presence, the two steps). `fight_mark.rs`, a tick before
+      boss_watch's: gates from 9005801's own question (`gate_chr_type` -> `solo_feel::coop_fog_asked`, both games, pinned shape;
+      asked every frame: 68,280 type tests in 2 s, live); on a guest X16 on once it is in the fight, off when it dies or when it was
+      left over from before a load or a restart of the fight; on the game that runs such a boss, 4260 on a copy in the fight that
+      lacks it for 1 s, at most 3 tries a copy. boss_start.rs: `find_entity`, a memory slot for the own player. boss_watch.rs: the
+      target line's end. No new hook, no new message.
+    - **With the flag** the guest also gets the boss music (9005822) and the visitor branches of 11052830, 15002848, 16002836,
+      16002838 and 21012843. All 128 gates get their flag, not only the 20.
+    - **Lines.** `fight_mark: inside fight {boss} (region {r}) - entered flag {f} set`; `own effect 4260 on after {ms} ms`;
+      `{peer} is in fight {boss}`; `copy {peer} marked (by us, try {k})`; `entered flag {f} cleared ({why})`; warnings when the own
+      effect is not on after 3 s and when a copy lacks it after 3 tries. boss_watch: `... | marked players only: {yes|no}; copy #1
+      marked {no|yes (by the game)|yes (by us)}`.
+    - **Checks.** check-source: `APPLY_EFFECT`, `MARK_GIVER`, `MARK_LIST_LOAD`, `MARK_SETUP`, `MARK_ANSWER`, `MARK_ERASE`
+      (`_PROLOGUE`, all match). No hook, so no arity row.
+    - **Tests.** `unseamless_core::fight_mark::tests` (10), `fight_mark::tests` (4), `solo_rules::live_default_tests::
+      the_fight_mark_switches_sit_after_held_host_alive` (the end pin until item 193).
+    - **Still unknown:** that a marked copy makes Godrick switch as Margit does; one fight shows it.
+192. **A guest's rest plays its own scene, start to end, on its own game, and the link lives through it (2026-12-28, built, NOT
+    run in game; spec docs/plans/2026-12-28/07-a-guests-rest-plays-its-own-scene.md, live switches 209 `guest_rest_story` (kept,
+    new rule) and 249 `scene_net_drain`, on, stamp `[defaults 2026-12-28g]`).**
+    - **Cause (static + live, guest log 2026-12-10 22:47:35).** The scene handler `0x140573960` asks "whose world" a second time, by
+      the lobby word: 3 plays and sends 0x68, 6 stores a wait for the host's 0x68, anything else plays through `0x140573C60`. We had
+      answered event 950's first question "yours" and left the second "not yours": 950 waited for a message nobody sends.
+    - **Built.** `unseamless_core::own_scene` (rules). Events 950 and 3041 on a guest: their "is my world" (3[26], 1003[14]) answers
+      yes at once, no message; their sync bit (+0x3C bit 1) goes off with it; `boss_intro::own_step` makes the solo branch's call
+      `0x140573C60(bank, &id, time, event, index, args, 1)`; the prompt and the skip are this player's (`0x200` in the manager's
+      word); cutscene_watch lets the finish go (`0x140AA7FE0`) whatever the lobby says. A 0x68 for the same scene is dropped, also
+      one that waited in the event system's queue (+0x100, `0x14058BA90`) since before the own scene began. On a client load event 0
+      starts 950 and its counters 960. Any of the functions reading differently: none of it, never one half.
+    - **Review (2026-12-28): the host's scene first.** The drop knew one order only. A 0x68 that comes while no 950 runs here is
+      played at once (`0x14058A6DD`), and `0x1405F4CD0` -> `0x140AABAB0` has no test for a scene that already runs: a guest whose own
+      950 got to its scene a moment later queued the same 22 s again. `own_scene::own_start`, asked before the play: the same scene is the
+      current one -> it becomes this player's own (skip, end release) and the step answers 0 until it is over; seen to its end under
+      60 s ago -> the step is done; else it plays. Lines: `own_scene: 950 scene {c} plays here already (the host's 0x68); now this
+      player's own`, `.. was just seen here; not played again`. Test `a_scene_the_host_started_first_is_not_played_twice`.
+    - **R1 (static): yes.** 2003[66] hands the sync bit to the setter `0x1405D3410` as "put it on the game's flag list"
+      (`0x14056D12E`); the call and its return site are the same, so flag_sync writes 951 and 953 home as before. 3041's own flag
+      3002 is kept by a guest like the main-story flags. New: 960 counts through `0x1405D3530`, which does not pass that setter, so
+      a guest's count never reached its own save, where the grace then reads as found; the count follows upwards once a second.
+    - **R2 (14 host logs, 200 windows of 5 s and more).** Without 0x01 and 0x04 a session brings 40 chunks a second (median), 247 at
+      the 97th percentile: 0x26 up to 218 and 0x24 up to 117 a second, while a host sits at a grace. Both are "that effect was
+      given" with its time (`0x1403F6000` -> `0x140CA2080` / `0x140CA0CA0`; read by `0x140C9DD00` / `0x140C9C7F0` ->
+      `0x1403EE690`), reliable, sent again every frame. Without the four types: 27 (median), 61 (90th), 79 (97th). A host's death
+      brings 0x0E and 0x31, up to 217 a second; those are left alone.
+    - **R3 (static): settled.** `0x140CB1EE0` -> `0x140CB7820` -> `0x142042C50` unlinks one message of one member, frees its chunks
+      and returns its length; besides, the manager's own statistics (`0x140CB20E0`). Types 0 to 6 are sent unreliably. Answers
+      item 121's R5.
+    - **The drain** (`scene_drain.rs`): on a guest in the running session, while any scene plays and only while the game itself has
+      not asked for 0x01 for 250 ms: 0x01 and 0x04 read away; of 0x24 and 0x26 the last message of each (who, effect) kept, at most
+      512, and handed to the game's next own read of that type through net_trace's per-member read hook, before the queue.
+    - **Fixed on the way (boss_intro, build 25).** The current scene was taken as the queue node's +0x10 instead of the pointer
+      there, so `playing_id` never matched; and the skip key asks with -1 (`0x1408BDC9C`), which a walker's press never matched
+      either, so a guest walker's skip of a boss intro did nothing. Both now read as meant.
+    - **Lines.** `own_scene: {id} asks whose world this is - this guest's own; sync bit off`; `own_scene: 950 scene {c} played here
+      (answer {al}); sync bit off`; `own_scene: skip by this player ({c})`; `own_scene: end released`; `own_scene: 950 scene {c} over
+      after {s} s (this player's HP {a} -> {b})`; `own_scene: 0x68 for {c} dropped (own scene {playing|{s} s ago})`;
+      `melina_story: common event 0 on a client load: 950 started and {n} counters (960) started, {k} others skipped`;
+      `melina_story: her grace counter {a} -> {b} in this character's own world`; `net: {own scene|scene} {s} s, drained 0x01 x{a}
+      0x04 x{b}, 0x24 x{c} 0x26 x{d} ({n} different ones kept), other kinds unread [{list}]`.
+    - **Checks.** check-source: `PLAY_SCENE`, `SCRIPT_ARGS`, `END_WORD`, `POP_QUEUED`, `POLL` (`_PROLOGUE`, all match). No new hook, so
+      no arity row.
+    - **Tests.** `unseamless_core::own_scene::tests` (10), `boss_intro::tests::an_own_scene_never_stores_a_wait`,
+      `scene_drain::tests::a_kept_effect_is_handed_back_once`, `melina::tests::a_build_27_guest_still_gets_its_answer`.
+    - **Still unknown:** the solo branch has never run with lobby word 6 (the play itself has, for every 0x68 of no running event);
+      what a guest's copy suffers meanwhile in the host's world (its HP before and after is logged).
+193. **A rest lock or a scene wait never outlives its event; a scene that started is never "skipped" (2026-12-28, built, NOT run in
+    game; spec docs/plans/2026-12-28/08-no-orphaned-rest-lock-or-scene-wait.md, live switches 250 `rest_lock_guard`, on, stamp
+    `[defaults 2026-12-28h]`, and 229 `cutscene_start_stall` (kept, new rule)).**
+    - **Cause (static + live).** The grace menu, Melina and standing up wait for flag 9001 to be off. Event 950 turned it on, the
+      followed world reset (`0x140589C30`) destroyed and restarted 950 two seconds later, the new one ended at once (951 on), and
+      nobody was left to clear 9001: 1 min 56 s. The same reset leaves the event system's one scene wait (+0xE0..+0xFC) as it was;
+      while it names an event that waits no more, a 0x68 for another event is popped and lost (`0x14058A6B4`).
+    - **R1 (static): yes.** `0x140584050` sets [event system +0x120] at `0x140584172`, calls the dispatcher `0x140569040` at
+      `0x140584302` and clears it at `0x1405843A6`; every 2003[66] runs in between.
+    - **R2 (static): yes.** `0x140589040` takes the event system alone, frees the argument copy and marks the slot empty.
+    - **Built.** `unseamless_core::rest_lock` (rules), `rest_lock.rs`: the setter hook reports 9001 (one compare); its event, key and
+      instruction index are the owner. `reset_busy` is true while the owner runs at or past that instruction. 9001 on, no scene, and
+      the owner gone or before that instruction for 1 s: cleared once; never for 910, never without a known owner, never when the
+      event lists cannot be read. The stored wait goes when its event does not wait for 2 frames: not running, or running with its
+      wait byte (+0xE8) clear, which is how a restarted one looks. In a session only, on both games.
+    - **Review (2026-12-28): the host's reset for a guest's join waits as well.** `instant_join::on_rest` ran it at once, also inside the
+      host's own rest scene. It goes through solo_rules' waiting reset now (`join_reset`; `ResetOf` tells a rest from a join, several
+      run as one): not published, not tied to `rest_resets`, and the join counts as open (net_watch, `guest_join_open`) until it ran
+      or this game loaded. Test `a_joins_reset_waits_with_the_rests`.
+    - **R5.** "Started" is remembered per scene object (its own +0x130 bit 1), so a queued second scene is judged by itself. A finish
+      wait (+0xBC 0x10 without 0x40) older than 10 s is let go with `0x140AA7FE0`, no message.
+    - **Lines.** `rest_lock: 9001 on by event {id} (instruction {n})`; `rest_lock: 9001 off by event {id}`; `rest_lock: world resets
+      wait, event {id} runs its rest scene`; `rest_lock: 9001 on with no owner for 1 s - cleared (event {id} {was restarted|ended
+      early})` (a warning: it should not appear with item 192); `cutscene: scene wait of event {id} emptied (it no longer waits)`;
+      `cutscene: finish wait {s} s released`. The 0x68 line says "the waiting event resumes" only when that event waits.
+    - **Checks.** check-source: `EMPTY_WAIT_PROLOGUE`, `END_WORD_PROLOGUE`. No new hook.
+    - **Tests.** `unseamless_core::rest_lock::tests` (6), `cutscene::tests::a_started_scene_is_never_a_start_stall`,
+      `a_finish_wait_is_released_after_10_s`, `cutscene_watch` (the 0x68 line), `solo_rules::live_default_tests::
+      the_rest_scene_switches_sit_after_fight_copy_mark` (was the end pin `rest_lock_guard_ends_the_table`).
+    - **Still open:** NPC steps that test "the player rests" (9000) in the host's world advance only with the host's own rest.
+194. **A partner's mount plays the game's own jump-on, and one who rides already is seen riding after a load (2026-12-28, built, NOT
+    run in game; spec docs/plans/2026-12-28/09-a-partners-mount-plays-the-mount.md, live switches 251 `mount_real_branch`, on, stamp
+    `[defaults 2026-12-28i]`, and 223 `mount_after_horse` (retired)).**
+    - **Cause (static + live, 7 of 7 mounts).** The 0x12 receive `0x140478580` plays a kind 3 (nodes 3/4, both placed, W_RideOn) only
+      with both copies active. With the horse asleep it stores the pair 5/6 (`0x1403F76A0`), which the horse's activation step
+      consumes at once (`0x1404752F0` -> `0x140475990`): both seated. The horse sleeps because the activation `0x1403F8800` waits for
+      the "ready" bit of its character-sync entry, a permission from its owner (0x17: handle and one authority byte).
+    - **Checked (static).** `0x1404DF6A0(sync, &p2p handle, authority)` copies the handle, tests index and set and sets bit 0 (ready) and
+      bit 1 (authority) of the entry (`0x1404DB980`); the game calls it for a character it generates (`0x1404BC610`, authority 1) and
+      for the entries of its own list (`0x1404E1E07`). Its later 0x17 sets both bits again, so nothing is lost by being early. The
+      activation asks for the model besides (`0x1403E8870` -> `0x14041BC80`), so a horse still loading waits as before.
+    - **New: a kind 3 for a rider in raw 5 plays the jump-on again.** The receive skips only raw 1 and 3 (`0x14047861D`). A ride sent
+      again from the saddle would have made every other game replay it, and left it there: the finish had come long before. So
+      the re-send is finish, mount, finish, and our receiver turns a kind 3 for a rider it already shows on that horse into a kind 5
+      (in the loop's own buffer, before the receive), which does nothing: `0x140475720` finishes from raw 3 only, and the ride module
+      clears every request at its update (`0x140475E76`).
+    - **Built.** `motion::flip`: `mount_plan` (Prepare, Wait, Run, Seated, PairBack, Drop), `kept_step`, `already_riding`, `mount_known`,
+      `resend_due`, `jump_on_stuck`. `horse_watch.rs`: the receive hook keeps kinds 3 to 6 read with a copy asleep, or behind others
+      still waiting for that rider (16 slots, taken in order); the frame clears the pair before any summon, summons for the kept
+      message, sets the ready bit each frame until the horse is active, runs the mount, then the later messages at their own
+      gaps, one a frame, a dismount only from the saddle. After 1 s asleep: the pair back. A jump-on of 3 s with no end read: the
+      game's finish request `0x140475190`. `resend_mount`: raw 3/4 the mount, raw 5/6 the three messages.
+    - **R1: open.** Nothing in the exe says whether W_RideOn starts a jump-on that runs already again (it is the behaviour file's);
+      the game fires it for its own late mounts in the same way. The "seated" line says when the animation's time went back.
+      **R2:** the n of the "horse active" line; the first mount (587 ms) may have waited for the model.
+    - **Lines.** `mount: horse active {n} ms after kind 3, nodes 0 -> 3 / 0 -> 4, rider animation {a} ({t} ms in)`; `mount: seated {m} ms
+      after kind 3 (rider node 5), rider animation {a} -> {b}[; the jump-on went back from {x} to {y} ms, {k} ms after the run]`;
+      `mount: kept kind {k} run {n} ms after the mount ran`; `mount: pair put back after 1 s (horse {state})`; `mount: already riding -
+      seated by the game`; `mount: {n} mounts sent again for a partner this game already shows in the saddle - left as it is`; `mount:
+      no finish {n} ms into the jump-on - finished by the game's own request`; `horse_watch: mount sent again (raw {r}/{h}) ...`. The
+      ride message and trace lines carry the horse's animation too.
+    - **Checks.** check-source: `READY_BIT`, `FINISH_SEND`, `PENDING_PAIR`, `FINISH_REQUEST` (`_PROLOGUE`). All called, none hooked; no
+      arity row. Any of them different: one warning, build 27.
+    - **Tests.** `unseamless_core::motion::tests::mounts` (6), `horse_watch::tests::a_kept_mount_holds_every_field_the_receive_reads`.
+    - **Mixed builds.** A build 27 partner's mount plays here. A build 27 game that loads next to a build 29 rider seats it (it did not
+      before); at the two later re-sends, 1.5 s and 4 s after its load, its rider may twitch for a frame or two.
+195. **A ridden horse's copy never jumps, and stands where its rider's messages say (2026-12-28, built, NOT run in game; spec
+    docs/plans/2026-12-28/10-the-ridden-horse-moves-without-jumps.md, live switches 252 `horse_no_jump` and 253 `horse_anchor`, on, stamp
+    `[defaults 2026-12-28j]`; 224 `rider_no_snap` kept with a new rule; 232 `horse_origin_fix` retired).**
+    - **Cause (static + live).** A seated rider is hung on the horse; the horse copy follows the enemy chase `0x1403D4730`, which jumps when
+      error / time base (+0x104) is over the copy's limit (+0xA0, NpcParam +0x90: 16 in all five Torrent rows): 1.33 m at the game's
+      own pace, 0.53 m with our every-frame records and two-frame floor. And a 0x04 place is relative to the copy's ChrIns +0x80,
+      which misses every origin shift from before the copy was made: 146-165 m in the evening's first ride.
+    - **R1 (static): yes.** Every function of the class NetAIManipulator (`0x1403D2F00`..`0x1403D5AA0`, vtable `0x142A2F868`) and of its
+      base read: +0xA0 is written at the creation (`0x1403D3013`) and read only by the apply (`0x1403D4848`). So the raised limit is
+      put back at the next record, not by a sweep.
+    - **R2 (static): yes.** The apply's rdx is the record; `0x1403D4540`, called in it, adds the owner's +0x80 to its first three floats, or
+      takes a platform's place when the word at +0x30 is not negative; the error is that minus the physics module's +0x70
+      (`0x14045E9D0`). One thread, a few instructions after our hook.
+    - **R3 (static): yes.** A player sample's place (+0x150) is made from its block id when it leaves the queue (`0x1404EABC0` ->
+      `0x14061F420`); the player chase stores it at +0xE0. It does not use +0x80. When the block is not known here the sample keeps
+      an old place, so such a D is not an origin.
+    - **The origin's grid (live).** 2654 +0x80 values in 29 logs: all multiples of 8 m in all three axes. So D is such a point exactly.
+    - **Built.** `motion::horse_time_base` (22 m/s, floor 3 frames, limit 40; error over 10 m, 0 or over 2 s: the game's; a platform
+      record: the floor), `enemy_time_base` (at least error / limit up to limit x 0.083 s), `rider_time_base` (1.9 s),
+      `motion::anchor` (`anchor_step`, `HorseAnchor`). `partner_motion.rs`: the two existing hooks; ridden horses named by horse_watch (raw
+      nodes 3 to 8); both chases' targets kept with their frame. `horse_watch.rs`: `anchors`: D over 3 m in three looks that agree
+      within 0.5 m and lie within 1 m of the grid is added once to the horse copy's +0x80; also during the jump-on.
+    - **Lines.** `riding pair: horse jumps {j}, horse step mean {a} spread {b} max {c}, late records {l}, longest gap {g} ms` (5 s, one per
+      ridden horse, 240 a session; steps without the map's origin shifts); `horse_anchor: a horse copy stood {d} m from its rider's
+      place - (x, y, z) added to its origin, now (..)`; `horse_anchor: D {before} -> {after} m`; `horse_anchor: the pair stands {d} m ... no
+      shift of the origin - nothing changed` (once a ride).
+    - **Tests.** `motion::tests::a_gallop_with_one_or_two_late_records_never_jumps` (the model: no jump, spread under 25 %, no step
+      over twice the mean, where build 27's rule jumps over 20 times a minute), `a_real_teleport_still_jumps`,
+      `our_floor_never_shrinks_the_games_jump_distance`, `a_platform_record_gets_the_plain_floor`, `a_seated_riders_own_chase_rests`,
+      `the_anchor_corrects_a_mid_world_copy_once`, `a_distance_off_the_grid_is_not_an_origin`, `an_ordinary_ride_is_not_corrected`;
+      `partner_motion::tests::a_ridden_horses_limit_goes_back`, `a_target_on_a_platform_or_of_another_frame_is_not_fresh`,
+      `the_pair_line_shows_how_evenly_the_horse_moved`; `solo_rules::live_default_tests::the_riding_switches_sit_after_rest_lock_guard`.
+    - **Mixed builds.** No message changes; everything acts on this game's copies.
+    - **Still unknown:** whether anything is left to see with 0 jumps and an even step: then it is the horse's animation (the ride lines
+      of item 194 show it).
+196. **A map only the guest has loaded: a deed's reward is given, and the owner table is emptied (2026-12-28, built, NOT run in
+    game; spec docs/plans/2026-12-28/11-a-map-only-the-guest-has-loaded.md, live switches 254 `guest_script_rewards`, 255
+    `owner_table_release`, 256 `guest_alone_watch` (log only), on, stamp `[defaults 2026-12-28k]`).**
+    - **Cause (static).** 1003[14] (`0x14057F7B0`) reads GameMan+0xBCA, never the map. A named enemy's or field boss's script waits for
+      the death on every game, sets its dead flag and asks last; only "my world" awards the lot. With the host elsewhere nobody
+      gets it, and 90005300 and its kin never award again.
+    - **The owner table (static + live).** `MOM = [CSSessionManager+0x30]`: map +0x8 / size +0x10, own map +0x20 / +0x28, members' lists
+      +0x38 (node: next +0, id +0x10, set head +0x20, size +0x28; set key +0x1C). `claim_own_blocks` gives the host entries it is
+      not in, so the unload's release (`0x140C96370` -> `0x140C977A0` -> `0x140C978F0`) never comes for them. 40 entries were seen; at
+      0x80 the setter `0x140C96BB0` returns without writing.
+    - **R1: yes.** Both rolls behind the award `0x140564170` (`0x140555FE0`, `0x140556A90`) leave out a row whose item flag is on
+      (`0x140556386`, `0x140556E39`); the script call (`0x14056DFE8`, 2003[4] and [36] alike) passes 0 for the byte +0xC that would
+      skip the test. It sends nothing to other games.
+    - **R2: 315 places in 182 maps** by the rule over the decode (entry events 0 and 50), as the investigator counted; 326 in 188 with
+      the entry events 100 to 250. 16 more have a lot that is not in the regulation or has no flag: the host's. In 77 chained lots
+      every later row has its own flag.
+    - **R3: yes.** A member's removal (`0x140CB71E0` -> `0x140C965F0`) hands its blocks on and frees its list; `0x140C95D20` makes one for
+      every member that comes, the host's own with its loaded blocks.
+    - **Built.** `reward_tail` and `owner_table` (core), `guest_alone.rs`: the reward test in solo_rules' 1003[14] hook, after every older
+      answer; the dead flag sent with it (`flag_sync::deed_flags_now`); a lot a guest skips because it has it is still named to the host
+      (`items_both::event_lot_skipped`). Release: `0x140C978F0(MOM, &0, &block)` for an entry of the host's that neither it nor any
+      member has had loaded for 10 s, 8 a second at most, none while a guest's list is empty (it joins or loads).
+    - **Log texts, no switch.** The player's own map trip (`0x596686`) is no "second load"; the grace-list repair is judged by the
+      entry's +0x12 (its +0x10 always reads 0); the death watchdog waits while the death's chain moves (6 s) and keeps the 20 s limit
+      once everybody was down; a press beside a grace says when the pouch or the whistle was used.
+    - **Checks.** check-source: `SET_OWNER_FOR_ALL` (called), `WHO_HAS_BLOCK` (landmark) (`_PROLOGUE`). No new hook, no arity row.
+      Different bytes: the entries stay until the session ends, one warning.
+    - **Lines.** `guest_alone: event {id} in block {b}: reward test answered "my world" - lot [..]`; `solo_rules: owner table: {n} dead
+      entries released (..), {k} left`; `guest_alone: only the guest has {n} blocks (..) - since {s} s`; `guest_alone: block {b}: {n}
+      host-only scripts ended (..)`. Item 189's guest line ("ended here") is gone.
+    - **Tests.** `reward_tail::tests` (6), `owner_table::tests` (6), `guest_alone::tests` (3),
+      `items_both::tests::a_skipped_award_is_named_unless_it_came_from_the_other_game`, `follow_wait_tests::a_map_trip_is_no_second_load`,
+      `boss_rules::..::a_moving_death_chain_is_not_stuck`, `solo_rules::live_default_tests::guest_alone_watch_ends_the_table`.
+    - **Mixed builds.** No new message. A build 27 host gives a build 29 guest's lot to its player; a build 27 guest is as today.
+    - **Still unknown:** a full table was read, never seen; whether a guest's kill far from the host pays the host its runes.
+197. **Both halves of every boss fog, found by what they do (2026-12-28, built, NOT run in game; spec docs/plans/2026-12-28/12-every-
+    boss-fog-lets-both-players-in.md; no switch of its own: `guest_boss_fog_first`, `guest_fog_follow`; stamp `[defaults 2026-12-28l]`).**
+    - **Cause (static).** The owner's fog 9005800 has eight copies with numbers of their own (16002846, 12022869, 30052870, 31002830,
+      31002870, 31102815, 31192845, 31212815), the visitor's 9005801 four (12032840, 22002830, 31002831, 2051452841). Our rules named
+      the two common events, so at a copy a guest got no prompt, or none at all. 2051452841 also ends "if this is my world" (1003[14],
+      operand 0), which we answered yes.
+    - **Rules.** Owner's half: button 3[24], walk 2004[14] with animation 60060, then the entry (2009[6] / 2004[28] / 2009[4]); the last
+      world test before the entry is the guard, the first 2003[69] after it X12. "My world" up to the guard. Forced while X12 is
+      off, and on while no visitor's half offers at the same button (31002870 and the Chapel's 9005800 have none; that of 31102815 and
+      31212815 waits for a flag of its own). Visitor's half: a script that asks 10000 for type 1 and no other type.
+    - **R1: yes.** The rules over the decode name exactly these, plus 12032896 and 13002846, which set the visitor's "in the fight" flag.
+      **R2: yes.** No script reads 2051452806.
+    - **The "entered" flag (item 191)** follows: `fight_mark::gate` reads any visitor's fog.
+    - **Checks.** No new hook, byte or arity row.
+    - **Lines.** `solo_feel: guest fog: event {id} is an owner's fog (..)`; `.. {id} asks for a co-op helper - yes on the guest`; `boss fog
+      {block}: X12 {f} is on - the guest's {id} keeps ..`.
+    - **Tests.** `fog_rules::tests` (5 new), `party_place::tests` (2), `fight_mark::tests::the_gate_is_read_from_the_visitors_script`.
+    - **Mixed builds.** A guest on this build gets in with any host.
+    - **Still unknown:** none of these fogs was seen in play. Patches' second fight has no boss music for a guest (nothing sets 31002856).
+198. **A hit, a gesture or a spell counts for whoever makes it (2026-12-28, built, NOT run in game; spec docs/plans/2026-12-28/15-a-hit-or-
+    gesture-counts-for-whoever-makes-it.md, live switch 257 `guest_hand_waits`, on, stamp `[defaults 2026-12-28l]`).**
+    - **Cause (static).** 15 scripts, 86 instances (90005525's 56 hidden walls, the seals 90005638, 90005639, statues and spell spots) wait for
+      "my world" (3[26]) together with this player's own hit (3[23], 5[1]) or an effect on it (4[5]). The guest's copy stands at the
+      same wait and fails on "my world" alone. When it passes, 0x31 carries the host's copy over the step.
+    - **A condition's instruction (static).** `0x140584B20` asks a new condition once, then stores the event's instruction index in it (+0x1C,
+      through the event's vtable slot 10, `0x140583E20` = `[+0xC0]`); it starts as 0. `0x140584050` loads the next instruction before it
+      asks the conditions again, so a waiting event points behind its wait and says nothing about which condition is asked.
+    - **R1.** The rule over the decode: 14 of the audit's 15 and 1040532680. **R2: 20012821 is a loss, not a deed.** It makes
+      20010800 untouchable and invincible for good; only a world reset ends it. Left to each game's own answer; on the host it reads
+      "another world" while another player stands. **R3.** 14009300 is read by three talks only; 14002080 stays the host's.
+    - **Also.** The rise puzzles' beasts are not made invincible on a guest (1033422611, 1034432613, 1035412610, 1035472207, 1045332252: a
+      hit on an invincible body is not recorded, `0x1405FF520`); multiplay state 0 reads yes on a guest for a script that only
+      draws (10003738, the fog wall at Stormveil's dark room; the only script that asks; switch `guest_world_drawing`).
+    - **Built.** `hand_wait` (core), `hand_waits.rs`, called in solo_rules' two world hooks after every older answer.
+    - **Checks.** check-source: landmarks `CONDITION_INDEX_STORE`, `EVENT_INDEX` (`_PROLOGUE`), the latter as slot 10 of `EMK_EVENT_VTABLE`.
+    - **Lines.** `hand_waits: hand wait: event {id} (hit | effect) - this guest's own counts` and three more, once per id.
+    - **Tests.** `hand_wait::tests` (8), `hand_waits::tests` (1), `solo_rules::live_default_tests::guest_hand_waits_ends_the_table`.
+    - **Mixed builds.** A guest on this build works with any host.
+    - **Still unknown:** whether the beasts of the rise puzzles then count a guest's hit for good (medium).
+199. **Boss-story and quest flags are never held back as "shop" or "temporary"; what a player hands to a merchant is its own
+    (2026-12-29, built, NOT run in game; spec docs/plans/2026-12-28/13-quest-and-boss-flags-are-not-held-back.md, live switch 258
+    `story_flags_kept`, on, stamp `[defaults 2026-12-28m]`).**
+    - **Cause 1 (static + live).** Every stock and release flag of the shop table was "per player": not sent, not written home, not
+      mirrored, refused. 118 of the 340 release flags lie in 9000-9999 (29: 9101-9190, 9440) or in map blocks (89); 24 of 88 NPC step
+      scripts read one. LIVE H 23:10:53.493: 9101 "stays this player's own". 10002800 sets it in the run that sets 10000800 and ends at
+      its first step afterwards, so a guest's own world never got it.
+    - **Cause 2 (live).** The learner took a second "on" as proof of "temporary", for good (10009549 at H 23:03:47, NPC flag 3187).
+    - **Cause 3 (live).** "Has it" flags of gestures (608xx) and tutorials (69xxx) went to a player who did not get the thing.
+    - **Rules** (`story_class`, core). Release flags of 9000-9999 and of map blocks: story. Stock flags and the other groups: per player.
+      An item handed to a merchant (bearings 11109710-777, 11109790-799; goods 8850-8866: 11109874-884, 1034509450-455, 1037469300-316,
+      1044369244, -245, -250): each player's own (owner, 2026-12-28), written into the guest's own world by the talk's set and shown in
+      its view of the host's (`flag_sync/own_hand_ins.rs`); such goods are no "quest hand-in together" (`handins.rs`). Never learned: what a talk set, 3100-4999, 9100-9199, 9440.
+    - **An event that ends turns the flag of its own number on** (static `0x1405844E0`, the call at `0x140584574`; live: 1,319 sets of
+      NPC script numbers on the guest in one evening, all within the 10 s after a reset). Not sent for NPC blocks.
+    - **NPC block flags that are no steps (static + live, review 2026-12-29).** The flag before a step script's number is "run me again": 51
+      scripts clear it at their start and wait for it at their end (last digits 18 of every twenty from 3100 to 4599, and 4718). Common events
+      4842 and 4319 flip 4318 about eight times a second (H 2026-12-07: 2,302 times). The host's never goes out; a guest's "on" is a word to
+      the host's scripts. So are 4828-4830 (which of three graces a player sits at; read by 4399, 4419, 4439). 4820-4822 and 4825-4827 (the
+      time let pass at a grace) are each game's own. Setters that run on a guest too: 15000716, 16003704, 20010761,
+      2049390701, 2049390705, 4842.
+    - **A step script that starts again walks through earlier steps in one frame** (3191 off, 3187 on, 3187 off, 3191 on, H 2026-12-10
+      23:11:34.699): a frame is judged once, at its end (`npc_steps::net_frame`), for steps and lone story flags. A lone flag that changes more
+      than 6 times in 10 s is held until it is quiet (`flag_flutter`, core).
+    - **Menu rows.** Flags a talk sets behind "the player has the item" and only that talk reads (11109860-870, -886, 1044369238-240, -243 and
+      ten more, `story_class::TALK_ROWS`): each player's own.
+    - **Not built here: a repair of flags older builds missed (built since, item 201).** In the scripts the 29 flags are set right after their defeat flag (9130 with
+      1252380800, 9131 with 1252520800), but a defeat flag in a save is no proof of a kill (2026-12-04: a queue's lines landed in a
+      brand-new character), and nor is the reward's flag. Known gap: 9101 in the friend's own world.
+    - **Checks.** check-source: `EVENT_ENDED_CALL` (`_PROLOGUE`). No hook, no patch.
+    - **Lines.** `flag_sync: story flag {id} (also a shop release) shared`; `.. {id} is a thing this player owns (..)`; `.. this player handed
+      an item in (flag {id}) ..`; `.. own hand-ins shown in the host's world ..`; `.. transient list: {n} read, {k} ignored`.
+    - **Tests.** `story_class::tests` (8), `flag_flutter::tests` (2), `flag_sync::tests` (6 new), `npc_steps::tests` (4 new), `own_hand_ins::tests` (1),
+      `solo_rules::live_default_tests::story_flags_kept_sits_after_guest_hand_waits`.
+    - **Mixed builds.** No new message. An older partner refuses these ids and still sends its gestures' (refused here).
+    - **Still unknown:** whether the view takes the hand-ins' group (11109 ..): the write is the world mirror's, this group is new to it.
+200. **The guest's body, spirits and runes by the rules of the world's owner (2026-12-29, built, NOT run in game; spec
+    docs/plans/2026-12-28/14-the-guests-body-follows-the-hosts-rules.md part A, live switches 259 `guest_random_waits` and 260
+    `guest_team_as_host`, on, stamp `[defaults 2026-12-28n]`; `guest_rune_drop` and `spirit_ashes` got more).**
+    - **Team (static).** A helper (type 1) is team 2, the owner team 1. Relation table `0x143B2B3F0` (79 x 79): the two differ towards 25-28
+      and 46 only, enemy or friend for 1 and nobody for 2: 104 placed NPCs (51 in m34_11), 185 that scripts turn hostile.
+      `0x140D4BEA0({.., +4 type, +8 RoleParam row}, role) -> al` gives it, for the type setter's team step (`0x1403F78C6`) and a player
+      character's creation (`0x14050CA45`). Hooked: type 1 with team 2 answers 1. R1: no reader compares a team with 1 or 2 (57 callers
+      of `0x1403F1C90`, every byte read at +0x6C).
+    - **Random waits (static).** 1001[2] and its two frame forms in `0x140576D40`: `0x1409FA6D0` (a joined game) and the event's shared bit start them
+      switched off. The three calls answer 0. A late 0x31 is dropped by the step test (`0x140584FBA`).
+    - **Twig and tear (static).** `0x14065B710` reads them for types 0 and 8; `je` -> `jmp` at `0x14065B74A`. Its answer (GameDataMan +0xD8,
+      kind +0xD4) goes into the death state (`0x1405A4285`), where the rune drop looks (`0x1405A9351`).
+    - **Lost runes in an arena (static).** 2003[35] (`0x1405FCF70`) asks for the own world: the call at `0x1405FCFA7` answers yes. A script that
+      only moves lost runes runs on a guest (19002682; the rule finds three in the decode, two of them ask nothing).
+    - **Spirits (static).** AI target 82 (`0x1402C27F5`) is the session host with two players: the call at `0x1402C27FD` answers "alone".
+    - **Not built (part B, build 30).** The type itself flips to 0 at the guest's own first death (LIVE, 35 of 35 loads).
+    - **Checks.** check-source: six landmarks (one match each), `ROLE_TEAM` (`_PROLOGUE`), arity row `guest_body: a player's team` (4, 2).
+    - **Lines.** `guest_body: a helper's body takes team 1 (the game: 2; ..)`; `guest_body: this guest's death keeps its runes (kind ..)`.
+    - **Tests.** `guest_body::tests` (2, core), `solo_rules::live_default_tests::the_guest_body_switches_sit_after_story_flags_kept`.
+    - **Mixed builds.** Each game decides for the bodies it has; both need this build for a guest's hit on a hostile NPC of the other's.
+    - **Still unknown:** no log shows a guest at a team 27 enemy (m34_11 will).
+201. **The boss-story flags a player's own world missed are set at its next load (2026-12-29, built, NOT run in game; spec
+    docs/plans/2026-12-28/16-the-missed-boss-story-flags-are-set.md, live switch 261 `story_flag_repair`, on, stamp
+    `[defaults 2026-12-28o]`).**
+    - **Why.** Builds 23-28 wrote a defeat flag home and kept the story flag of the same script run out (item 199; LIVE: 10000800 on, 9101
+      off). The script ends at its first step once the defeat flag is on. Owner, 2026-12-29: all testing is on new characters, always
+      together; so a defeat flag counts as the party's own kill.
+    - **Rule** (`story_repair`, core). Own world, no session, 10 s after a load, once per load: defeat flag on and story flag off -> the quiet
+      setter turns the story flag on. 27 pairs, never an "off", nothing sent.
+    - **Pairs (static).** In all 28 boss scripts the story flag is set in the run that sets the defeat flag, with no wait, test or jump between; each defeat flag has one
+      setter. Left out: 13000800 -> 9116 (common event 900 waits for it even with 118 on, and burns the capital again). 1252380800 -> 9130 only
+      with 310 on (else common event 910 moves the player to the falling star). 1252520800 -> 9131 added to the audit's list.
+    - **Rewards (static).** Common event 1100 (story flag, lot 10000 + 10n, item flag 510000 + 10n; 9118: 197) ends when the item flag is on.
+      Item flag off: only when the character's ledger lacks it too, so a reward comes once or not at all.
+    - **New characters.** Nothing before flag 102 (18000021, Limgrave reached) and 20 minutes of play time. The queue file behind the accident of
+      2026-12-04 is only renamed since then.
+    - **Checks.** No hook, no patch, no new address.
+    - **Lines.** `flag_sync: repair: boss {defeat} is down, story flag {story} was off - set`; `.. is off - left off: {why}`.
+    - **Tests.** `story_repair::tests` (7, core), `solo_rules::live_default_tests::story_flag_repair_ends_the_table`.
+    - **Mixed builds.** Nothing is sent; the partner's build does not matter.
+    - **Still unknown:** the friend's next load at home has to show the line for 9101.
+202. **The render fixes run inside the co-op DLL; the profiling session does not ship (2026-12-29, built; the library ran in two sessions of the
+    real game WITHOUT the co-op features, never beside them; spec docs/plans/2026-12-28/17-render-fixes-in-the-co-op-dll.md, no live switch).**
+    - **What.** `crates/render-tune`, started by `app.rs` after the features are registered. After a game update every address below has to be found
+      again; until then the library does not start (header check: link time `6AABF7E7`, image size `05DFD600`).
+    - **Fields it writes (static, LIVE read back right).** Light boxes `[0x1447F67C8]+0xC630+0x658` 1 -> 0 (class table `0x142F1EB20`; readers
+      `0x141A8E180`, `0x141A8F890`). Far shadows `[[[0x143D82150]+0x10]+0x398]` -> scene `+0x38`, `+0x3E70`: `+0xBD0`, `+0x16EC`, `+0x16F0` (class table
+      `0x142F10AE0`; rule `0x141AE89D0`). Video memory blocks `[[0x1447F6400]]+0x38` -> `+0x88`, `+0xB8`, `+0x118` (`0x141B054F0`, `0x141B05780`).
+      Pipeline ages `[[0x1447F6400]]+0x30` -> `+0x4EC`, nine numbers (`0x141B02890`).
+    - **Calls it replaces.** Ray-tracing update `0x141AC334D` (-> `0x141AA14D0`) and its loop `0x141AB1175` (-> `0x141AAEE90`); 18 timed calls (`timers.rs`
+      `CALLS`). Each is one 5-byte `E8` whose bytes must be the game's; the target is swapped with one locked instruction. 28 ranges of game code are
+      compared with the file on disk, at 5 s and every minute (`sites.rs` `WATCHED`).
+    - **How to find them again.** Function table begin and length with `scripts/port/peek.cjs`; each field through the class table or global named in `reads.rs`; then
+      `USC_GAME_EXE=<eldenring.exe> cargo test -p render-tune --features profile-session -- --ignored real_executable` checks every one.
+    - **The memory question.** `mem_ask.rs` asks `QueryWorkingSetEx` about single pages (about 2 us) before `VirtualQuery` (5 to 35 ms LIVE on the game's
+      heaps). It only says yes. `door_watch::ask_os` is the one place that asks the slow question; `cached_span` is gone, `span_now` asks under the same
+      budget.
+    - **The profiling session** (sampler, autopilot, snapshots, 120 fps part) is behind the cargo feature `profile-session`: only the build that
+      `scripts/win/profile-session.ps1` names has it (`target\profile-session`). `unseamless_release pack` refuses a DLL with it. The build id covers the
+      new crates and differs with the feature.
+    - **Lines.** Co-op log `render-tune: started; ..` or `not started, ..: {why}`, `mem_ask: {n} memory questions answered page by page ..`; the rest in
+      `render_tune-<time>-<process>.log` (12 MB at most, about 4 MB in four hours, sent with the logs).
+    - **Checks.** `real_executable` (above). check-source reads the new crates' address constants too. No hook of the co-op mod touches a range or call of the
+      library.
+    - **Tests.** `render-tune` (84), `mem_ask::tests`, `door_watch::tests::the_question_for_a_run_is_counted_and_budgeted`,
+      `logsend::tests::the_render_log_is_sent_too`, `a_dll_with_the_profiling_session_is_refused`.
+    - **Still unknown:** the library beside the co-op features and the overlay; its on/off comparison of the ray-tracing updates in play; whether the light
+      boxes are the cause of the dark flicker (the state that draws one black did not occur in 1868 looks).

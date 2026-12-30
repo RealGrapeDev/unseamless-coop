@@ -14,9 +14,14 @@ crate-type = ["cdylib"]
 # drive the mod over a socket (the /test-loop skill's layer 3). Enabled for rig/diag builds, NEVER
 # release — a network listener has no place in a shipped DLL. `scripts/rig.sh` turns it on for diag.
 bridge = []
+# The profiling session (CPU sampler, memory snapshots, autopilot): only for scripts/win/profile-session.ps1's own build, in a
+# target folder of its own. Never in a build friends get: `unseamless_release pack` refuses a DLL that has it.
+profile-session = ["render-tune/profile-session"]
 
 [dependencies]
 unseamless-core = { path = "../unseamless-core" }
+# Frame timing and rendering fixes, started by app.rs on a thread of its own.
+render-tune = { path = "../render-tune" }
 
 # FromSoftware reverse-engineering SDK (vswarte/fromsoftware-rs). Pin both crates to the
 # EXACT SAME commit the struct layouts were read against — mixing revisions is silent UB.
@@ -37,6 +42,7 @@ windows = { version = "0.62", features = [
     "Win32_Security_Cryptography",      # CSPRNG for the generated default password
     "Win32_System_Memory",              # patch: VirtualProtect / PAGE_PROTECTION_FLAGS
     "Win32_System_Diagnostics_Debug",   # patch: FlushInstructionCache; crashdump: CONTEXT / EXCEPTION_RECORD
+    "Win32_System_ProcessStatus",       # mem_ask: is one page readable (QueryWorkingSetEx)
     "Win32_System_Kernel",              # crashdump: SetUnhandledExceptionFilter + EXCEPTION_POINTERS
     "Win32_UI_Input_XboxController",    # travel: the follow prompt's Y button (XInputGetState)
 ] }

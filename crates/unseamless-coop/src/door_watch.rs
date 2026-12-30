@@ -366,6 +366,12 @@ impl Regions {
         self.slots.iter().flatten().any(|r| addr >= r.base && last <= r.end && now.saturating_duration_since(r.at) < REGION_TTL)
     }
 
+    /// The region reported less than [`REGION_TTL`] ago that `addr` lies in.
+    fn span(&self, addr: usize, now: std::time::Instant) -> Option<(usize, usize)> {
+        let holds = |r: &&Region| addr >= r.base && addr < r.end && now.saturating_duration_since(r.at) < REGION_TTL;
+        self.slots.iter().flatten().find(holds).map(|r| (r.base, r.end))
+    }
+
     /// Keep a reported region. Two answers with the same end are the same run of pages (the OS reports from the
     /// asked page to the run's end), so the lower start is kept in one slot; else the oldest slot is replaced.
     fn put(&mut self, base: usize, end: usize, now: std::time::Instant) {
@@ -480,18 +486,20 @@ pub(crate) fn readable_always(addr: usize, len: usize) -> bool {
     readable_with(addr, len, false, std::panic::Location::caller()).unwrap_or(false)
 }
 
-/// The run of readable pages a fresh answer (under [`REGION_TTL`]) holds `addr` in: `[base, end)`, None when none does.
-/// world_mirror.rs (spec 2026-12-08/10, live switch `mirror_cheap_reads`) learns its flag heap from it once per load,
-/// right after its one [`readable_now`] there; nothing is asked of the OS here.
-pub(crate) fn cached_span(addr: usize) -> Option<(usize, usize)> {
+/// The run of readable pages `addr` lies in, `[base, end)`: a fresh answer (under [`REGION_TTL`]) or a new question to the
+/// OS, budgeted and counted like every other ([`ask_os`]). `Some(None)`: no readable run there; None: the OS may not be
+/// asked now, the caller tries again on a later frame. world_mirror.rs (spec 2026-12-08/10, live switch
+/// `mirror_cheap_reads`) learns its flag heap from it, once per range and load: its [`readable_now`] before is answered
+/// by `mem_ask.rs`, which knows pages and no runs.
+#[track_caller]
+pub(crate) fn span_now(addr: usize) -> Option<Option<(usize, usize)>> {
     let now = std::time::Instant::now();
-    let regions = REGIONS.try_lock().ok()?;
-    regions
-        .slots
-        .iter()
-        .flatten()
-        .find(|r| addr >= r.base && addr < r.end && now.saturating_duration_since(r.at) < REGION_TTL)
-        .map(|r| (r.base, r.end))
+    if let Some(span) = REGIONS.try_lock().ok().and_then(|regions| regions.span(addr, now)) {
+        REGION_HITS.fetch_add(1, Ordering::Relaxed);
+        return Some(Some(span));
+    }
+    let budgeted = !OS_ASK_EXEMPT.with(std::cell::Cell::get);
+    ask_os(addr, budgeted, now, std::panic::Location::caller())
 }
 
 /// `budgeted`: the caller is a budgeted one ([`readable`] / [`readable_now`] outside [`Known::check`]); which budgets
@@ -502,10 +510,16 @@ fn readable_with(addr: usize, len: usize, budgeted: bool, at: &'static std::pani
     }
     let Some(last) = addr.checked_add(len) else { return Some(false) };
     let now = std::time::Instant::now();
-    if REGIONS.try_lock().is_ok_and(|regions| regions.holds(addr, last, now)) {
+    if REGIONS.try_lock().is_ok_and(|regions| regions.holds(addr, last, now)) || crate::mem_ask::resident(addr, len) {
         REGION_HITS.fetch_add(1, Ordering::Relaxed);
         return Some(true);
     }
+    ask_os(addr, budgeted, now, at).map(|span| span.is_some_and(|(_, end)| last <= end))
+}
+
+/// The slow question, for every caller of this module: the budgets first (None: not now), then the time it took in every
+/// sum, and the answer kept in [`REGIONS`]. `Some(None)`: `addr` is not readable. `now`: when the caller began.
+fn ask_os(addr: usize, budgeted: bool, now: std::time::Instant, at: &'static std::panic::Location<'static>) -> Option<Option<(usize, usize)>> {
     let count_on = budgeted && crate::solo_rules::live_os_check_budget();
     let frame_on = budgeted && crate::solo_rules::live_os_query_budget();
     let key = frame_key(FRAME_SEQ.load(Ordering::Relaxed), FRAME_TICK_MS.load(Ordering::Relaxed), epoch_ms(now));
@@ -548,11 +562,12 @@ fn readable_with(addr: usize, len: usize, budgeted: bool, at: &'static std::pani
             FRAME_SKIPS_ALL.load(Ordering::Relaxed)
         );
     }
-    let Some((base, end)) = answer else { return Some(false) };
-    if let Ok(mut regions) = REGIONS.try_lock() {
+    if let Some((base, end)) = answer
+        && let Ok(mut regions) = REGIONS.try_lock()
+    {
         regions.put(base, end, now);
     }
-    Some(last <= end)
+    Some(answer)
 }
 
 /// docs/plans/2026-12-06/13-session-side-fixes.md item 2 (live switch `os_check_budget`): build 21 asked the OS 960
@@ -812,15 +827,16 @@ fn askers_text(rows: &[Asker]) -> String {
     if parts.is_empty() { "none".to_string() } else { parts.join(", ") }
 }
 
-/// Whether `len` bytes at `addr` lie in a region the OS reported in the last second (never asks the OS; a hit counts as
-/// one). A probe with a budget of OS questions (wall_watch's walk) asks [`readable`] only when this says no.
+/// Whether `len` bytes at `addr` lie in a region the OS reported in the last second or are readable by the cheap question
+/// (`mem_ask.rs`, 2 microseconds; never the slow one; a hit counts as one). A probe with a budget of OS questions
+/// (wall_watch's walk) asks [`readable`] only when this says no.
 pub(crate) fn readable_cached(addr: usize, len: usize) -> bool {
     if addr < 0x10000 {
         return false;
     }
     let Some(last) = addr.checked_add(len) else { return false };
     let now = std::time::Instant::now();
-    let hit = REGIONS.try_lock().is_ok_and(|regions| regions.holds(addr, last, now));
+    let hit = REGIONS.try_lock().is_ok_and(|regions| regions.holds(addr, last, now)) || crate::mem_ask::resident(addr, len);
     if hit {
         REGION_HITS.fetch_add(1, Ordering::Relaxed);
     }
@@ -1226,6 +1242,8 @@ pub fn tick() {
 /// parameters (X0_4 ...) are substituted elsewhere, so its raw arguments show the parameter slots' zeros.
 /// Instructions read per event by [`instruction_ids`] (the longest common scripts are a few hundred).
 const IDS_MAX: usize = 2048;
+/// The most argument words one instruction can hold (the start of a common event carries its parameters; the longest is 72).
+const ARG_WORDS_MAX: usize = 256;
 
 /// The (bank, index) of every instruction of a running event (`CSEmkEventIns`), in order: the same reads as
 /// [`dump_event`] without the arguments. None when any part is unreadable (the caller then decides nothing).
@@ -1251,6 +1269,99 @@ pub(crate) fn instruction_ids(event: usize) -> Option<Vec<(u32, u32)>> {
         return None;
     }
     Some((0..count).map(|i| (peek::<u32>(first + i * 0x20), peek::<u32>(first + i * 0x20 + 4))).collect())
+}
+
+/// The instructions of a running event with their first four argument words, when it has at most `max` of them
+/// (`Some(None)`: a longer script). None when any part is unreadable. The parameters of a caller are not filled in: such a
+/// word reads as the script holds it.
+pub(crate) fn short_script(event: usize, max: usize) -> Option<Option<Vec<unseamless_core::temp_flags::Ins>>> {
+    script_list(event, max, 4)
+}
+
+/// Every instruction of a running event with all its argument words, and which argument bytes its caller's parameters
+/// overwrite. None when any part is unreadable or out of range.
+pub(crate) fn whole_script(event: usize) -> Option<(Vec<unseamless_core::temp_flags::Ins>, Vec<unseamless_core::fog_rules::ParamEntry>)> {
+    let list = script_list(event, IDS_MAX, usize::MAX)??;
+    Some((list, param_entries(event)?))
+}
+
+/// The entries of a running event's parameter table (static, 2.7.2.0, PORT item 127): the event's script state at `+0xA0`
+/// (`[+0xA0]` the script holder, its `+8` the script data; `[+0xA8]` the event header); the header's `+0x18` entry count and
+/// `+0x20` offset into the data's parameter table (`[data+0x58]`, 0x20 bytes an entry, `0x140CE3A50`). None when any part is
+/// unreadable or out of range (the longest table of the game's scripts has 395).
+pub(crate) fn param_entries(event: usize) -> Option<Vec<unseamless_core::fog_rules::ParamEntry>> {
+    if !readable_always(event + 0xa0, 0x10) {
+        return None;
+    }
+    let (holder, header) = (peek::<usize>(event + 0xa0), peek::<usize>(event + 0xa8));
+    if !readable_always(holder + 8, 8) || !readable_always(header, 0x28) {
+        return None;
+    }
+    let data = peek::<usize>(holder + 8);
+    let count = peek::<u32>(header + 0x18) as usize;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if count > 1024 || !readable_always(data, 0x80) {
+        return None;
+    }
+    let table = data.wrapping_add(peek::<u64>(data + 0x58) as usize).wrapping_add(peek::<u64>(header + 0x20) as usize);
+    if !readable_always(table, count * 0x20) {
+        return None;
+    }
+    let entry = |at: usize| unseamless_core::fog_rules::ParamEntry {
+        instruction: peek::<u32>(at),
+        target: peek::<u64>(at + 8),
+        source: peek::<u64>(at + 0x10),
+        count: peek::<u32>(at + 0x18),
+    };
+    Some((0..count).map(|k| entry(table + k * 0x20)).collect())
+}
+
+/// The instructions of a running event with their first `most` argument words (see [`short_script`]).
+fn script_list(event: usize, max: usize, most: usize) -> Option<Option<Vec<unseamless_core::temp_flags::Ins>>> {
+    if !readable_always(event + 0xa0, 0x10) {
+        return None;
+    }
+    let (ctx, header) = (peek::<usize>(event + 0xa0), peek::<usize>(event + 0xa8));
+    if !readable_always(ctx + 8, 8) || !readable_always(header, 0x18) {
+        return None;
+    }
+    let data = peek::<usize>(ctx + 8);
+    let count = peek::<u64>(header + 8) as usize;
+    if count > max {
+        return Some(None);
+    }
+    if !readable_always(data, 0x80) {
+        return None;
+    }
+    let first = data + peek::<u64>(data + 0x28) as usize + peek::<u64>(header + 0x10) as usize;
+    let args = data + peek::<u64>(data + 0x78) as usize;
+    if count > 0 && !readable_always(first, count * 0x20) {
+        return None;
+    }
+    // Each instruction's argument words: where, and how many. An argument block is a few dozen bytes; one that says more is
+    // not a script.
+    let spans: Vec<(usize, usize)> = (0..count)
+        .map(|i| {
+            let ins = first + i * 0x20;
+            let (len, off) = (peek::<u64>(ins + 8) as usize, peek::<i64>(ins + 0x10));
+            if off < 0 { (args, 0) } else { (args.wrapping_add(off as usize), (len / 4).min(most)) }
+        })
+        .collect();
+    if spans.iter().any(|(_, words)| *words > ARG_WORDS_MAX) {
+        return None;
+    }
+    let held: Vec<(usize, usize)> = spans.iter().filter(|(_, words)| *words > 0).map(|(at, words)| (*at, words * 4)).collect();
+    let all = argument_span(&held).is_some_and(|(low, high)| readable_always(low, high - low));
+    if !all && !held.iter().all(|(at, len)| readable_always(*at, *len)) {
+        return None;
+    }
+    let ins = |(i, (at, words)): (usize, &(usize, usize))| {
+        let ins = first + i * 0x20;
+        (peek::<u32>(ins), peek::<u32>(ins + 4), (0..*words).map(|w| peek::<u32>(at + w * 4)).collect())
+    };
+    Some(Some(spans.iter().enumerate().map(ins).collect()))
 }
 
 /// The index of the instruction a running event is executing: `[event+0xD0]` points at it (the 1003 bank handler
@@ -1432,6 +1543,28 @@ mod tests {
 
     fn empty() -> Regions {
         Regions { slots: [None; REGION_SLOTS], next: 0 }
+    }
+
+    /// The question for a run's ends is counted and timed like every other one (it was asked past both once), and
+    /// waits when the frame's budget is spent.
+    #[test]
+    fn the_question_for_a_run_is_counted_and_budgeted() {
+        let mut regions = empty();
+        let now = std::time::Instant::now();
+        regions.put(0x10_0000, 0x20_0000, now);
+        assert_eq!(regions.span(0x1f_ffff, now), Some((0x10_0000, 0x20_0000)));
+        assert_eq!((regions.span(0x20_0000, now), regions.span(0x10_0000, now + REGION_TTL)), (None, None));
+
+        // A page run of its own, so no other test's answer holds it.
+        let own = vec![1u8; 4 << 20];
+        let at = own.as_ptr() as usize + (2 << 20);
+        let here = std::panic::Location::caller();
+        let asked = REGION_ASKED.load(Ordering::Relaxed);
+        let (base, end) = ask_os(at, false, std::time::Instant::now(), here).unwrap().unwrap();
+        assert!(base <= at && at < end);
+        assert!(REGION_ASKED.load(Ordering::Relaxed) > asked);
+        assert_eq!(ask_os(0x10, false, std::time::Instant::now(), here), Some(None), "not readable is an answer");
+        assert_eq!(ask_step(false, true, FRAME_OS_BUDGET_US, || true), AskStep::SkipFrame);
     }
 
     #[test]

@@ -108,6 +108,7 @@ const ENEMY_MANIPULATOR: usize = 0x580;
 /// The ComManipulator's AI, the AI's targeting system, the targeting system's clear slot.
 const MANIPULATOR_AI: usize = 0xc0;
 const AI_TARGETING: usize = 0xc950;
+const AI_MARKED_ONLY: usize = 0xd9c1;
 const TARGETING_CLEAR_SLOT: usize = 0x18;
 /// The command block the replan marks on a Com-run character (ChrIns +0x18; checked non-null before a replan).
 const CHR_COMMANDS: usize = 0x18;
@@ -447,6 +448,37 @@ fn ai_holder(base: usize, chr: usize) -> usize {
     }
     // SAFETY: the byte-checked EnemyIns getter, the character's own vtable entry, its manipulator non-null; game thread.
     unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> usize>(base + AI_GETTER_OFFSET)(chr) }
+}
+
+/// Whether an AI that this game runs for `chr` sees marked players only (AI +0xD9C1, set up by `0x1402C2D80` for the exe's own
+/// list of 20 bosses, asked at every target update through `0x1402C4970`; fight_mark.rs). None: no AI of this game.
+pub(crate) fn marked_players_only(chr: usize) -> Option<bool> {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || !READ_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let ai = field::<usize>(ai_holder(base, chr), MANIPULATOR_AI);
+    (ai >= 0x10000).then(|| field::<u8>(ai, AI_MARKED_ONLY) != 0)
+}
+
+/// Whether a character has HP left (None when its modules are not wired).
+pub(crate) fn hp_left(chr: usize) -> Option<bool> {
+    chr_state(chr).map(|c| c.hp > 0)
+}
+
+/// The target line's end: whether this boss sees marked players only, and then every copy's mark.
+fn marks_text(chr: usize, p: &Players) -> String {
+    match marked_players_only(chr) {
+        None => String::new(),
+        Some(false) => " | marked players only: no".to_string(),
+        Some(true) => {
+            let copies: String = (p.slots.iter().enumerate())
+                .filter_map(|(i, s)| s.filter(|s| built(s.status)).map(|s| (i, s.chr)))
+                .map(|(i, copy)| format!("; copy #{i} marked {}", crate::fight_mark::marked_by(copy)))
+                .collect();
+            format!(" | marked players only: yes{copies}")
+        }
+    }
 }
 
 /// The boss's AI target (the game's own getter on its targeting system, class-checked).
@@ -1004,14 +1036,14 @@ fn act_allowed(chr: usize, act: Act) -> bool {
     act != Act::Leave && field::<usize>(chr, CHR_COMMANDS) >= 0x10000 && ai_holder(BASE.load(Ordering::Relaxed), chr) >= 0x10000
 }
 
-/// `boss {h} anim {a} hp {n}/{m} target {..} (target hp {x}, {alive|dead|held})`.
+/// `boss {h} anim {a} hp {n}/{m} target {..} (target hp {x}, {alive|dead|held}) | marked players only: {yes|no}; ..`.
 fn boss_text(handle: u64, chr: usize, read: &Read, p: &Players, held: bool) -> String {
     let own = match chr_state(chr) {
         Some(c) => format!("anim {} hp {}/{}", c.anim, c.hp, c.max_hp),
         None => "anim ? hp ? (modules not wired)".to_string(),
     };
     let tail = target_hp(read, p, held).map(|(hp, s)| format!(" (target hp {hp}, {s})")).unwrap_or_default();
-    format!("boss {handle:#x} {own} target {}{tail}", read.name())
+    format!("boss {handle:#x} {own} target {}{tail}{}", read.name(), marks_text(chr, p))
 }
 
 /// What made a copy that appeared now (pure): a rebuild by rebuild_players within [`REBUILD_WINDOW`] before, else a

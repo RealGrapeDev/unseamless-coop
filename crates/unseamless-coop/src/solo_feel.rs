@@ -24,7 +24,10 @@ use eldenring::cs::{CSSessionManager, LobbyState, WorldAreaTime};
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
 
 use crate::solo_rules::{Live, live, live_patch};
-use unseamless_core::fog_rules;
+use unseamless_core::boss_start::Recognised;
+use unseamless_core::fight_mark::Gate;
+use unseamless_core::fog_rules::{self, OwnerFog};
+use unseamless_core::party_place::OwnType;
 use unseamless_core::pass_time::{self, Caller};
 
 const GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
@@ -158,7 +161,7 @@ fn lobby() -> Option<LobbyState> {
     crate::sdk::with_instance::<CSSessionManager, _>(|s| crate::session::read(s).lobby_state)
 }
 
-fn is_guest() -> bool {
+pub(crate) fn is_guest() -> bool {
     matches!(lobby(), Some(LobbyState::Client))
 }
 
@@ -284,6 +287,9 @@ fn install_spirit_ashes() {
     live_patch(Live::SpiritAshes, "spirit: follows its own player", pelite::pattern!("00 48 8B C8 E8 EE 6F 53 00 84 C0 0F 84 9A"), 4, 0xE8, XOR_EAX);
     live_patch(Live::SpiritAshes, "spirit: its own player's position (riding)", pelite::pattern!("00 48 8B C8 E8 5E 6E 53 00 84 C0 0F 84 FF"), 4, 0xE8, XOR_EAX);
     live_patch(Live::SpiritAshes, "spirit: its own player's position", pelite::pattern!("00 48 8B C8 E8 B4 6C 53 00 84 C0 0F 84 AC"), 4, 0xE8, XOR_EAX);
+    // 2026-12-28 (docs/plans/2026-12-28/14, PORT item 200): the AI's target 82 "host player" (`0x1402C2650`): with two or more
+    // players the session host's character, alone the own player: a guest's spirit broke off its fight to walk back to the host.
+    live_patch(Live::SpiritAshes, "spirit: its \"host player\" is its own player (0x1402C27FD)", pelite::pattern!("48 8B C8 E8 DE 7F 73 00 84 C0 74 E3"), 3, 0xE8, XOR_EAX);
     install_spirit_sharing();
 }
 
@@ -654,6 +660,25 @@ fn is_drawing(ids: &[(u32, u32)]) -> bool {
         && ids.iter().any(|i| matches!(i, (2005, 3) | (2006, _)))
 }
 
+/// Whether a script only moves this player's own lost runes out of an arena (docs/plans/2026-12-28/14): the world test before that is
+/// the vanilla visitor's, whose runes never lay there.
+fn runes_only_event(id: u32, event: usize) -> bool {
+    static KNOWN: Mutex<Option<std::collections::HashMap<u32, bool>>> = Mutex::new(None);
+    if let Ok(cache) = KNOWN.lock()
+        && let Some(known) = cache.as_ref().and_then(|m| m.get(&id))
+    {
+        return *known;
+    }
+    let Some(ids) = crate::door_watch::instruction_ids(event) else {
+        return false;
+    };
+    let yes = unseamless_core::guest_body::moves_lost_runes_only(&ids, &READ_ONLY_BANKS);
+    if let Ok(mut cache) = KNOWN.lock() {
+        cache.get_or_insert_with(Default::default).insert(id, yes);
+    }
+    yes
+}
+
 /// Event id -> whether its script only draws (read once per id).
 static DRAWING: Mutex<Option<std::collections::HashMap<u32, bool>>> = Mutex::new(None);
 
@@ -663,7 +688,7 @@ static DRAWING: Mutex<Option<std::collections::HashMap<u32, bool>>> = Mutex::new
 /// 90005621: the wall's effect stays until "my own world and the door is open"). A script that only shows or hides
 /// assets and effects changes nothing in either world, so on a guest it gets the single-player answer and draws what
 /// the host's game draws, in every area.
-fn drawing_event(id: u32, event: usize) -> bool {
+pub(crate) fn drawing_event(id: u32, event: usize) -> bool {
     if let Ok(cache) = DRAWING.lock()
         && let Some(known) = cache.as_ref().and_then(|m| m.get(&id))
     {
@@ -694,7 +719,8 @@ pub fn own_world_event(id: u32, event: usize) -> bool {
     }
     let listed = listed_event(id)
         || (live(Live::GuestInteractions) && interactive_event(id, event))
-        || (live(Live::GuestWorldDrawing) && drawing_event(id, event));
+        || (live(Live::GuestWorldDrawing) && drawing_event(id, event))
+        || (live(Live::GuestRuneDrop) && runes_only_event(id, event));
     if !listed {
         return false;
     }
@@ -712,57 +738,40 @@ pub fn own_world_event(id: u32, event: usize) -> bool {
     true
 }
 
-/// The boss fog gate's owner script (common_func 9005800; args X0 defeat flag, X4 fog asset, X8 the region inside,
-/// X12 the "fog traversed" flag every boss start waits for, X16 the boss, X20 the action button; Souls Modding wiki,
-/// "Intro to Elden Ring EMEVD").
-const BOSS_FOG_EVENT: u32 = 9005800;
-/// Its instructions this rule relies on (index, (bank, id)), from the 2.7.2.0 script (test 3 dumps): the prompt and
-/// walk-through part (8, 15, 16, 22, 35) and the boss-authority part (43 goto-if-other-world, 44 boss room entry,
-/// 45 network authority, 48 networked "traversed" flag, 49 end-if-other-world). Any other shape: no change.
-const BOSS_FOG_SHAPE: [(usize, (u32, u32)); 10] = [
-    (8, (3, 26)),
-    (15, (1003, 13)),
-    (16, (3, 26)),
-    (22, (1003, 13)),
-    (35, (3, 26)),
-    (43, (1003, 13)),
-    (44, (2009, 6)),
-    (45, (2004, 28)),
-    (48, (2003, 69)),
-    (49, (1003, 14)),
-];
-/// The "go to the summon path" world-type gotos before the walk (15: to L3, 22: to L2 before the walk) that answer
-/// "own world" on a guest; the one at 43 (to L2, skipping the boss room entry and the network authority) and the ends
-/// at 49 / 52 keep the true answer.
-const BOSS_FOG_OWN_GOTOS: [usize; 2] = [15, 22];
-/// Whether the running 9005800 has the shape above (checked once).
-static BOSS_FOG_CHECKED: Mutex<Option<bool>> = Mutex::new(None);
+// ---- the boss fogs (docs/plans/2026-12-28/12-every-boss-fog-lets-both-players-in.md, PORT item 197) ---------------------------
+//
+// A boss fog is two scripts. The world owner's half: common event 9005800 (X0 the defeat flag, X4 the fog's asset, X8 the
+// region inside, X12 the "somebody is through" flag every boss start waits for, X16 the boss) or one of eight copies with
+// numbers of their own; it is found by what it does (`fog_rules::owner_fog`). The visitor's half: 9005801 or one of four
+// copies; it asks for a co-op phantom and for nobody else (`party_place::OwnType::Helper`).
 
-fn boss_fog_shape_ok(event: usize) -> bool {
-    if let Ok(known) = BOSS_FOG_CHECKED.lock()
-        && let Some(ok) = *known
-    {
-        return ok;
+/// Which instructions make an event the owner's half of a boss fog (None: it is none), once per event id.
+static OWNER_FOGS: Mutex<Option<Recognised<Option<OwnerFog>>>> = Mutex::new(None);
+
+fn owner_fog(id: u32, event: usize) -> Option<OwnerFog> {
+    let load = crate::world_load::seq();
+    if let Some(known) = OWNER_FOGS.lock().ok().and_then(|mut kept| kept.get_or_insert_with(Recognised::default).get(id, load)) {
+        return known;
     }
-    let Some(ids) = crate::door_watch::instruction_ids(event) else {
-        return false;
-    };
-    let ok = BOSS_FOG_SHAPE.iter().all(|(i, want)| ids.get(*i) == Some(want));
-    if let Ok(mut known) = BOSS_FOG_CHECKED.lock() {
-        *known = Some(ok);
+    let read = crate::door_watch::whole_script(event).map(|(list, params)| fog_rules::owner_fog(&list, &params));
+    if let Ok(mut kept) = OWNER_FOGS.lock() {
+        kept.get_or_insert_with(Recognised::default).put(id, load, read, None);
     }
-    if ok {
-        note(|| "boss fog 9005800: the script has the expected shape — a guest may go through first".to_string());
-    } else {
-        log::warn!("solo_feel: boss fog 9005800 does not have the expected instructions — guest-first stays off");
+    if let Some(Some(fog)) = read {
+        fog_note(|| {
+            format!(
+                "guest fog: event {id} is an owner's fog (button {}, guard {}, X12 at {}) - a guest may go first",
+                fog.button, fog.guard, fog.started
+            )
+        });
     }
-    ok
+    read.flatten()
 }
 
 /// Owner (2026-12-04, live switch `guest_boss_fog_first`): "Guests should also be able to go through boss fog walls
-/// first if they want to. The host should be able to follow the guest into the boss fight". On a guest, 9005800 gets
-/// "own world" for its prompt and its walk (the 3[26] conditions and the gotos at 15 / 22), so the guest sees
-/// "Traverse" and walks through as the host would. After the walk the script asks again at 43 with the true answer
+/// first if they want to. The host should be able to follow the guest into the boss fight". On a guest, the owner's half gets
+/// "own world" for its prompt and its walk (its 3[26] conditions and every immediate test before the guard), so the guest sees
+/// "Traverse" and walks through as the host would. After the walk the script asks again (the guard) with the true answer
 /// ("other world"), so it skips the boss room entry and the network authority (the host's game stays the boss's
 /// authority) and, like a vanilla summon after the host, applies the multiplayer buffs and sets the networked
 /// "traversed" flag X12, which reaches the host at once by the game's own flag packet (0x1A, sent by any game's
@@ -770,19 +779,21 @@ fn boss_fog_shape_ok(event: usize) -> bool {
 /// session, reports 10 and 11): every boss start waits for "entity 10000 inside the start region" (some also for X12;
 /// the cave's 31032810 does not read it), and 10000 is each game's own player, so on the host only the host's body
 /// started it; boss_start.rs makes a living guest's body count too (live switch `boss_start_any_player`,
-/// docs/plans/2026-12-07c/03-boss-starts-for-either-player.md). The host's own 9005800 is still waiting at its prompt:
+/// docs/plans/2026-12-07c/03-boss-starts-for-either-player.md). The host's own half is still waiting at its prompt:
 /// the host follows the normal way and its entry takes the authority then. `immediate` = a 1003 test (answered by
 /// instruction index); false = a 3[26] condition (all of them).
 ///
-/// Spec 02 decision 4 (live switch `guest_fog_follow`): the answers are forced only while this fog's X12 reads off.
-/// Once the host is through (X12 on), the guest's 9005800 takes the vanilla phantom path (L3: the buffs and the flag
-/// when it is inside) and the cooperator fog 9005801 offers the guest the walk in ([`guest_fog_follow`]). X12 is read
-/// from the event's own parameters (the flag 2003[69] at index 48 sets); unread -> build 23's forced answers.
+/// Spec 2026-12-07c/02 decision 4 (live switch `guest_fog_follow`) and spec 2026-12-28/12 decision 3: the answers are forced
+/// while this fog's X12 reads off, and after that as long as no visitor's half offers the way in at the same fog: 31002870
+/// (Patches' second fight) and the Chapel's 9005800 have none, that of 31102815 and 31212815 waits for a flag of its own. Once
+/// it offers, the owner's half takes the vanilla phantom path (the buffs and the flag when the guest is inside). X12 is read
+/// with the event's own parameters; unread -> forced.
 pub fn boss_fog_own_world(id: u32, event: usize, immediate: bool) -> bool {
-    if id != BOSS_FOG_EVENT || !is_guest() || !live(Live::GuestBossFogFirst) || !boss_fog_shape_ok(event) {
+    if !is_guest() || !live(Live::GuestBossFogFirst) {
         return false;
     }
-    if immediate && !crate::door_watch::current_index(event).is_some_and(|i| BOSS_FOG_OWN_GOTOS.contains(&i)) {
+    let Some(fog) = owner_fog(id, event) else { return false };
+    if immediate && !crate::door_watch::current_index(event).is_some_and(|at| fog.own_world_at(at)) {
         return false;
     }
     // Spec 2026-12-08/04 decision 7's last resort (`intro_far_none`; the far fight is reserved): a boss whose block the
@@ -791,8 +802,8 @@ pub fn boss_fog_own_world(id: u32, event: usize, immediate: bool) -> bool {
         return false;
     }
     let follow = live(Live::GuestFogFollow);
-    let x12 = if follow { boss_fog_x12_on(event) } else { None };
-    fog_rules::fog_forced(true, true, true, x12, follow)
+    let (x12_on, offered) = if follow { started_fog(id, event, fog) } else { (None, false) };
+    fog_rules::fog_forced(true, true, x12_on, offered, follow)
 }
 
 /// A fog event in the per-load cache: its address, event id, map block (`+0x7c`) and slot (`+0x34`). Map blocks stream
@@ -806,34 +817,45 @@ struct FogKey {
     slot: u16,
 }
 
-/// Per load: each fog event's X12 flag (None = not readable), the once-per-load lines said (the X12-on line by flag,
-/// the follow line by fog), and 9005801's shape check.
+/// What an owner's fog asks about: the asset at its button (0: it has no prompt) and its X12 flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FogWords {
+    asset: u32,
+    x12: u32,
+}
+
+/// Per load: each owner's fog's words and each visitor's fog's gate (None = not readable), and the once-per-load lines said
+/// (the X12-on line by flag, the follow line by fog).
 #[derive(Default)]
 struct FogState {
     load: u32,
-    x12: std::collections::HashMap<FogKey, Option<u32>>,
+    owners: std::collections::HashMap<FogKey, Option<FogWords>>,
+    gates: std::collections::HashMap<FogKey, Option<Gate>>,
     on_said: std::collections::HashSet<u32>,
     follow_said: std::collections::HashSet<FogKey>,
-    coop_shape: Option<bool>,
 }
 
 impl FogState {
-    /// The fog's X12 as read this load: Some(None) = read and not readable, None = not read yet.
-    fn known_x12(&self, key: &FogKey) -> Option<Option<u32>> {
-        self.x12.get(key).copied()
+    /// The fog's words as read this load: Some(None) = read and not readable, None = not read yet.
+    fn known_owner(&self, key: &FogKey) -> Option<Option<FogWords>> {
+        self.owners.get(key).copied()
     }
 
-    /// Keeps a fog's X12 (false: the table is full this load).
-    fn keep_x12(&mut self, key: FogKey, x12: Option<u32>) -> bool {
-        if self.x12.len() >= FOG_EVENTS_MAX && !self.x12.contains_key(&key) {
+    /// Keeps a fog's words (false: the table is full this load).
+    fn keep_owner(&mut self, key: FogKey, words: Option<FogWords>) -> bool {
+        if self.owners.len() >= FOG_EVENTS_MAX && !self.owners.contains_key(&key) {
             return false;
         }
-        self.x12.insert(key, x12);
+        self.owners.insert(key, words);
         true
     }
 }
 
 static FOG: Mutex<Option<FogState>> = Mutex::new(None);
+/// The visitor's fogs seen on this game: the asset at the button and the "started" flag it waits for. Script numbers, the same in
+/// every load, so an owner's fog that asks before its visitor's half does in a new load still knows it.
+static OFFERS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+const OFFERS_MAX: usize = 512;
 /// At most this many events' parameters are kept a load (a load holds a few dozen fogs).
 const FOG_EVENTS_MAX: usize = 256;
 /// The fog lines' own budget (parameters, X12 on, follow, shape), so they never use up [`note`]'s: every loaded fog
@@ -846,6 +868,8 @@ static FOG_LOAD_LOGS: AtomicU64 = AtomicU64::new(0);
 const FOG_LOAD_MAX: u32 = 200;
 /// (event id, X12 flag or, unread, the block and slot): the parameter lines written this session (one each).
 type ParamsSaid = (u32, Option<u32>, u32, u16);
+/// The visitor's scripts whose line was written (seven ids).
+static HELPERS_SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static PARAMS_SAID: Mutex<Vec<ParamsSaid>> = Mutex::new(Vec::new());
 
 /// One fog line inside the load's and the session's budgets (each writes its one cap line).
@@ -881,61 +905,122 @@ fn fog_label(key: &FogKey) -> String {
 }
 
 /// A running event's parameters as the game substitutes them (static, 2.7.2.0, PORT item 127): the event's script
-/// state at `+0xA0` (`[+0xA0]` the script holder, its `+8` the script data; `[+0xA8]` the event header), the parameter
-/// bytes' length at `+0xB0` and their copy at `[+0xB8]` (made when the event starts, `0x140585ED0`); the header's `+0x18`
-/// entry count and `+0x20` offset into the data's parameter table (`[data+0x58]`, 0x20 bytes an entry,
-/// `0x140CE3A50`); the substitution `0x1405861F0` copies each entry's bytes into the instruction's argument copy
+/// table entries ([`crate::door_watch::param_entries`]), the parameter bytes' length at `+0xB0` and their copy at `[+0xB8]`
+/// (made when the event starts, `0x140585ED0`); the substitution `0x1405861F0` copies each entry's bytes into the instruction's argument copy
 /// (`[+0xD8]`). None when any part is unreadable or out of range.
-fn event_params(event: usize) -> Option<(Vec<fog_rules::ParamEntry>, Vec<u8>)> {
+pub(crate) fn event_params(event: usize) -> Option<Params> {
     use crate::door_watch::readable_always;
-    if !readable_always(event + 0xa0, 0x20) {
+    if !readable_always(event + 0xb0, 0x10) {
         return None;
     }
-    let (holder, header) = (peek::<usize>(event + 0xa0), peek::<usize>(event + 0xa8));
     let (len, bytes_at) = (peek::<u32>(event + 0xb0) as usize, peek::<usize>(event + 0xb8));
-    if !readable_always(holder + 8, 8) || !readable_always(header, 0x28) {
+    if len == 0 || len > 256 || !readable_always(bytes_at, len) {
         return None;
     }
-    let data = peek::<usize>(holder + 8);
-    if !readable_always(data, 0x80) {
-        return None;
-    }
-    let count = peek::<u32>(header + 0x18) as usize;
-    if count == 0 || count > 256 || len == 0 || len > 256 {
-        return None;
-    }
-    let table = data.wrapping_add(peek::<u64>(data + 0x58) as usize).wrapping_add(peek::<u64>(header + 0x20) as usize);
-    if !readable_always(table, count * 0x20) || !readable_always(bytes_at, len) {
-        return None;
-    }
-    let entries = (0..count)
-        .map(|k| {
-            let at = table + k * 0x20;
-            fog_rules::ParamEntry {
-                instruction: peek::<u32>(at),
-                target: peek::<u64>(at + 8),
-                source: peek::<u64>(at + 0x10),
-                count: peek::<u32>(at + 0x18),
-            }
-        })
-        .collect();
+    let entries = crate::door_watch::param_entries(event).filter(|e| !e.is_empty())?;
     let bytes = (0..len).map(|k| peek::<u8>(bytes_at + k)).collect();
     Some((entries, bytes))
 }
 
-/// A fog event's X12 flag (`at`: the instruction and argument byte it is substituted into), read once per event and
-/// load (keyed by the event's identity, [`FogKey`]); the parameter line is written once per event id and X12 flag a
-/// session (research 5).
-fn fog_x12(id: u32, event: usize, at: (u32, u64)) -> Option<u32> {
+/// A running event's instructions with its caller's parameters filled in, as the game runs them. None when any part is
+/// unreadable.
+pub(crate) fn filled_script(event: usize) -> Option<Vec<fog_rules::Raw>> {
+    let (list, entries) = crate::door_watch::whole_script(event)?;
+    if entries.is_empty() {
+        return Some(list);
+    }
+    let (_, bytes) = event_params(event)?;
+    Some(fog_rules::filled(&list, &entries, &bytes))
+}
+
+/// An owner's fog's words, read once per event and load (keyed by the event's identity, [`FogKey`]).
+fn fog_words(id: u32, event: usize, fog: OwnerFog) -> Option<FogWords> {
     let key = fog_key(id, event);
-    if let Some(known) = with_fog(|s| s.known_x12(&key)).flatten() {
+    if let Some(known) = with_fog(|s| s.known_owner(&key)).flatten() {
         return known;
     }
-    let read = event_params(event);
-    let x12 = read.as_ref().and_then(|(entries, bytes)| fog_rules::param_word(entries, bytes, at.0, at.1));
-    if with_fog(|s| s.keep_x12(key, x12)) != Some(true) {
-        return x12;
+    let words = filled_script(event).and_then(|list| {
+        let word = |at: usize, k: usize| list.get(at)?.2.get(k).copied();
+        Some(FogWords { asset: word(fog.button, 2)?, x12: word(fog.started, 1).filter(|f| *f != 0)? })
+    });
+    if with_fog(|s| s.keep_owner(key, words)) == Some(true) {
+        params_line(&key, event, words.map(|w| w.x12));
     }
+    words
+}
+
+/// Whether somebody is through this owner's fog (its X12; None: not readable), and whether a visitor's fog offers the way in at
+/// the same button. The first "on" of an X12 flag in a load is logged.
+fn started_fog(id: u32, event: usize, fog: OwnerFog) -> (Option<bool>, bool) {
+    let Some(words) = fog_words(id, event, fog) else { return (None, false) };
+    let on = crate::flag_sync::read_flag(words.x12);
+    if on != Some(true) {
+        return (on, false);
+    }
+    let offers: Vec<u32> = OFFERS.lock().map(|o| o.iter().filter(|o| o.0 == words.asset).map(|o| o.1).collect()).unwrap_or_default();
+    // A fog with no button (25002805's) has nothing to keep open.
+    let offered = words.asset == 0 || offers.iter().any(|flag| crate::flag_sync::read_flag(*flag) == Some(true));
+    if with_fog(|s| s.on_said.insert(words.x12)) == Some(true) {
+        let label = fog_label(&fog_key(id, event));
+        fog_note(|| {
+            let what = if offered { "keeps the game's answers (the visitor's fog offers the way in)" } else { "keeps its prompt (no visitor's fog offers)" };
+            format!("boss fog {label}: X12 {} is on - the guest's {id} {what}", words.x12)
+        });
+    }
+    (on, offered)
+}
+
+/// The gate a visitor's fog belongs to, read once per event and load (None: no fog, or not readable).
+fn coop_gate(id: u32, event: usize) -> Option<Gate> {
+    let key = fog_key(id, event);
+    if let Some(known) = with_fog(|s| s.gates.get(&key).copied()).flatten() {
+        return known;
+    }
+    let list = filled_script(event);
+    let gate = list.as_deref().and_then(unseamless_core::fight_mark::gate);
+    let kept = with_fog(|s| {
+        let room = s.gates.len() < FOG_EVENTS_MAX;
+        if room {
+            s.gates.insert(key, gate);
+        }
+        room
+    });
+    if let Some(g) = gate
+        && let Ok(mut offers) = OFFERS.lock()
+        && offers.len() < OFFERS_MAX
+        && !offers.contains(&(g.fog, g.started))
+    {
+        offers.push((g.fog, g.started));
+    }
+    if gate.is_none()
+        && let Some(flag) = list.as_deref().and_then(unseamless_core::fight_mark::entered_flag)
+    {
+        crate::fight_mark::note_own_flag(flag);
+    }
+    if kept == Some(true) && (gate.is_some() || list.is_none()) {
+        params_line(&key, event, gate.map(|g| g.started));
+    }
+    gate
+}
+
+/// A script asks whether this player is a co-op phantom, on any game of a session (solo_rules' `gate_chr_type`: every frame it
+/// waits). A visitor's fog names its gate, for the visitors' mark in the fight (docs/plans/2026-12-28/06, fight_mark.rs).
+pub(crate) fn coop_fog_asked(event: usize) {
+    if crate::boss_rules::in_session_now()
+        && let Some((id, _)) = crate::door_watch::event_of(event)
+        && crate::party_view::own_type(id, event) == OwnType::Helper
+        && let Some(gate) = coop_gate(id, event)
+    {
+        crate::fight_mark::asked(gate);
+    }
+}
+
+/// A running event's parameter entries and bytes ([`event_params`]).
+pub(crate) type Params = (Vec<fog_rules::ParamEntry>, Vec<u8>);
+
+/// The parameter line of a fog event, once per event id and X12 flag a session.
+fn params_line(key: &FogKey, event: usize, x12: Option<u32>) {
+    let id = key.id;
     let said = if x12.is_some() { (id, x12, 0, 0) } else { (id, None, key.block, key.slot) };
     let first = PARAMS_SAID.lock().is_ok_and(|mut seen| {
         let new = !seen.contains(&said) && seen.len() < 512;
@@ -945,78 +1030,43 @@ fn fog_x12(id: u32, event: usize, at: (u32, u64)) -> Option<u32> {
         new
     });
     if first {
-        let label = fog_label(&key);
-        match &read {
-            Some((entries, bytes)) => {
-                let words = fog_rules::param_words(bytes);
-                let source = entries.iter().find(|e| e.instruction == at.0 && e.target == at.1).map(|e| e.source);
-                fog_note(|| {
-                    format!(
-                        "{id} params {words:?} for fog {label} ({} entries; X12 {x12:?} from instruction {} byte {}, source byte {source:?})",
-                        entries.len(),
-                        at.0,
-                        at.1
-                    )
-                });
-            }
-            None => fog_note(|| format!("{id} params for fog {label}: not readable (X12 unknown; build 23's answers)")),
+        let words = event_params(event).map(|(_, bytes)| fog_rules::param_words(&bytes)).unwrap_or_default();
+        let label = fog_label(key);
+        match x12 {
+            Some(flag) => fog_note(|| format!("{id} params {words:?} for fog {label} (X12 {flag})")),
+            None => fog_note(|| format!("{id} params {words:?} for fog {label}: not readable (X12 unknown; build 23's answers)")),
         }
     }
-    x12
 }
 
-/// Whether this fog's X12 is on (None: not readable). The first "on" of an X12 flag in a load is logged.
-fn boss_fog_x12_on(event: usize) -> Option<bool> {
-    let flag = fog_x12(BOSS_FOG_EVENT, event, fog_rules::BOSS_FOG_X12_AT)?;
-    let on = crate::flag_sync::read_flag(flag)?;
-    if on && with_fog(|s| s.on_said.insert(flag)) == Some(true) {
-        let label = fog_label(&fog_key(BOSS_FOG_EVENT, event));
-        fog_note(|| format!("boss fog {label}: X12 {flag} is on - the guest's 9005800 keeps the game's answers (the host is through)"));
-    }
-    Some(on)
-}
-
-/// Whether the running 9005801 has its pinned shape (checked once per load; an unreadable script reads "no" for the
-/// load, a different one writes one warning).
-fn coop_fog_shape_ok(event: usize) -> bool {
-    if let Some(Some(known)) = with_fog(|s| s.coop_shape) {
-        return known;
-    }
-    let ids = crate::door_watch::instruction_ids(event);
-    let ok = ids.as_deref().is_some_and(fog_rules::coop_fog_shape);
-    with_fog(|s| s.coop_shape = Some(ok));
-    match ids {
-        Some(ids) if !ok && fog_take() => {
-            log::warn!("solo_feel: 9005801 does not have its pinned shape ({}) - left as build 23", fog_rules::ids_text(&ids));
-        }
-        None => fog_note(|| "9005801's instructions could not be read - left as build 23 for this load".to_string()),
-        _ => {}
-    }
-    ok
-}
-
-/// Spec 02 decision 3 (live switch `guest_fog_follow`; solo_rules' `gate_chr_type`): on a guest in a session, the
-/// cooperator fog 9005801 (pinned shape) asking "is entity 10000 a co-op phantom (type 1, == 1.0)" is answered yes,
-/// whatever `no_coop_phantoms` and the real chr type say (it read 0 after every in-session death reload), so the guest
-/// gets the vanilla summon's "Traverse" once the host is through (9005801 also needs X12 on and the defeat flag off).
-/// True: the caller writes the verdict 1. Every other script keeps `no_coop_phantoms`. The game asks every frame
-/// whatever X12 says (the test sits in the same condition group), so the follow line is written only when this fog's
-/// X12 reads on: a real offer, once per fog a load.
-pub(crate) fn guest_fog_follow(event: usize, entity: u32, chr_type: i8, op: u32, target: f32, vanilla: u8) -> bool {
-    if !live(Live::GuestFogFollow) {
+/// Spec 2026-12-07c/02 decision 3 and spec 2026-12-28/12 decision 4 (live switch `guest_fog_follow`; solo_rules'
+/// `gate_chr_type`): on a guest in a session, the visitor's own half of something (a script that asks 10000 for the co-op
+/// phantom's type 1 and for no other: 9005801, its four copies, and the two that set the visitor's "in the fight" flag) counts
+/// this player as one, whatever `no_coop_phantoms` and the real chr type say (it read 0 after every in-session death reload), so
+/// the guest gets the vanilla summon's "Traverse" once somebody is through (the fog also needs X12 on and the defeat flag
+/// off). True: the caller counts one phantom. The game asks every frame whatever X12 says (the test sits in the same condition
+/// group), so the follow line is written only when this fog's X12 reads on: a real offer, once per fog a load.
+pub(crate) fn guest_fog_follow(event: usize, entity: u32, chr_type: i8, vanilla: u8) -> bool {
+    if entity != fog_rules::LOCAL_PLAYER || chr_type != fog_rules::COOP_PHANTOM_TYPE || !live(Live::GuestFogFollow) || !is_guest() {
         return false;
     }
     let Some((id, _)) = crate::door_watch::event_of(event) else { return false };
-    if id != fog_rules::COOP_FOG_EVENT || !is_guest() {
+    if !crate::solo_rules::in_session() || crate::party_view::own_type(id, event) != OwnType::Helper {
         return false;
     }
-    let shape_ok = coop_fog_shape_ok(event);
-    if !fog_rules::phantom_yes(true, crate::solo_rules::in_session(), id, shape_ok, entity, chr_type, op, target) {
-        return false;
+    let first = HELPERS_SAID.lock().is_ok_and(|mut said| {
+        let new = !said.contains(&id);
+        if new {
+            said.push(id);
+        }
+        new
+    });
+    if first {
+        fog_note(|| format!("guest fog: {id} asks for a co-op helper - yes on the guest"));
     }
-    let x12 = fog_x12(id, event, fog_rules::COOP_FOG_X12_AT);
+    let started = coop_gate(id, event).map(|g| g.started);
     let key = fog_key(id, event);
-    if let Some(flag) = x12
+    if let Some(flag) = started
         && with_fog(|s| !s.follow_said.contains(&key)) == Some(true)
         && crate::flag_sync::read_flag(flag) == Some(true)
         && with_fog(|s| s.follow_said.insert(key)) == Some(true)
@@ -1025,7 +1075,7 @@ pub(crate) fn guest_fog_follow(event: usize, entity: u32, chr_type: i8, op: u32,
         let own = crate::door_watch::own_chr_type();
         fog_note(|| {
             format!(
-                "guest fog follow: 9005801 (fog {label}, X12 {flag} on) asks \"is 10000 a co-op phantom\" - yes on the guest (vanilla {vanilla}, own chr type {own:?})"
+                "guest fog follow: {id} (fog {label}, X12 {flag} on) asks \"is 10000 a co-op phantom\" - yes on the guest (vanilla {vanilla}, own chr type {own:?})"
             )
         });
     }
@@ -1396,54 +1446,37 @@ mod tests {
         assert!(!is_drawing(&[]));
     }
 
-    #[test]
-    fn the_boss_fog_script_has_the_shape_guest_first_relies_on() {
-        // 9005800 as the game ran it in test 3 (door_watch dump, 2026-12-04): 63 instructions.
-        let ids: [(u32, u32); 63] = [
-        (1003,101), (1001,1), (1000,108), (1003,101), (1000,10), (3,2), (3,0), (0,0), (3,26), (0,0), (3,0), (0,0),
-        (1003,2), (1000,103), (1014,0), (1003,13), (3,26), (3,0), (3,24), (3,0), (0,0), (0,0), (1003,13), (1003,2),
-        (2010,11), (1004,0), (2004,14), (1000,3), (2004,14), (1014,3), (1003,101), (1,0), (3,2), (0,0), (0,0),
-        (3,26), (3,0), (0,0), (3,0), (0,0), (1003,2), (1000,8), (1014,1), (1003,13), (2009,6), (2004,28), (1014,2),
-        (2009,4), (2003,69), (1003,14), (1000,4), (1014,10), (1003,14), (3,26), (3,0), (3,6), (3,6), (0,0), (3,24),
-        (0,0), (2004,14), (2009,8), (1000,4),
-        ];
-        assert!(BOSS_FOG_SHAPE.iter().all(|(i, want)| ids.get(*i) == Some(want)));
-        // The gotos answered "own world" come before the walk; the one before the boss room entry keeps the truth.
-        assert!(BOSS_FOG_OWN_GOTOS.iter().all(|i| ids[*i] == (1003, 13) && *i < 24));
-        assert_eq!(ids[24], (2010, 11)); // the fog sound, right before the walk
-        assert!(!BOSS_FOG_OWN_GOTOS.contains(&43));
-    }
-
     /// Spec 2026-12-07c/02 review: a fog's X12 is kept by the event's identity, not its address alone. A block that
     /// streams out and another that streams in within one load can put another fog's 9005800 (or a 9005801) at a freed
     /// address: that is another key, so its parameters are read again and its own X12 decides.
     #[test]
     fn a_reused_event_address_is_another_fog() {
         let margit = FogKey { event: 0x1000, id: 9005800, block: 0x0a00_0000, slot: 3 };
+        let words = |x12| Some(FogWords { asset: x12 - 1_005, x12 });
         let mut state = FogState::default();
-        assert_eq!(state.known_x12(&margit), None);
-        assert!(state.keep_x12(margit, Some(10_000_805)));
-        assert_eq!(state.known_x12(&margit), Some(Some(10_000_805)));
+        assert_eq!(state.known_owner(&margit), None);
+        assert!(state.keep_owner(margit, words(10_002_855)));
+        assert_eq!(state.known_owner(&margit), Some(words(10_002_855)));
         // The same address, another block or slot or event: not known yet.
         let godrick = FogKey { block: 0x0a00_0001, ..margit };
         let other_slot = FogKey { slot: 4, ..margit };
         let coop = FogKey { id: 9005801, ..margit };
         for key in [godrick, other_slot, coop] {
-            assert_eq!(state.known_x12(&key), None, "{key:?}");
+            assert_eq!(state.known_owner(&key), None, "{key:?}");
         }
-        assert!(state.keep_x12(godrick, Some(10_002_805)));
-        assert_eq!(state.known_x12(&godrick), Some(Some(10_002_805)));
-        assert_eq!(state.known_x12(&margit), Some(Some(10_000_805)));
+        assert!(state.keep_owner(godrick, words(10_002_805)));
+        assert_eq!(state.known_owner(&godrick), Some(words(10_002_805)));
+        assert_eq!(state.known_owner(&margit), Some(words(10_002_855)));
         // An unreadable fog is kept as read (None), so it is not read every frame.
-        assert!(state.keep_x12(coop, None));
-        assert_eq!(state.known_x12(&coop), Some(None));
+        assert!(state.keep_owner(coop, None));
+        assert_eq!(state.known_owner(&coop), Some(None));
         // A full table keeps what it has and refuses new fogs (they are read each time, no line).
         let mut full = FogState::default();
         for k in 0..FOG_EVENTS_MAX {
-            assert!(full.keep_x12(FogKey { event: k, ..margit }, Some(1)));
+            assert!(full.keep_owner(FogKey { event: k, ..margit }, words(9_001)));
         }
-        assert!(!full.keep_x12(godrick, Some(2)));
-        assert!(full.keep_x12(FogKey { event: 0, ..margit }, Some(3)));
-        assert_eq!(full.known_x12(&FogKey { event: 0, ..margit }), Some(Some(3)));
+        assert!(!full.keep_owner(godrick, words(9_002)));
+        assert!(full.keep_owner(FogKey { event: 0, ..margit }, words(9_003)));
+        assert_eq!(full.known_owner(&FogKey { event: 0, ..margit }), Some(words(9_003)));
     }
 }

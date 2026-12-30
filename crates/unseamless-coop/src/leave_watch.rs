@@ -419,7 +419,7 @@ pub fn install(base: usize) {
     check(EVENT_MAN_GETTER_OFFSET, &EVENT_MAN_GETTER_PROLOGUE, &EVENT_CODE, "EventMan's disable getter");
     log::info!("leave_watch: ready (live switch leave_watch, log only)");
     log::info!(
-        "grace_gate_clear: reserved, not built (research named no single input that a death restart in a session leaves closed and a travel load or the session's end resets, nor its clearer; docs/PORT-2.7.2.0.md item 130) - the switch reads {} and changes nothing",
+        "grace_gate_clear: reserved, answered by kept_guest_prompts (the gate was the going-home button lock; docs/PORT-2.7.2.0.md items 130 and 187) - the switch reads {} and changes nothing",
         if crate::solo_rules::live_grace_gate_clear() { "on" } else { "off" }
     );
 }
@@ -756,7 +756,8 @@ fn gate_read() -> Result<GateRead, String> {
 // The prompt itself is the action-button manager's frame (`0x140A65F70`), whose global disables are `0x140A656D0`
 // (ActionButtonMan +0x85, then the dist-view getter's +0xF9, then EventMan's getter's +0xC5). No single input that a
 // death restart in a session leaves set and a travel load or the session's end resets was named, so the clear
-// (`grace_gate_clear`) is not built (stop rule 12); these lines name the input in normal play.
+// (`grace_gate_clear`) is not built (stop rule 12); these lines named the input in normal play: ActionButtonMan +0x85, the
+// copy of the going-home lock (leave_lock.rs, `kept_guest_prompts`, PORT item 187).
 
 /// Gate arms: each own load end in a session (kind by [`crate::solo_rules::last_load_kind`]) and the session's end.
 const GATE_FOR: Duration = ARM_FOR;
@@ -1087,7 +1088,7 @@ fn graces_near(near: f32) -> Vec<(u32, f32)> {
 }
 
 /// The global disables (`0x140A656D0`'s three reads), each `?` when its landmark differs or its object is missing.
-fn disables_text() -> String {
+pub(crate) fn disables_text() -> String {
     let base = BASE.load(Ordering::Relaxed);
     let byte = |ok: &AtomicU8, obj: usize, at: usize| {
         if ok.load(Ordering::Relaxed) != 1 || obj < 0x10000 { "?".to_string() } else { peek::<u8>(obj + at).to_string() }
@@ -1202,33 +1203,71 @@ fn gate_press(now: Instant) {
 }
 
 /// docs/plans/2026-12-09/08 (the press probe, log only, with `grace_unloaded_unusable`): the last env 56 asked in a
-/// session (when, script, ESD id, answer), noted by solo_rules' talk dispatcher hook (game thread, no allocation).
-static LAST_ENV56: Mutex<Option<(Instant, usize, i32, i32)>> = Mutex::new(None);
-/// The press probe: the interact input on the last frame and a press waiting for its env 56 (when, grace, distance).
+/// session, noted by solo_rules' talk dispatcher hook (game thread, no allocation).
+static LAST_ENV56: Mutex<Option<(Instant, Env56)>> = Mutex::new(None);
+
+/// One env 56 question ("is this action button pressed?"): the asking script, its ESD id, the ActionButtonParam row it
+/// asked for (read only while a press waits) and the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Env56 {
+    script: usize,
+    esd: i32,
+    row: Option<i32>,
+    answer: i32,
+}
+/// "This player is at the Roundtable": on, the common grace script asks for the table's rows 6102 / 6103 instead of a
+/// grace's 6100 / 6101 (spec 2026-12-28/03, PORT item 188).
+const TABLE_PRESENCE_FLAG: u32 = 11_102_790;
+/// A press waiting for its line: when, the grace and its distance, the line as it was [`PRESS_WAIT`] after it, and whether the
+/// pouch was used since (spec 2026-12-28/11: the interact button is the pouch's too).
+struct Press {
+    at: Instant,
+    entity: u32,
+    dist: f32,
+    line: Option<String>,
+    pouch: bool,
+}
+/// A press's line comes this long after it: an item from the pouch starts about a second after the button goes down (live
+/// 2026-12-10, the whistle: 1.1 s).
+const PRESS_LINE_AFTER: Duration = Duration::from_millis(1500);
+const PRESSES_MAX: usize = 8;
+/// The press probe: the interact input on the last frame and the presses waiting for their lines.
 static PROBE_DOWN: AtomicBool = AtomicBool::new(false);
-static PROBE_PRESS: Mutex<Option<(Instant, u32, f32)>> = Mutex::new(None);
+static PROBE_PRESSES: Mutex<Vec<Press>> = Mutex::new(Vec::new());
 /// The press probe's lines (per session).
 static PROBE_LINES: AtomicU32 = AtomicU32::new(0);
 const PROBE_LINES_MAX: u32 = 60;
 
-pub(crate) fn note_env56(script: usize, esd: i32, answer: i32) {
+pub(crate) fn note_env56(script: usize, esd: i32, answer: i32, row: impl FnOnce() -> Option<i32>) {
+    let row = if PROBE_PRESSES.try_lock().is_ok_and(|p| p.iter().any(|p| p.line.is_none())) { row() } else { None };
     if let Ok(mut g) = LAST_ENV56.try_lock() {
-        *g = Some((Instant::now(), script, esd, answer));
+        *g = Some((Instant::now(), Env56 { script, esd, row, answer }));
     }
 }
 
-/// The press probe's line (pure): what asked env 56 after an interact press near a grace.
-fn press_probe_text(entity: u32, dist: f32, block: Option<u32>, asked: Option<(usize, i32, i32)>) -> String {
+/// The press probe's line (pure): what asked env 56 after an interact press near a grace, with the button row it asked
+/// for, the Roundtable's presence flag and the going-home lock (`gates`).
+fn press_probe_text(entity: u32, dist: f32, block: Option<u32>, asked: Option<Env56>, table: Option<bool>, gates: &str) -> String {
     let block = block.map_or("?".to_string(), |b| format!("{b:#x}"));
+    let table = table.map_or("?", |on| if on { "on" } else { "off" });
+    let at = format!("block {block} grace {entity} at {dist:.1} m");
     match asked {
-        Some((script, esd, answer)) => format!(
-            "grace_gate: press -> env 56 asked by script {script:#x} ESD {esd} block {block} grace {entity} at {dist:.1} m (answer {answer}), ActionButtonParam row not read"
+        Some(a) => format!(
+            "grace_gate: press -> env 56 asked by script {:#x} ESD {} {at}, row {}, flag {TABLE_PRESENCE_FLAG} {table}, {gates}, answer {}",
+            a.script,
+            a.esd,
+            a.row.map_or("?".to_string(), |r| r.to_string()),
+            a.answer
         ),
-        None => format!("grace_gate: press -> no env 56 asked within 0.5 s; block {block} grace {entity} at {dist:.1} m, ActionButtonParam row not read"),
+        None => format!("grace_gate: press -> no env 56 asked within 0.5 s; {at}, flag {TABLE_PRESENCE_FLAG} {table}, {gates}"),
     }
 }
 
-/// Every interact press within [`PRESS_NEAR`] of a grace in a session (no gate arm needed): one line 0.5 s later.
+fn pouch_text(used: bool) -> &'static str {
+    if used { " - the pouch was used" } else { "" }
+}
+
+/// Every interact press within [`PRESS_NEAR`] of a grace in a session (no gate arm needed): one line [`PRESS_LINE_AFTER`] later.
 /// docs/plans/2026-12-09b/09 decision 1 (under `partner_touch_request`): each such press is also handed to game_banner
 /// at once, whatever env 56 answers (research, PORT item 178: The First Step's own touch followed an answer 0 asked by
 /// another talk script).
@@ -1236,6 +1275,9 @@ fn press_probe(now: Instant, in_session: bool) {
     if !in_session {
         PROBE_LINES.store(0, Ordering::Relaxed);
         PROBE_DOWN.store(false, Ordering::Relaxed);
+        if let Ok(mut presses) = PROBE_PRESSES.try_lock() {
+            presses.clear();
+        }
         return;
     }
     let probe = crate::solo_rules::live_grace_unloaded_unusable();
@@ -1243,27 +1285,34 @@ fn press_probe(now: Instant, in_session: bool) {
     if !(probe || hand) || crate::join_speed::loading() || crate::join_speed::in_load() {
         return;
     }
-    let Ok(mut pending) = PROBE_PRESS.try_lock() else { return };
-    if let Some((at, entity, dist)) = *pending
-        && now.saturating_duration_since(at) >= PRESS_WAIT
-    {
-        *pending = None;
-        let asked = LAST_ENV56.try_lock().ok().and_then(|g| *g).filter(|(t, ..)| *t >= at).map(|(_, s, e, a)| (s, e, a));
-        if crate::door_watch::take_line(&PROBE_LINES, PROBE_LINES_MAX, "grace_gate press lines") {
+    let Ok(mut pending) = PROBE_PRESSES.try_lock() else { return };
+    let pouch_open = !pending.is_empty() && crate::spectate_items::own_pouch_open();
+    for p in pending.iter_mut() {
+        p.pouch |= pouch_open || crate::horse_watch::whistled_since(p.at);
+        if p.line.is_none() && now.saturating_duration_since(p.at) >= PRESS_WAIT {
+            let asked = LAST_ENV56.try_lock().ok().and_then(|g| *g).filter(|(t, _)| *t >= p.at).map(|(_, asked)| asked);
             let block = crate::sdk::with_instance::<WorldChrMan, _>(|wcm| wcm.main_player.as_ref().map(|p| i32::from(p.current_block_id) as u32)).flatten();
-            log::info!("{}", press_probe_text(entity, dist, block, asked));
+            let table = crate::flag_sync::read_flag(TABLE_PRESENCE_FLAG);
+            p.line = Some(press_probe_text(p.entity, p.dist, block, asked, table, &crate::leave_lock::sample_text()));
         }
     }
+    pending.retain(|p| {
+        let waits = now.saturating_duration_since(p.at) < PRESS_LINE_AFTER;
+        if !waits && crate::door_watch::take_line(&PROBE_LINES, PROBE_LINES_MAX, "grace_gate press lines") {
+            log::info!("{}{}", p.line.as_deref().unwrap_or("grace_gate: press"), pouch_text(p.pouch));
+        }
+        waits
+    });
     let down = crate::travel::use_button_down();
     if down && !PROBE_DOWN.swap(true, Ordering::Relaxed) {
-        if (hand || (probe && pending.is_none()))
+        if (hand || probe)
             && let Some((entity, dist)) = graces_near(PRESS_NEAR).first().copied()
         {
             if hand {
                 crate::game_banner::note_press(entity, now);
             }
-            if probe && pending.is_none() {
-                *pending = Some((now, entity, dist));
+            if probe && pending.len() < PRESSES_MAX {
+                pending.push(Press { at: now, entity, dist, line: None, pouch: false });
             }
         }
     } else if !down {
@@ -1557,6 +1606,23 @@ mod tests {
         assert_eq!(list.iter().position(|g| g.entity == 10), at);
         assert_eq!(list.iter().filter(|g| g.entity == 10).count(), 1);
         assert_eq!(list.iter().find(|g| g.entity == 10).map(|g| g.seen), Some(seq));
+    }
+
+    /// Spec 2026-12-28/03: a press names the button row the script asked for, the Table's presence flag and the lock.
+    #[test]
+    fn a_press_names_its_row_and_the_flag_that_picks_it() {
+        let asked = Env56 { script: 0x7ff4_0000_1000, esd: 1000, row: Some(6102), answer: 0 };
+        let gates = "lock 0, proxy+0x88 0x0, HUD hidden 0";
+        assert_eq!(
+            press_probe_text(10_001_952, 0.44, Some(0x0A00_0000), Some(asked), Some(true), gates),
+            "grace_gate: press -> env 56 asked by script 0x7ff400001000 ESD 1000 block 0xa000000 grace 10001952 at 0.4 m, row 6102, flag 11102790 on, lock 0, proxy+0x88 0x0, HUD hidden 0, answer 0"
+        );
+        assert_eq!(
+            press_probe_text(10_001_952, 1.0, None, None, None, "lock ?"),
+            "grace_gate: press -> no env 56 asked within 0.5 s; block ? grace 10001952 at 1.0 m, flag 11102790 ?, lock ?"
+        );
+        // Spec 2026-12-28/11: the button is the pouch's too (live 2026-12-10: Torrent called beside a grace).
+        assert_eq!((pouch_text(true), pouch_text(false)), (" - the pouch was used", ""));
     }
 
     /// Review of spec 12: the game checks the loaded graces in rounds (the build-21 guest log: 10001952..10001958 within

@@ -43,6 +43,8 @@ pub const STUCK_AFTER: Duration = Duration::from_secs(10);
 /// 2026-12-07c (spec 05, decision 8): the watchdog's limit while every other player reads down (a wipe: the guest's
 /// go-home waits for "everyone is down", G4's near-miss came 10 s after its death, 0.6 s before its go-home ran).
 pub const STUCK_AFTER_ALL_DOWN: Duration = Duration::from_secs(20);
+/// ... and not while the death's own chain moves: a visitor's takes its steps up to 3.3 s apart, 14 s in all (live 2026-12-10).
+pub const CHAIN_MOVES: Duration = Duration::from_secs(6);
 /// A guest's own story move: its respawn point became the post-loss grace within this long of its own death's start
 /// (either side). Test 8's guest (G1): the host's fall made the guest's own event set it 2.45 s BEFORE the event killed
 /// the guest (the host moved first: held, build 22); the host's own fall: HP first, the flag and the respawn point
@@ -362,6 +364,12 @@ impl OwnDeathTrace {
     /// The chain's newest send (any of [`CHAIN_IDS`]).
     pub fn last_send(&self) -> Option<Duration> {
         self.sends.iter().flatten().max().copied()
+    }
+
+    /// Whether the chain took a step within `quiet` before `now` (all since the death began): it is running, not stuck.
+    pub fn moved_within(&self, quiet: Duration, now: Duration) -> bool {
+        let steps = [self.last_send(), self.step, self.go_home.map(|(at, _)| at)];
+        steps.into_iter().flatten().max().is_some_and(|at| now.saturating_sub(at) < quiet)
     }
 
     /// Whether this death is over for the driver (its go-home ran or a load came).

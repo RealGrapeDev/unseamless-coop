@@ -116,6 +116,18 @@ const VTABLE_SLOTS = [
   { vtable: 'ENEMY_DAMAGE_VTABLE_OFFSET', slot: 9, target: 'SLOT9_OFFSET' },
   { vtable: 'PLAYER_DAMAGE_VTABLE_OFFSET', slot: 9, target: 'SLOT9_OFFSET' },
   { vtable: 'ENEMY_DAMAGE_VTABLE_OFFSET', slot: 7, target: 'APPLY_HIT_FN_OFFSET' },
+  // docs/plans/2026-12-28/01 (PORT item 186): the network heap's two size questions send_budget asks (free bytes, largest
+  // free block) are slots 5 and 6 of its allocator's class.
+  { vtable: 'NETWORK_HEAP_VTABLE_OFFSET', slot: 5, target: 'HEAP_FREE_OFFSET' },
+  { vtable: 'NETWORK_HEAP_VTABLE_OFFSET', slot: 6, target: 'HEAP_LARGEST_OFFSET' },
+  // docs/plans/2026-12-28/05 (PORT item 190): the dead, HP and HP rate conditions' tests (the two HP tests begin with the
+  // same bytes: the slot tells them apart).
+  { vtable: 'DEAD_TEST_VTABLE_OFFSET', slot: 1, target: 'DEAD_TEST_OFFSET' },
+  { vtable: 'HP_TEST_VTABLE_OFFSET', slot: 1, target: 'HP_TEST_OFFSET' },
+  { vtable: 'HP_RATE_TEST_VTABLE_OFFSET', slot: 1, target: 'HP_RATE_TEST_OFFSET' },
+  // docs/plans/2026-12-28/15 (PORT item 198): the index a condition keeps of its instruction comes from the script event's
+  // slot 10 (hand_waits.rs).
+  { vtable: 'EMK_EVENT_VTABLE_OFFSET', slot: 10, target: 'EVENT_INDEX_OFFSET' },
 ];
 out.vtableSlots = [];
 for (const v of VTABLE_SLOTS) {
@@ -186,6 +198,12 @@ const ARITY_TARGETS = [
   { hook: 'flag_sync: event flag setter', file: 'flag_sync.rs', site: 'SET_FLAG_OFFSET' },
   { hook: 'coop_messages: co-op message queue (row)', file: 'coop_messages.rs', site: 'QUEUE_OFFSET' },
   { hook: 'net_trace: the per-member read', file: 'net_trace.rs', site: 'READ_OFFSET' },
+  { hook: 'party_view: the region test now', file: 'party_view.rs', site: 'REGION_NOW_OFFSET' },
+  // Register arguments only (rcx, rdx, r8), reached through the conditions' vtables: no direct caller is expected; listed so
+  // one that ever appears with a stack argument fails here (plan 2026-12-28/05).
+  { hook: 'party_view: the dead test', file: 'party_view.rs', site: 'DEAD_TEST_OFFSET' },
+  { hook: 'party_view: the HP test', file: 'party_view.rs', site: 'HP_TEST_OFFSET' },
+  { hook: 'party_view: the HP rate test', file: 'party_view.rs', site: 'HP_RATE_TEST_OFFSET' },
   { hook: 'sign_watch: the NPC sign add', file: 'sign_watch.rs', site: 'SIGN_ADD_OFFSET' },
   // Register arguments only (rcx, edx, xmm2): listed so a caller that ever passes a stack argument fails here (spec
   // 2026-12-07c/07, PORT item 132).
@@ -194,6 +212,8 @@ const ARITY_TARGETS = [
   // Register arguments only (rcx, rdx, r8): reached through the damage modules' vtables, so no direct caller is expected;
   // listed so one that ever appears with a stack argument fails here (plan 2026-12-08/05).
   { hook: 'parry_sole: enemy slot 9 (parry test)', file: 'parry_sole.rs', site: 'SLOT9_OFFSET' },
+  // Register arguments only (rcx, edx; spec 2026-12-28/14, PORT item 200).
+  { hook: "guest_body: a player's team", file: 'guest_body.rs', site: 'ROLE_TEAM_OFFSET' },
   // Register arguments only (rcx, rdx, r8; r9 forwarded inert; spec 2026-12-08/08, PORT item 150): the Melina placement's
   // returning hook.
   { hook: 'melina_mirror: grace talk character placement', file: 'melina_mirror.rs', site: 'MELINA_PLACE_OFFSET' },
@@ -327,8 +347,6 @@ const CALL_SITES = [
   // Spec 2026-12-09/05 (PORT item 162): crit_coop's invincibility hook acts only for the hit test's normal-hit call of
   // the may-hit (its return address at rsp + 0x78 in the hook).
   { name: 'CRIT_MAYHIT_NORMAL_RETURN_OFFSET', target: 'CRIT_MAYHIT_OFFSET', fn: 'CRIT_HIT_TEST_OFFSET' },
-  // Spec 2026-12-09/06 (PORT item 163): the event script's call of the SpEffect apply, the only caller solo_rules vetoes.
-  { name: 'SET_SPEFFECT_EVENT_RETURN_OFFSET', target: 'SET_SPEFFECT_OFFSET', fn: null },
 ];
 out.callSites = [];
 for (const s of CALL_SITES) {
@@ -461,6 +479,9 @@ const STATIC_READS = [
   { read: 'BANNER_LUA_MENU_MAN_READ_OFFSET', global: 'BANNER_MENU_MAN_OFFSET' },
   { read: 'BANNER_POPUP_FE_MAN_READ_OFFSET', global: 'BANNER_FE_MAN_OFFSET' },
   { read: 'BANNER_POPUP_PARAMS_READ_OFFSET', global: 'BANNER_PARAMS_OFFSET' },
+  // docs/plans/2026-12-28/01 (PORT item 186): the network set-up's read of the heap it hands to the network library
+  // (a `mov rax, [rip+x]`).
+  { read: 'NETWORK_HEAP_READ_OFFSET', global: 'NETWORK_HEAP_OFFSET', modrm: 0x05 },
 ];
 const STATIC_CALLS = [
   { call: 'BANNER_LOOKUP_CALL_OFFSET', target: 'BANNER_ROW_LOOKUP_OFFSET', inside: 'BANNER_REQUEST_OFFSET' },
@@ -482,7 +503,7 @@ for (const r of STATIC_READS) {
     continue;
   }
   const at = read.rva;
-  const isLoad = pe.image[at] === 0x48 && pe.image[at + 1] === 0x8b && pe.image[at + 2] === 0x0d;
+  const isLoad = pe.image[at] === 0x48 && pe.image[at + 1] === 0x8b && pe.image[at + 2] === (r.modrm || 0x0d);
   const target = at + 7 + pe.image.readInt32LE(at + 3);
   const owner = STATIC_READ_FN[r.read] ? consts.get(STATIC_READ_FN[r.read]) : null;
   const fnAt = pe.functionAt(at);
@@ -490,7 +511,7 @@ for (const r of STATIC_READS) {
   const slot = relocatedIn([0, 1, 2, 3, 4, 5, 6].map((i) => at + i));
   const ok = isLoad && target === global.rva && inside && slot === -1;
   out.staticReads.push(`${r.read} at ${hex(BASE + at)} reads ${hex(BASE + target)}: ${ok ? r.global : 'NOT ' + r.global}`);
-  if (!ok) failures.push(`static read ${r.read} at ${hex(BASE + at)} is not a mov rcx of ${r.global} (${hex(BASE + global.rva)}) inside a function`);
+  if (!ok) failures.push(`static read ${r.read} at ${hex(BASE + at)} is not a load of ${r.global} (${hex(BASE + global.rva)}) inside a function`);
 }
 for (const c of STATIC_CALLS) {
   const call = consts.get(c.call);

@@ -69,6 +69,9 @@ static SKIP_NOTICES: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 /// the name changes; memory only, never used at home.
 static UNCONFIRMED: Mutex<Option<(String, HashSet<u32>)>> = Mutex::new(None);
 static LEDGER_ONLY_LOGS: AtomicU32 = AtomicU32::new(0);
+/// The event lots another game named in the last [`TOLD_FOR`] (each with when).
+static TOLD: Mutex<Vec<(u32, Instant)>> = Mutex::new(Vec::new());
+const TOLD_FOR: Duration = Duration::from_secs(30);
 
 fn peek<T: Copy + Default>(addr: usize) -> T {
     if addr < 0x10000 {
@@ -135,6 +138,12 @@ fn in_ledger(flag: u32) -> bool {
     with_ledger(|l| l.flags.contains(&flag)).unwrap_or(false)
 }
 
+/// Whether this name's ledger has an item flag (None: no name or no ledger yet). story_repair.rs: a reward the own save does not
+/// have but the ledger does may have been taken.
+pub(crate) fn taken_record(flag: u32) -> Option<bool> {
+    with_ledger(|l| l.flags.contains(&flag))
+}
+
 /// Whether this character picked `flag` up in this run without its own-save write being confirmed.
 fn unconfirmed(flag: u32) -> bool {
     let name = crate::flag_sync::own_name();
@@ -193,7 +202,17 @@ fn already_taken(flag: u32) -> bool {
     taken_verdict(world, here, home, pending, ledger)
 }
 
-/// A guest's own award of a lot it already has (a copy came first): skipped, so it is not given twice.
+/// How long ago another game named this event lot, within [`TOLD_FOR`] (pure).
+fn told_since(told: &[(u32, Instant)], lot: u32, now: Instant) -> Option<Duration> {
+    told.iter().filter(|(l, _)| *l == lot).map(|(_, at)| now.saturating_duration_since(*at)).filter(|d| *d < TOLD_FOR).min()
+}
+
+fn told(lot: u32) -> Option<Duration> {
+    TOLD.lock().ok().and_then(|t| told_since(&t, lot, Instant::now()))
+}
+
+/// A guest's own award of a lot it already has (a copy came first, or its own save has it): skipped, so it is not given twice.
+/// The host needs no such rule: the game itself gives no row of a lot whose item flag is on (`0x140556386`, `0x140556E39` in the roll).
 pub fn award_is_double(lot: u32) -> bool {
     if lobby() != Some(LobbyState::Client) || crate::flag_sync::this_world_type() == 0 {
         return false;
@@ -221,12 +240,27 @@ pub fn event_lot_awarded(lot: u32) {
     crate::progress::report(KIND_EVENT_LOT, lot, crate::flag_sync::own_name());
 }
 
+/// flag_sync's award hook: an event script's lot was skipped on this guest because its character has it ([`award_is_double`]).
+/// The host may not have it: its game runs the script only where it has the map (docs/plans/2026-12-28/11). Nothing is said when
+/// the lot was named by another game just now.
+pub fn event_lot_skipped(lot: u32) {
+    if crate::solo_rules::live_guest_script_rewards() && told(lot).is_none() {
+        event_lot_awarded(lot);
+    }
+}
+
 /// Another game's player found a treasure / got an event reward: this player gets their own copy (queued for a moment
 /// it is in the world).
 pub fn on_progress(kind: u8, id: u32, who: &str) {
     if kind == KIND_TREASURE && crate::solo_rules::live_own_pickups() {
         // Each player picks up its own (test 1): another player's pickup leaves this one's item on the ground.
         return;
+    }
+    if kind == KIND_EVENT_LOT
+        && let Ok(mut told) = TOLD.lock()
+    {
+        told.retain(|(_, at)| at.elapsed() < TOLD_FOR);
+        told.push((id, Instant::now()));
     }
     if let Ok(mut q) = PENDING.lock()
         && q.len() < 256
@@ -469,6 +503,17 @@ mod tests {
         // An unreadable own save falls back to the ledger.
         assert!(taken_verdict(1, Some(true), None, false, true));
         assert!(!taken_verdict(1, Some(true), None, true, false));
+    }
+
+    /// docs/plans/2026-12-28/11: a guest that has the item from its own world still names the lot to a host that is elsewhere;
+    /// when the host's own script named it a moment ago there is nothing to say.
+    #[test]
+    fn a_skipped_award_is_named_unless_it_came_from_the_other_game() {
+        let t0 = Instant::now();
+        let told = [(40_104, t0), (10_030, t0)];
+        assert_eq!(told_since(&told, 40_104, t0 + Duration::from_secs(5)), Some(Duration::from_secs(5)));
+        assert_eq!(told_since(&told, 40_104, t0 + TOLD_FOR), None, "long ago");
+        assert_eq!(told_since(&told, 40_105, t0), None, "another lot");
     }
 
     #[test]

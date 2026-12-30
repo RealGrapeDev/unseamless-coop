@@ -139,6 +139,7 @@ fn go_home_hook(regs: *mut Registers, ori: usize) -> usize {
     let ret = peek::<usize>(r.rsp as usize);
     if skip {
         log::info!("instant_leave: the game's trip home (OnLeave_Limit, message {msg}, from {ret:#x}) skipped: already home in place");
+        crate::leave_lock::after_in_place(crate::leave_lock::InPlace::ReturnSkip);
         return 0;
     }
     log::info!(
@@ -184,6 +185,11 @@ fn ride_state(player: usize) -> i32 {
 /// Whether no in-place leave is under way (no stage held).
 pub(crate) fn idle() -> bool {
     STAGE.lock().is_ok_and(|g| g.is_none())
+}
+
+/// Whether an in-place leave is between its switch and its end (leave_lock.rs; a lock that cannot be taken counts).
+pub(crate) fn switching() -> bool {
+    STAGE.try_lock().map(|g| matches!(&*g, Some(Stage::Switched { .. } | Stage::Events { .. }))).unwrap_or(true)
 }
 
 /// Whether this game's player is riding (the same reading [`blocked`] refuses on). Game thread.
@@ -315,6 +321,8 @@ fn set_stage(stage: Option<Stage>) {
 fn finish(why: &str) {
     crate::world_load::bump("instant leave: back in its own world");
     log::info!("instant_leave: home in place ({why})");
+    // No load made the event proxy again: the going-home lock and its leaving word go here (spec 2026-12-28/02).
+    crate::leave_lock::after_in_place(crate::leave_lock::InPlace::Return);
     set_stage(Some(Stage::Done { until: Instant::now() + Duration::from_secs(30), load: crate::world_load::seq() }));
 }
 
@@ -391,6 +399,8 @@ fn switch_home(base: usize) {
         std::mem::transmute::<usize, V1>(t("flag local"))(fm);
         std::mem::transmute::<usize, V1>(t("flag index"))(fm);
         std::mem::transmute::<usize, V1>(t("flag list clear"))(fm);
+        // The mode switch left the game's own ends of temporary map flags off; a load would switch them on again.
+        crate::temp_life::home_switched(fm);
         std::mem::transmute::<usize, V0>(t("own NG+"))();
         std::mem::transmute::<usize, V0>(t("session goods out (1)"))();
         std::mem::transmute::<usize, V0>(t("session goods out (2)"))();

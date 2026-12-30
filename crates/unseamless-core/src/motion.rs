@@ -77,20 +77,163 @@ pub fn floor_frames(smooth: bool, more: bool) -> u8 {
     }
 }
 
-/// docs/plans/2026-12-09/11 decision 3 (`rider_no_snap`): the speed a rider copy's chase may need at most. The game's
-/// chase jumps a copy to its target when the implied speed (error / time base) is over [`SNAP_SPEED`]; a rider on an
-/// active horse copy gets a time base of at least error / this, so it never snaps.
-pub const RIDER_SPEED: f32 = 18.0;
+/// docs/plans/2026-12-28/10 decision 3 (`rider_no_snap`): the time base of a seated rider's own chase. The game hangs the
+/// rider on its horse's saddle every frame; its own chase only pulls it off that place in between, so it is slowed down to
+/// millimetres a frame (just under [`SNAP_TIME`], over which the game would jump).
+pub const RIDER_REST: f32 = 1.9;
 
-/// A rider copy's chase time base (pure): at least `error` / [`RIDER_SPEED`] (so the implied speed stays under
-/// [`SNAP_SPEED`]); an error that would need more than [`SNAP_TIME`] (a real jump), a time base of 0 or less, or a
-/// non-finite value is left to the game (its snap).
+/// A seated rider copy's chase time base (pure): at least [`RIDER_REST`]; an error that would jump even so (a real
+/// teleport), a time base the game's own rules decide (0 or less, over [`SNAP_TIME`]) or a non-finite value is left alone.
 pub fn rider_time_base(error: f32, t: f32) -> f32 {
-    if !t.is_finite() || t <= 0.0 || !error.is_finite() || error <= 0.0 {
+    if !t.is_finite() || t <= 0.0 || t > SNAP_TIME || !error.is_finite() || error < 0.0 {
         return t;
     }
-    let need = error / RIDER_SPEED;
-    if need > SNAP_TIME { t } else { t.max(need) }
+    if error / RIDER_REST > SNAP_SPEED { t } else { t.max(RIDER_REST) }
+}
+
+/// docs/plans/2026-12-28/10 decision 1 (`horse_no_jump`): a ridden horse's copy closes its error at this speed at most
+/// (m/s, before the chase's own slack) instead of jumping to its target.
+pub const HORSE_CLOSE_SPEED: f32 = 22.0;
+/// The floor of a ridden horse copy's time base, in frames.
+pub const HORSE_FRAMES: u8 = 3;
+/// The jump limit such a copy gets while the rule holds, and the game's own (NpcParam +0x90, the same in all five Torrent
+/// rows), in m/s.
+pub const HORSE_LIMIT: f32 = 40.0;
+pub const HORSE_GAME_LIMIT: f32 = 16.0;
+/// An error over this (metres) is a real teleport: the game jumps.
+pub const HORSE_JUMP_M: f32 = 10.0;
+
+/// A ridden horse copy's chase for one record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HorseChase {
+    pub time: f32,
+    /// The jump limit is [`HORSE_LIMIT`] for this record (else the game's own).
+    pub raised: bool,
+}
+
+/// The time base and limit for a record of a ridden horse (pure): `error` the distance the game will compute (`None`: a
+/// record on a moving platform, or a place that could not be read: the floor only), `t` the game's time base.
+pub fn horse_time_base(error: Option<f32>, t: f32, dt_ewma: f32) -> HorseChase {
+    let floored = chase_time(t, dt_ewma, HORSE_FRAMES);
+    let Some(error) = error else { return HorseChase { time: floored, raised: false } };
+    if !t.is_finite() || t <= 0.0 || t > SNAP_TIME || !error.is_finite() || error > HORSE_JUMP_M {
+        return HorseChase { time: t, raised: false };
+    }
+    HorseChase { time: floored.max(error / HORSE_CLOSE_SPEED), raised: true }
+}
+
+/// The game's own pace of a 0x04 record (seconds): every 5th frame at 60.
+pub const ENEMY_PACE: f32 = 0.083;
+
+/// An enemy copy's time base (pure; docs/plans/2026-12-28/10 decision 2): the floor of `frames` frames ([`chase_time`]; 0 =
+/// off, nothing changes), and, for an error the game would have chased at its own pace ([`ENEMY_PACE`] x `limit`, the
+/// copy's own jump limit), at least error / limit: records sent more often than the game sends them must not shrink the
+/// distance at which it jumps.
+pub fn enemy_time_base(error: Option<f32>, t: f32, dt_ewma: f32, limit: f32, frames: u8) -> f32 {
+    let floored = chase_time(t, dt_ewma, frames);
+    if frames == 0 || !t.is_finite() || t <= 0.0 || floored >= ENEMY_PACE || !limit.is_finite() || limit <= 0.0 {
+        return floored;
+    }
+    match error {
+        // A hair over error / limit: the game's test is "over the limit".
+        Some(e) if e.is_finite() && e <= limit * ENEMY_PACE => floored.max(e / limit * 1.001),
+        _ => floored,
+    }
+}
+
+/// docs/plans/2026-12-28/10 decision 4 (`horse_anchor`): a 0x04 record is a place minus the sender's ChrIns +0x80, and the
+/// receiver adds its own copy's +0x80, which collects the map's origin shifts from the moment the copy is made. A copy made
+/// mid-world misses the earlier ones, so a ridden pair stands a fixed vector off its real place. The rider's own samples are
+/// exact (block id and place in the block), which gives that vector D: rider target - (rider - horse) - horse target.
+pub mod anchor {
+    use std::time::Duration;
+
+    /// D over this (metres) in [`FRAMES`] looks in a row, which agree within [`SPREAD_M`], is a wrong origin.
+    pub const FAR_M: f32 = 3.0;
+    pub const FRAMES: usize = 3;
+    pub const SPREAD_M: f32 = 0.5;
+    /// D over this is not believed.
+    pub const MAX_M: f32 = 2000.0;
+    /// The origin moves in steps of this: every +0x80 the logs show is a multiple of it in all three axes (29 logs, 2654
+    /// values, 67 different ones). So a wrong origin is off by such a point exactly, a D within [`GRID_NEAR_M`] of one is that
+    /// point (the rest is the pair's own movement between two messages), and any other D has another cause.
+    pub const GRID_M: f32 = 8.0;
+    pub const GRID_NEAR_M: f32 = 1.0;
+    /// After the correction the next look waits this long (the next records and the game's one jump).
+    pub const SETTLE: Duration = Duration::from_millis(250);
+
+    pub fn length(v: [f32; 3]) -> f32 {
+        (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+    }
+
+    fn minus(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+
+    /// Whether the last looks at D (oldest first) say that the pair stands apart from its messages (pure): the newest, when
+    /// [`FRAMES`] of them are over [`FAR_M`], not over [`MAX_M`], finite, and the same vector within [`SPREAD_M`].
+    fn apart(history: &[[f32; 3]]) -> Option<[f32; 3]> {
+        let last = history.get(history.len().checked_sub(FRAMES)?..)?;
+        let newest = *last.last()?;
+        let good = |d: &[f32; 3]| {
+            let m = length(*d);
+            m.is_finite() && m > FAR_M && m <= MAX_M && length(minus(*d, newest)) <= SPREAD_M
+        };
+        last.iter().all(good).then_some(newest)
+    }
+
+    /// What is added to the copy's origin after the last looks at D (oldest first; pure): the point of the origin's own grid
+    /// that they agree on, or `None`.
+    pub fn anchor_step(history: &[[f32; 3]]) -> Option<[f32; 3]> {
+        let newest = apart(history)?;
+        let grid = newest.map(|v| (v / GRID_M).round() * GRID_M);
+        (length(minus(newest, grid)) <= GRID_NEAR_M).then_some(grid)
+    }
+
+    /// What one look did.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum AnchorNote {
+        Quiet,
+        /// Add this to the copy's origin (`from`: the length of D before).
+        Add { by: [f32; 3], from: f32 },
+        /// The correction as it turned out, once: the length of D before and after.
+        Settled { from: f32, to: f32 },
+        /// A D that is no wrong origin (off the grid, over [`MAX_M`] or not finite), once a ride: nothing is changed.
+        NotOurs(f32),
+    }
+
+    /// One ride's anchor: at most one correction.
+    #[derive(Debug, Clone, Default)]
+    pub struct HorseAnchor {
+        history: Vec<[f32; 3]>,
+        corrected: Option<(Duration, f32)>,
+        settled: bool,
+        said: bool,
+    }
+
+    impl HorseAnchor {
+        /// One look, on a frame in which both targets are fresh, at `now` on any monotonic clock.
+        pub fn note(&mut self, d: [f32; 3], now: Duration) -> AnchorNote {
+            let m = length(d);
+            if let Some((at, from)) = self.corrected {
+                if self.settled || now.saturating_sub(at) < SETTLE {
+                    return AnchorNote::Quiet;
+                }
+                self.settled = true;
+                return AnchorNote::Settled { from, to: m };
+            }
+            if self.history.len() == FRAMES {
+                self.history.remove(0);
+            }
+            self.history.push(d);
+            if let Some(by) = anchor_step(&self.history) {
+                self.corrected = Some((now, m));
+                return AnchorNote::Add { by, from: m };
+            }
+            let odd = !m.is_finite() || m > MAX_M || apart(&self.history).is_some();
+            if odd && !std::mem::replace(&mut self.said, true) { AnchorNote::NotOurs(m) } else { AnchorNote::Quiet }
+        }
+    }
 }
 
 /// A drop of a character's HP between two reads (pure): `Some(amount)` when both reads are real HP values and the second
@@ -430,7 +573,9 @@ impl EventBudget {
 /// the newest sample once per frame (velocity = error / (1.05 x time base), the 0 / 2 s / 20 m/s snap rules, a distance
 /// under 1 mm is no movement), then chases with the frame time and stops at the target.
 pub mod model {
-    use super::{CHASE_SLACK, ENEMY_CHASE_SLACK, SNAP_SPEED, SNAP_TIME, chase_time};
+    use super::{
+        CHASE_SLACK, ENEMY_CHASE_SLACK, HORSE_GAME_LIMIT, HORSE_LIMIT, SNAP_SPEED, SNAP_TIME, chase_time, enemy_time_base, horse_time_base,
+    };
 
     const FRAME: f64 = 1.0 / 60.0;
     const NET_TICK: f64 = 0.008;
@@ -477,6 +622,8 @@ pub mod model {
         pub snaps_measured: u32,
         /// The mean display lag behind the sender (ms, measured frames).
         pub lag_ms: f64,
+        /// The longest displayed step after the warm-up over the sender's own step (holes included).
+        pub max_step: f64,
     }
 
     struct Rng(u64);
@@ -505,16 +652,36 @@ pub mod model {
         pub snap_speed: f32,
         /// The sender sends every this many frames (1 = every frame).
         pub send_every: u32,
+        pub rule: Rule,
+    }
+
+    /// Which of this mod's time base rules the receiving chase has.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Rule {
+        /// [`chase_time`] with the setup's frames (0: the game's own).
+        Floor,
+        /// [`enemy_time_base`] with the setup's frames.
+        Enemy,
+        /// [`horse_time_base`]: a ridden horse.
+        Horse,
     }
 
     impl Chase {
         /// The other player's chase at our `fast_sync` (build 22's model).
-        pub const PLAYER: Chase = Chase { slack: CHASE_SLACK, snap_speed: SNAP_SPEED, send_every: 1 };
+        pub const PLAYER: Chase = Chase { slack: CHASE_SLACK, snap_speed: SNAP_SPEED, send_every: 1, rule: Rule::Floor };
 
         /// An enemy copy's chase with the speed cap `snap_speed`, the sender every `send_every` frames.
         pub fn enemy(snap_speed: f32, send_every: u32) -> Chase {
-            Chase { slack: ENEMY_CHASE_SLACK, snap_speed, send_every }
+            Chase { slack: ENEMY_CHASE_SLACK, snap_speed, send_every, rule: Rule::Floor }
         }
+
+        /// The same with the jump distance of the game's own pace kept (docs/plans/2026-12-28/10 decision 2).
+        pub fn enemy_kept(snap_speed: f32, send_every: u32) -> Chase {
+            Chase { rule: Rule::Enemy, ..Chase::enemy(snap_speed, send_every) }
+        }
+
+        /// A ridden horse's copy (docs/plans/2026-12-28/10 decision 1), sent every frame.
+        pub const RIDDEN_HORSE: Chase = Chase { slack: ENEMY_CHASE_SLACK, snap_speed: HORSE_GAME_LIMIT, send_every: 1, rule: Rule::Horse };
     }
 
     /// [`run_with`] the other player's chase.
@@ -561,11 +728,19 @@ pub mod model {
                 next_packet += 1;
             }
             if let Some((seq, x)) = newest {
-                let t = chase_time(time, FRAME as f32, s.frames);
                 let err = x - pos;
+                let error = Some(err.abs() as f32);
+                let (t, limit) = match chase.rule {
+                    Rule::Floor => (chase_time(time, FRAME as f32, s.frames), chase.snap_speed),
+                    Rule::Enemy => (enemy_time_base(error, time, FRAME as f32, chase.snap_speed, s.frames), chase.snap_speed),
+                    Rule::Horse => {
+                        let h = horse_time_base(error, time, FRAME as f32);
+                        (h.time, if h.raised { HORSE_LIMIT } else { chase.snap_speed })
+                    }
+                };
                 if err.abs() < 0.001 {
                     vel = 0.0;
-                } else if t <= 0.0 || t > SNAP_TIME || err.abs() / f64::from(t) > f64::from(chase.snap_speed) {
+                } else if t <= 0.0 || t > SNAP_TIME || err.abs() / f64::from(t) > f64::from(limit) {
                     snap = true;
                 } else {
                     vel = err / (f64::from(chase.slack) * f64::from(t));
@@ -590,6 +765,9 @@ pub mod model {
                 pos = if step.abs() >= remaining.abs() || step.signum() != remaining.signum() { target } else { pos + step };
             }
             time += FRAME as f32;
+            if f >= WARMUP {
+                out.max_step = out.max_step.max((pos - before).abs() / (s.speed * FRAME));
+            }
             if measured(f) {
                 let step = (pos - before).abs();
                 steps.push(step);
@@ -865,41 +1043,152 @@ pub mod flip {
             && (v.since_end >= settle || disagree)
     }
 
-    /// docs/plans/2026-12-09/11 decision 2 (`mount_after_horse`): a remote rider's mount (kind 3) read while its horse
-    /// copy was parked waits this long at most for the horse to be active, then the game's own order is put back.
+    // ---- docs/plans/2026-12-28/09-a-partners-mount-plays-the-mount.md (`mount_real_branch`, PORT item 194) ----
+    //
+    // The ride receive plays a mount (kind 3) only with both copies active; with the horse copy parked it stores a "was
+    // already riding" pair, which the game consumes in the very frame the horse becomes active: both straight in the saddle.
+    // So a mount read then is kept, the pair is cleared before the horse can wake, the horse is woken, and the mount is run.
+
+    /// A kept mount waits this long at most for its horse; then the pair goes back (the rider is seated by the game later).
     pub const MOUNT_WAIT_MAX: Duration = Duration::from_secs(1);
+    /// A finish (kind 5) for a rider on foot at most this long before a kind 3 means "already riding".
+    pub const ALREADY_RIDING: Duration = Duration::from_secs(1);
+    /// A copy left in the jump-on (raw 3) this long without a finish or an end is seated by the game's own finish request.
+    pub const JUMP_ON_MAX: Duration = Duration::from_secs(3);
+    /// The raw ride node states the plans name: the jump-on and the saddle, for the rider and its horse.
+    pub const RIDER_MOUNTING: i32 = 3;
+    pub const RIDER_SEATED: i32 = 5;
+    pub const HORSE_MOUNTING: i32 = 4;
+    pub const HORSE_SEATED: i32 = 6;
+
+    /// What this game sees of a kept mount's two copies this frame.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MountView {
+        /// The rider is in this frame's player set and its horse is still the same object, in the same load.
+        pub present: bool,
+        /// The rider's raw ride node state (-1: none, the copy is not active).
+        pub rider_raw: i32,
+        /// Both copies are active and the horse is out of its parking state.
+        pub ready: bool,
+    }
+
+    /// What is known of a kept mount.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MountKept {
+        pub since: Duration,
+        /// The partner rode already ([`already_riding`]): the pair stays, the game seats both.
+        pub already_riding: bool,
+        /// [`MountPlan::Prepare`] was done.
+        pub prepared: bool,
+        /// An end or a dismount (kind 4 or 6) of this ride was read meanwhile.
+        pub ended: bool,
+    }
 
     /// The next step for a kept mount (pure).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum MountStep {
-        /// The horse copy is still parked: wait.
+    pub enum MountPlan {
+        /// First, before the horse can wake: the pending pair is cleared (left for a partner who rode already).
+        Prepare,
+        /// The horse is being woken: wait.
         Wait,
-        /// The horse copy is active: run the kept mount through the game's own receive.
-        Replay,
-        /// [`MOUNT_WAIT_MAX`] ran out: the pending pair goes back (build 25's order).
-        GiveUp,
-        /// The rider or its horse is gone, or the rider is linked already (a new mount or the game's own): forget it.
+        /// Both copies are active: the kept mount runs through the game's own receive.
+        Run,
+        /// The game seated a partner who rode already.
+        Seated,
+        /// [`MOUNT_WAIT_MAX`] is over: the pending pair goes back.
+        PairBack,
+        /// Forget it: the copies are gone, the rider is linked already, or the ride is over.
         Drop,
     }
 
-    /// A kept mount after `since` (pure): `present` = the rider is still in this frame's player set with the same horse,
-    /// `linked` = its ride node is in a rider state already.
-    pub fn mount_wait_step(since: Duration, present: bool, linked: bool, horse_active: bool) -> MountStep {
-        if !present || linked {
-            MountStep::Drop
-        } else if horse_active {
-            MountStep::Replay
-        } else if since >= MOUNT_WAIT_MAX {
-            MountStep::GiveUp
+    pub fn mount_plan(v: &MountView, k: &MountKept) -> MountPlan {
+        if !v.present {
+            return MountPlan::Drop;
+        }
+        if rider_state(v.rider_raw) {
+            return if k.already_riding { MountPlan::Seated } else { MountPlan::Drop };
+        }
+        if !k.prepared {
+            return MountPlan::Prepare;
+        }
+        if v.ready && !k.already_riding {
+            return MountPlan::Run;
+        }
+        if k.since < MOUNT_WAIT_MAX {
+            MountPlan::Wait
+        } else if k.already_riding || k.ended {
+            MountPlan::Drop
         } else {
-            MountStep::Wait
+            MountPlan::PairBack
         }
     }
 
-    /// When a mount's finish (kind 5) read during the wait is run after the replayed mount: as long after it as it came
-    /// after the mount (`gap`), so the jump-on plays its length; never sooner than the next frame.
-    pub fn saddle_due(since_replay: Duration, gap: Duration) -> bool {
-        since_replay >= gap.max(Duration::from_millis(1))
+    /// The next step for the messages of a ride read while its mount waited (pure).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum KeptStep {
+        /// Not yet.
+        Wait,
+        /// Run a message of this kind; the kept one is used up when it is its own kind.
+        Run(u8),
+        /// The kept one has nothing left to do.
+        Skip,
+        /// Nothing kept, or the ride is over.
+        Done,
+    }
+
+    /// The oldest kept message (its kind, and how long after the mount it was read), `since_run` after the mount ran, with
+    /// the rider's raw node: each comes as long after the run as it came after the mount, one a frame, and a dismount only
+    /// from the saddle (the game drops it anywhere else).
+    pub fn kept_step(head: Option<(u8, Duration)>, since_run: Duration, rider_raw: i32) -> KeptStep {
+        let Some((kind, gap)) = head else { return KeptStep::Done };
+        if !rider_state(rider_raw) || since_run > gap + JUMP_ON_MAX {
+            return KeptStep::Done;
+        }
+        if since_run < gap.max(Duration::from_millis(1)) {
+            return KeptStep::Wait;
+        }
+        match (kind, rider_raw) {
+            (KIND_END, _) => KeptStep::Run(KIND_END),
+            (KIND_SADDLED | KIND_DISMOUNT, 1) => KeptStep::Wait,
+            (KIND_SADDLED | KIND_DISMOUNT, RIDER_MOUNTING) => KeptStep::Run(KIND_SADDLED),
+            (KIND_DISMOUNT, RIDER_SEATED) => KeptStep::Run(KIND_DISMOUNT),
+            _ => KeptStep::Skip,
+        }
+    }
+
+    /// Whether a kind 3 is for a partner who rode already (pure): a kind 5 for this rider, on foot here (`node`), came at
+    /// most [`ALREADY_RIDING`] before it.
+    pub fn already_riding(kind5_age: Option<Duration>, node: i32) -> bool {
+        kind5_age.is_some_and(|a| a <= ALREADY_RIDING) && !rider_state(node)
+    }
+
+    /// Whether a kind 3 is a mount this game has already (pure): its rider sits on that very horse here. The game's receive
+    /// would play the jump-on again (it skips only a rider who is still jumping on).
+    pub fn mount_known(rider_raw: i32, same_horse: bool) -> bool {
+        rider_raw == RIDER_SEATED && same_horse
+    }
+
+    /// What this game sends again of its own ride for a game that just loaded.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Resend {
+        /// Jumping on: the mount.
+        Mount,
+        /// In the saddle: finish, mount, finish. The first says "already riding", the last seats a copy whose horse was
+        /// awake and played the mount.
+        Riding,
+    }
+
+    pub fn resend_due(rider: i32, horse: i32) -> Option<Resend> {
+        match (rider, horse) {
+            (RIDER_MOUNTING, HORSE_MOUNTING) => Some(Resend::Mount),
+            (RIDER_SEATED, HORSE_SEATED) => Some(Resend::Riding),
+            _ => None,
+        }
+    }
+
+    /// Whether a copy hangs in the jump-on (pure): `mounting_for` in raw 3, `ended` = an end or dismount was read since.
+    pub fn jump_on_stuck(mounting_for: Duration, ended: bool) -> bool {
+        mounting_for >= JUMP_ON_MAX && !ended
     }
 
     /// Whether a raw ride node state is a rider's (the game's table `0x142A3F520`: 1, 3, 5 and 7 are the rider's, 2, 4, 6
@@ -918,7 +1207,7 @@ pub mod flip {
         forced_pass && since_sent.is_some_and(|d| d < OWN_HORSE_EVERY)
     }
 
-    /// docs/plans/2026-12-09/11 decision 3 (`rider_no_snap`): while this game's own horse carries its player, the horse
+    /// docs/plans/2026-12-09/11 decision 3 (`rider_no_snap`, send side): while this game's own horse carries its player, the horse
     /// goes out in every forced pass (every frame), so the other game's horse copy (and the rider linked to it) keeps
     /// the receive side's floor; on foot, or with the switch off, F4's pacing ([`own_horse_skip`]) stays.
     pub fn own_horse_paced(rider_no_snap: bool, carrying: bool) -> bool {
@@ -930,8 +1219,8 @@ pub mod flip {
     /// every frame).
     pub const HORSE_PACED: Duration = Duration::from_millis(50);
 
-    /// Whether another player's horse copy is left off the enemy floor for this apply: only when its records arrive at
-    /// the game's own pace (the previous apply [`HORSE_PACED`] or more ago, or none yet); a horse sent every frame (a
+    /// Whether another player's horse copy that nobody rides is left off the enemy floor for this apply (a ridden one has its
+    /// own rule, [`super::horse_time_base`]): only when its records arrive at the game's own pace (the previous apply [`HORSE_PACED`] or more ago, or none yet); a horse sent every frame (a
     /// build 24 peer's fast sync) keeps build 24's floor.
     pub fn remote_horse_floor_off(since_prev_apply: Option<Duration>) -> bool {
         since_prev_apply.is_none_or(|d| d >= HORSE_PACED)
@@ -1024,43 +1313,6 @@ pub mod flip {
                 self.small_since = None;
             }
             AltNote::Going
-        }
-    }
-
-    /// Decision 1: the horse must stand within this of its rider (metres) by [`HORSE_SETTLE`] after the summon.
-    pub const HORSE_NEAR_M: f32 = 5.0;
-    pub const HORSE_SETTLE: Duration = Duration::from_millis(500);
-
-    /// Whether a summoned horse copy stands too far from its rider to keep the ride (pure): at or after
-    /// [`HORSE_SETTLE`], `d` metres at least [`HORSE_NEAR_M`] (or not finite). Earlier checks only log.
-    pub fn horse_far(d: f32, since_summon: Duration) -> bool {
-        since_summon >= HORSE_SETTLE && (!d.is_finite() || d >= HORSE_NEAR_M)
-    }
-
-    /// Where a remote horse copy takes its block from before its summon (decision 1).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum OriginFrom {
-        /// Nothing to do: the horse's block word already matches its rider's.
-        Same,
-        /// The rider copy's ground (its block word is set and its ground hit is known).
-        Rider,
-        /// This game's own player's ground (the rider's is unset too).
-        OwnPlayer,
-        /// No ground known for either: left as it is.
-        Unknown,
-    }
-
-    /// The source of a horse copy's origin fix (pure): `horse_block` / `rider_block` the copies' current block words
-    /// (`u32::MAX` unset), `rider_ground` / `own_ground` whether that character's ground hit resolves.
-    pub fn origin_from(horse_block: u32, rider_block: u32, rider_ground: bool, own_ground: bool) -> OriginFrom {
-        if horse_block != u32::MAX && horse_block == rider_block {
-            OriginFrom::Same
-        } else if rider_block != u32::MAX && rider_ground {
-            OriginFrom::Rider
-        } else if own_ground {
-            OriginFrom::OwnPlayer
-        } else {
-            OriginFrom::Unknown
         }
     }
 }
@@ -1763,91 +2015,240 @@ mod tests {
         assert!(!flip::ride_end_resync_due(&flip::RideEndView { disagree: false, since_end: ms(2000), ..d }), "settle 3 s");
     }
 
-    /// Decision 3: a rider on an active horse copy gets a time base whose implied speed stays under the game's snap speed;
-    /// a real jump (over 2 s at 18 m/s), a zero time base and junk stay the game's.
+    // docs/plans/2026-12-28/10-the-ridden-horse-moves-without-jumps.md (PORT item 195).
+
+    /// Decision 3: a seated rider's own chase hardly moves it between two hangings on the saddle; a real jump, a time base the
+    /// game's own rules decide and junk stay the game's.
     #[test]
-    fn a_rider_on_an_active_horse_never_snaps() {
+    fn a_seated_riders_own_chase_rests() {
         let frame = 1.0 / 60.0;
-        for error in [0.05_f32, 0.3, 1.2, 1.5, 10.0, 36.0] {
+        for error in [0.0_f32, 0.05, 1.3, 10.0, 37.0] {
             let t = rider_time_base(error, frame);
-            assert!(t >= frame, "never shorter than the floor");
-            assert!(error / t <= RIDER_SPEED + 1e-3, "error {error}: {} m/s", error / t);
-            const { assert!(RIDER_SPEED + 1e-3 < SNAP_SPEED) };
-            assert!(t <= SNAP_TIME);
+            assert_eq!(t, RIDER_REST);
+            assert!(error / t <= SNAP_SPEED && t <= SNAP_TIME, "error {error}: no jump");
         }
-        assert_eq!(rider_time_base(0.1, 0.05), 0.05, "already slow enough: unchanged");
+        // The usual 1.3 m between rider and target: about a centimetre a frame, and the saddle takes it back.
+        assert!(1.3 / (CHASE_SLACK * RIDER_REST) * frame < 0.012);
         assert_eq!(rider_time_base(40.0, frame), frame, "a real jump: the game's snap");
         assert_eq!(rider_time_base(1.0, 0.0), 0.0);
         assert_eq!(rider_time_base(1.0, -1.0), -1.0);
+        assert_eq!(rider_time_base(1.0, 2.5), 2.5);
         assert_eq!(rider_time_base(f32::NAN, frame), frame);
         assert!(flip::own_horse_paced(true, false) && flip::own_horse_paced(false, true));
         assert!(!flip::own_horse_paced(true, true), "carrying with the switch on: every frame");
     }
 
-    /// Decision 2: a kept mount waits for its horse (at most a second), is replayed once the horse is active, and is
-    /// dropped when the rider or horse is gone or the rider is linked already; its finish follows at its own gap.
-    #[test]
-    fn a_parked_horse_mount_waits_for_the_horse() {
-        use flip::MountStep::*;
-        assert_eq!(flip::mount_wait_step(ms(120), true, false, false), Wait);
-        assert_eq!(flip::mount_wait_step(ms(120), true, false, true), Replay);
-        assert_eq!(flip::mount_wait_step(flip::MOUNT_WAIT_MAX, true, false, false), GiveUp);
-        assert_eq!(flip::mount_wait_step(ms(10), false, false, true), Drop);
-        assert_eq!(flip::mount_wait_step(ms(10), true, true, true), Drop);
-        assert!(!flip::saddle_due(ms(500), ms(800)));
-        assert!(flip::saddle_due(ms(800), ms(800)));
-        assert!(!flip::saddle_due(ms(0), ms(0)) && flip::saddle_due(ms(1), ms(0)));
+    fn gallop(speed: f64, jitter_ms: f64, seed: u64, holes: Vec<(f64, f64)>) -> model::Setup {
+        model::Setup { holes, ..setup(speed, jitter_ms, 2, seed) }
     }
 
-    // docs/plans/2026-12-09b/07-riding-copies-in-place.md (PORT item 176).
-
-    /// Decision 2: A-B-A-B at 9.66 m with spread 0 fires (build 26's 10 m watch missed it); a run, a slow walk and a
-    /// spread over 0.1 m fire nothing; "ended" needs a whole second of small steps.
+    /// Decision 1: at a gallop with one or two records late every second (and the odd one lost) the copy never jumps and
+    /// moves evenly, where build 27's rule jumps; a 200 ms hole is closed without a jump too.
     #[test]
-    fn an_alternating_flip_fires_and_ends_only_after_a_quiet_second() {
-        let a = [10.0, 5.0, 3.0];
-        let b = [19.66, 5.0, 3.0];
-        let ab: Vec<[f32; 3]> = (0..7).map(|i| if i % 2 == 0 { a } else { b }).collect();
-        let f = flip::alternating_flip(&ab).expect("A-B-A-B");
-        assert_eq!(f.steps, 6);
-        assert!((f.step_m - 9.66).abs() < 0.01 && f.spread_m < 0.01);
-        let run: Vec<[f32; 3]> = (0..7).map(|i| [i as f32 * 9.66, 0.0, 0.0]).collect();
-        assert_eq!(flip::alternating_flip(&run), None, "a run never comes back");
-        let walk: Vec<[f32; 3]> = (0..7).map(|i| if i % 2 == 0 { [0.0; 3] } else { [1.5, 0.0, 0.0] }).collect();
-        assert_eq!(flip::alternating_flip(&walk), None, "steps under 2 m");
-        let spread: Vec<[f32; 3]> = (0..7).map(|i| if i % 2 == 0 { a } else { [19.66 + i as f32 * 0.05, 5.0, 3.0] }).collect();
-        assert_eq!(flip::alternating_flip(&spread), None, "lengths spread over 0.1 m");
-        assert_eq!(flip::alternating_flip(&ab[..6]), None, "five steps");
-        assert_eq!(flip::alternating_flip(&[[f32::NAN; 3]; 7]), None);
-
-        let mut w = flip::AltWatch::default();
-        assert_eq!(w.note(false, 0.1, ms(0)), flip::AltNote::Quiet);
-        assert_eq!(w.note(true, 9.66, ms(100)), flip::AltNote::Started);
-        assert_eq!(w.note(false, 9.66, ms(117)), flip::AltNote::Going, "big steps go on");
-        assert_eq!(w.note(false, 0.2, ms(200)), flip::AltNote::Going);
-        assert_eq!(w.note(false, 3.0, ms(900)), flip::AltNote::Going, "a big step starts the quiet second again");
-        assert_eq!(w.note(false, 0.2, ms(1000)), flip::AltNote::Going);
-        assert_eq!(w.note(false, 0.2, ms(1999)), flip::AltNote::Going);
-        assert_eq!(w.note(false, 0.2, ms(2000)), flip::AltNote::Ended { lasted: ms(1900) });
-        assert_eq!(w.note(false, 0.2, ms(2100)), flip::AltNote::Quiet);
+    fn a_gallop_with_one_or_two_late_records_never_jumps() {
+        for speed in [11.0, 12.5, 14.0] {
+            for seed in [1, 7, 42] {
+                let late: Vec<(f64, f64)> = (2..58).map(|s| (f64::from(s), if s % 2 == 0 { 0.017 } else { 0.034 })).collect();
+                let old = model::run_with(&gallop(speed, 10.0, seed, late.clone()), model::Chase::enemy(HORSE_GAME_LIMIT, 1));
+                let new = model::run_with(&gallop(speed, 10.0, seed, late), model::Chase::RIDDEN_HORSE);
+                let tag = format!("{speed} m/s, seed {seed}: build 27 {old:?}, now {new:?}");
+                assert_eq!(new.snaps, 0, "{tag}");
+                assert!(old.snaps > 20, "{tag}");
+                assert!(new.cv < 0.25 && new.max_step < 2.0, "{tag}");
+                let hole = model::run_with(&gallop(speed, 10.0, seed, vec![(20.0, 0.2)]), model::Chase::RIDDEN_HORSE);
+                assert_eq!(hole.snaps, 0, "{hole:?}");
+            }
+        }
+        // The implied speed is always under the raised limit.
+        for error in [0.0_f32, 0.6, 3.0, 9.9] {
+            let h = horse_time_base(Some(error), 1.0 / 60.0, 1.0 / 60.0);
+            assert!(h.raised && error / h.time <= HORSE_CLOSE_SPEED + 1e-3 && h.time <= SNAP_TIME, "{error}: {h:?}");
+            const { assert!(HORSE_CLOSE_SPEED < HORSE_LIMIT) };
+        }
     }
 
-    /// Decision 1: a horse 5 m or more from its rider at 0.5 s ends the ride; one settled within 0.25 s, or any distance
-    /// before 0.5 s, does not.
     #[test]
-    fn a_far_horse_ends_the_ride_only_after_it_had_time_to_settle() {
-        assert!(flip::horse_far(5.0, ms(500)));
-        assert!(flip::horse_far(150.0, ms(2000)));
-        assert!(flip::horse_far(f32::NAN, ms(500)));
-        assert!(!flip::horse_far(4.9, ms(500)));
-        assert!(!flip::horse_far(150.0, ms(250)), "earlier checks only log");
-        assert!(!flip::horse_far(1.0, ms(250)));
-        use flip::OriginFrom::*;
-        assert_eq!(flip::origin_from(0x3c0a_0902, 0x3c0a_0902, true, true), Same);
-        assert_eq!(flip::origin_from(u32::MAX, 0x3c0a_0902, true, true), Rider);
-        assert_eq!(flip::origin_from(0x3c2a_2500, 0x3c0a_0902, true, true), Rider);
-        assert_eq!(flip::origin_from(u32::MAX, u32::MAX, false, true), OwnPlayer, "both unset: this game's player");
-        assert_eq!(flip::origin_from(u32::MAX, 0x3c0a_0902, false, true), OwnPlayer);
-        assert_eq!(flip::origin_from(u32::MAX, u32::MAX, false, false), Unknown);
+    fn a_real_teleport_still_jumps() {
+        let frame = 1.0 / 60.0;
+        for (error, t) in [(10.1, frame), (150.0, frame), (3.0, 2.5), (3.0, 0.0), (f32::NAN, frame)] {
+            let h = horse_time_base(Some(error), t, frame);
+            assert!(!h.raised && h.time == t, "{error} m, {t} s: left to the game: {h:?}");
+        }
+        assert!(10.1 / frame > HORSE_GAME_LIMIT, "and the game jumps");
+    }
+
+    /// Decision 2: at 60 records a second an error the game would chase at its own pace is chased, one over it still jumps, and
+    /// the copy jumps no more often than the game's own copies do.
+    #[test]
+    fn our_floor_never_shrinks_the_games_jump_distance() {
+        let frame = 1.0 / 60.0;
+        for limit in [6.0_f32, 16.0, 30.0] {
+            for part in [0.05, 0.45, 0.9, 1.0] {
+                let error = limit * ENEMY_PACE * part;
+                let t = enemy_time_base(Some(error), frame, frame, limit, 2);
+                assert!(error / t <= limit, "limit {limit}, error {error}: {t}");
+                assert!((2.0 * frame - 1e-6..=ENEMY_PACE * 1.002).contains(&t));
+            }
+            let far = limit * ENEMY_PACE * 1.05;
+            assert_eq!(enemy_time_base(Some(far), frame, frame, limit, 2), chase_time(frame, frame, 2), "the game would jump too");
+        }
+        // Off, at the game's own pace, without a place or a limit: as before.
+        assert_eq!(enemy_time_base(Some(1.0), frame, frame, 16.0, 0), frame);
+        assert_eq!(enemy_time_base(Some(1.3), 0.083, frame, 16.0, 2), 0.083);
+        assert_eq!(enemy_time_base(None, frame, frame, 16.0, 2), chase_time(frame, frame, 2));
+        assert_eq!(enemy_time_base(Some(1.0), frame, frame, 0.0, 2), chase_time(frame, frame, 2));
+        assert_eq!(enemy_time_base(Some(1.0), 0.0, frame, 16.0, 2), 0.0);
+        for (speed, limit) in [(6.0, 8.0), (10.0, 16.0)] {
+            let old = model::run_with(&setup(speed, 20.0, 2, 7), model::Chase::enemy(limit, 1));
+            let kept = model::run_with(&setup(speed, 20.0, 2, 7), model::Chase::enemy_kept(limit, 1));
+            assert!(kept.snaps_measured == 0 && old.snaps_measured > 20, "{speed} m/s, limit {limit}: {old:?} {kept:?}");
+        }
+    }
+
+    #[test]
+    fn a_platform_record_gets_the_plain_floor() {
+        let frame = 1.0 / 60.0;
+        assert_eq!(horse_time_base(None, frame, frame), HorseChase { time: chase_time(frame, frame, HORSE_FRAMES), raised: false });
+        assert_eq!(horse_time_base(None, 0.083, frame).time, 0.083);
+    }
+
+    /// Decision 4: the evening's first ride: 146-165 m off. Three looks that agree correct it, exactly (the origin moves in
+    /// steps of 8 m), once; nothing is written after it.
+    #[test]
+    fn the_anchor_corrects_a_mid_world_copy_once() {
+        use anchor::{AnchorNote, HorseAnchor, length};
+        let wrong = [168.0_f32, -120.0, -400.0];
+        let seen = |i: u32| [wrong[0] + 0.2 * (i % 2) as f32, wrong[1], wrong[2] - 0.15];
+        let mut a = HorseAnchor::default();
+        assert_eq!(a.note(seen(0), ms(0)), AnchorNote::Quiet);
+        assert_eq!(a.note(seen(1), ms(17)), AnchorNote::Quiet);
+        let AnchorNote::Add { by, from } = a.note(seen(2), ms(33)) else { panic!("three looks") };
+        assert_eq!(by, wrong);
+        assert!((from - length(wrong)).abs() < 1.0);
+        assert_eq!(a.note(seen(3), ms(50)), AnchorNote::Quiet, "the next records have not come yet");
+        assert_eq!(a.note([0.2, 0.0, -0.1], ms(300)), AnchorNote::Settled { from, to: length([0.2, 0.0, -0.1]) });
+        for i in 0..500 {
+            assert_eq!(a.note(if i > 400 { wrong } else { [0.25, 0.0, 0.0] }, ms(400 + i * 16)), AnchorNote::Quiet);
+        }
+    }
+
+    /// A vector that is no point of the origin's grid has another cause (a rider whose block is not loaded here keeps its last
+    /// place): nothing is changed, one line says so.
+    #[test]
+    fn a_distance_off_the_grid_is_not_an_origin() {
+        use anchor::{AnchorNote, HorseAnchor};
+        assert_eq!(anchor::anchor_step(&[[100.0, 3.0, 0.0]; 3]), None);
+        assert_eq!(anchor::anchor_step(&[[8.0, 0.0, 0.0]; 3]), Some([8.0, 0.0, 0.0]));
+        assert_eq!(anchor::anchor_step(&[[8.0, 0.0, 0.0]; 2]), None, "two looks");
+        let mut a = HorseAnchor::default();
+        let notes: Vec<AnchorNote> = (0..50).map(|i| a.note([100.0, 3.0, 0.0], ms(i * 16))).filter(|n| *n != AnchorNote::Quiet).collect();
+        assert!(matches!(notes[..], [AnchorNote::NotOurs(_)]), "{notes:?}");
+        let mut a = HorseAnchor::default();
+        assert_eq!(a.note([5000.0, 0.0, 0.0], ms(0)), AnchorNote::NotOurs(5000.0));
+        assert_eq!(a.note([f32::NAN, 0.0, 0.0], ms(17)), AnchorNote::Quiet);
+    }
+
+    #[test]
+    fn an_ordinary_ride_is_not_corrected() {
+        use anchor::{AnchorNote, HorseAnchor};
+        let mut a = HorseAnchor::default();
+        // Up to a few frames of movement between the two messages, any direction, and one teleport's odd look.
+        for i in 0..2000u64 {
+            let v = 0.7 * ((i % 7) as f32 / 7.0 - 0.5);
+            let d = if i == 900 { [40.0, 0.0, 8.0] } else { [v, 0.1, -v] };
+            assert_eq!(a.note(d, ms(i * 16)), AnchorNote::Quiet);
+        }
+        // A growing distance (records of one of the two missing) is no fixed vector.
+        let growing: Vec<[f32; 3]> = (0..3).map(|i| [7.0 + 0.6 * i as f32, 0.0, 0.0]).collect();
+        assert_eq!(anchor::anchor_step(&growing), None);
+    }
+
+    /// docs/plans/2026-12-28/09-a-partners-mount-plays-the-mount.md (PORT item 194).
+    mod mounts {
+        use super::flip::{self, KeptStep, MountKept, MountPlan, MountView, Resend};
+        use super::ms;
+        use std::time::Duration;
+
+        const WAITING: MountView = MountView { present: true, rider_raw: 0, ready: false };
+        const KEPT: MountKept = MountKept { since: Duration::ZERO, already_riding: false, prepared: false, ended: false };
+
+        /// The pair is what seats the rider in the very frame the horse wakes: it goes first, whatever else is true.
+        #[test]
+        fn the_pair_is_cleared_before_the_horse_wakes() {
+            assert_eq!(flip::mount_plan(&WAITING, &KEPT), MountPlan::Prepare);
+            assert_eq!(flip::mount_plan(&MountView { ready: true, ..WAITING }, &KEPT), MountPlan::Prepare, "awake in the same frame");
+            assert_eq!(flip::mount_plan(&WAITING, &MountKept { since: ms(3000), ..KEPT }), MountPlan::Prepare);
+        }
+
+        #[test]
+        fn the_kept_mount_runs_once_and_in_order() {
+            let k = MountKept { since: ms(17), prepared: true, ..KEPT };
+            assert_eq!(flip::mount_plan(&WAITING, &k), MountPlan::Wait);
+            let awake = MountView { ready: true, ..WAITING };
+            assert_eq!(flip::mount_plan(&awake, &k), MountPlan::Run);
+            assert_eq!(flip::mount_plan(&MountView { rider_raw: 3, ..awake }, &k), MountPlan::Drop, "linked: never a second time");
+            assert_eq!(flip::mount_plan(&MountView { present: false, ..awake }, &k), MountPlan::Drop);
+            // The finish comes as long after the run as it came after the mount.
+            let finish = Some((flip::KIND_SADDLED, ms(870)));
+            assert_eq!(flip::kept_step(finish, ms(500), 3), KeptStep::Wait);
+            assert_eq!(flip::kept_step(finish, ms(870), 3), KeptStep::Run(flip::KIND_SADDLED));
+            assert_eq!(flip::kept_step(finish, ms(870), 5), KeptStep::Skip, "seated already");
+            // A dismount only from the saddle: the game would drop it in the jump-on.
+            let off = Some((flip::KIND_DISMOUNT, ms(900)));
+            assert_eq!(flip::kept_step(off, ms(899), 5), KeptStep::Wait);
+            assert_eq!(flip::kept_step(off, ms(900), 3), KeptStep::Run(flip::KIND_SADDLED), "the finish first");
+            assert_eq!(flip::kept_step(off, ms(917), 5), KeptStep::Run(flip::KIND_DISMOUNT));
+            assert_eq!(flip::kept_step(Some((flip::KIND_END, ms(0))), ms(0), 3), KeptStep::Wait, "never in the run's own frame");
+            assert_eq!(flip::kept_step(Some((flip::KIND_END, ms(0))), ms(17), 3), KeptStep::Run(flip::KIND_END));
+            assert_eq!(flip::kept_step(off, ms(917), 0), KeptStep::Done, "the ride is over");
+            assert_eq!(flip::kept_step(off, ms(3901), 3), KeptStep::Done, "a finish that never took");
+            assert_eq!(flip::kept_step(None, ms(17), 3), KeptStep::Done);
+        }
+
+        #[test]
+        fn a_sleeping_horse_gives_the_pair_back_after_a_second() {
+            let k = MountKept { since: ms(999), prepared: true, ..KEPT };
+            assert_eq!(flip::mount_plan(&WAITING, &k), MountPlan::Wait);
+            let late = MountKept { since: flip::MOUNT_WAIT_MAX, ..k };
+            assert_eq!(flip::mount_plan(&WAITING, &late), MountPlan::PairBack);
+            assert_eq!(flip::mount_plan(&WAITING, &MountKept { ended: true, ..late }), MountPlan::Drop, "off the horse again: no pair");
+            // Awake in the last moment: the mount.
+            assert_eq!(flip::mount_plan(&MountView { ready: true, ..WAITING }, &late), MountPlan::Run);
+        }
+
+        #[test]
+        fn a_kind_5_before_a_kind_3_is_already_riding() {
+            assert!(flip::already_riding(Some(ms(0)), 0));
+            assert!(flip::already_riding(Some(ms(1000)), -1), "a copy not active yet");
+            assert!(!flip::already_riding(Some(ms(1001)), 0));
+            assert!(!flip::already_riding(None, 0), "an ordinary mount");
+            assert!(!flip::already_riding(Some(ms(10)), 3), "the finish of the mount before");
+            // The pair stays and the game seats both: no jump-on that never was.
+            let k = MountKept { since: ms(50), already_riding: true, prepared: true, ended: false };
+            let awake = MountView { ready: true, ..WAITING };
+            assert_eq!(flip::mount_plan(&awake, &k), MountPlan::Wait);
+            assert_eq!(flip::mount_plan(&MountView { rider_raw: 5, ..awake }, &k), MountPlan::Seated);
+            assert_eq!(flip::mount_plan(&WAITING, &MountKept { since: ms(1000), ..k }), MountPlan::Drop, "the pair is still there");
+        }
+
+        #[test]
+        fn resend_in_the_saddle_too() {
+            assert_eq!(flip::resend_due(3, 4), Some(Resend::Mount));
+            assert_eq!(flip::resend_due(5, 6), Some(Resend::Riding));
+            for (r, h) in [(0, 0), (1, 2), (7, 8), (5, 4), (3, 6), (5, -1)] {
+                assert_eq!(flip::resend_due(r, h), None, "{r}/{h}");
+            }
+            // A game that sees the ride already does not play the jump-on again.
+            assert!(flip::mount_known(5, true));
+            assert!(!flip::mount_known(5, false) && !flip::mount_known(0, true) && !flip::mount_known(7, true));
+        }
+
+        #[test]
+        fn a_stuck_jump_on_is_finished() {
+            assert!(!flip::jump_on_stuck(ms(870), false));
+            assert!(!flip::jump_on_stuck(ms(2999), false));
+            assert!(flip::jump_on_stuck(flip::JUMP_ON_MAX, false));
+            assert!(!flip::jump_on_stuck(ms(5000), true), "its end was read: the ride-end rule has it");
+        }
     }
 }

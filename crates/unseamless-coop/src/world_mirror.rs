@@ -25,6 +25,11 @@
 //! answers and pushes only while every other player of the session has asked at least once (an older build never asks),
 //! and a guest whose host never answered two asks asks again only at loads.
 //!
+//! Spec 2026-12-28/03 decision 4 (PORT item 188, live switch `temp_flags_follow_map`): for maps that just loaded a guest
+//! also asks at once, without the settle, for the temporary groups (digits 2 and 5: [`arrive`]). The host answers them
+//! once and never pushes them; the guest takes only the flags that are ON there and that its own scripts did not set
+//! since its load. An older host answers none of them. temp_life.rs reads and ends this game's groups through [`on_ids`].
+//!
 //! Memory checks (review fix): nothing asks the OS every frame. The per-frame "ready" test reads the flag manager as
 //! grace_map does (a pointer check); the work (an ask, an answer, a push, an apply) checks memory through [`readable`]:
 //! an address the OS answered for is kept for the (mode switches, load, generation) key, else the last second's regions,
@@ -47,6 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{CSSessionManager, LobbyState};
+use unseamless_core::temp_flags;
 use unseamless_core::transport::PeerId;
 use unseamless_core::world_mirror::{
     self as wm, AskStep, GROUP_BYTES, GroupSkip, NodeRead, QUEST_GROUPS, Skip, Thing, TreeFail, TreeNode, TreeWalk, Why,
@@ -113,6 +119,9 @@ struct Ask {
     groups: Vec<u32>,
     tries: u8,
     at: Instant,
+    why: Why,
+    /// Only maps' temporary groups are asked for ([`arrive`]): its answer does not end the join's first answer.
+    arrival: bool,
 }
 
 #[derive(Default)]
@@ -125,6 +134,8 @@ struct Guest {
     groups: Vec<u32>,
     blocks_at: Option<Instant>,
     trigger: Option<(Why, Instant)>,
+    /// The temporary groups of maps that just loaded, asked for on the next frame ([`arrive`]).
+    arrived: Vec<u32>,
     ask: Option<Ask>,
     seq: u32,
     /// The join's first answer is named group by group (until its end marker came with every group).
@@ -317,13 +328,18 @@ fn in_heap(addr: usize, len: usize) -> bool {
         (if first { lowest_anchor(addr) } else { addr }, first)
     };
     let started = Instant::now();
-    let answer = crate::door_watch::readable_now(at, 1);
+    // Two steps: whether it is readable at all (mostly the cheap question), then the run it lies in (the slow one). Either
+    // may be over the OS budget.
+    let answer = match crate::door_watch::readable_now(at, 1) {
+        Some(true) => crate::door_watch::span_now(at).map(|span| (true, span)),
+        Some(false) => Some((false, None)),
+        None => None,
+    };
     let ms = started.elapsed().as_secs_f64() * 1000.0;
-    let Some(ok) = answer else {
+    let Some((ok, span)) = answer else {
         BUSY.store(true, Ordering::Relaxed);
         return false;
     };
-    let span = if ok { crate::door_watch::cached_span(at) } else { None };
     let (kept, inside, queries, ranges) = {
         let Ok(mut guard) = HEAP.lock() else { return false };
         let Some(h) = guard.as_mut().filter(|h| h.key == key) else { return false };
@@ -632,10 +648,33 @@ fn wanted_groups(blocks: &[u32]) -> Vec<u32> {
     groups
 }
 
-/// Whether the host answers a group a guest asked for (pure): a quest group or a block's spot group, nothing else (an
-/// ask is never a way to read the host's other flags).
+/// Whether the host answers a group a guest asked for (pure): a quest group, a block's spot group or a map's temporary
+/// group (spec 2026-12-28/03), nothing else (an ask is never a way to read the host's other flags).
 fn answers(group: u32) -> bool {
-    QUEST_GROUPS.contains(&group) || (group >= 10_000 && group % 10 == wm::SPOT_DIGIT)
+    QUEST_GROUPS.contains(&group) || (group >= 10_000 && group % 10 == wm::SPOT_DIGIT) || temp_flags::is_view_group(group)
+}
+
+/// The groups the host keeps for a guest and pushes when they change (pure): the answered ones without the temporary
+/// ones, which the game's own sync carries once the guest is there.
+fn pushed_groups(asked: &[u32]) -> Vec<u32> {
+    asked.iter().copied().filter(|g| !temp_flags::is_view_group(*g)).collect()
+}
+
+/// The ask that also carries the temporary groups of maps that just loaded (pure). `open`: the ask still waiting for its
+/// answer (its groups go along, so its retries do not lose them), with why and whether it was an arrival's alone;
+/// `have`: the groups of the last whole ask, repeated so that the host goes on pushing them. Returns the new ask's groups,
+/// why and whether it is an arrival's alone.
+fn arrival_ask(open: Option<(&[u32], Why, bool)>, have: &[u32], arrived: &[u32]) -> (Vec<u32>, Why, bool) {
+    let (mut groups, why, alone) = match open {
+        Some((groups, why, alone)) => (groups.to_vec(), if alone { Why::Blocks } else { why }, alone),
+        None => (have.to_vec(), Why::Blocks, true),
+    };
+    for g in arrived {
+        if !groups.contains(g) {
+            groups.push(*g);
+        }
+    }
+    (groups, why, alone)
 }
 
 /// The groups the host answers (pure): the asked ones it answers at all ([`answers`]); for a change of the guest's
@@ -802,10 +841,22 @@ fn guest_frame() {
         {
             g.trigger = None;
             g.seq = g.seq.wrapping_add(1);
-            let groups = wanted_groups(&list);
+            let mut groups = wanted_groups(&list);
             g.groups = groups.clone();
-            g.ask = Some(Ask { seq: g.seq, groups: groups.clone(), tries: 1, at: now });
+            // The temporary groups an arrival asked for and that were not answered yet go along.
+            let open = g.ask.take().map(|a| a.groups).unwrap_or_default();
+            groups.extend(open.into_iter().chain(std::mem::take(&mut g.arrived)).filter(|t| temp_flags::is_view_group(*t)));
+            g.ask = Some(Ask { seq: g.seq, groups: groups.clone(), tries: 1, at: now, why, arrival: false });
             send = Some((g.seq, why, groups));
+        } else if !g.arrived.is_empty() && crate::world_load::active() && !crate::instant_join::busy() {
+            let arrived = std::mem::take(&mut g.arrived);
+            if asks_for(Why::Blocks, g.silent) {
+                g.seq = g.seq.wrapping_add(1);
+                let open = g.ask.as_ref().map(|a| (a.groups.as_slice(), a.why, a.arrival));
+                let (groups, why, arrival) = arrival_ask(open, &g.groups, &arrived);
+                g.ask = Some(Ask { seq: g.seq, groups: groups.clone(), tries: 1, at: now, why, arrival });
+                send = Some((g.seq, why, groups));
+            }
         } else if let Some(ask) = g.ask.as_mut() {
             match wm::ask_step(ask.tries, now.duration_since(ask.at)) {
                 AskStep::Wait => {}
@@ -1061,9 +1112,13 @@ fn host_asked(e: &crate::progress::ProgressEvent) {
     let Some(p) = h.asks.remove(&e.from) else { return };
     let asked: Vec<u32> = p.groups.into_iter().filter(|g| answers(*g)).collect();
     let before = h.peers.get(&e.from).map(|(_, g)| g.clone()).unwrap_or_default();
-    let groups = answer_groups(p.why, &asked, &before);
-    h.peers.insert(e.from, (name.clone(), asked));
+    let mut groups = answer_groups(p.why, &asked, &before);
+    h.peers.insert(e.from, (name.clone(), pushed_groups(&asked)));
     h.asked_ever.insert(e.from);
+    // An answer still owed to this guest is given with this one.
+    if let Some(owed) = h.owed.remove(&e.from) {
+        groups.extend(owed.groups.into_iter().filter(|g| !groups.contains(g)).collect::<Vec<u32>>());
+    }
     h.owed.insert(e.from, Owed { name, seq, groups, why: p.why });
 }
 
@@ -1072,21 +1127,24 @@ fn host_asked(e: &crate::progress::ProgressEvent) {
 fn answer(o: &Owed) -> bool {
     BUSY.store(false, Ordering::Relaxed);
     let Some(fm) = flag_man() else { return !BUSY.load(Ordering::Relaxed) };
-    let read: Vec<(u32, [u8; GROUP_BYTES])> = o.groups.iter().filter_map(|g| host_read(fm, *g).map(|b| (*g, b))).collect();
+    let mut read: Vec<(u32, [u8; GROUP_BYTES])> = o.groups.iter().filter_map(|g| host_read(fm, *g).map(|b| (*g, b))).collect();
     if BUSY.load(Ordering::Relaxed) {
         return false;
     }
+    let missing = o.groups.len() - read.len();
+    // A temporary group with nothing on says nothing (a guest takes only the ons): it is left out.
+    read.retain(|(g, b)| !temp_flags::is_view_group(*g) || b.iter().any(|v| *v != 0));
     if let Ok(mut guard) = HOST.lock()
         && let Some(h) = guard.as_mut()
     {
-        for (g, b) in &read {
+        for (g, b) in read.iter().filter(|(g, _)| !temp_flags::is_view_group(*g)) {
             h.sent.insert(*g, *b);
         }
     }
     let id = next_send_id();
     send_groups(id, &read);
     crate::progress::report(KIND_MIRROR_IS, id, format!("done.{}.{}.{}", o.seq, read.len(), o.name));
-    if crate::solo_rules::live_presence_diff() {
+    if crate::solo_rules::live_presence_diff() && o.groups.iter().any(|g| !temp_flags::is_view_group(*g)) {
         let shown: Vec<(Thing, u32, u32)> = crate::draw_watch::enables_now()
             .into_iter()
             .filter(|(_, _, on, _, block)| *on && wm::spot_group(*block).is_some_and(|g| o.groups.contains(&g)))
@@ -1101,7 +1159,6 @@ fn answer(o: &Owed) -> bool {
         }
     }
     if crate::door_watch::take_line(&LINES, LINE_MAX, "world_mirror: lines") {
-        let missing = o.groups.len() - read.len();
         let tail = if missing > 0 { format!(" ({missing} group(s) not readable here)") } else { String::new() };
         log::info!("{}{tail}", sent_line(&read, &o.name, o.why.word()));
     }
@@ -1132,8 +1189,9 @@ fn guest_answered(e: &crate::progress::ProgressEvent) {
             g.answered = true;
             g.silent = 0;
             let got = g.joined_by_send.remove(&e.id).unwrap_or(0);
-            if mine && g.ask.as_ref().is_some_and(|a| a.seq == seq) {
+            if mine && let Some(arrival) = g.ask.as_ref().filter(|a| a.seq == seq).map(|a| a.arrival) {
                 match ended(sent, got) {
+                    Ended::Whole if arrival => g.ask = None,
                     Ended::Whole => {
                         g.ask = None;
                         g.first_answer = false;
@@ -1175,7 +1233,7 @@ fn guest_answered(e: &crate::progress::ProgressEvent) {
         g.joined_by_send.clear();
     }
     *g.joined_by_send.entry(e.id).or_insert(0) += 1;
-    let first = g.first_answer;
+    let first = g.first_answer && !temp_flags::is_view_group(group);
     g.pending.retain(|(p, _, _)| *p != group);
     if g.pending.len() >= PENDING_MAX {
         g.pending.remove(0);
@@ -1195,6 +1253,11 @@ enum Applied {
 /// Write the host's bits of a group into this guest's view (the differing bits only), and log what it did.
 fn apply_group(group: u32, host: &[u8; GROUP_BYTES], first: bool) -> Applied {
     BUSY.store(false, Ordering::Relaxed);
+    // A map's temporary flags (spec 2026-12-28/03): only while the map is loaded here, and only the ons.
+    let temp = temp_flags::is_view_group(group);
+    if temp && !crate::temp_life::takes_group(group) {
+        return Applied::Done { per_world: false };
+    }
     let Some(fm) = flag_man() else {
         return if BUSY.load(Ordering::Relaxed) { Applied::Busy } else { Applied::Done { per_world: false } };
     };
@@ -1232,7 +1295,7 @@ fn apply_group(group: u32, host: &[u8; GROUP_BYTES], first: bool) -> Applied {
     }
     let (mut on, mut off) = (Vec::new(), Vec::new());
     let mut skipped: HashMap<Skip, u32> = HashMap::new();
-    for (i, value) in differs {
+    for (i, value) in differs.into_iter().filter(|(_, value)| *value || !temp) {
         let id = group * wm::GROUP_FLAGS + i;
         let verdict = wm::apply_ok(
             id,
@@ -1269,6 +1332,40 @@ fn apply_group(group: u32, host: &[u8; GROUP_BYTES], first: bool) -> Applied {
         );
     }
     Applied::Done { per_world: true }
+}
+
+/// Ask the host for the temporary groups of maps that just loaded here (temp_life.rs; a guest, on its next frame).
+pub(crate) fn arrive(groups: Vec<u32>) {
+    if let Ok(mut guard) = GUEST.lock()
+        && let Some(g) = guard.as_mut()
+    {
+        for group in groups {
+            if !g.arrived.contains(&group) {
+                g.arrived.push(group);
+            }
+        }
+    }
+}
+
+/// What [`on_ids`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OnIds {
+    Ids(Vec<u32>),
+    /// A memory check was over the budget: ask again on a later frame.
+    Busy,
+    /// No such group here, or it cannot be read.
+    Unread,
+}
+
+/// The flags of a group that are on in this game now (temp_life.rs; game thread).
+pub(crate) fn on_ids(group: u32) -> OnIds {
+    BUSY.store(false, Ordering::Relaxed);
+    let bits = flag_man().and_then(|fm| read_group(fm, group));
+    match bits {
+        Some(bits) => OnIds::Ids(wm::on_ids(group, &bits)),
+        None if BUSY.load(Ordering::Relaxed) => OnIds::Busy,
+        None => OnIds::Unread,
+    }
 }
 
 fn guest_presence(e: &crate::progress::ProgressEvent) {
@@ -1340,9 +1437,30 @@ mod tests {
     }
 
     #[test]
-    fn the_host_answers_only_spot_and_quest_groups() {
+    fn the_host_answers_only_spot_quest_and_temporary_groups() {
         assert!(answers(3) && answers(4) && answers(10009) && answers(1_042_369));
-        assert!(!answers(0) && !answers(9) && !answers(5) && !answers(10002) && !answers(71));
+        assert!(answers(10002) && answers(11105) && answers(1_042_362), "a map's temporary view groups");
+        assert!(!answers(0) && !answers(9) && !answers(5) && !answers(71));
+        assert!(!answers(10000) && !answers(10003) && !answers(10007), "nothing lasting, and not digit 3");
+        assert_eq!(pushed_groups(&[10009, 10002, 10005, 3, 4]), vec![10009, 3, 4], "answered once, never pushed");
+    }
+
+    /// Spec 2026-12-28/03 decision 4: an arrival's ask repeats what the host pushes, takes an unanswered ask along, and
+    /// alone never counts as the join's first answer.
+    #[test]
+    fn an_arrival_asks_at_once_and_loses_nothing() {
+        assert_eq!(arrival_ask(None, &[10009, 3, 4], &[11102, 11105]), (vec![10009, 3, 4, 11102, 11105], Why::Blocks, true));
+        assert_eq!(arrival_ask(None, &[], &[11102]), (vec![11102], Why::Blocks, true));
+        let open = [10009, 3, 4];
+        assert_eq!(arrival_ask(Some((&open, Why::Load, false)), &open, &[11102]), (vec![10009, 3, 4, 11102], Why::Load, false));
+        let arrival = [10009, 11102];
+        assert_eq!(arrival_ask(Some((&arrival, Why::Blocks, true)), &[10009], &[11102, 1_042_362]), (
+            vec![10009, 11102, 1_042_362],
+            Why::Blocks,
+            true
+        ));
+        // The host: the temporary groups are always new, the pushed ones are not sent again.
+        assert_eq!(answer_groups(Why::Blocks, &[10009, 3, 4, 11102], &[10009, 3, 4]), vec![11102]);
     }
 
     #[test]

@@ -61,6 +61,21 @@ pub fn coop_save_path(path: &str, ext: &str) -> Option<String> {
     None
 }
 
+/// The game's graphics settings file, beside the save folders.
+const SETTINGS_FILE: &str = "GraphicsConfig.xml";
+
+/// As [`wide_has_vanilla_suffix`], for the settings file (see [`settings_copy_path`]).
+pub fn wide_is_settings_file(wide: &[u16]) -> bool {
+    wide_ends_with_ci(wide, SETTINGS_FILE)
+}
+
+/// For a profiling session: a path to `GraphicsConfig.xml` becomes `GraphicsConfig.<ext>.xml` in the same folder, so what
+/// is changed in the graphics menu during it never reaches the player's own settings. `None` for every other path.
+pub fn settings_copy_path(path: &str, ext: &str) -> Option<String> {
+    let folder = strip_suffix_ci(path, SETTINGS_FILE)?;
+    (folder.is_empty() || folder.ends_with(['\\', '/'])).then(|| format!("{folder}GraphicsConfig.{ext}.xml"))
+}
+
 /// [`str::strip_suffix`] but ASCII-case-insensitive — Windows file extensions are case-insensitive,
 /// and while Elden Ring writes lowercase `.sl2` we don't want a `.SL2` to slip past into the vanilla
 /// save. Returns `None` (rather than panicking) if the split would land inside a multi-byte char,
@@ -89,6 +104,17 @@ mod tests {
             coop_save_path(&format!("{dir}ER0000.sl2.bak"), "co2"),
             Some(format!("{dir}ER0000.co2.bak"))
         );
+    }
+
+    #[test]
+    fn the_settings_file_gets_a_copy_of_its_own() {
+        let w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert_eq!(settings_copy_path(r"X\EldenRing\GraphicsConfig.xml", "uprof1"), Some(r"X\EldenRing\GraphicsConfig.uprof1.xml".into()));
+        assert_eq!(settings_copy_path("graphicsconfig.XML", "uprof1"), Some("GraphicsConfig.uprof1.xml".into()));
+        for other in [r"X\MyGraphicsConfig.xml", r"X\GraphicsConfig.xml.bak", r"X\ER0000.sl2", r"X\GraphicsConfig.uprof1.xml"] {
+            assert_eq!(settings_copy_path(other, "uprof1"), None, "{other}");
+        }
+        assert!(wide_is_settings_file(&w(r"X\GRAPHICSCONFIG.xml")) && !wide_is_settings_file(&w(r"X\GraphicsConfig.uprof1.xml")));
     }
 
     #[test]

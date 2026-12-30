@@ -74,6 +74,11 @@ pub fn install() {
 
     init_subsystems(&base, &config, notes);
 
+    #[cfg(feature = "profile-session")]
+    if crate::profile_session::take_over(&config, &base) {
+        return;
+    }
+
     // Install the crash handler right after logging is up and before any hooks: a hard SEH fault (the
     // native-Windows overlay crash) then logs its faulting module instead of dying silently. Process-
     // global, so it covers the later overlay present-hook installed on its own thread.
@@ -102,6 +107,8 @@ pub fn install() {
         return;
     }
 
+    spawn_render_tune(base);
+
     // Boot snapshot: a full diagnostic report once everything's registered, so every shared log opens
     // with the live state at startup (most singletons are still pre-init here — that's expected and
     // itself informative). Periodic/panic snapshots add the evolving picture.
@@ -112,6 +119,24 @@ pub fn install() {
     // disabled by editing the config (no rebuild).
     if config.debug.overlay {
         spawn_overlay(module);
+    }
+}
+
+/// Start the frame timing and rendering fixes (`crates/render-tune`) that ship inside this DLL, so there is no second file
+/// to deliver, stage or check. On a thread of its own: it reads the game's file and its own once. It writes a log of its
+/// own beside this one (`render_tune-<time>-<process>.log`, sent with the session's other logs); whatever stops it is said
+/// here and leaves the game and the co-op as they are.
+pub(crate) fn spawn_render_tune(dll_dir: std::path::PathBuf) {
+    let start = move || {
+        let options = render_tune::Options { dll_dir, name: "unseamless_coop.dll", ticks: render_tune::Ticks::OwnTask, message: Some(crate::coop_messages::show) };
+        match std::panic::catch_unwind(|| render_tune::start(options)) {
+            Ok(Ok(())) => log::info!("render-tune: started; what it measures and changes is in its own log, render_tune-*.log"),
+            Ok(Err(why)) => log::warn!("render-tune: not started, the picture is the game's own: {}", why.text()),
+            Err(_) => log::error!("render-tune: its start failed, the picture is the game's own"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("render-tune start".into()).spawn(start) {
+        log::warn!("render-tune: not started, no thread for it ({e})");
     }
 }
 
@@ -183,7 +208,13 @@ fn pre_task_startup(config: &unseamless_core::config::Config, base: &std::path::
     // touches the player's single-player save. This is **safety-critical**: if the user wants
     // isolation (the default) and we can't install the hook, refuse to run rather than risk writing
     // co-op progress into their vanilla save. A disabled config (ext = sl2/empty) makes this a no-op.
-    if let Err(e) = unsafe { crate::saves::install(&config.save.file_extension) } {
+    // SAFETY: the init thread, once, before the game opens its save.
+    #[cfg(not(feature = "profile-session"))]
+    let isolated = unsafe { crate::saves::install(&config.save.file_extension) };
+    // SAFETY: as above.
+    #[cfg(feature = "profile-session")]
+    let isolated = unsafe { crate::profile_session::redirect_saves(&config.save.file_extension) };
+    if let Err(e) = isolated {
         log::error!("co-op saves: {e}");
         crate::guard::fatal(&format!(
             "unseamless-coop couldn't protect your save file ({e}).\n\n\

@@ -20,10 +20,13 @@
 //!   main-player summon for that rider, as the PlayerIns update does at `0x14066113F`:
 //!   `0x14065ED90(player, &pos, &rot, horse)` (where to place it; false = no summon) then
 //!   `0x14065ACB0(player, &pos, &rot, 0, 1)` (r9 = 0, the stack byte = 1).
+//!   With `mount_real_branch` (docs/plans/2026-12-28/09-a-partners-mount-plays-the-mount.md) the kept mount message is
+//!   the trigger, the pending pair is cleared, the horse is told "ready" here, and the mount runs through the game's own
+//!   receive once the horse is active; the summon is the same.
 //! - live switch `horse_sync_nudge` (docs/plans/2026-12-06/10-torrent-ready-sooner.md): a horse this game summoned
 //!   stays inactive (not drawn, its rider floating) until the character handshake readies it. While it stays inactive
 //!   with its rider mounting, this game's character sync is made due again ([`crate::join_speed::sync_now`]) when the
-//!   horse's block changes and at [`NUDGE_AT`], for at most [`NUDGE_FOR`]; never a re-summon, never a forced readiness.
+//!   horse's block changes and at [`NUDGE_AT`], for at most [`NUDGE_FOR`]; never a re-summon.
 //!   One line per summoned horse says when it became active.
 //!
 //! Live switch `horse_origin_probe` (log only; docs/plans/2026-12-06/03-horse-after-join-probe.md, PORT item after
@@ -81,8 +84,16 @@ struct State {
     checked: Checked,
     /// Summoned horses watched until they are active (spec 2026-12-06/10).
     nudges: Vec<NudgeWatch>,
-    /// Spec 2026-12-09/11 decision 2: mounts read with the horse copy parked, waiting for it.
+    /// Spec 2026-12-28/09: mounts read with a copy asleep, waiting for the horse (then the ride's messages read meanwhile).
     mount_waits: Vec<MountWait>,
+    /// A finish (kind 5) read for a rider on foot, and when: a mount right after it is a partner who rode already.
+    finish_on_foot: HashMap<usize, Instant>,
+    /// Kept mounts that ran, watched until the rider sits (one line each).
+    mounts_seen: Vec<MountSeen>,
+    /// Remote riders in the jump-on (raw 3): since when, an end read since, the finish asked for.
+    jump_ons: HashMap<usize, JumpOn>,
+    /// Spec 2026-12-28/10 decision 4: the origin anchor of each remote ride.
+    anchors: HashMap<usize, AnchorRide>,
     /// Spec 2026-12-09/11: remote riders whose ride nodes are traced after a 0x12 message (2 s).
     traces: Vec<RideTrace>,
     /// The last 0x12 kind per rider and when (the trace line's "since its previous kind").
@@ -172,10 +183,6 @@ struct After {
     done: u8,
     /// The rider's physics position at the summon (horse_origin_probe's `far`).
     rider_at: Option<[f32; 3]>,
-    /// Spec 2026-12-09b/07 decision 1: the distance checks run (`horse_origin_fix` was on at the summon), and the far
-    /// horse's ride was ended already.
-    fix: bool,
-    ended: bool,
 }
 
 /// The load a line names (pure): `world_load::seq` in the world; while this game loads (its main player not active)
@@ -831,8 +838,9 @@ const PARTNER_HEAD: [u8; 9] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0
 const RESEND_AT: [f32; 3] = [0.0, 1.5, 4.0];
 static RESENDS: Mutex<Vec<std::time::Instant>> = Mutex::new(Vec::new());
 
-/// From show_players: another game finished a load. If this game's player is riding, its mount is sent again
-/// (now and twice more), so that game summons the horse under the rider (the receiver skips a mount it has).
+/// From show_players: another game finished a load. If this game's player is jumping on or riding, its mount is sent again
+/// (now and twice more), so that game summons the horse under the rider. A game that has the ride already ignores it
+/// ([`mount_known_here`]; the game's receive skips only a rider who is still jumping on).
 pub fn resend_mount_soon() {
     let now = std::time::Instant::now();
     if let Ok(mut q) = RESENDS.lock() {
@@ -845,14 +853,22 @@ fn ride_node(chr: usize) -> usize {
     peek::<usize>(peek::<usize>(peek::<usize>(chr + 0x190) + 0xe8) + 0x10)
 }
 
-/// One re-send of this game's own mount, when it is riding (rider node state 3, the horse's node state 4 and the
-/// horse's node naming this player).
+/// CSRideNode's finish / dismount send `0x140478EA0(rider node, horse node, r8)`: packet 0x12 kind 5 (r8 not 0) or 6, both net
+/// ids, no places. push rbp/rsi/rdi; sub rsp,30h. Called, not hooked.
+const FINISH_SEND_OFFSET: usize = 0x1_4047_8ea0 - 0x1_4000_0000;
+const FINISH_SEND_PROLOGUE: [u8; 8] = [0x40, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x30];
+
+/// One re-send of this game's own ride: in the jump-on (rider node raw 3, horse 4) the mount; in the saddle (5, 6; spec
+/// 2026-12-28/09 decision 3) finish, mount, finish, so the other game knows a partner who rode already.
 fn resend_mount(base: usize, main: usize) {
+    use unseamless_core::motion::flip::{RIDER_MOUNTING, RIDER_SEATED, Resend, resend_due};
     if !crate::solo_rules::live_remote_horse_summon() {
         return;
     }
     let rider_node = ride_node(main);
-    if rider_node < 0x10000 || peek::<i32>(rider_node + 0x50) != 3 {
+    let rider_raw = if rider_node < 0x10000 { 0 } else { peek::<i32>(rider_node + NODE_STATE) };
+    let in_saddle = rider_raw == RIDER_SEATED && mount_real_branch(base);
+    if rider_raw != RIDER_MOUNTING && !in_saddle {
         return;
     }
     let reads = |off: usize, bytes: &[u8]| crate::patch::code_matches(base + off, bytes);
@@ -863,20 +879,34 @@ fn resend_mount(base: usize, main: usize) {
     // SAFETY: the byte-checked partner lookup the game itself uses on a ride node, on the game thread.
     let horse = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> usize>(base + PARTNER_OFFSET)(rider_node) };
     let horse_node = ride_node(horse);
-    let ok = horse >= 0x10000
-        && horse_node >= 0x10000
-        && peek::<i32>(horse_node + 0x50) == 4
-        && peek::<u64>(horse_node + 0x18) == peek::<u64>(main + 8)
-        && peek::<usize>(horse_node) == base + RIDE_NODE_VTABLE
-        && peek::<usize>(base + RIDE_NODE_VTABLE + 0x48) == base + MOUNT_SEND_OFFSET;
-    if !ok {
-        log::info!("horse_watch: riding, but the horse's ride node does not read as this mount's; not re-sending");
+    let horse_raw = if horse_node < 0x10000 { 0 } else { peek::<i32>(horse_node + NODE_STATE) };
+    let due = resend_due(rider_raw, horse_raw).filter(|_| {
+        horse >= 0x10000
+            && horse_node >= 0x10000
+            && peek::<u64>(horse_node + NODE_PARTNER) == peek::<u64>(main + 8)
+            && peek::<usize>(rider_node) == base + RIDE_NODE_VTABLE
+            && peek::<usize>(horse_node) == base + RIDE_NODE_VTABLE
+            && peek::<usize>(base + RIDE_NODE_VTABLE + 0x48) == base + MOUNT_SEND_OFFSET
+    });
+    let Some(due) = due else {
+        log::info!("horse_watch: riding, but the horse's ride node does not read as this mount's (raw {rider_raw}/{horse_raw}); not re-sending");
         return;
-    }
+    };
+    let finish = || {
+        // SAFETY: the byte-checked finish send ([`mount_real_branch`]) with the argument order and the r8 of the game's own
+        // call for a finished mount (0x140475865), on this player's own two ride nodes, game thread.
+        unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize, u8) -> u8>(base + FINISH_SEND_OFFSET)(rider_node, horse_node, 1) != 0 }
+    };
+    let riding = due == Resend::Riding;
+    let first = riding && finish();
     // SAFETY: CSRideNode's own send (vtable +0x48), called with the argument order of the game's flush
     // (0x1404EEFC3..D7: rcx = the horse's node, rdx = the rider's), on the game thread.
-    let sent = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize) -> u8>(base + MOUNT_SEND_OFFSET)(horse_node, rider_node) };
-    log::info!("horse_watch: this player is riding — its mount sent again for a game that just loaded (sent {})", sent != 0);
+    let sent = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize) -> u8>(base + MOUNT_SEND_OFFSET)(horse_node, rider_node) } != 0;
+    let last = riding && finish();
+    log::info!(
+        "horse_watch: mount sent again (raw {rider_raw}/{horse_raw}) for a game that just loaded (sent {sent}{})",
+        if riding { format!(", finish before {first} and after {last}") } else { String::new() }
+    );
 }
 
 /// When to look at a summoned horse again (seconds after the summon). Every summon walks this whole list, whatever the
@@ -1018,8 +1048,10 @@ fn frame() {
         OWN_CARRIED.store(false, Ordering::Relaxed);
         crate::partner_motion::set_remote_horses(&[]);
         crate::partner_motion::set_riders(&[]);
+        crate::partner_motion::set_ridden(&[]);
         if !in_session {
             RIDE_LINES.store(0, Ordering::Relaxed);
+            forget_rides();
         }
         return;
     }
@@ -1093,6 +1125,8 @@ fn frame() {
     let ctx = Ctx { base, wcm, main, own_handle, load: load_tag(load, loading), key: check_key(load, loading), loading, now };
     // The remote horses the lookup found this frame, with their riders (horse_origin_probe forgets the others).
     let mut found: Vec<(usize, usize)> = Vec::new();
+    // Spec 2026-12-28/09: before any summon, so the pending pair is gone before a horse can wake.
+    mount_waits(base, wcm, &others, state, ctx.load);
     // The byte-checked lookup (WorldChrMan, &FieldInsHandle) -> ChrIns* or null, on the game thread, on a copy of the
     // handle (chr_by_handle's own call; this frame keeps its own guards, without the main player's active test).
     let lookup = |wcm: usize, handle: u64| lookup_in(base, wcm, handle);
@@ -1135,15 +1169,17 @@ fn frame() {
             log::info!("horse_watch: another player's horse — {text}");
         }
         state.pending.insert(rider, rp);
-        if rp != 5 {
+        // A mount to come: the pending pair, or a kept message (whose pair is cleared).
+        let mounting = rp == 5 || state.mount_waits.iter().any(|w| w.rider == rider && w.run_at.is_none());
+        if !mounting {
             state.summoned.remove(&rider);
         }
-        // A pending mount (+0x84 = 5) with the horse still parked: summon once, as soon as the rider is active
-        // (run 38's wrong place came from an inactive rider) and the horse is alive (a dead horse would take the
-        // summon's flask-revive path on the remote rider's inventory, 0x140659D10).
+        // Such a mount with the horse still parked: summon once, as soon as the rider is active (run 38's wrong place
+        // came from an inactive rider) and the horse is alive (a dead horse would take the summon's flask-revive path on
+        // the remote rider's inventory, 0x140659D10).
         let rider_active = peek::<u8>(rider + 0x1c8) & 0x10 != 0;
         let horse_alive = horse >= 0x10000 && peek::<i32>(peek::<usize>(peek::<usize>(horse + 0x190)) + 0x138) > 0;
-        if rp == 5
+        if mounting
             && horse >= 0x10000
             && peek::<u8>(horse + 0x20) != 0
             && rider_active
@@ -1155,14 +1191,6 @@ fn frame() {
             let rider_at = if probe { state.physics_at(rider, ctx.key) } else { None };
             if probe {
                 fields_line(state, ctx.key, horse, rider, "before summon", rider_at, false);
-            }
-            // Spec 2026-12-09b/07 decision 1: the horse takes its rider's ground (the game's block-change step) first.
-            let fix = crate::solo_rules::live_horse_origin_fix();
-            if fix {
-                let text = origin_fix(base, main, rider, horse);
-                if origin_line() {
-                    log::info!("{text}");
-                }
             }
             let summoned = summon(base, rider, horse);
             if probe {
@@ -1183,7 +1211,11 @@ fn frame() {
                     retries: 0,
                 });
             }
-            state.after.push(After { rider, handle: peek::<u64>(handle_at as usize), at: Instant::now(), done: 0, rider_at, fix, ended: false });
+            state.after.push(After { rider, handle: peek::<u64>(handle_at as usize), at: Instant::now(), done: 0, rider_at });
+        }
+        // Spec 2026-12-28/09 decision 1c: out of its parking state but not active: only the permission is missing.
+        if mounting && horse_alive && peek::<u8>(horse + BACKREAD) == 0 && !is_active(horse) && mount_real_branch(base) {
+            set_ready(base, wcm, horse);
         }
     }
     if probe {
@@ -1196,11 +1228,6 @@ fn frame() {
         if a.at.elapsed().as_secs_f32() < *due {
             keep.push(a);
             continue;
-        }
-        let mut a = a;
-        if a.fix && !a.ended && others.contains(&a.rider) {
-            let horse = lookup(wcm, a.handle);
-            a.ended = far_check(base, state, ctx.key, a.rider, horse, a.at.elapsed());
         }
         if check_writes(*due, probe) {
             let horse = lookup(wcm, a.handle);
@@ -1223,9 +1250,11 @@ fn frame() {
     }
     state.after = keep;
     watch_summoned(state, &others, |handle| lookup(wcm, handle));
-    mount_waits(base, wcm, &others, state);
+    mounts_seen(base, &others, state);
+    jump_ons(base, &others, state);
     ride_traces(base, wcm, &others, state);
     riders_for_motion(base, wcm, main, &others);
+    anchors(base, &others, state);
     ride_ends(base, wcm, &others);
 }
 
@@ -1233,8 +1262,8 @@ fn frame() {
 /// inactive and its rider mounts (live switch `horse_sync_nudge`), one line when it is active or the watch ends.
 fn watch_summoned(state: &mut State, others: &[usize], lookup: impl Fn(u64) -> usize) {
     let nudge_on = crate::solo_rules::live_horse_sync_nudge();
-    // Spec 2026-12-09/11: a rider whose mount waits for its horse is still mounting.
-    let waiting: Vec<usize> = state.mount_waits.iter().filter(|m| m.replayed.is_none()).map(|m| m.rider).collect();
+    // A rider whose kept mount waits for its horse is still mounting.
+    let waiting: Vec<usize> = state.mount_waits.iter().filter(|m| m.run_at.is_none()).map(|m| m.rider).collect();
     let result = |w: &NudgeWatch, outcome: WatchEnd, horse: usize| {
         if crate::door_watch::take_line(&RESULT_LOGS, RESULT_LINES, "horse_watch: summoned horse results") {
             log::info!("{}", result_line(w.handle, w.at.elapsed().as_millis(), w.nudges, outcome, horse));
@@ -1288,111 +1317,6 @@ fn watch_summoned(state: &mut State, others: &[usize], lookup: impl Fn(u64) -> u
 }
 
 // ---- docs/plans/2026-12-09b/07-riding-copies-in-place.md (PORT item 176) ------------------------------------------
-//
-// Research (static analysis of 2.7.2.0, read-only): R1: a character's block words (+0x30/+0x34, +0x38/+0x3C) and its
-// chunk position (the re-base through its vtable +0x170) are written by the block-change step `0x1403F67E0(chr, ground
-// hit)`; the hit a character stands on is named by its +0x2C0 (an id, low word -1 for none) and resolved by
-// `0x1403EFC40(chr)` (mov rcx,[rcx+2C0h]; jmp to the hit lookup `0x14062F360`; null when not loaded). The ride link
-// `0x140479980` calls exactly `0x1403F67E0(rider, 0x1403EFC40(horse))` every frame of a ride: the setter is that pair,
-// here the other way round (the horse takes its rider's ground) once, before the summon. R2: the rider copy's own ground
-// comes with its samples (the sync reader runs the same step), so only the horse needs it; when the rider has none yet,
-// this game's own player's ground is the place the summon puts both.
-
-/// The ground a character stands on (`mov rcx,[rcx+2C0h]; jmp` the hit lookup: 12 bytes, its rel32 fixed in the image).
-const GROUND_OF_OFFSET: usize = 0x1_403e_fc40 - 0x1_4000_0000;
-const GROUND_OF_PROLOGUE: [u8; 12] = [0x48, 0x8B, 0x89, 0xC0, 0x02, 0x00, 0x00, 0xE9, 0x14, 0xF7, 0x23, 0x00];
-/// The block-change step (called, not hooked: `push rbp/rsi/rdi/r12-r15; lea rbp,[rsp-27h]`).
-const BLOCK_CHANGE_OFFSET: usize = 0x1_403f_67e0 - 0x1_4000_0000;
-const BLOCK_CHANGE_PROLOGUE: [u8; 16] = [0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24];
-/// A character's ground hit id (low word -1: none).
-const GROUND_HIT: usize = 0x2c0;
-/// The origin-fix lines a session.
-const ORIGIN_LINES_MAX: u32 = 60;
-static ORIGIN_LINES: AtomicU32 = AtomicU32::new(0);
-
-fn origin_line() -> bool {
-    take_line(&ORIGIN_LINES, ORIGIN_LINES_MAX, "horse_watch: horse_origin_fix lines")
-}
-
-/// The ground hit a character stands on, through the game's own resolve (0: none or not loaded). Game thread.
-fn ground_of(base: usize, chr: usize) -> usize {
-    if chr < 0x10000 || peek::<u32>(chr + GROUND_HIT) == u32::MAX || !code_reads(base + GROUND_OF_OFFSET, &GROUND_OF_PROLOGUE) {
-        return 0;
-    }
-    // SAFETY: the byte-checked resolve the ride link calls on a horse each frame (it reads the character's +0x2C0 and
-    // looks the hit up; no write), on a live character of this frame's player set or its looked-up horse, game thread.
-    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize) -> usize>(base + GROUND_OF_OFFSET)(chr) }
-}
-
-/// A character's block word and chunk as text.
-fn origin_text(chr: usize) -> String {
-    let c = [peek::<f32>(chr + CHUNK_POSITION), peek::<f32>(chr + CHUNK_POSITION + 4), peek::<f32>(chr + CHUNK_POSITION + 8)];
-    format!("block {:#x} chunk {}", peek::<u32>(chr + BLOCK_ID), pos_text(Some(c)))
-}
-
-/// Decision 1: before the summon, the horse copy takes its rider's ground (or this game's own player's) through the
-/// game's block-change step when its block word differs from the rider's. Returns the line.
-fn origin_fix(base: usize, main: usize, rider: usize, horse: usize) -> String {
-    use unseamless_core::motion::flip::{OriginFrom, origin_from};
-    let before = origin_text(horse);
-    let rider_ground = ground_of(base, rider);
-    let own_ground = ground_of(base, main);
-    let from = origin_from(peek::<u32>(horse + BLOCK_ID), peek::<u32>(rider + BLOCK_ID), rider_ground != 0, own_ground != 0);
-    let (hit, whose) = match from {
-        OriginFrom::Same => return format!("horse_origin_fix: horse {horse:#x} already in its rider's block ({before}); nothing set"),
-        OriginFrom::Unknown => {
-            return format!(
-                "horse_origin_fix: horse {horse:#x} {before}, rider {}: no ground known for the rider or this game's player; left as it is",
-                origin_text(rider)
-            );
-        }
-        OriginFrom::Rider => (rider_ground, "the rider's"),
-        OriginFrom::OwnPlayer => (own_ground, "this game's own player's"),
-    };
-    if !code_reads(base + BLOCK_CHANGE_OFFSET, &BLOCK_CHANGE_PROLOGUE) {
-        return format!("horse_origin_fix: horse {horse:#x} {before}: the block-change step does not read as charted; not set");
-    }
-    // SAFETY: the byte-checked block-change step with the shapes the ride link uses (a character and a resolved ground
-    // hit, non-null), on the game thread before the summon; the horse is the rider's own looked-up horse copy.
-    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize)>(base + BLOCK_CHANGE_OFFSET)(horse, hit) };
-    format!(
-        "horse_origin_fix: horse {horse:#x} {before} -> {} ({whose} ground; rider {}, own player {}), set via the block-change step 0x1403F67E0",
-        origin_text(horse),
-        origin_text(rider),
-        origin_text(main)
-    )
-}
-
-/// Decision 1's checks at 0.1 / 0.25 / 0.5 s (and later ones while the horse is inactive): the horse-rider distance, and
-/// past 0.5 s a far horse's ride ended through the game's own end request. Returns whether the ride was ended.
-fn far_check(base: usize, state: &mut State, key: (u32, bool), rider: usize, horse: usize, since: Duration) -> bool {
-    if !is_active(horse) || !is_active(rider) {
-        if origin_line() {
-            log::info!("horse_origin_fix: horse at {} s: not active yet (horse {}, rider {})", secs_text(since.as_secs_f32()), is_active(horse), is_active(rider));
-        }
-        return false;
-    }
-    let d = match (state.physics_at(horse, key), state.physics_at(rider, key)) {
-        (Some(h), Some(r)) => distance(h, r),
-        _ => f32::NAN,
-    };
-    let far = unseamless_core::motion::flip::horse_far(d, since);
-    let ended = if far { Some(request_ride_end(base, rider)) } else { None };
-    if origin_line() {
-        let what = match ended {
-            None => "ride kept".to_string(),
-            Some(Ok(raw)) => format!("ride ended (far horse): yes (rider node state {raw})"),
-            Some(Err(why)) => format!("ride ended (far horse): no ({why}); looked at again at the next check"),
-        };
-        log::info!(
-            "horse_origin_fix: at {} s horse-rider distance {d:.1} m (horse {}, rider {}); {what}",
-            secs_text(since.as_secs_f32()),
-            origin_text(horse),
-            origin_text(rider)
-        );
-    }
-    matches!(ended, Some(Ok(_)))
-}
 
 /// Decision 3's probe: this game's player's whistle (PlayerIns +0x69C bit 5, the summon's special-effect state as the
 /// game kept it last frame) rising is a use; [`WHISTLE_LOOK`] later its outcome (the own horse found and active).
@@ -1401,6 +1325,13 @@ const WHISTLE_BIT: u8 = 0x20;
 const WHISTLE_LOOK: Duration = Duration::from_millis(1500);
 const WHISTLE_LINES_MAX: u32 = 20;
 static WHISTLE_LINES: AtomicU32 = AtomicU32::new(0);
+/// When this game's player last used the whistle (leave_watch's press line).
+static WHISTLED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether this game's player used the whistle at or after `at`.
+pub(crate) fn whistled_since(at: Instant) -> bool {
+    WHISTLED.try_lock().is_ok_and(|w| w.is_some_and(|t| t >= at))
+}
 
 fn whistle_watch(state: &mut State, main: usize, own_handle: u64, lookup: impl Fn(u64) -> usize) {
     if !is_active(main) {
@@ -1410,7 +1341,11 @@ fn whistle_watch(state: &mut State, main: usize, own_handle: u64, lookup: impl F
     }
     let bit = peek::<u8>(main + WHISTLE_BYTE) & WHISTLE_BIT != 0;
     if bit && !state.whistle_bit {
-        state.whistle_used = Some((Instant::now(), own_handle));
+        let now = Instant::now();
+        state.whistle_used = Some((now, own_handle));
+        if let Ok(mut w) = WHISTLED.lock() {
+            *w = Some(now);
+        }
     }
     state.whistle_bit = bit;
     let Some((at, handle)) = state.whistle_used else { return };
@@ -1431,7 +1366,7 @@ fn whistle_watch(state: &mut State, main: usize, own_handle: u64, lookup: impl F
     }
 }
 
-/// The game's own main-player summon, for a remote rider whose mount is pending.
+/// The game's own main-player summon, for a remote rider about to mount.
 fn summon(base: usize, rider: usize, horse: usize) -> bool {
     if !code_reads(base + SUMMON_PREP_OFFSET, &SUMMON_PREP_PROLOGUE) || !code_reads(base + SUMMON_OFFSET, &SUMMON_PROLOGUE) {
         log::warn!("horse_watch: a summon function does not read as expected; not summoning");
@@ -1494,6 +1429,8 @@ const RIDE_END_REQUEST_PROLOGUE: [u8; 8] = [0xC6, 0x81, 0xA0, 0x01, 0x00, 0x00, 
 const RIDE_MODULE: usize = 0xe8;
 const NODE_STATE: usize = 0x50;
 const NODE_OWNER: usize = 0x10;
+/// The FieldInsHandle of the node's partner.
+const NODE_PARTNER: usize = 0x18;
 
 /// One 0x12 message as the hook saw it.
 #[derive(Clone, Copy)]
@@ -1569,16 +1506,21 @@ fn install_ride_msg(base: usize) {
         Ok(h) => {
             std::mem::forget(h);
             RIDE_MSG_HOOKED.store(true, Ordering::Relaxed);
+            let _ = mount_code_ok(base);
             log::info!("horse_watch: the ride message handler hooked at {site:#x} (ride ends of remote riders, spec 2026-12-08/03)");
         }
         Err(e) => log::warn!("horse_watch: the ride message handler hook failed: {e:?} (no ride-end lines or ride-end resync)"),
     }
 }
 
-/// On entry to the 0x12 handler: the rider, the horse and the kind are kept for the next frame; a mount (or its finish)
-/// read with either copy not active is kept whole for [`mount_waits`] (spec 2026-12-09/11 decision 2; atomics only).
+/// On entry to the 0x12 handler: the rider, the horse and the kind are kept for the next frame. Spec 2026-12-28/09: a ride
+/// message read with either copy asleep (or behind others still waiting for that rider) is kept whole for [`mount_waits`],
+/// and a mount this game has already is turned into a finish, which does nothing for a rider in the saddle (the receive
+/// would play the jump-on again). Atomics only.
 fn on_ride_msg(regs: *mut ilhook::x64::Registers) {
-    let keep = crate::solo_rules::live_mount_after_horse() && !REPLAYING.load(Ordering::Relaxed);
+    use unseamless_core::motion::flip::{KIND_DISMOUNT, KIND_MOUNT, KIND_SADDLED};
+    let base = BASE.load(Ordering::Relaxed);
+    let keep = !REPLAYING.load(Ordering::Relaxed) && mount_real_branch(base);
     let lines = crate::solo_rules::live_copy_flip_watch() || crate::solo_rules::live_ride_end_resync();
     if !lines && !keep {
         return;
@@ -1589,25 +1531,33 @@ fn on_ride_msg(regs: *mut ilhook::x64::Registers) {
     if msg < 0x10000 {
         return;
     }
-    let m = RideMsg { rider: r.rcx as usize, horse: r.rdx as usize, kind: peek::<u8>(msg + RIDE_MSG_KIND), at: Instant::now() };
-    // The receive's own test of both copies (`0x1403F2AE0`: +0x1C8 bit 4): a copy not active takes its "pending" path.
-    let active = |chr: usize| chr >= 0x10000 && peek::<u8>(chr + 0x1c8) & 0x10 != 0;
-    if keep
-        && matches!(m.kind, unseamless_core::motion::flip::KIND_MOUNT | unseamless_core::motion::flip::KIND_SADDLED)
-        && m.rider >= 0x10000
-        && m.horse >= 0x10000
-        && !(active(m.rider) && active(m.horse))
-    {
-        keep_ride_msg(m.rider, m.horse, m.kind, msg);
+    let (rider, horse) = (r.rcx as usize, r.rdx as usize);
+    let mut kind = peek::<u8>(msg + RIDE_MSG_KIND);
+    if keep && rider >= 0x10000 && horse >= 0x10000 && (KIND_MOUNT..=KIND_DISMOUNT).contains(&kind) {
+        // The receive's own test of both copies (`0x1403F2AE0`: +0x1C8 bit 4): a copy not active takes its "pending" path.
+        let both = is_active(rider) && is_active(horse);
+        if !both || (kind != KIND_MOUNT && WAITING.iter().any(|w| w.load(Ordering::Relaxed) == rider)) {
+            keep_ride_msg(rider, horse, kind, msg);
+        } else if kind == KIND_MOUNT && mount_known_here(rider, horse) {
+            // SAFETY: the kind byte of the message the receive loop just read into its own buffer (the loop does not look at it
+            // again; the next message overwrites it).
+            unsafe { ((msg + RIDE_MSG_KIND) as *mut u8).write_volatile(KIND_SADDLED) };
+            kind = KIND_SADDLED;
+            MOUNTS_KNOWN.fetch_add(1, Ordering::Relaxed);
+        }
     }
-    if !lines {
-        return;
-    }
+    // The lines, the ride-end watch and the jump-on watch.
     if let Ok(mut q) = RIDE_MSGS.try_lock()
         && q.len() < RIDE_MSGS_MAX
     {
-        q.push(m);
+        q.push(RideMsg { rider, horse, kind, at: Instant::now() });
     }
+}
+
+/// Whether this game shows that rider in the saddle of that very horse already (reads only; both copies active).
+fn mount_known_here(rider: usize, horse: usize) -> bool {
+    let node = ride_node(rider);
+    node >= 0x10000 && unseamless_core::motion::flip::mount_known(peek::<i32>(node + NODE_STATE), peek::<u64>(node + NODE_PARTNER) == peek::<u64>(horse + 8))
 }
 
 /// The ride node of an active character and its raw state (`None`: no node, or not a ride node).
@@ -1635,13 +1585,9 @@ fn parked(horse: usize) -> bool {
     !is_active(horse) || peek::<u32>(horse + BACKREAD) & 0xff != 0
 }
 
-/// The game's own ride end for a remote rider copy still linked to its horse (F2): the end request the game's receive
-/// makes for a ride end with both copies active. Only for a rider copy whose node is a ride node in a rider state and
-/// owned by it, with its partner (if any) a ride node owned by that horse. `Err` names why not.
-fn request_ride_end(base: usize, rider: usize) -> Result<i32, &'static str> {
-    if !code_reads(base + RIDE_END_REQUEST_OFFSET, &RIDE_END_REQUEST_PROLOGUE) {
-        return Err("the ride end request does not read as charted");
-    }
+/// The ride module of a remote rider copy linked to a horse, and its node's raw state: only when its node is a ride node in a
+/// rider state and owned by it, with its partner (if any) a ride node owned by that horse. `Err` names why not.
+fn linked_ride_module(base: usize, rider: usize) -> Result<(usize, i32), &'static str> {
     let Some((node, raw)) = node_of(base, rider) else { return Err("no ride node") };
     if !unseamless_core::motion::flip::rider_state(raw) {
         return Err("not linked to a horse");
@@ -1655,7 +1601,16 @@ fn request_ride_end(base: usize, rider: usize) -> Result<i32, &'static str> {
             return Err("the horse's ride node does not read as this ride's");
         }
     }
-    let module = peek::<usize>(peek::<usize>(rider + MODULES) + RIDE_MODULE);
+    Ok((peek::<usize>(peek::<usize>(rider + MODULES) + RIDE_MODULE), raw))
+}
+
+/// The game's own ride end for a remote rider copy still linked to its horse (F2): the end request the game's receive
+/// makes for a ride end with both copies active. `Err` names why not.
+fn request_ride_end(base: usize, rider: usize) -> Result<i32, &'static str> {
+    if !code_reads(base + RIDE_END_REQUEST_OFFSET, &RIDE_END_REQUEST_PROLOGUE) {
+        return Err("the ride end request does not read as charted");
+    }
+    let (module, raw) = linked_ride_module(base, rider)?;
     // SAFETY: the byte-checked one-byte setter the game's own 0x12 receive calls on a rider's ride module, game thread.
     unsafe { std::mem::transmute::<usize, extern "win64" fn(usize)>(base + RIDE_END_REQUEST_OFFSET)(module) };
     Ok(raw)
@@ -1853,23 +1808,65 @@ fn ride_ends(base: usize, wcm: usize, others: &[usize]) {
     }
 }
 
-// ---- docs/plans/2026-12-09/11-a-riding-partner-looks-right.md (PORT item 168) ---------------------------------------
+// ---- docs/plans/2026-12-28/09-a-partners-mount-plays-the-mount.md (PORT item 194) -------------------------------------
 //
-// Research (static analysis of 2.7.2.0, read-only): r1: the summon `0x14065ACB0` this module calls with its mount byte 0
-// (r9) places the horse, clears its backread and plays the horse's summon event (20000); it never touches the pending
-// pair (only its mount-byte path mounts, or stores the pair through `0x1403F76A0`). r3: the 0x12 receive tests both copies
-// active (`0x1403F2AE0`: +0x1C8 bit 4) and reads only the message's own fields (+0x4 and +0x10 the rider's and horse's
-// places, +0x1C and +0x20 their turns, +0x34, the kind +0x38); it keeps no pointer to the message and returns 1, so a kept
-// copy of those 0x3C bytes can be run through it again (its kind 3 path runs only for a rider node not in state 1 or 3).
-// r2 (what resolves the pending pair once the horse is active) was not found; the wait's lines say what happened.
+// Research (static analysis of 2.7.2.0, read-only). The summon `0x14065ACB0` with its mount byte 0 (r9) places the horse,
+// clears its backread and plays the horse's summon event (20000); it never reads the pending pair. The 0x12 receive tests
+// both copies active (`0x1403F2AE0`: +0x1C8 bit 4) and reads only the message's own fields (+0x4 and +0x10 the rider's and
+// horse's places, +0x1C and +0x20 their turns, +0x34, the kind +0x38), so a kept copy of those 0x3C bytes can be run through
+// it. With a copy asleep a kind 3 stores the pending pair (rider 5, horse 6), a kind 4 clears it, 5 and 6 do nothing; the
+// horse's activation step consumes the pair at once (`0x1404752F0` -> `0x140475990`): both in the saddle, no jump-on. The
+// horse sleeps only because its "ready" bit (`0x1404DB860`, tested by the activation `0x1403F8800`) waits for a permission
+// from its owner (packet 0x17 -> `0x1404DB980`: a handle and one authority byte); the game sets the same bit itself for a
+// character it generates, through `0x1404DF6A0`, which this module calls too. A finish asked for a rider in the saddle does
+// nothing (`0x140475720`: only from raw 3), and the ride module forgets every request at its next update.
+
+/// The game's "ready" setter `(the character sync, &p2p handle, authority)`: push rdi; sub rsp,40h; mov qword [rsp+20h],-2.
+/// Called, not hooked; it copies the handle and tests the index and the set itself.
+const READY_BIT_OFFSET: usize = 0x1_404d_f6a0 - 0x1_4000_0000;
+const READY_BIT_PROLOGUE: [u8; 15] = [0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF];
+/// WorldChrMan's character sync, and a character's p2p handle (8 bytes; its second word -1: none).
+const WCM_CHR_SYNC: usize = 0x1_e5e0;
+const CHR_P2P_HANDLE: usize = 0x70;
+/// The ride module's finish / dismount request `(module, dl)`: dl not 0 sets +0x19E (raw 3 -> 5 at its next update).
+const FINISH_REQUEST_OFFSET: usize = 0x1_4047_5190 - 0x1_4000_0000;
+const FINISH_REQUEST_PROLOGUE: [u8; 12] = [0x84, 0xD2, 0x74, 0x08, 0xC6, 0x81, 0x9E, 0x01, 0x00, 0x00, 0x01, 0xC3];
+/// The 0x12 receive's clear/store of the pending pair `(rider, horse, store)` (the receive's own call for a parked
+/// mount or end): mov r10,[rcx+18h]; xor eax,eax; test rdx,rdx; je (short). Read-only guard: called, not hooked.
+const PENDING_PAIR_OFFSET: usize = 0x1_403f_76a0 - 0x1_4000_0000;
+const PENDING_PAIR_PROLOGUE: [u8; 11] = [0x4C, 0x8B, 0x51, 0x18, 0x33, 0xC0, 0x48, 0x85, 0xD2, 0x74, 0x06];
+
+/// The four functions this spec calls read as charted (looked at once, at the hook's install).
+static MOUNT_CODE: OnceLock<bool> = OnceLock::new();
+
+fn mount_code_ok(base: usize) -> bool {
+    *MOUNT_CODE.get_or_init(|| {
+        let ok = code_reads(base + READY_BIT_OFFSET, &READY_BIT_PROLOGUE)
+            && code_reads(base + FINISH_SEND_OFFSET, &FINISH_SEND_PROLOGUE)
+            && code_reads(base + PENDING_PAIR_OFFSET, &PENDING_PAIR_PROLOGUE)
+            && code_reads(base + FINISH_REQUEST_OFFSET, &FINISH_REQUEST_PROLOGUE);
+        if !ok {
+            log::warn!("mount: one of the four ride functions reads differently - a partner's mount seats it at once, as in build 27");
+        }
+        ok
+    })
+}
+
+/// Live switch `mount_real_branch`, with the receive's hook in and the four functions as charted.
+fn mount_real_branch(base: usize) -> bool {
+    base != 0 && RIDE_MSG_HOOKED.load(Ordering::Relaxed) && crate::solo_rules::live_mount_real_branch() && mount_code_ok(base)
+}
 
 /// The bytes of a 0x12 message the receive reads (up to the kind at +0x38), as u32 words.
 const KEPT_WORDS: usize = 15;
-const KEPT_SLOTS: usize = 4;
+const KEPT_SLOTS: usize = 16;
+/// A kept message older than this when the frame takes it (left over from before a load or a session's end) is dropped.
+const KEPT_MAX: Duration = Duration::from_secs(2);
 
-/// One kept message (written by the hook, taken by the frame): `state` 0 free, 1 being written, 2 ready.
+/// One kept message (written by the hook, taken by the frame): `state` 0 free, 1 being written, 2 ready; `seq` its order.
 struct KeptSlot {
     state: AtomicU32,
+    seq: AtomicU32,
     rider: AtomicUsize,
     horse: AtomicUsize,
     kind: AtomicU32,
@@ -1881,6 +1878,7 @@ impl KeptSlot {
     const fn new() -> Self {
         Self {
             state: AtomicU32::new(0),
+            seq: AtomicU32::new(0),
             rider: AtomicUsize::new(0),
             horse: AtomicUsize::new(0),
             kind: AtomicU32::new(0),
@@ -1891,20 +1889,21 @@ impl KeptSlot {
 }
 
 static KEPT: [KeptSlot; KEPT_SLOTS] = [const { KeptSlot::new() }; KEPT_SLOTS];
+static KEPT_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Set while this module runs a kept message through the receive (its hook keeps nothing then).
 static REPLAYING: AtomicBool = AtomicBool::new(false);
-/// The mount-wait lines of a session.
-const MOUNT_LINES_MAX: u32 = 60;
+/// The riders with a kept mount, or kept messages behind it (0: none), for the hook.
+static WAITING: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+/// Mounts turned away because this game shows that ride already (since the last line).
+static MOUNTS_KNOWN: AtomicU32 = AtomicU32::new(0);
+/// The mount lines of a session.
+const MOUNT_LINES_MAX: u32 = 200;
 static MOUNT_LINES: AtomicU32 = AtomicU32::new(0);
 /// The ride trace lines of a session.
-const TRACE_LINES_MAX: u32 = 200;
+const TRACE_LINES_MAX: u32 = 300;
 static TRACE_LINES: AtomicU32 = AtomicU32::new(0);
 /// A rider's nodes are traced this long after a 0x12 message.
 const TRACE_FOR: Duration = Duration::from_secs(2);
-/// The 0x12 receive's clear/store of the pending pair `(rider, horse, store)` (the receive's own call for a parked
-/// mount or end): mov r10,[rcx+18h]; xor eax,eax; test rdx,rdx; je (short). Read-only guard: called, not hooked.
-const PENDING_PAIR_OFFSET: usize = 0x1_403f_76a0 - 0x1_4000_0000;
-const PENDING_PAIR_PROLOGUE: [u8; 11] = [0x4C, 0x8B, 0x51, 0x18, 0x33, 0xC0, 0x48, 0x85, 0xD2, 0x74, 0x06];
 
 /// From the hook (atomics only): a free slot takes the message's bytes.
 fn keep_ride_msg(rider: usize, horse: usize, kind: u8, msg: usize) {
@@ -1912,6 +1911,7 @@ fn keep_ride_msg(rider: usize, horse: usize, kind: u8, msg: usize) {
         if s.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
             continue;
         }
+        s.seq.store(KEPT_SEQ.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
         s.rider.store(rider, Ordering::Relaxed);
         s.horse.store(horse, Ordering::Relaxed);
         s.kind.store(u32::from(kind), Ordering::Relaxed);
@@ -1924,23 +1924,78 @@ fn keep_ride_msg(rider: usize, horse: usize, kind: u8, msg: usize) {
     }
 }
 
-/// A mount read while its horse copy was parked.
+/// A kept message as the frame takes it.
+struct Kept {
+    seq: u32,
+    rider: usize,
+    horse: usize,
+    kind: u8,
+    age: Duration,
+    words: [u32; KEPT_WORDS],
+}
+
+/// The messages kept since the last frame, in the order they came.
+fn take_kept() -> Vec<Kept> {
+    let mut kept = Vec::new();
+    for s in &KEPT {
+        if s.state.load(Ordering::Acquire) != 2 {
+            continue;
+        }
+        kept.push(Kept {
+            seq: s.seq.load(Ordering::Relaxed),
+            rider: s.rider.load(Ordering::Relaxed),
+            horse: s.horse.load(Ordering::Relaxed),
+            kind: s.kind.load(Ordering::Relaxed) as u8,
+            age: Duration::from_millis(crate::net_watch::mono_ms().saturating_sub(s.at_ms.load(Ordering::Relaxed))),
+            words: std::array::from_fn(|i| s.words[i].load(Ordering::Relaxed)),
+        });
+        s.state.store(0, Ordering::Release);
+    }
+    kept.sort_by_key(|k| k.seq);
+    kept
+}
+
+/// A mount read with a copy asleep.
 struct MountWait {
     rider: usize,
     horse: usize,
     handle: u64,
+    /// The load it was read in ([`load_tag`]): another one drops it.
+    load: u32,
     words: [u32; KEPT_WORDS],
     at: Instant,
-    /// A finish (kind 5) read during the wait: how long after the mount it came.
-    saddle_gap: Option<Duration>,
-    replayed: Option<Instant>,
+    already_riding: bool,
+    prepared: bool,
+    /// When the mount ran (or the game seated a partner who rode already); then only `later` is left to do.
+    run_at: Option<Instant>,
+    /// The ride's messages read meanwhile: kind, how long after the mount.
+    later: std::collections::VecDeque<(u8, Duration)>,
+}
+
+/// A kept mount that ran, watched until the rider sits.
+struct MountSeen {
+    rider: usize,
+    /// The mount's own time, and when it ran here.
+    mount: Instant,
+    run: Instant,
+    anim: (i32, u32),
+    /// The jump-on's time went back this long after the run (from, to, ms after the run): the event started it again.
+    cut: Option<(u32, u32, u128)>,
+}
+
+/// A remote rider in the jump-on.
+struct JumpOn {
+    since: Instant,
+    ended: bool,
+    asked: bool,
 }
 
 /// A rider's ride nodes traced after a 0x12 message.
 struct RideTrace {
     rider: usize,
     until: Instant,
-    last: (i32, i32, i32),
+    /// Rider node, horse node, rider animation, horse animation.
+    last: (i32, i32, i32, i32),
 }
 
 /// The ride node state of an active character, or -1.
@@ -1948,12 +2003,13 @@ fn node_raw(base: usize, chr: usize) -> i32 {
     node_of(base, chr).map_or(-1, |(_, raw)| raw)
 }
 
+/// A horse copy's current animation id, or -1 when it is not active.
+fn horse_anim(horse: usize) -> i32 {
+    if is_active(horse) { crate::partner_motion::anim_of_active(horse).0 } else { -1 }
+}
+
 /// Runs a kept message through the game's own 0x12 receive (game thread), with `kind` in place of its own.
-fn replay(base: usize, rider: usize, horse: usize, words: &[u32; KEPT_WORDS], kind: u8) -> bool {
-    // Only with this module's hook in place: its install checked the receive's bytes.
-    if !RIDE_MSG_HOOKED.load(Ordering::Relaxed) {
-        return false;
-    }
+fn replay(base: usize, rider: usize, horse: usize, words: &[u32; KEPT_WORDS], kind: u8) {
     #[repr(C, align(16))]
     struct Msg([u32; 16]);
     let mut m = Msg([0; 16]);
@@ -1961,138 +2017,299 @@ fn replay(base: usize, rider: usize, horse: usize, words: &[u32; KEPT_WORDS], ki
     // The kind is the low byte of word 14 (+0x38).
     m.0[14] = (m.0[14] & !0xff) | u32::from(kind);
     REPLAYING.store(true, Ordering::Relaxed);
-    // SAFETY: the game's own 0x12 receive (byte-checked at install, its hook in place), called on the game thread with
-    // the argument order the receive loop uses (rider copy, horse copy, message); both copies are this frame's (the rider
-    // in the player set, the horse its handle's lookup), and the message is a local copy of the fields it reads.
-    let ok = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize, *const Msg) -> u8>(base + RIDE_MSG_OFFSET)(rider, horse, &m) };
+    // SAFETY: the game's own 0x12 receive (byte-checked at install, its hook in place: [`mount_real_branch`]), called on the
+    // game thread with the argument order the receive loop uses (rider copy, horse copy, message); both copies are this
+    // frame's (the rider in the player set, the horse its handle's lookup), and the message is a local copy of the fields it
+    // reads.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize, *mut Msg) -> u8>(base + RIDE_MSG_OFFSET)(rider, horse, &mut m) };
     REPLAYING.store(false, Ordering::Relaxed);
-    ok != 0
 }
 
-/// The game's own pending-pair call: `store` true puts the pair back (what the receive does for a parked mount).
-fn pending_pair(base: usize, rider: usize, horse: usize, store: bool) -> bool {
-    if !code_reads(base + PENDING_PAIR_OFFSET, &PENDING_PAIR_PROLOGUE) {
-        return false;
+/// The game's own pending-pair call (its bytes were checked before any mount was kept): `store` true puts the pair back (what the receive does for a parked mount).
+fn pending_pair(base: usize, rider: usize, horse: usize, store: bool) {
+    // The setter reads the rider's ride data without a test when it clears.
+    if peek::<usize>(rider + 0x18) < 0x10000 || horse < 0x10000 {
+        return;
     }
-    // SAFETY: the byte-checked setter the game's 0x12 receive calls on the same two copies, on the game thread.
+    // SAFETY: the byte-checked setter ([`mount_real_branch`]) the game's 0x12 receive calls on the same two copies, on the
+    // game thread.
     unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize, u8)>(base + PENDING_PAIR_OFFSET)(rider, horse, u8::from(store)) };
-    true
+}
+
+/// Puts the pending pair of a waiting mount back on the copies there are now; false: they are gone, or another load.
+fn give_pair_back(base: usize, wcm: usize, others: &[usize], w: &MountWait, load: u32) -> bool {
+    let horse = if w.load == load && others.contains(&w.rider) { lookup_in(base, wcm, w.handle) } else { 0 };
+    if horse >= 0x10000 {
+        pending_pair(base, w.rider, horse, true);
+    }
+    horse >= 0x10000
+}
+
+/// Decision 1c: this horse copy's "ready" bit, as the owner's packet 0x17 sets it, with authority 0 (the horse is the
+/// partner's). Setting it again changes nothing.
+fn set_ready(base: usize, wcm: usize, horse: usize) {
+    let sync = peek::<usize>(wcm + WCM_CHR_SYNC);
+    let handle = peek::<u64>(horse + CHR_P2P_HANDLE);
+    if sync < 0x10000 || (handle >> 32) as u32 == u32::MAX {
+        return;
+    }
+    // SAFETY: the byte-checked setter ([`mount_real_branch`]) with the object and shapes of the game's own call for a
+    // character it generates (0x1404BC610), on a local copy of the handle, game thread.
+    unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, *const u64, u8)>(base + READY_BIT_OFFSET)(sync, &handle, 0) };
 }
 
 fn mount_line() -> bool {
-    take_line(&MOUNT_LINES, MOUNT_LINES_MAX, "horse_watch: mount wait lines")
+    take_line(&MOUNT_LINES, MOUNT_LINES_MAX, "horse_watch: mount lines")
 }
 
-/// Each frame (decision 2): the kept messages taken; each wait replayed once its horse is active (at most 1 s), its
-/// finish after its own gap; the build 25 order when the wait runs out.
-fn mount_waits(base: usize, wcm: usize, others: &[usize], state: &mut State) {
-    use unseamless_core::motion::flip::{self, MountStep};
-    let on = crate::solo_rules::live_mount_after_horse();
-    for s in &KEPT {
-        if s.state.load(Ordering::Acquire) != 2 {
+/// The session is over: nothing kept of any ride (the copies are gone).
+fn forget_rides() {
+    for w in &WAITING {
+        w.store(0, Ordering::Relaxed);
+    }
+    if let Ok(mut guard) = STATE.lock()
+        && let Some(state) = guard.as_mut()
+    {
+        state.mount_waits.clear();
+        state.finish_on_foot.clear();
+        state.mounts_seen.clear();
+        state.jump_ons.clear();
+        state.anchors.clear();
+    }
+}
+
+/// Each frame, before any summon (decision 1): the kept messages taken, each waiting mount one step on ([`flip::mount_plan`]),
+/// and the messages behind a mount that ran ([`flip::kept_step`]).
+fn mount_waits(base: usize, wcm: usize, others: &[usize], state: &mut State, load: u32) {
+    use unseamless_core::motion::flip::{self, KeptStep, MountPlan};
+    let on = mount_real_branch(base);
+    let State { mount_waits: waits, finish_on_foot, mounts_seen: seen, .. } = state;
+    let kept = take_kept();
+    if !on {
+        // Switched off in the middle of a wait: the pair goes back, build 27's way.
+        for w in waits.drain(..).filter(|w| w.prepared && !w.already_riding && w.run_at.is_none()) {
+            give_pair_back(base, wcm, others, &w, load);
+        }
+        finish_on_foot.clear();
+    }
+    finish_on_foot.retain(|r, t| others.contains(r) && t.elapsed() <= flip::ALREADY_RIDING);
+    for k in kept {
+        if !on || !others.contains(&k.rider) || k.age > KEPT_MAX {
             continue;
         }
-        let rider = s.rider.load(Ordering::Relaxed);
-        let horse = s.horse.load(Ordering::Relaxed);
-        let kind = s.kind.load(Ordering::Relaxed) as u8;
-        let age = Duration::from_millis(crate::net_watch::mono_ms().saturating_sub(s.at_ms.load(Ordering::Relaxed)));
-        let words: [u32; KEPT_WORDS] = std::array::from_fn(|i| s.words[i].load(Ordering::Relaxed));
-        s.state.store(0, Ordering::Release);
-        if !on || !others.contains(&rider) {
-            continue;
-        }
-        let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
-        if kind == flip::KIND_MOUNT {
-            let handle = peek::<u64>(peek::<usize>(rider + 0x580) + 0x950);
-            state.mount_waits.retain(|w| w.rider != rider);
-            state.mount_waits.push(MountWait { rider, horse, handle, words, at, saddle_gap: None, replayed: None });
-            if mount_line() {
-                log::info!(
-                    "horse_watch: mount_after_horse: rider {:#x} mounts with its horse {handle:#x} parked (rider {}, horse {}) - the mount waits for the horse",
-                    peek::<u64>(rider + 8),
-                    if is_active(rider) { "active" } else { "not active" },
-                    if is_active(horse) { "active" } else { "not active" }
-                );
-            }
-        } else if let Some(w) = state.mount_waits.iter_mut().find(|w| w.rider == rider && w.replayed.is_none()) {
-            w.saddle_gap = Some(at.saturating_duration_since(w.at));
+        let at = Instant::now().checked_sub(k.age).unwrap_or_else(Instant::now);
+        let waiting = waits.iter().position(|w| w.rider == k.rider);
+        if k.kind == flip::KIND_MOUNT {
+            // A new mount takes the place of the one waiting; a finish just before it says that the partner rode already.
+            let before = waiting.map(|i| waits.remove(i)).and_then(|w| {
+                w.later.back().filter(|(kind, _)| *kind == flip::KIND_SADDLED).map(|(_, gap)| w.at + *gap)
+            });
+            let finish = finish_on_foot.remove(&k.rider).or(before);
+            let already_riding = flip::already_riding(finish.map(|t| at.saturating_duration_since(t)), node_raw(base, k.rider));
+            let handle = peek::<u64>(peek::<usize>(k.rider + 0x580) + 0x950);
+            waits.push(MountWait {
+                rider: k.rider,
+                horse: k.horse,
+                handle,
+                load,
+                words: k.words,
+                at,
+                already_riding,
+                prepared: false,
+                run_at: None,
+                later: std::collections::VecDeque::new(),
+            });
+        } else if let Some(i) = waiting {
+            let w = &mut waits[i];
+            w.later.push_back((k.kind, at.saturating_duration_since(w.at)));
+        } else if k.kind == flip::KIND_SADDLED {
+            finish_on_foot.insert(k.rider, at);
         }
     }
-    let lookup = |handle: u64| lookup_in(base, wcm, handle);
-    state.mount_waits.retain_mut(|w| {
-        let present = others.contains(&w.rider) && lookup(w.handle) == w.horse;
-        if let Some(done) = w.replayed {
-            let Some(gap) = w.saddle_gap else { return false };
-            if !present {
-                return false;
-            }
-            if !flip::saddle_due(done.elapsed(), gap) {
-                return true;
-            }
-            let before = node_raw(base, w.rider);
-            let ok = replay(base, w.rider, w.horse, &w.words, flip::KIND_SADDLED);
-            if mount_line() {
-                log::info!(
-                    "horse_watch: mount_after_horse: rider {:#x} finish run {} ms after the replayed mount (rider node {before} -> {}; {})",
-                    peek::<u64>(w.rider + 8),
-                    done.elapsed().as_millis(),
-                    node_raw(base, w.rider),
-                    if ok { "done" } else { "the receive does not read as charted" }
-                );
+    let known = MOUNTS_KNOWN.swap(0, Ordering::Relaxed);
+    if known > 0 && mount_line() {
+        log::info!("mount: {known} mounts sent again for a partner this game already shows in the saddle - left as it is");
+    }
+    waits.retain_mut(|w| {
+        let present = w.load == load && others.contains(&w.rider) && lookup_in(base, wcm, w.handle) == w.horse;
+        if !present {
+            // The horse copy was made again meanwhile (the rider is still here): the new one gets the pair.
+            if w.prepared && !w.already_riding && w.run_at.is_none() && give_pair_back(base, wcm, others, w, load) && mount_line() {
+                log::info!("mount: pair put back - the horse copy was made again while the mount waited");
             }
             return false;
         }
         let rider_raw = node_raw(base, w.rider);
-        let linked = flip::rider_state(rider_raw);
-        let horse_active = present && is_active(w.horse) && peek::<u8>(w.horse + BACKREAD) == 0;
-        let step = flip::mount_wait_step(w.at.elapsed(), present, linked, horse_active);
+        if let Some(run) = w.run_at {
+            let head = w.later.front().copied();
+            match flip::kept_step(head, run.elapsed(), rider_raw) {
+                KeptStep::Wait => {}
+                KeptStep::Done => return false,
+                KeptStep::Skip => {
+                    w.later.pop_front();
+                }
+                KeptStep::Run(kind) => {
+                    replay(base, w.rider, w.horse, &w.words, kind);
+                    if head.is_some_and(|(k, _)| k == kind) {
+                        w.later.pop_front();
+                    }
+                    if mount_line() {
+                        log::info!("mount: kept kind {kind} run {} ms after the mount ran (rider node {rider_raw})", run.elapsed().as_millis());
+                    }
+                }
+            }
+            return !w.later.is_empty();
+        }
+        let awake = is_active(w.horse) && peek::<u8>(w.horse + BACKREAD) == 0;
+        let view = flip::MountView { present, rider_raw, ready: is_active(w.rider) && awake };
+        let kept = flip::MountKept {
+            since: w.at.elapsed(),
+            already_riding: w.already_riding,
+            prepared: w.prepared,
+            ended: w.later.iter().any(|(k, _)| matches!(*k, flip::KIND_END | flip::KIND_DISMOUNT)),
+        };
         let ms = w.at.elapsed().as_millis();
-        match step {
-            MountStep::Wait => true,
-            MountStep::Drop => {
-                if present && mount_line() {
+        match flip::mount_plan(&view, &kept) {
+            MountPlan::Prepare => {
+                if !w.already_riding {
+                    pending_pair(base, w.rider, w.horse, false);
+                }
+                w.prepared = true;
+                true
+            }
+            MountPlan::Wait => true,
+            MountPlan::Run => {
+                let horse_raw = node_raw(base, w.horse);
+                replay(base, w.rider, w.horse, &w.words, flip::KIND_MOUNT);
+                let (rider_now, horse_now) = (node_raw(base, w.rider), node_raw(base, w.horse));
+                let anim = crate::partner_motion::anim_of_active(w.rider);
+                let took = rider_now == flip::RIDER_MOUNTING;
+                if !took {
+                    // The receive did not take it: build 27's way, the game seats both.
+                    pending_pair(base, w.rider, w.horse, true);
+                }
+                if mount_line() {
                     log::info!(
-                        "horse_watch: mount_after_horse: rider {:#x} linked by the game {ms} ms after its mount, before the replay (rider node {rider_raw}, horse {}, horse node {})",
-                        peek::<u64>(w.rider + 8),
-                        if is_active(w.horse) { "active" } else { "parked" },
-                        node_raw(base, w.horse)
+                        "mount: horse active {ms} ms after kind 3, nodes {rider_raw} -> {rider_now} / {horse_raw} -> {horse_now}, rider animation {} ({} ms in){}",
+                        anim.0,
+                        anim.1,
+                        if took { "" } else { " - not taken, pair put back" }
                     );
+                }
+                let now = Instant::now();
+                w.run_at = Some(now);
+                if took {
+                    seen.retain(|s| s.rider != w.rider);
+                    seen.push(MountSeen { rider: w.rider, mount: w.at, run: now, anim, cut: None });
+                }
+                took && !w.later.is_empty()
+            }
+            MountPlan::Seated => {
+                if mount_line() {
+                    log::info!("mount: already riding - seated by the game ({ms} ms after kind 3)");
+                }
+                w.run_at = Some(Instant::now());
+                !w.later.is_empty()
+            }
+            MountPlan::PairBack => {
+                pending_pair(base, w.rider, w.horse, true);
+                if mount_line() {
+                    let horse = match (awake, peek::<u8>(w.horse + BACKREAD) != 0) {
+                        (true, _) => "active, its rider not",
+                        (_, true) => "parked",
+                        _ => "summoned, not active",
+                    };
+                    log::info!("mount: pair put back after 1 s (horse {horse})");
                 }
                 false
             }
-            MountStep::GiveUp => {
-                if mount_line() {
-                    log::info!(
-                        "horse_watch: mount_after_horse: rider {:#x}'s horse still parked {ms} ms after the mount - the game's own order (pending pair kept, rider pending {})",
-                        peek::<u64>(w.rider + 8),
-                        peek::<i32>(peek::<usize>(w.rider + 0x18) + 0x84)
-                    );
+            MountPlan::Drop => {
+                if (flip::rider_state(rider_raw) || w.already_riding) && mount_line() {
+                    log::info!("mount: kept mount dropped after {ms} ms (rider node {rider_raw}, horse {}, already riding {})", if awake { "active" } else { "asleep" }, w.already_riding);
                 }
                 false
-            }
-            MountStep::Replay => {
-                let horse_before = node_raw(base, w.horse);
-                let ok = replay(base, w.rider, w.horse, &w.words, flip::KIND_MOUNT);
-                // The mount ran through the receive: the pair it stored while the horse was parked is obsolete.
-                let cleared = ok && peek::<i32>(peek::<usize>(w.rider + 0x18) + 0x84) == 5 && pending_pair(base, w.rider, w.horse, false);
-                if mount_line() {
-                    log::info!(
-                        "horse_watch: mount_after_horse: rider {:#x}'s horse active {ms} ms after the mount - the kept mount run through the game's receive (rider node {rider_raw} -> {}, horse node {horse_before} -> {}; pending pair cleared {cleared}{})",
-                        peek::<u64>(w.rider + 8),
-                        node_raw(base, w.rider),
-                        node_raw(base, w.horse),
-                        if ok { "" } else { "; the receive does not read as charted" }
-                    );
-                }
-                w.replayed = Some(Instant::now());
-                ok && w.saddle_gap.is_some()
             }
         }
     });
+    for (i, slot) in WAITING.iter().enumerate() {
+        slot.store(waits.get(i).map_or(0, |w| w.rider), Ordering::Relaxed);
+    }
+}
+
+/// Each frame: a mount that ran here, until its rider sits: when that was, and whether the mount's event started the jump-on
+/// again (research R1: the rider's own animation messages play it already).
+fn mounts_seen(base: usize, others: &[usize], state: &mut State) {
+    use unseamless_core::motion::flip;
+    state.mounts_seen.retain_mut(|m| {
+        if !others.contains(&m.rider) || !is_active(m.rider) {
+            return false;
+        }
+        let raw = node_raw(base, m.rider);
+        let anim = crate::partner_motion::anim_of_active(m.rider);
+        if raw == flip::RIDER_MOUNTING && anim.0 == m.anim.0 && anim.1 + 50 < m.anim.1 && m.cut.is_none() {
+            m.cut = Some((m.anim.1, anim.1, m.run.elapsed().as_millis()));
+        }
+        if raw == flip::RIDER_MOUNTING && m.run.elapsed() < flip::JUMP_ON_MAX + Duration::from_secs(1) {
+            m.anim = anim;
+            return true;
+        }
+        if mount_line() {
+            log::info!(
+                "mount: {} {} ms after kind 3 (rider node {raw}), rider animation {} -> {}{}",
+                if raw == flip::RIDER_SEATED { "seated" } else { "jump-on over" },
+                m.mount.elapsed().as_millis(),
+                m.anim.0,
+                anim.0,
+                m.cut.map_or_else(String::new, |(a, b, ms)| format!("; the jump-on went back from {a} to {b} ms, {ms} ms after the run"))
+            );
+        }
+        false
+    });
+}
+
+/// Each frame (decision 2): a remote rider that hangs in the jump-on for [`flip::JUMP_ON_MAX`] with no end read is seated by
+/// the game's own finish request, once.
+fn jump_ons(base: usize, others: &[usize], state: &mut State) {
+    use unseamless_core::motion::flip;
+    if !mount_real_branch(base) {
+        state.jump_ons.clear();
+        return;
+    }
+    state.jump_ons.retain(|r, _| others.contains(r));
+    if let Ok(q) = RIDE_MSGS.try_lock() {
+        for m in q.iter().filter(|m| matches!(m.kind, flip::KIND_END | flip::KIND_DISMOUNT)) {
+            if let Some(j) = state.jump_ons.get_mut(&m.rider) {
+                j.ended = true;
+            }
+        }
+    }
+    for &rider in others {
+        if node_raw(base, rider) != flip::RIDER_MOUNTING {
+            state.jump_ons.remove(&rider);
+            continue;
+        }
+        let j = state.jump_ons.entry(rider).or_insert_with(|| JumpOn { since: Instant::now(), ended: false, asked: false });
+        if j.asked || !flip::jump_on_stuck(j.since.elapsed(), j.ended) {
+            continue;
+        }
+        j.asked = true;
+        let done = linked_ride_module(base, rider).map(|(module, _)| {
+            // SAFETY: the byte-checked setter ([`mount_real_branch`]) the game's own 0x12 receive calls for a finish, on this
+            // rider's own ride module, game thread.
+            unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, u8)>(base + FINISH_REQUEST_OFFSET)(module, 1) };
+        });
+        if mount_line() {
+            log::info!(
+                "mount: no finish {} ms into the jump-on - {}",
+                j.since.elapsed().as_millis(),
+                done.map_or_else(|why| format!("not finished ({why})"), |()| "finished by the game's own request".to_string())
+            );
+        }
+    }
 }
 
 /// Each frame: a remote rider's 0x12 messages (kind, since the previous kind, the horse's active bit, both nodes) and,
-/// for 2 s after each, every change of the two nodes and the rider's animation.
+/// for 2 s after each, every change of the two nodes and of the rider's and the horse's animation.
 fn ride_traces(base: usize, wcm: usize, others: &[usize], state: &mut State) {
     if !crate::solo_rules::live_copy_flip_watch() {
         state.traces.clear();
@@ -2111,9 +2328,10 @@ fn ride_traces(base: usize, wcm: usize, others: &[usize], state: &mut State) {
         let prev = state.last_kinds.insert(m.rider, (m.kind, m.at));
         let horse = horse_of(m.rider);
         let (rn, hn) = (node_raw(base, m.rider), node_raw(base, horse));
+        let horse_anim = horse_anim(horse);
         if take_line(&TRACE_LINES, TRACE_LINES_MAX, "horse_watch: ride trace lines") {
             log::info!(
-                "horse_watch: ride message kind {} from rider {:#x} ({}); horse {}, rider node {rn}, horse node {hn}, rider animation {}",
+                "horse_watch: ride message kind {} from rider {:#x} ({}); horse {}, rider node {rn}, horse node {hn}, rider animation {}, horse animation {horse_anim}",
                 m.kind,
                 peek::<u64>(m.rider + 8),
                 prev.map_or_else(|| "its first".to_string(), |(k, t)| format!("{} ms after kind {k}", m.at.saturating_duration_since(t).as_millis())),
@@ -2122,23 +2340,26 @@ fn ride_traces(base: usize, wcm: usize, others: &[usize], state: &mut State) {
             );
         }
         state.traces.retain(|t| t.rider != m.rider);
-        state.traces.push(RideTrace { rider: m.rider, until: Instant::now() + TRACE_FOR, last: (rn, hn, crate::partner_motion::anim_id(m.rider)) });
+        state.traces.push(RideTrace { rider: m.rider, until: Instant::now() + TRACE_FOR, last: (rn, hn, crate::partner_motion::anim_id(m.rider), horse_anim) });
     }
     state.traces.retain_mut(|t| {
         if !others.contains(&t.rider) || Instant::now() >= t.until {
             return false;
         }
-        let now = (node_raw(base, t.rider), node_raw(base, horse_of(t.rider)), crate::partner_motion::anim_id(t.rider));
+        let horse = horse_of(t.rider);
+        let now = (node_raw(base, t.rider), node_raw(base, horse), crate::partner_motion::anim_id(t.rider), horse_anim(horse));
         if now != t.last && take_line(&TRACE_LINES, TRACE_LINES_MAX, "horse_watch: ride trace lines") {
             log::info!(
-                "horse_watch: ride trace of rider {:#x}: rider node {} -> {}, horse node {} -> {}, rider animation {} -> {}",
+                "horse_watch: ride trace of rider {:#x}: rider node {} -> {}, horse node {} -> {}, rider animation {} -> {}, horse animation {} -> {}",
                 peek::<u64>(t.rider + 8),
                 t.last.0,
                 now.0,
                 t.last.1,
                 now.1,
                 t.last.2,
-                now.2
+                now.2,
+                t.last.3,
+                now.3
             );
         }
         t.last = now;
@@ -2146,24 +2367,115 @@ fn ride_traces(base: usize, wcm: usize, others: &[usize], state: &mut State) {
     });
 }
 
-/// Each frame: the remote riders in the saddle of an active horse copy (partner_motion's rider time base) and whether
-/// this game's own player is linked to its horse (enemy_sync's own-horse pace).
+/// Each frame: the remote riders in the saddle of an active horse copy (partner_motion's rider time base), the remote horses
+/// somebody is on (its horse rule), and whether this game's own player is linked to its horse (enemy_sync's own-horse pace).
 fn riders_for_motion(base: usize, wcm: usize, main: usize, others: &[usize]) {
-    OWN_CARRIED.store(unseamless_core::motion::flip::rider_state(node_raw(base, main)), Ordering::Relaxed);
+    use unseamless_core::motion::flip;
+    OWN_CARRIED.store(flip::rider_state(node_raw(base, main)), Ordering::Relaxed);
     let mut riders: Vec<(usize, u64)> = Vec::new();
+    let mut ridden: Vec<u64> = Vec::new();
     for &rider in others {
         let Some((node, raw)) = node_of(base, rider) else { continue };
-        if raw != NODE_SADDLED {
+        if !(flip::RIDER_MOUNTING..=NODE_DISMOUNTING).contains(&raw) {
             continue;
         }
         let pgd = peek::<usize>(rider + 0x580);
         let handle = if pgd >= 0x10000 { peek::<u64>(pgd + 0x950) } else { 0 };
         let horse = partner_of(base, node).unwrap_or_else(|| if handle != 0 { lookup_in(base, wcm, handle) } else { 0 });
         if horse >= 0x10000 && !parked(horse) {
-            riders.push((rider, peek::<u64>(horse + 8)));
+            ridden.push(peek::<u64>(horse + 8));
+            if raw == NODE_SADDLED {
+                riders.push((rider, peek::<u64>(horse + 8)));
+            }
         }
     }
     crate::partner_motion::set_riders(&riders);
+    crate::partner_motion::set_ridden(&ridden);
+}
+
+// ---- docs/plans/2026-12-28/10-the-ridden-horse-moves-without-jumps.md decision 4 (PORT item 195) ----------------------
+//
+// Research (static analysis of 2.7.2.0, read-only): R3: a player sample's place (+0x150) is made from its block id and the
+// place in that block through the game's own conversion (`0x14061F420`, in `0x1404EABC0` when the sample leaves the queue),
+// and the player chase stores it as its target (the Network manipulator's +0xE0): this game's own coordinates, whatever the
+// copy's +0x80 is. The 0x04 record's target is record + the copy's ChrIns +0x80 (`0x1403D4540`). +0x80 is set at a
+// character's creation (`0x1403F7340`; 0 for a horse) and changed only by the map's origin shift (`0x1403F7AB0`), which adds
+// the shift to it and to the other places the character keeps.
+
+/// One remote ride's anchor.
+struct AnchorRide {
+    horse: u64,
+    anchor: unseamless_core::motion::anchor::HorseAnchor,
+    /// The frame of the last look.
+    frame: u32,
+}
+
+/// The anchor lines a session (two a corrected ride).
+const ANCHOR_LINES_MAX: u32 = 60;
+static ANCHOR_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// Each frame (live switch `horse_anchor`): while a remote rider is on its active horse, the vector between where the pair
+/// stands and where the rider's own samples put it; a wrong origin of the horse copy is added to its +0x80 once.
+fn anchors(base: usize, others: &[usize], state: &mut State) {
+    use unseamless_core::motion::anchor::{AnchorNote, HorseAnchor};
+    use unseamless_core::motion::flip;
+    if !crate::solo_rules::live_horse_anchor() {
+        state.anchors.clear();
+        return;
+    }
+    state.anchors.retain(|r, _| others.contains(r));
+    for &rider in others {
+        let Some((node, raw)) = node_of(base, rider).filter(|(_, raw)| matches!(*raw, flip::RIDER_MOUNTING | flip::RIDER_SEATED)) else {
+            state.anchors.remove(&rider);
+            continue;
+        };
+        let Some(horse) = partner_of(base, node).filter(|h| !parked(*h)) else { continue };
+        let handle = peek::<u64>(horse + 8);
+        let ride = state.anchors.entry(rider).or_insert_with(|| AnchorRide { horse: handle, anchor: HorseAnchor::default(), frame: 0 });
+        if ride.horse != handle {
+            *ride = AnchorRide { horse: handle, anchor: HorseAnchor::default(), frame: 0 };
+        }
+        // Only a frame in which both got a new place: their targets then belong to the same moment and the same origin.
+        let Some((rider_to, horse_to, frame)) = crate::partner_motion::fresh_targets(rider, handle) else { continue };
+        if frame == ride.frame {
+            continue;
+        }
+        ride.frame = frame;
+        let (Some(r), Some(h)) = (crate::partner_motion::chr_position(rider), crate::partner_motion::chr_position(horse)) else { continue };
+        let d: [f32; 3] = std::array::from_fn(|i| rider_to[i] - (r[i] - h[i]) - horse_to[i]);
+        let line = || take_line(&ANCHOR_LINES, ANCHOR_LINES_MAX, "horse_watch: horse_anchor lines");
+        match ride.anchor.note(d, ride_clock(Instant::now())) {
+            AnchorNote::Quiet => {}
+            AnchorNote::Add { by, from } => {
+                for (i, v) in by.into_iter().enumerate() {
+                    let at = horse + CHUNK_POSITION + 4 * i;
+                    // SAFETY: the three floats of the origin of a live, active horse copy (its ride node's partner through the
+                    // game's own lookup this frame): the field the game's own origin shift adds to, on the game thread.
+                    unsafe { (at as *mut f32).write_volatile(peek::<f32>(at) + v) };
+                }
+                if line() {
+                    log::info!(
+                        "horse_anchor: a horse copy stood {from:.1} m from its rider's place - ({:.1}, {:.1}, {:.1}) added to its origin, now {} (rider node {raw})",
+                        by[0], by[1], by[2],
+                        pos_text(Some(std::array::from_fn(|i| peek::<f32>(horse + CHUNK_POSITION + 4 * i))))
+                    );
+                }
+            }
+            AnchorNote::Settled { from, to } => {
+                if line() {
+                    log::info!("horse_anchor: D {from:.1} -> {to:.1} m");
+                }
+            }
+            AnchorNote::NotOurs(m) => {
+                if line() {
+                    log::warn!(
+                        "horse_anchor: the pair stands {m:.1} m ({:.1}, {:.1}, {:.1}) from its rider's place, no shift of the origin - nothing changed",
+                        d[0], d[1], d[2]
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2202,11 +2514,13 @@ mod tests {
         );
     }
 
-    /// Spec 2026-12-09/11 decision 2: a kept message holds every field the receive reads (up to the kind byte at +0x38),
+    /// Spec 2026-12-28/09: a kept message holds every field the receive reads (up to the kind byte at +0x38),
     /// the replay puts the kind into that byte, and the pending-pair call is the receive's own (`0x1403F76A0`).
     #[test]
     fn a_kept_mount_holds_every_field_the_receive_reads() {
         const { assert!(KEPT_WORDS * 4 > RIDE_MSG_KIND && RIDE_MSG_KIND / 4 == 14) };
+        // One rider's re-send is three messages (finish, mount, finish), three times; several riders in one frame fit.
+        const { assert!(KEPT_SLOTS >= 12) };
         assert_eq!(PENDING_PAIR_OFFSET, 0x3F_76A0);
         assert_eq!(&PENDING_PAIR_PROLOGUE[..4], &[0x4C, 0x8B, 0x51, 0x18], "mov r10,[rcx+18h]: the rider's ride data");
         let word = 0x1122_3303u32;

@@ -97,7 +97,7 @@ fn file() -> Option<std::path::PathBuf> {
 }
 
 /// The loaded character's play time (milliseconds).
-fn play_now() -> Option<u32> {
+pub(super) fn play_now() -> Option<u32> {
     crate::sdk::with_instance::<GameDataMan, _>(|g| g.play_time)
 }
 

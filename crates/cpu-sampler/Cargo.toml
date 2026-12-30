@@ -1,0 +1,29 @@
+[package]
+name = "cpu-sampler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A small sampling CPU profiler for our own render-tuning DLL (own PC, offline / private co-op)."
+publish = false
+
+[lib]
+name = "cpu_sampler"
+
+[dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",                    # CreateThread / CreateEventW signatures
+    "Win32_System_Diagnostics_Debug",    # GetThreadContext, ReadProcessMemory
+    "Win32_System_Kernel",               # CONTEXT's dependencies
+    "Win32_System_LibraryLoader",        # the sampler thread's own module reference
+    "Win32_System_Memory",               # VirtualQuery
+    "Win32_System_Performance",          # QueryPerformanceCounter
+    "Win32_System_ProcessStatus",        # K32GetMappedFileNameW
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",   # QueryThreadCycleTime
+] }
+
+# A stand-in for the host DLL, to test loading and unloading.
+[[example]]
+name = "host_dll"
+crate-type = ["cdylib"]

@@ -15,6 +15,10 @@ static RECEIVED: Mutex<Vec<ProgressEvent>> = Mutex::new(Vec::new());
 /// take [`RECEIVED`] never see them and a full progress queue cannot drop one.
 static SESSION_RECEIVED: Mutex<Vec<ProgressEvent>> = Mutex::new(Vec::new());
 const MAX_QUEUED: usize = 512;
+
+/// Kind 72, a guest's distance start word (builds 26 and 27; docs/plans/2026-12-09/02): the host reads the guest's copy itself
+/// since build 29 (party_view.rs). Never sent; an older build's is dropped. The number is not used again.
+pub(crate) const KIND_DISTANCE_START_RETIRED: u8 = 72;
 const MAX_SESSION_QUEUED: usize = 32;
 
 /// The side-channel driver's thread (coop.rs sets it at the session loop's start): a parry claim or answer wakes it.

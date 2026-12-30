@@ -180,7 +180,8 @@ pub fn host_end_age(host_end: Option<Instant>, scene_started: Instant, now: Inst
 // ---- docs/plans/2026-12-09b/06: a scene that never starts, the trip home after Cleanup, the busy word ----
 
 /// The manager's "started" bit (+0x14C bit 0x2, the scene's own +0x130 bit 1): set from the 0x8f / 0xa3 states on; a
-/// scene still in its start (0x491 / 0x495) has bit 0 without it.
+/// scene still in its start (0x491 / 0x495) has bit 0 without it. So has one in its finish (0x601 / 0x621 / 0x401), which is
+/// why "it was seen" is what counts (PORT item 193: five finished scenes were closed as never started).
 pub const STARTED_BIT: u32 = 0x2;
 /// R5: a guest's scene still in its start is closed this long after the host's scene ended ...
 pub const R5_AFTER_END: Duration = Duration::from_millis(1500);
@@ -204,15 +205,17 @@ pub struct StartView {
     pub bits: u32,
     /// Since the scene was asked to play (bit 0 turned on).
     pub waiting: Duration,
+    /// [`STARTED_BIT`] was seen since this scene became the current one.
+    pub started_seen: bool,
     /// Since the host's scene ended, when that end came after this scene was asked to play.
     pub host_end_ago: Option<Duration>,
 }
 
-/// R5 (pure): whether a guest's scene that plays (bit 0) but has not started (no [`STARTED_BIT`]) is closed now. The
+/// R5 (pure): whether a guest's scene that plays (bit 0) but never started (no [`STARTED_BIT`] so far) is closed now. The
 /// host and a game alone never close one (their scene is the session's own). Live 2026-12-09: a normal start takes
 /// 0.5 - 0.7 s, the stalled one sat at 0x495 until the link dropped 11.7 s later.
 pub fn start_stalled(v: StartView) -> Option<Close> {
-    if v.role != Role::Client || v.bits & 1 == 0 || v.bits & STARTED_BIT != 0 {
+    if v.role != Role::Client || v.bits & 1 == 0 || v.started_seen || v.bits & STARTED_BIT != 0 {
         return None;
     }
     if v.host_end_ago.is_some_and(|d| d >= R5_AFTER_END) {
@@ -222,6 +225,14 @@ pub fn start_stalled(v: StartView) -> Option<Close> {
     } else {
         None
     }
+}
+
+/// A guest's finished scene that waits for the end of the host's is let go after this long.
+pub const FINISH_WAIT_MAX: Duration = Duration::from_secs(10);
+
+/// Whether a finish wait is released (pure): the scene (its +0xBC in `flags`) still waits for the end word, `waited` long.
+pub fn finish_release(flags: u32, waited: Duration) -> bool {
+    crate::own_scene::waits_for_end(flags) && waited >= FINISH_WAIT_MAX
 }
 
 /// The trip-home watch: a load sitting in Finish (step 19) with no MsbLoad for this long gets a probe line a second ...
@@ -392,7 +403,7 @@ mod tests {
     }
 
     fn view(role: Role, bits: u32, waiting_ms: u64, end_ms: Option<u64>) -> StartView {
-        StartView { role, bits, waiting: Duration::from_millis(waiting_ms), host_end_ago: end_ms.map(Duration::from_millis) }
+        StartView { role, bits, waiting: Duration::from_millis(waiting_ms), started_seen: false, host_end_ago: end_ms.map(Duration::from_millis) }
     }
 
     #[test]
@@ -410,6 +421,25 @@ mod tests {
         assert_eq!(start_stalled(view(Role::Host, 0x495, 9000, Some(5000))), None);
         assert_eq!(start_stalled(view(Role::Alone, 0x495, 9000, None)), None);
         assert_eq!(start_stalled(view(Role::Client, 0x494, 9000, Some(5000))), None);
+    }
+
+    /// 2026-12-10, the guest, five times: a scene that had played (0x8f, 0xa3) and stood in its finish was aborted with "The
+    /// scene was skipped to keep you connected".
+    #[test]
+    fn a_started_scene_is_never_a_start_stall() {
+        for bits in [0x601, 0x621, 0x401] {
+            let v = StartView { started_seen: true, ..view(Role::Client, bits, 22_700, Some(7_900)) };
+            assert_eq!(start_stalled(v), None, "{bits:#x}");
+            assert!(start_stalled(StartView { started_seen: false, ..v }).is_some(), "the old test closed it");
+        }
+    }
+
+    #[test]
+    fn a_finish_wait_is_released_after_10_s() {
+        assert!(!finish_release(0x34, s(9_900)));
+        assert!(finish_release(0x34, s(10_000)));
+        assert!(!finish_release(0x74, s(60_000)), "the end word came");
+        assert!(!finish_release(0x04, s(60_000)), "it does not wait");
     }
 
     #[test]

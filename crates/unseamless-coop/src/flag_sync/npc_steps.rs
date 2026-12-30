@@ -13,6 +13,12 @@
 //!
 //! A guest's own world gets the step too, offs included, at the same moment (home-world setter, as for world changes).
 //! Offs are held for up to two frames so their "on" can claim them; offs that no step claims are shared as before.
+//!
+//! A frame is judged once, at its end ([`net_frame`], docs/plans/2026-12-28/13 Review): a step script that starts again walks
+//! through the earlier steps of its group in one frame before it stands on the current one (H 2026-12-10 23:11:34.699: 3191 off,
+//! 3187 on, 3187 off, 3191 on). What counts is where the group stood before the frame and where it stands after it.
+
+use unseamless_core::flag_flutter::{Flutter, Say};
 
 use super::*;
 
@@ -265,6 +271,7 @@ struct Run {
     frame: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Off {
     id: u32,
     frame: u32,
@@ -273,6 +280,28 @@ struct Off {
     story: bool,
     /// Written into this guest's own world then.
     home: bool,
+    /// A networked map flag's off (flag_sync's `networked_now`): sent when no step takes it.
+    networked: bool,
+}
+
+/// A flag that turned on in this frame, with the step it made (None: a lone flag).
+#[derive(Clone, Debug)]
+struct Pending {
+    new: u32,
+    step: Option<Step>,
+    /// A guest's own world takes it.
+    home: bool,
+    /// A map-block flag: its step waits for the settle.
+    map: bool,
+    /// The held offs it claimed.
+    taken: Vec<Off>,
+}
+
+/// What a frame's changes came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Net {
+    Step { step: Step, home: bool, map: bool },
+    Lone { id: u32, home: bool, map: bool },
 }
 
 #[derive(Default)]
@@ -280,8 +309,12 @@ struct Buf {
     run: Option<Run>,
     ranges: Vec<(u32, u32, u32)>,
     offs: Vec<Off>,
-    /// Steps to send at the frame's end, and whether a guest's own world takes them.
-    out: Vec<(Step, bool)>,
+    /// The flags turned on in this frame, judged at its end.
+    out: Vec<Pending>,
+    /// How each flag this game changed in this frame read before the first change.
+    before: HashMap<u32, bool>,
+    /// Lone story flags that flip without end.
+    flutter: Flutter,
     /// Map-block steps waiting for their flag to settle (flag_sync's `WORLD_SETTLE`).
     settling: HashMap<u32, (Step, std::time::Instant)>,
     learned: Option<HashSet<(u32, u32)>>,
@@ -385,6 +418,16 @@ pub(super) fn see_call(r: &Registers) {
 /// A shareable flag turned off (after_set): held for the frame and the next so a step's "on" can take it. Returns
 /// false when steps are off (the caller shares it as before).
 pub(super) fn hold_off(id: u32, ret: usize, story: bool, home: bool) -> bool {
+    hold(id, ret, story, home, false)
+}
+
+/// A networked map flag the batch setter turned off outside a known group: the batch may still be the first half of a step,
+/// so it is held like any other off, and sent when no step took it. False when steps are off (the caller sends it).
+pub(super) fn hold_networked_off(id: u32, ret: usize) -> bool {
+    hold(id, ret, false, false, true)
+}
+
+fn hold(id: u32, ret: usize, story: bool, home: bool, networked: bool) -> bool {
     if !live() {
         return false;
     }
@@ -394,9 +437,27 @@ pub(super) fn hold_off(id: u32, ret: usize, story: bool, home: bool) -> bool {
             Some(run) if run.ret == ret && run.lo <= id && id <= run.hi => Some((run.lo, run.hi)),
             _ => None,
         };
-        b.offs.push(Off { id, frame, range, story, home });
+        b.offs.push(Off { id, frame, range, story, home, networked });
     })
     .is_some()
+}
+
+/// This game changed `id`, which read `old` until now (flag_sync's setter hook, before any share decision).
+pub(super) fn changed(id: u32, old: bool) {
+    if live() {
+        let _ = with_buf(|b| *b.before.entry(id).or_insert(old));
+    }
+}
+
+/// Whether `id` belongs to a known or learned group of flags of which one is on at a time.
+pub(super) fn grouped(id: u32) -> bool {
+    live() && with_buf(|b| smallest(KNOWN_GROUPS.iter().copied().chain(learned(b).iter().copied()), id).is_some()).unwrap_or(false)
+}
+
+/// Whether a batch cleared a range that holds `id` in this frame or the last: its on makes a step.
+pub(super) fn in_batch(id: u32) -> bool {
+    let frame = FRAME.load(Ordering::Relaxed);
+    live() && with_buf(|b| b.ranges.iter().any(|r| frame.wrapping_sub(r.2) <= 1 && r.0 <= id && id <= r.1)).unwrap_or(false)
 }
 
 /// This module's frame count (bumped by [`tick`]): "the same frame" for flag_sync's re-assert test (docs/plans/
@@ -411,8 +472,8 @@ pub(super) fn drop_off(id: u32) {
     let _ = with_buf(|b| b.offs.retain(|o| o.id != id));
 }
 
-/// A shareable flag turned on (after_set). A story flag: true when it made a step (sent at the frame's end instead of
-/// the flag). A map-block flag (`map`): its step waits with it for the settle.
+/// A shareable flag turned on (after_set). A story flag: true, it goes out at the frame's end, alone or as a step (false when
+/// steps are off: the caller shares it as before). A map-block flag (`map`): its step waits with it for the settle.
 pub(super) fn step_on(new: u32, map: bool, home: bool) -> bool {
     if !live() {
         return false;
@@ -423,37 +484,99 @@ pub(super) fn step_on(new: u32, map: bool, home: bool) -> bool {
         let offs: Vec<(u32, Option<(u32, u32)>)> = b.offs.iter().map(|o| (o.id, o.range)).collect();
         let known: Vec<(u32, u32)> = KNOWN_GROUPS.iter().copied().chain(learned(b).iter().copied()).collect();
         let (step, taken) = form(new, &ranges, &offs, |id| smallest(known.iter().copied(), id), flag_value);
-        let mut i = 0;
-        b.offs.retain(|_| {
-            let keep = !taken.contains(&i);
-            i += 1;
-            keep
-        });
-        let Some(step) = step else {
-            return false;
-        };
-        if step.mode == b'b' {
+        let (mut claimed, mut left) = (Vec::new(), Vec::new());
+        for (i, off) in std::mem::take(&mut b.offs).into_iter().enumerate() {
+            if taken.contains(&i) { claimed.push(off) } else { left.push(off) }
+        }
+        b.offs = left;
+        if let Some(step) = step.as_ref().filter(|s| s.mode == b'b') {
             learn(b, step.lo, step.hi);
         }
-        if map {
-            b.settling.insert(new, (step, std::time::Instant::now()));
-        } else {
-            b.out.push((step, home));
+        // A lone map flag waits in flag_sync's own list.
+        if step.is_some() || !map {
+            b.out.push(Pending { new, step, home, map, taken: claimed });
         }
         true
     })
     .unwrap_or(false)
 }
 
+/// Judge a frame once (pure): the steps and flags that go out, and the held offs that are nobody's after all. `before`: how each
+/// flag changed in the frame read before it; `now`: how it reads at the frame's end. Changes that touch the same flag are one
+/// walk: it is sent as one step from where the group stood to where it stands, and not at all when that is the same place.
+fn net_frame(out: Vec<Pending>, before: &HashMap<u32, bool>, now: impl Fn(u32) -> Option<bool>) -> (Vec<Net>, Vec<Off>) {
+    let mut walks: Vec<(HashSet<u32>, Vec<Pending>)> = Vec::new();
+    for p in out {
+        let mut ids: HashSet<u32> = p.taken.iter().map(|o| o.id).chain(std::iter::once(p.new)).collect();
+        let mut all = Vec::new();
+        let mut k = 0;
+        while k < walks.len() {
+            if walks[k].1[0].map == p.map && !walks[k].0.is_disjoint(&ids) {
+                let (more, earlier) = walks.remove(k);
+                ids.extend(more);
+                all.extend(earlier);
+            } else {
+                k += 1;
+            }
+        }
+        all.push(p);
+        walks.push((ids, all));
+    }
+    let (mut sent, mut back) = (Vec::new(), Vec::new());
+    for (_, walk) in walks {
+        // A flag that came on in this frame and went off again was never a place the group stood at.
+        // (Unless its "on" went out at once, as a networked flag's does: then its off goes out too.)
+        let left = |o: &Off| now(o.id) != Some(true) && (o.networked || before.get(&o.id) != Some(&false));
+        let last = walk.iter().rfind(|p| now(p.new) != Some(false) && before.get(&p.new) != Some(&true)).cloned();
+        let ranges: Vec<Step> = walk.iter().filter_map(|p| p.step.clone()).filter(Step::ranged).collect();
+        let claimed: Vec<Off> = walk.into_iter().flat_map(|p| p.taken).collect();
+        let Some(Pending { new, step, home, map, .. }) = last else {
+            back.extend(claimed.into_iter().filter(left));
+            continue;
+        };
+        let mut old: Vec<u32> = claimed.iter().filter(|o| o.id != new && left(o)).map(|o| o.id).collect();
+        old.sort_unstable();
+        old.dedup();
+        sent.push(match step.and_then(|step| widened(step, &ranges, old)) {
+            Some(step) => Net::Step { step, home, map },
+            None => Net::Lone { id: new, home, map },
+        });
+    }
+    (sent, back)
+}
+
+/// The last step of a walk with the flags the whole walk left: its own range where that holds them all, else the widest of the
+/// walk's ranges, else just the flags. None: it left none and has no range, a lone flag.
+fn widened(last: Step, ranges: &[Step], old: Vec<u32>) -> Option<Step> {
+    let mut wide: Vec<&Step> = ranges.iter().collect();
+    wide.sort_by_key(|s| std::cmp::Reverse(s.hi - s.lo));
+    let fits = |s: &&Step| s.ranged() && old.iter().chain([&last.new]).all(|id| (s.lo..=s.hi).contains(id));
+    let from = std::iter::once(&last).chain(wide).find(fits).map(|s| (s.mode, s.lo, s.hi));
+    match from {
+        Some((mode, lo, hi)) => Some(Step { mode, lo, hi, old, new: last.new }),
+        None if old.is_empty() => None,
+        None => Some(Step { mode: b'x', lo: 0, hi: 0, old, new: last.new }),
+    }
+}
+
 /// A map-block flag that settled: its step, if it made one.
 pub(super) fn settled(id: u32) -> Option<Step> {
-    with_buf(|b| b.settling.remove(&id).map(|(s, _)| s)).flatten()
+    with_buf(|b| {
+        // One that goes before its frame is over (flag_sync's `deed_flags_now`).
+        let fresh = b.out.iter().position(|p| p.map && p.new == id).and_then(|k| b.out.remove(k).step);
+        b.settling.remove(&id).map(|(s, _)| s).or(fresh)
+    })
+    .flatten()
 }
 
 /// The session is over: every map-block step still waiting to settle is dropped (flag_sync names them in its log;
 /// nothing younger than the settle time is carried). Each flag with its age.
 pub(super) fn drop_settling() -> Vec<(u32, std::time::Duration)> {
-    with_buf(|b| std::mem::take(&mut b.settling).into_iter().map(|(id, (_, t))| (id, t.elapsed())).collect()).unwrap_or_default()
+    with_buf(|b| {
+        b.flutter.clear();
+        std::mem::take(&mut b.settling).into_iter().map(|(id, (_, t))| (id, t.elapsed())).collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Send a settled map-block step: offs turned on again since are left out; none left (and no range) = a lone flag.
@@ -479,11 +602,51 @@ fn send(step: &Step, home: bool) {
     }
 }
 
-/// Per frame (flag_sync's tick, first): steps made this frame are sent; offs no step took within two frames are
+/// Now, in ms since the first call.
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// A story flag that is part of no step, on or off, unless it flips without end ([`Flutter`]).
+fn send_lone(id: u32, on: bool, home: bool) {
+    let said = with_buf(|b| b.flutter.change(id, now_ms())).unwrap_or(Say::Send);
+    match said {
+        Say::Send => share_lone(id, on, home),
+        Say::HeldFirst => log::info!("flag_sync: flag {id} flips without end - held until it is quiet, then its last state is shared"),
+        Say::Held => {}
+    }
+}
+
+fn share_lone(id: u32, on: bool, home: bool) {
+    crate::progress::report(if on { KIND_STORY } else { KIND_STORY_OFF }, id, own_name());
+    // (An NPC's block goes home as a step only: owner's rule 3.)
+    if home && keep_for_own_world(id) {
+        home_write(id, on);
+    }
+}
+
+/// Per frame (flag_sync's tick, first): what came on in this frame is judged and sent; offs no step took within two frames are
 /// shared as before.
 pub(super) fn tick() {
     let frame = FRAME.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let Some((due, out)) = with_buf(|b| {
+    let Some((due, out, quiet)) = with_buf(|b| {
+        let before = std::mem::take(&mut b.before);
+        let (out, back) = net_frame(std::mem::take(&mut b.out), &before, flag_value);
+        // An off of a flag that was off before the frame, too: nothing changed (a networked one's "on" went out at once).
+        b.offs.retain(|o| o.networked || o.frame != frame.wrapping_sub(1) || before.get(&o.id) != Some(&false));
+        b.offs.extend(back);
+        let mut now = Vec::new();
+        for net in out {
+            match net {
+                Net::Step { step, map: true, .. } => {
+                    b.settling.insert(step.new, (step, std::time::Instant::now()));
+                }
+                // It waits in flag_sync's own list.
+                Net::Lone { map: true, .. } => {}
+                net => now.push(net),
+            }
+        }
         let (due, keep): (Vec<Off>, Vec<Off>) = std::mem::take(&mut b.offs).into_iter().partition(|o| frame.wrapping_sub(o.frame) >= 2);
         b.offs = keep;
         b.ranges.retain(|r| frame.wrapping_sub(r.2) <= 1);
@@ -491,20 +654,29 @@ pub(super) fn tick() {
             b.run = None;
         }
         b.settling.retain(|_, (_, t)| t.elapsed() < std::time::Duration::from_secs(120));
-        (due, std::mem::take(&mut b.out))
+        (due, now, b.flutter.quiet(now_ms()))
     }) else {
         return;
     };
     for off in due {
+        if off.networked && flag_value(off.id) == Some(false) {
+            send_networked(off.id, false);
+        }
         if off.story {
-            crate::progress::report(KIND_STORY_OFF, off.id, own_name());
-            if off.home {
-                home_write(off.id, false);
-            }
+            send_lone(off.id, false, off.home);
         }
     }
-    for (step, home) in out {
-        send(&step, home);
+    for net in out {
+        match net {
+            Net::Step { step, home, .. } => send(&step, home),
+            Net::Lone { id, home, .. } => send_lone(id, true, home),
+        }
+    }
+    for id in quiet {
+        if let Some(on) = flag_value(id).filter(|_| in_session()) {
+            log::info!("flag_sync: flag {id} is quiet again - shared as it is, {}", on_off(on));
+            share_lone(id, on, settled_in_world());
+        }
     }
 }
 
@@ -540,7 +712,7 @@ pub(super) fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState
     // A step holding a flag that is each player's own (a personal item-flag group, a per-player shop flag): a new
     // build never sends one (its story and map arms leave these flags out); this is for an older peer.
     if switch_on(Live::MapFlagsOnly)
-        && step.ids().any(|id| crate::solo_feel::personal_flag(id) || with_tables(|t| t.per_player.contains(&id)).unwrap_or(false))
+        && step.ids().any(|id| crate::solo_feel::personal_flag(id) || own_thing(id).is_some() || whose(id).is_some_and(Whose::is_own))
     {
         if STEP_LOGS.fetch_add(1, Ordering::Relaxed) < STEP_LOG_MAX {
             log::info!("flag_sync: step {} from {who} refused — a flag of it is each player's own", step.describe());
@@ -555,8 +727,13 @@ pub(super) fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState
         log::info!("flag_sync: NPC step {} from {who} not applied — the main story goes host -> guest only", step.describe());
         return;
     }
-    if !step.npc() && step.ids().any(is_transient) {
+    // Spec 2026-12-28/13 decision 3: a step carries its offs, so it is never "temporary" (with `story_flags_kept` off: this
+    // game's learned list still refuses it).
+    if !step.npc() && step.ids().any(never_shared) {
         log::info!("flag_sync: step {} from {who} not applied — a flag of it is temporary state", step.describe());
+        return;
+    }
+    if !step.npc() && lobby == Some(LobbyState::Client) && step.ids().any(crate::temp_life::refuse) {
         return;
     }
     let verbose = STEP_LOGS.fetch_add(1, Ordering::Relaxed) < STEP_LOG_MAX;
@@ -678,6 +855,129 @@ mod tests {
         let mut s = state.borrow().clone();
         s.sort_unstable();
         assert_eq!(s, vec![3427, 3430]);
+    }
+
+    /// One frame's setter calls, played the way the hook sees them: `batch`: the group the event scripts' batch setter clears.
+    struct Play {
+        on: HashSet<u32>,
+        before: HashMap<u32, bool>,
+        ranges: Vec<(u32, u32)>,
+        offs: Vec<Off>,
+        out: Vec<Pending>,
+        cleared: HashSet<u32>,
+    }
+
+    impl Play {
+        fn new(on: &[u32]) -> Play {
+            let on = on.iter().copied().collect();
+            Play { on, before: HashMap::new(), ranges: vec![], offs: vec![], out: vec![], cleared: HashSet::new() }
+        }
+
+        fn batch(&mut self, lo: u32, hi: u32) -> &mut Play {
+            self.ranges.push((lo, hi));
+            for id in lo..=hi {
+                if self.on.remove(&id) {
+                    self.before.entry(id).or_insert(true);
+                    self.cleared.insert(id);
+                    self.offs.push(Off { id, frame: 1, range: Some((lo, hi)), story: true, home: true, networked: false });
+                }
+            }
+            self
+        }
+
+        fn off(&mut self, id: u32) -> &mut Play {
+            if self.on.remove(&id) {
+                self.before.entry(id).or_insert(true);
+                self.offs.push(Off { id, frame: 1, range: None, story: true, home: true, networked: false });
+            }
+            self
+        }
+
+        fn on(&mut self, new: u32) -> &mut Play {
+            if !self.on.insert(new) {
+                return self;
+            }
+            self.before.entry(new).or_insert(false);
+            // flag_sync's `note_on`: the batch cleared this very flag in the same frame.
+            if self.cleared.remove(&new) {
+                self.offs.retain(|o| o.id != new);
+                return self;
+            }
+            let offs: Vec<(u32, Option<(u32, u32)>)> = self.offs.iter().map(|o| (o.id, o.range)).collect();
+            let (step, taken) = form(new, &self.ranges, &offs, known, |id| Some(self.on.contains(&id)));
+            let (mut claimed, mut left) = (vec![], vec![]);
+            for (i, off) in std::mem::take(&mut self.offs).into_iter().enumerate() {
+                if taken.contains(&i) { claimed.push(off) } else { left.push(off) }
+            }
+            self.offs = left;
+            self.out.push(Pending { new, step, home: true, map: false, taken: claimed });
+            self
+        }
+
+        /// What is sent, and the offs still held after the frame.
+        fn end(&mut self) -> (Vec<Net>, Vec<u32>) {
+            let (net, back) = net_frame(std::mem::take(&mut self.out), &self.before, |id| Some(self.on.contains(&id)));
+            self.offs.retain(|o| self.before.get(&o.id) != Some(&false));
+            self.offs.extend(back);
+            (net, self.offs.iter().map(|o| o.id).collect())
+        }
+    }
+
+    fn step(mode: u8, lo: u32, hi: u32, old: &[u32], new: u32) -> Net {
+        Net::Step { step: Step { mode, lo, hi, old: old.to_vec(), new }, home: true, map: false }
+    }
+
+    /// Host log 2026-12-10 23:11:34.699 and 2026-12-02 05:08:09: the script starts again and lands where it stood.
+    #[test]
+    fn a_walk_that_ends_where_it_began_sends_nothing() {
+        for (lo, hi, at, through) in [(3185, 3197, 3191, 3187), (3745, 3757, 3746, 3745)] {
+            let mut p = Play::new(&[at]);
+            p.batch(lo, hi).on(through).batch(lo, hi).on(at);
+            assert_eq!(p.end(), (vec![], vec![]), "{at}");
+        }
+        // The same when the scripts clear one flag at a time.
+        let mut p = Play::new(&[3191]);
+        p.off(3191).on(3187).off(3187).on(3191);
+        assert_eq!(p.end(), (vec![], vec![]));
+        // The plain re-assert of one frame.
+        let mut p = Play::new(&[3187]);
+        p.batch(3185, 3197).on(3187);
+        assert_eq!(p.end(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_walk_that_moves_on_is_one_step_from_the_first_to_the_last() {
+        let mut p = Play::new(&[3185]);
+        p.batch(3185, 3197).on(3187).batch(3185, 3197).on(3191);
+        assert_eq!(p.end(), (vec![step(b'b', 3185, 3197, &[3185], 3191)], vec![]));
+        // Three places in one frame, and another NPC's step next to it.
+        let mut p = Play::new(&[3185, 3426]);
+        p.batch(3185, 3197).on(3187).batch(3425, 3437).on(3427).batch(3185, 3197).on(3189).batch(3185, 3197).on(3191);
+        let (net, held) = p.end();
+        assert_eq!(net, vec![step(b'b', 3425, 3437, &[3426], 3427), step(b'b', 3185, 3197, &[3185], 3191)]);
+        assert!(held.is_empty());
+        // One move: as before.
+        let mut p = Play::new(&[3185]);
+        p.batch(3185, 3197).on(3187);
+        assert_eq!(p.end(), (vec![step(b'b', 3185, 3197, &[3185], 3187)], vec![]));
+    }
+
+    #[test]
+    fn a_group_left_empty_keeps_its_off_for_the_next_frame() {
+        let mut p = Play::new(&[3185]);
+        p.batch(3185, 3197).on(3187).batch(3185, 3197);
+        assert_eq!(p.end(), (vec![], vec![3185]), "3187 was never a place it stood at");
+    }
+
+    /// Flags in no group: 4893 is cleared and set again by a script that starts again; 4899 comes on and goes off in one frame.
+    #[test]
+    fn a_lone_flag_goes_out_when_the_frame_changed_it() {
+        let mut p = Play::new(&[4893]);
+        p.off(4893).on(4893).on(4899).off(4899).on(4901);
+        assert_eq!(p.end(), (vec![Net::Lone { id: 4901, home: true, map: false }], vec![]));
+        let mut p = Play::new(&[4893]);
+        p.off(4893);
+        assert_eq!(p.end(), (vec![], vec![4893]));
     }
 
     #[test]

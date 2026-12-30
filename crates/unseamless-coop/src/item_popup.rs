@@ -27,7 +27,8 @@
 //!   once the list is empty (`0x14077B5DD`; the manager's teardown `0x14077AD70` clears it too). What the handed-out
 //!   entry opens is not charted. So the queue and +0x19C are the game's own "one item pop-up at a time" state, and the
 //!   probes below log them with the hold bit: a queue that stays full while a pop-up sticks, or a hold bit left set,
-//!   names the cause in the next run.
+//!   names the cause in the next run. (It did: `0x140A673D0` is the action-button manager's query for row 4400, refused
+//!   while the going-home lock is on; leave_lock.rs, PORT item 187.)
 //!
 //! What ships (live switch `item_dialog_watch`, log only):
 //! - P1, every item-lot award on a session game (flag_sync's award hook): the lot, its mode arguments, the caller's rva,
@@ -760,7 +761,7 @@ pub fn install(base: usize) {
         log::info!("items: the item dialog and popup menu landmarks match; probes ready (live switch item_dialog_watch)");
     }
     log::info!(
-        "items: award_one_at_a_time is reserved (switch {}, it gates nothing): not built in build 24 - the item dialog handle (MapItemMan+0x90) opens only for a give with a leftover, so it cannot tell a reward pop-up is up (PORT item 131)",
+        "items: award_one_at_a_time is reserved (switch {}, it gates nothing): the stuck pop-up was the going-home button lock, answered by kept_guest_prompts (PORT items 131 and 187)",
         if crate::solo_rules::live(crate::solo_rules::Live::AwardOneAtATime) { "on" } else { "off" }
     );
 }

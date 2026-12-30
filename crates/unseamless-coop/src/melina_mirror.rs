@@ -1881,7 +1881,7 @@ mod tests {
             KIND_MELINA_HIDE,
             crate::solo_rules::KIND_REST_STORY,
             crate::solo_rules::KIND_REST_STORY_ANSWER,
-            crate::boss_start::KIND_DISTANCE_START,
+            crate::progress::KIND_DISTANCE_START_RETIRED,
             unseamless_core::npc_signs::KIND_SIGN_AVAILABLE,
             unseamless_core::npc_signs::KIND_REGION_IN,
             crate::cutscene_watch::KIND_SCENE_BUSY,

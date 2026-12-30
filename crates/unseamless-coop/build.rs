@@ -87,12 +87,22 @@ fn link_mingw_runtime() {
 }
 
 /// The folders whose every file is built into the DLL, relative to the repo root.
-const INPUT_DIRS: [&str; 3] = ["crates/unseamless-coop/src", "crates/unseamless-coop/assets", "crates/unseamless-core/src"];
+const INPUT_DIRS: [&str; 6] = [
+    "crates/unseamless-coop/src",
+    "crates/unseamless-coop/assets",
+    "crates/unseamless-core/src",
+    "crates/render-tune/src",
+    "crates/cpu-sampler/src",
+    "crates/offline-kit/src",
+];
 /// The single files that decide what is built, relative to the repo root.
-const INPUT_FILES: [&str; 7] = [
+const INPUT_FILES: [&str; 10] = [
     "crates/unseamless-coop/build.rs",
     "crates/unseamless-coop/Cargo.toml",
     "crates/unseamless-core/Cargo.toml",
+    "crates/render-tune/Cargo.toml",
+    "crates/cpu-sampler/Cargo.toml",
+    "crates/offline-kit/Cargo.toml",
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
@@ -113,7 +123,7 @@ const INPUT_FILES: [&str; 7] = [
 ///
 /// `<src8>` is FNV-1a 64 over every build input (`INPUT_DIRS`, walked, and `INPUT_FILES`), folded to
 /// 32 bits. The same inputs are the re-run triggers and the scope of the `-dirty` check, so every change
-/// that can alter the id also re-runs this script. Falls back to `nogit` / `nohash00` (with a warning)
+/// that can alter the id also re-runs this script. The feature `profile-session` changes `<src8>` too. Falls back to `nogit` / `nohash00` (with a warning)
 /// when git or an input is unavailable, so `env!` always resolves and the build goes on.
 fn emit_build_id() {
     // Not canonicalized: that gives a `\\?\` path on Windows, which git and cargo's change tracking
@@ -185,6 +195,10 @@ fn hash_inputs(root: &Path) -> Result<u64, String> {
         feed(&[0]);
         feed(&(bytes.len() as u64).to_le_bytes());
         feed(&bytes);
+    }
+    // The same sources with the profiling session in them are another build (cargo re-runs a script when features change).
+    if std::env::var_os("CARGO_FEATURE_PROFILE_SESSION").is_some() {
+        feed(b"profile-session");
     }
     Ok(h)
 }

@@ -106,15 +106,22 @@
 //! restart): it reloads at that grace in the host's world and follow_host tells the host ([`guest_story_check`]). Set
 //! long before (test 8's G1: the host's fall made the guest's event set it, then kill the guest 2.45 s later) it is the
 //! host's move: held as build 22, released quietly by the host's "H|".
+//!
+//! 2026-12-28 (docs/plans/2026-12-28/05-the-loss-asks-the-whole-party.md, PORT item 190), live switches
+//! `scripted_loss_host_dies` and `held_host_alive`: the Chapel is lost when nobody stands in its fight ([`loss_tick`]), so a
+//! host who falls first there is held and spectates like at any boss; while a host lies dead and a guest fights on, a boss's
+//! next step does not stop for it ([`host_carried`], asked by party_view). A boss beaten in the seconds between 0 HP and the
+//! game's death mark releases that death too ([`DEAD_DEFEATS`]).
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use eldenring::cs::{CSSessionManager, LobbyState, SoloParamRepository, SpEffectParam, WorldChrMan, WorldChrManDbg};
+use eldenring::cs::{CSSessionManager, LobbyState, WorldChrMan, WorldChrManDbg};
 use fromsoftware_shared::Subclass;
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::death_restart::{DriveWhy, GateClear, OwnDeathTrace, Step as DStep};
+use unseamless_core::party_loss::{self, LossView};
 use unseamless_core::wipe::{self, Cam, WipeWhy};
 
 const FIGHT_RECENT: Duration = Duration::from_secs(15);
@@ -260,13 +267,15 @@ struct OwnDeath {
     /// The watchdog: since when this death has run without a hold (`None`: not watched), and whether it was reported.
     unheld_since: Option<Instant>,
     reported: bool,
+    /// Every other player read down at some moment of this death: its longer wait stays, whoever is up again since.
+    all_down: bool,
     /// The last call that was not this player's own death (its own sequences, for its line).
     other_last: Option<Instant>,
 }
 
 impl OwnDeath {
     const fn new() -> Self {
-        OwnDeath { load: None, last_call: None, began: None, unheld_since: None, reported: false, other_last: None }
+        OwnDeath { load: None, last_call: None, began: None, unheld_since: None, reported: false, all_down: false, other_last: None }
     }
 
     /// One own-death call in `load`: whether it begins a new sequence (its line is due; the watchdog starts again).
@@ -279,6 +288,7 @@ impl OwnDeath {
             self.began = Some(now);
             self.unheld_since = Some(now);
             self.reported = false;
+            self.all_down = false;
         }
         new
     }
@@ -303,8 +313,10 @@ impl OwnDeath {
     /// The watchdog, once a frame: `held` (or loading) restarts its time, a load or HP back above the floor ends it.
     /// Returns the time since the death began when its "stuck" line is due (once per death).
     /// 2026-12-07c (spec 05, decision 8): `others_down` (every other player reads down, by copy and place) waits 20 s.
-    fn watchdog(&mut self, load: u32, held: bool, recovered: bool, now: Instant, others_down: bool) -> Option<Duration> {
+    /// 2026-12-28 (spec 11): also when it was true earlier in this death, and never due while its chain moves (`moving`).
+    fn watchdog(&mut self, load: u32, held: bool, recovered: bool, now: Instant, others_down: bool, moving: bool) -> Option<Duration> {
         let since = self.unheld_since?;
+        self.all_down |= others_down;
         if self.load != Some(load) || recovered {
             self.unheld_since = None;
             return None;
@@ -314,7 +326,7 @@ impl OwnDeath {
             return None;
         }
         let unheld = now.saturating_duration_since(since);
-        if !unseamless_core::death_restart::stuck_due(unheld, false, false, self.reported, others_down) {
+        if moving || !unseamless_core::death_restart::stuck_due(unheld, false, false, self.reported, self.all_down) {
             return None;
         }
         self.reported = true;
@@ -1040,8 +1052,8 @@ fn note_death_start() -> StartNote {
     // The other players' state and the place matter only above 0 HP (the floor's test). Review of spec 03 (finding 5):
     // the floor exists only for the world owner (lobby Host or no session) in a scripted-loss map.
     let above = hp.is_some_and(|h| h > 0);
-    // Spec 2026-12-09/06: a host whose floor effect was vetoed in this load has no floor (its death is a real one).
-    let floor_here = above && lobby() != Some(LobbyState::Client) && scripted_loss_here() && !floor_vetoed();
+    // Spec 2026-12-28/05: while another player stands in the Chapel's fight the host is not held at 1 HP.
+    let floor_here = above && lobby() != Some(LobbyState::Client) && !loss_masked() && story_loss_here();
     let other_dead = floor_here && other_player_dead();
     let own = unseamless_core::death_restart::own_death_start(hp, other_dead, floor_here);
     let now = Instant::now();
@@ -1114,6 +1126,14 @@ fn guest_story_after_hold() -> bool {
     began.is_some_and(|t| t.elapsed() <= unseamless_core::death_restart::STORY_LEAD) && guest_story_check()
 }
 
+/// Whether the chain of this player's own death took a step in the last few seconds (busy: this frame does not judge).
+fn chain_moves() -> bool {
+    let Ok(g) = DRIVE.try_lock() else { return true };
+    g.as_ref().is_some_and(|d| {
+        d.load == crate::world_load::seq() && d.trace.moved_within(unseamless_core::death_restart::CHAIN_MOVES, d.began.elapsed())
+    })
+}
+
 /// 2026-12-07b, log only (whatever `death_restart_runs` says): this player's own death began, ran 10 s with no hold and
 /// no load (an active player, HP not back above the floor) -> one warn line per death.
 fn death_watchdog() {
@@ -1130,6 +1150,7 @@ fn death_watchdog() {
         recovered,
         now,
         others_down,
+        watched && chain_moves(),
     );
     let Some(since) = due else { return };
     let (decision, rva) = crate::solo_rules::last_go_home();
@@ -1828,8 +1849,8 @@ pub fn tick() {
 
 fn frame() {
     let now = Instant::now();
-    // Spec 2026-12-09/06: the scripted loss's veto, floor and loop guard.
-    loss_tick();
+    // Spec 2026-12-28/05: who decides the Chapel's loss now, and the host's hold at 1 HP with it.
+    loss_tick(now);
     let playing = crate::cutscene_watch::playing();
     // 2026-12-05b: since when this game's cutscene has been off (the quiet releases' wait, `scripted_loss_ends_fight`).
     if let Ok(mut t) = NO_CUTSCENE_SINCE.lock() {
@@ -1867,6 +1888,9 @@ fn frame() {
     if let Ok(mut t) = DEAD_AT.lock() {
         let next = dead_at_step(*t, alive, now);
         warm = cam_warm_due(*t, next);
+        if t.is_none() && next.is_some() {
+            DEAD_DEFEATS.store(BOSS_DEFEATS.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         *t = next;
     }
     // Review 2026-12-05b: the camera links' OS questions (once per load) on the 0 HP frame, in a session only, so the
@@ -1888,6 +1912,9 @@ fn frame() {
         note_story_seen();
     }
     early_frame();
+    if let Some(held) = held_known() {
+        HELD_LAST.store(held, Ordering::Relaxed);
+    }
     camera_guard();
     death_driver();
     absent_fight_notice();
@@ -2066,6 +2093,23 @@ pub(crate) fn held_known() -> Option<bool> {
     }
 }
 
+/// [`held_known`]'s last clear answer (once a frame, for a busy lock).
+static HELD_LAST: AtomicBool = AtomicBool::new(false);
+/// The boss defeats seen when this player's HP went to 0 ([`DEAD_AT`]): a boss beaten in the seconds before the game marks the
+/// death done releases that death too.
+static DEAD_DEFEATS: AtomicU32 = AtomicU32::new(0);
+
+/// Spec 2026-12-28/05 decision 7 (party_view, the script thread; asked only while a script stops for a dead player): this
+/// host lies dead while another player fights on, its death held or about to be (the hold begins seconds after 0 HP, at the
+/// game's own death mark).
+pub(crate) fn host_carried() -> bool {
+    if lobby() != Some(LobbyState::Host) || crate::solo_rules::player_alive() != Some(false) {
+        return false;
+    }
+    held_known().unwrap_or_else(|| HELD_LAST.load(Ordering::Relaxed))
+        || (death_hold_on() && !released_from_hold() && counts_for_hold_here(rule_here(), partner_alive().is_some(), place_says_alive()))
+}
+
 /// Whether this game's player's death was held and has just been released (until it is alive again or a load ran):
 /// the respawn that follows may go next to a living player (respawn_target).
 pub(crate) fn released_from_hold() -> bool {
@@ -2110,89 +2154,27 @@ fn scripted_loss_here() -> bool {
     own_block().is_some_and(|b| SCRIPTED_LOSS_BLOCKS.contains(&b))
 }
 
-/// Whether this player is in a scripted-loss map now (draw_watch's 2004[12] reads only there).
-pub(crate) fn scripted_loss_map_now() -> bool {
-    scripted_loss_here()
+/// Whether this player is in a scripted-loss map whose story still lies ahead: the Chapel visited again later (flag 101 on)
+/// has a real Grafted Scion and no loss of the game's own.
+fn story_loss_here() -> bool {
+    scripted_loss_here() && crate::flag_sync::read_flag(party_loss::OPENING_OVER_FLAG) != Some(true)
 }
 
-/// How long every other player is down before a held death is let go: longer in a scripted loss, where the host's
-/// death is the story's and its move to the next map follows (follow_host then respawns this player there quietly).
+/// How long every other player is down before a held death is let go: longer for a guest in a scripted loss, where the
+/// host's loss is the story's and its move to the next map follows (follow_host then respawns this player there quietly). A
+/// held host waits for no move: the loss is decided by then (spec 2026-12-28/05).
 fn partner_gone_after() -> Duration {
-    // Spec 2026-12-09/06: a host held with its floor vetoed waits for no story move (its wipe is a wipe).
-    if scripted_loss_here() && !floor_vetoed() { SCRIPTED_LOSS_WAIT } else { PARTNER_GONE }
+    if lobby() == Some(LobbyState::Client) && scripted_loss_here() { SCRIPTED_LOSS_WAIT } else { PARTNER_GONE }
 }
 
-// ---- the Chapel's scripted loss for a host (docs/plans/2026-12-09/06-chapel-loss-for-both.md, PORT item 163) ----------
-
-/// The tick's answer for the next immortality instruction (draw_watch's bank-2004 hook reads it): skip it.
-static LOSS_VETO_OK: AtomicBool = AtomicBool::new(false);
-/// The load (seq + 1) in which the floor (the host's immortality) was skipped, and in which it was put back (0: none).
-static LOSS_VETOED_LOAD: AtomicU32 = AtomicU32::new(0);
-static LOSS_RESTORED_LOAD: AtomicU32 = AtomicU32::new(0);
-/// A veto was followed by a load with the boss not beaten (the loop guard, this session).
-static LOSS_SPENT: AtomicBool = AtomicBool::new(false);
-/// A floor-effect apply was seen (its param line is due once a session) and the line was written.
-static LOSS_FLOOR_SEEN: AtomicBool = AtomicBool::new(false);
-static LOSS_PARAM_LOGGED: AtomicBool = AtomicBool::new(false);
-/// The held instruction's last step written (0 none, 1 held, 2 won, 3 wipe), so each step logs once per load.
-static LOSS_STEP_LOGGED: AtomicU32 = AtomicU32::new(0);
-static LOSS_LINES: AtomicU32 = AtomicU32::new(0);
-/// The load (seq + 1) whose held real death was written.
-static LOSS_DEATH_LOGGED: AtomicU32 = AtomicU32::new(0);
-const LOSS_LINES_MAX: u32 = 40;
-
-/// One scripted-loss line, inside [`LOSS_LINES_MAX`] a session (one cap line after).
-fn loss_line() -> bool {
-    let n = LOSS_LINES.fetch_add(1, Ordering::Relaxed);
-    if n == LOSS_LINES_MAX {
-        log::info!("{}", unseamless_core::log_budget::cap_line("scripted_loss lines", LOSS_LINES_MAX, unseamless_core::log_budget::Per::Session));
-    }
-    n < LOSS_LINES_MAX
-}
-
-/// The scripted loss's boss flag in this map (`SCRIPTED_LOSS_STORY`), read.
-fn loss_boss_beaten() -> bool {
-    own_block()
-        .and_then(|b| SCRIPTED_LOSS_STORY.iter().find(|(m, _, _)| *m == b))
-        .is_some_and(|&(_, flag, _)| crate::flag_sync::read_flag(flag) == Some(true))
-}
-
-/// What the scripted loss's rules read (`full`: with the boss flag, the others and this player's HP; else the cheap
-/// fields only, for the death poll).
-fn loss_view(full: bool) -> wipe::LossView {
-    let load = crate::world_load::seq().wrapping_add(1);
-    let mut v = wipe::LossView {
-        switch_on: crate::solo_rules::live_scripted_loss_host_dies(),
-        host: lobby() == Some(LobbyState::Host),
-        loss_map: scripted_loss_here(),
-        vetoed: LOSS_VETOED_LOAD.load(Ordering::Relaxed) == load,
-        restored: LOSS_RESTORED_LOAD.load(Ordering::Relaxed) == load,
-        spent: LOSS_SPENT.load(Ordering::Relaxed),
-        ..wipe::LossView::default()
-    };
-    if full {
-        v.boss_beaten = loss_boss_beaten();
-        v.others_alive = others_alive();
-        v.own_alive = crate::solo_rules::own_hp().is_some_and(|h| h > 0);
-    }
-    v
-}
-
-/// Whether this host's floor is off in this load (vetoed, not put back): its death is a real one.
-fn floor_vetoed() -> bool {
-    wipe::floor_off(loss_view(false))
-}
-
-/// solo_rules' SpEffect hook: an apply of 4290 by the event script (R1's param line is due; it is no longer vetoed).
-pub(crate) fn note_loss_floor_seen() {
-    LOSS_FLOOR_SEEN.store(true, Ordering::Relaxed);
-}
-
-// docs/plans/2026-12-09b/02-chapel-immortality-skipped.md (PORT item 171). R b (static, read-only): 2004[12]'s setter
-// `0x1405E2BD0` takes the instruction's resolved target and the enabled byte; for one character it jumps to
-// `0x1405F5EF0`, which sets bit 7 of byte +0x19A of the character's first module (`[[ChrIns+0x190]+0]`, the data
-// module; the SDK leaves the byte unnamed) and nothing else. The guard below is that write's bytes; the read line and
-// the put-back read and write that bit on this game's player only.
+// ---- the Chapel's loss asks the whole party (docs/plans/2026-12-28/05-the-loss-asks-the-whole-party.md, PORT item 190) ----
+//
+// 10010030 decides the loss by the host's body alone: dead, or exactly 1 HP while the boss lives. While another player stands
+// in that fight party_view answers both tests "no" ([`loss_test`]), so the event keeps waiting and nothing goes out to the
+// guests; and the event 10010031 does not hold the host at 1 HP ([`immortality_instruction`], [`loss_tick`]). The rules are
+// `unseamless_core::party_loss`. The setter of 2004[12], `0x1405E2BD0`, goes for one character to `0x1405F5EF0`, which sets
+// bit 7 of byte +0x19A of the character's first module (`[[ChrIns+0x190]+0]`, the data module) and nothing else; the guard
+// below is that write's bytes, and the same bit is written here on this game's own player only.
 
 /// `mov rax,[rax+0x190]; shl bl,7; mov rcx,[rax]; and byte [rcx+0x19A],0x7F; or [rcx+0x19A],bl` (the setter's
 /// single-character write).
@@ -2204,16 +2186,48 @@ const IMMORTAL_WRITE_PROLOGUE: [u8; 26] = [
 /// The immortality bit's byte in the data module, and the bit.
 const IMMORTAL_BYTE: usize = 0x19a;
 const IMMORTAL_BIT: u8 = 0x80;
-/// The write reads as charted (install): the bit is read and put back.
+/// The write reads as charted (install): the bit is read and written.
 static IMMORTAL_OK: AtomicBool = AtomicBool::new(false);
 /// The last immortality state written in a line (0 none, 1 off, 2 on).
 static IMMORTAL_SHOWN: AtomicU32 = AtomicU32::new(0);
 /// 2004[12] lines this load: (load seq + 1) << 8 | count.
 static IMMORTAL_LINES: AtomicU32 = AtomicU32::new(0);
 const IMMORTAL_LINES_PER_LOAD: u32 = 10;
-/// The load (seq + 1) whose skip line and whose 10010030 "fired by" line were written.
-static IMMORTAL_SKIP_LOGGED: AtomicU32 = AtomicU32::new(0);
-static LOSS_FIRED_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// The loss's two tests are answered "not lost" now (the tick's answer; party_view and draw_watch read it).
+static LOSS_MASKED: AtomicBool = AtomicBool::new(false);
+/// The load (seq + 1; 0 none) of this host's death that the mask covers, and of one whose boss was beaten meanwhile.
+static LOSS_LATCHED: AtomicU32 = AtomicU32::new(0);
+static LOSS_WON: AtomicU32 = AtomicU32::new(0);
+/// The load (seq + 1; 0 none) in which the event switched the immortality on (and not off since).
+static FLOOR_ARMED: AtomicU32 = AtomicU32::new(0);
+/// When another player last counted for the hold.
+static LOSS_COUNTED: Mutex<Option<Instant>> = Mutex::new(None);
+/// Who else is in that fight, for the lines: 0 none, 1 stands, 2 seen down, 3 gone.
+static LOSS_OTHERS: AtomicU32 = AtomicU32::new(0);
+/// Which of the tests' lines were written since the mask last changed: (load seq + 1) << 4 | bits.
+static LOSS_SAID: AtomicU32 = AtomicU32::new(0);
+static LOSS_LINES: AtomicU32 = AtomicU32::new(0);
+const LOSS_LINES_MAX: u32 = 60;
+
+/// One scripted-loss line, inside [`LOSS_LINES_MAX`] a session (one cap line after).
+fn loss_line() -> bool {
+    let n = LOSS_LINES.fetch_add(1, Ordering::Relaxed);
+    if n == LOSS_LINES_MAX {
+        log::info!("{}", unseamless_core::log_budget::cap_line("scripted_loss lines", LOSS_LINES_MAX, unseamless_core::log_budget::Per::Session));
+    }
+    n < LOSS_LINES_MAX
+}
+
+/// Whether the loss is not this host's body's to decide now (the last tick's answer).
+fn loss_masked() -> bool {
+    LOSS_MASKED.load(Ordering::Relaxed)
+}
+
+/// Everything the rule needs is in place; without one of them the game's own loss stays whole.
+fn loss_charted() -> bool {
+    IMMORTAL_OK.load(Ordering::Relaxed) && crate::draw_watch::characters_hooked() && crate::party_view::loss_tests_hooked()
+}
 
 /// This game's player's data module, the byte holding the immortality bit (None: no active player or the write is
 /// not charted).
@@ -2232,15 +2246,14 @@ fn host_immortal() -> Option<bool> {
     immortal_byte().map(|b| peek::<u8>(b) & IMMORTAL_BIT != 0)
 }
 
-/// Decision 4's put-back: the same bit the setter writes, on this game's player (game thread).
-fn put_immortality_back() -> bool {
-    let Some(b) = immortal_byte() else { return false };
+/// Writes the bit the event's setter writes, on this game's player (game thread).
+fn write_immortality(on: bool) {
+    let Some(b) = immortal_byte() else { return };
     // SAFETY: the data module of this game's active player (read just above), one byte the event's setter writes.
     unsafe {
         let p = b as *mut u8;
-        p.write_volatile(p.read_volatile() | IMMORTAL_BIT);
+        p.write_volatile(p.read_volatile() & !IMMORTAL_BIT | if on { IMMORTAL_BIT } else { 0 });
     }
-    true
 }
 
 /// Install: the immortality write's guard (no hook).
@@ -2248,150 +2261,158 @@ fn check_immortal_write(base: usize) {
     let ok = code_reads(base + IMMORTAL_WRITE_OFFSET, &IMMORTAL_WRITE_PROLOGUE);
     IMMORTAL_OK.store(ok, Ordering::Relaxed);
     if !ok {
-        log::warn!("boss_rules: the immortality write at {:#x} does not read as expected; scripted_loss puts nothing back", base + IMMORTAL_WRITE_OFFSET);
+        log::warn!("scripted_loss: the immortality write at {:#x} does not read as expected; the Chapel's loss stays the game's own", base + IMMORTAL_WRITE_OFFSET);
     }
 }
 
-/// draw_watch's bank-2004 hook, a 2004[12] (SetCharacterImmortality) about to run in this game (game thread): its line
-/// in the Chapel (first [`IMMORTAL_LINES_PER_LOAD`] a load), and whether it is skipped
-/// ([`wipe::chapel_immortality_skip`], decision 1): then the caller answers "done" without the game's handler.
-pub(crate) fn immortality_instruction(event: u32, entity: u32, enabled: u8) -> bool {
-    if !scripted_loss_here() {
-        return false;
-    }
-    let host = lobby() == Some(LobbyState::Host);
-    let skip = wipe::chapel_immortality_skip(event, wipe::IMMORTALITY_BANK, wipe::IMMORTALITY_INDEX, (entity, enabled), host, loss_view(true))
-        && take_loss_veto();
+/// draw_watch's bank-2004 hook: event 10010031's 2004[12] (SetCharacterImmortality) is about to run in this game (game
+/// thread). Whether it is skipped ([`party_loss::floor_skipped`]); then the caller answers "done" without the game's handler.
+pub(crate) fn immortality_instruction(event: u32, entity: u32, enabled: bool) -> bool {
+    let guest = crate::party_view::guest_here();
     let load = crate::world_load::seq().wrapping_add(1);
-    if skip && IMMORTAL_SKIP_LOGGED.swap(load, Ordering::Relaxed) != load {
-        log::info!(
-            "scripted_loss: immortality 2004[12] on the host skipped (event {event}, entity {entity}; partner alive in the fight, boss not beaten)"
-        );
+    if !guest && entity == unseamless_core::party_place::LOCAL_PLAYER {
+        FLOOR_ARMED.store(if enabled { load } else { 0 }, Ordering::Relaxed);
     }
+    let skip = party_loss::floor_skipped(event, entity, enabled, guest, crate::solo_rules::live_scripted_loss_host_dies(), loss_masked());
     let key = (load & 0xff_ffff) << 8;
     let seen = IMMORTAL_LINES.load(Ordering::Relaxed);
     let count = if seen & !0xff == key { seen & 0xff } else { 0 };
     if count < IMMORTAL_LINES_PER_LOAD {
         IMMORTAL_LINES.store(key | (count + 1), Ordering::Relaxed);
-        log::info!(
-            "scripted_loss: 2004[12] event {event} entity {entity} {} -> {}",
-            if enabled != 0 { "on" } else { "off" },
-            if skip { "skipped" } else { "ran" }
-        );
+        if guest && skip {
+            log::info!("scripted_loss: 2004[12] on the host's copy skipped");
+        } else {
+            log::info!(
+                "scripted_loss: 2004[12] event {event} entity {entity} {} -> {}",
+                if enabled { "on" } else { "off" },
+                if skip { "skipped" } else { "ran" }
+            );
+        }
     }
     skip
 }
 
-/// draw_watch's 2004[12] skip: whether the immortality instruction now is skipped (the tick's answer), and if so,
-/// notes it.
-pub(crate) fn take_loss_veto() -> bool {
-    if !LOSS_VETO_OK.load(Ordering::Relaxed) {
+/// party_view's hooks: one of 10010030's two tests about this player reads true (`by_hp`: its HP is 1, else it is dead). Whether
+/// it is answered "no" instead (the script thread).
+pub(crate) fn loss_test(by_hp: bool) -> bool {
+    if lobby() == Some(LobbyState::Client) {
         return false;
     }
-    LOSS_VETOED_LOAD.store(crate::world_load::seq().wrapping_add(1), Ordering::Relaxed);
-    LOSS_STEP_LOGGED.store(0, Ordering::Relaxed);
-    true
-}
-
-/// boss_intro's bank-2002 hook, for 10010030's scene instruction on the host: `Some(false)` holds it (answered 0, asked
-/// again next frame), `None` runs the game's own handler (decisions 2-3).
-pub(crate) fn scripted_loss_step() -> Option<bool> {
-    let view = loss_view(true);
+    let masked = loss_masked();
     let load = crate::world_load::seq().wrapping_add(1);
-    if view.loss_map && LOSS_FIRED_LOGGED.swap(load, Ordering::Relaxed) != load && loss_line() {
-        let by = match crate::solo_rules::own_hp() {
-            Some(h) if h <= 0 => "dead".to_string(),
-            Some(1) => "hp==1".to_string(),
-            Some(h) => format!("neither (hp {h})"),
-            None => "dead (no active player)".to_string(),
-        };
-        log::info!("scripted_loss: {} fired by {by}", wipe::LOSS_EVENT);
-    }
-    let step = wipe::scripted_loss_held(view);
-    let (code, text, answer) = match step {
-        wipe::Hold::Vanilla => return None,
-        wipe::Hold::Hold => (1, "held (host held, partner alive)", Some(false)),
-        wipe::Hold::Release(wipe::LossEnd::Won) => (2, "released (won): the game's scene for everyone", None),
-        wipe::Hold::Release(wipe::LossEnd::Wipe) => (3, "released (wipe): waits for the wipe's load, which drops it", Some(false)),
-    };
-    if LOSS_STEP_LOGGED.swap(code, Ordering::Relaxed) != code && loss_line() {
-        log::info!("scripted_loss: {} 2002[12] {text}", wipe::LOSS_EVENT);
-    }
-    answer
-}
-
-/// Per frame: the veto's answer for the next apply, the floor put back when nobody else is alive, the loop guard and
-/// R3's line after the load that follows a veto, and R1's param line once.
-fn loss_tick() {
-    if !in_session() {
-        LOSS_SPENT.store(false, Ordering::Relaxed);
-    }
-    let view = loss_view(true);
-    LOSS_VETO_OK.store(wipe::scripted_loss_veto(view), Ordering::Relaxed);
-    let load = crate::world_load::seq().wrapping_add(1);
-    // Spec 2026-12-09b/02 decision 4: the host's immortality put back (the setter's own bit); without the charted write,
-    // no put-back (fallback): the host dies later, 10010030 fires by death, the game's scene to the graveyard.
-    if wipe::scripted_loss_restore(view) {
-        LOSS_RESTORED_LOAD.store(load, Ordering::Relaxed);
-        let back = put_immortality_back();
-        if loss_line() {
-            if back {
-                log::info!("scripted_loss: the host's immortality put back (nobody else alive in the fight): the loss is the game's again");
-            } else {
-                log::info!("scripted_loss: nobody else alive in the fight; the host's immortality not put back (its write not charted): the loss is the game's again at the host's death");
+    let bit = 1 << (u32::from(by_hp) | u32::from(masked) << 1);
+    let said = LOSS_SAID.load(Ordering::Relaxed);
+    let said = if said >> 4 == load & 0xfff_ffff { said } else { (load & 0xfff_ffff) << 4 };
+    if said & bit == 0 {
+        LOSS_SAID.store(said | bit, Ordering::Relaxed);
+        let what = if by_hp { "hp==1" } else { "dead" };
+        if masked {
+            if loss_line() {
+                log::info!("scripted_loss: {} {what} true, masked (host hp {})", party_loss::LOSS_EVENT, crate::solo_rules::own_hp().unwrap_or(0));
             }
+        } else if story_loss_here() && crate::flag_sync::read_flag(party_loss::FIGHT_BEGUN_FLAG) == Some(true) && loss_line() {
+            let others = match LOSS_OTHERS.load(Ordering::Relaxed) {
+                0 => "none",
+                1 => "standing (the rule is off, or the boss is beaten)",
+                2 => "down",
+                _ => "gone",
+            };
+            log::info!("scripted_loss: {} passes by {what}, others {others}", party_loss::LOSS_EVENT);
         }
     }
-    if view.loss_map && view.host {
-        let shown = match host_immortal() {
-            Some(true) => 2,
-            Some(false) => 1,
-            None => 0,
-        };
-        if shown != 0 && IMMORTAL_SHOWN.swap(shown, Ordering::Relaxed) != shown && loss_line() {
-            log::info!("scripted_loss: host immortality {}", if shown == 2 { "on" } else { "off" });
-        }
-    }
-    let vetoed = LOSS_VETOED_LOAD.load(Ordering::Relaxed);
-    if vetoed != 0 && vetoed != load && crate::world_load::active() {
-        LOSS_VETOED_LOAD.store(0, Ordering::Relaxed);
-        LOSS_STEP_LOGGED.store(0, Ordering::Relaxed);
-        let beaten = view.boss_beaten || crate::flag_sync::read_flag(SCRIPTED_LOSS_STORY[0].1) == Some(true);
-        let spent = wipe::veto_spent(Some(vetoed), load, beaten);
-        if spent {
-            LOSS_SPENT.store(true, Ordering::Relaxed);
-        }
+    masked
+}
+
+/// Per frame, first: who decides the Chapel's loss now, and the host's hold at 1 HP with it.
+fn loss_tick(now: Instant) {
+    let load = crate::world_load::seq().wrapping_add(1);
+    let won = LOSS_WON.load(Ordering::Relaxed);
+    if won != 0 && won != load {
+        LOSS_WON.store(0, Ordering::Relaxed);
         if loss_line() {
-            let flag = |id: u32| crate::flag_sync::read_flag(id).map_or("?", |v| if v { "on" } else { "off" });
+            log::info!("scripted_loss: host restart after the win at {}, block {:#x}", respawn_point(), own_block().unwrap_or(0));
+        }
+    }
+    let was = loss_masked();
+    let latched = LOSS_LATCHED.load(Ordering::Relaxed);
+    let here = scripted_loss_here();
+    // Out of the Chapel (the loss's scene moves the host with no load) the game's scripts have the bit for themselves.
+    if !here {
+        FLOOR_ARMED.store(0, Ordering::Relaxed);
+    }
+    let armed = FLOOR_ARMED.load(Ordering::Relaxed) == load;
+    if !here && latched != load {
+        LOSS_LATCHED.store(0, Ordering::Relaxed);
+        LOSS_MASKED.store(false, Ordering::Relaxed);
+        if was && loss_line() {
+            log::info!("scripted_loss: gate off (this player is not in the Chapel)");
+        }
+        return;
+    }
+    let host = lobby() == Some(LobbyState::Host);
+    let (by_copy, by_place) = if host { (partner_alive().is_some(), place_says_alive()) } else { (false, false) };
+    let counts = host && counts_for_hold_here(rule_here(), by_copy, by_place);
+    let seen_down = host && !counts && (others_seen_down() || place_says_dead());
+    let missing_for = {
+        let mut last = LOSS_COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
+        if counts || !host {
+            *last = counts.then_some(now);
+        }
+        last.map(|t| now.saturating_duration_since(t))
+    };
+    let standing = host && party_loss::standing(counts, seen_down, missing_for);
+    LOSS_OTHERS.store(
+        match (standing, seen_down, missing_for) {
+            (true, ..) => 1,
+            (_, true, _) => 2,
+            (_, _, Some(_)) if host => 3,
+            _ => 0,
+        },
+        Ordering::Relaxed,
+    );
+    let flag = |id: u32| crate::flag_sync::read_flag(id) == Some(true);
+    let v = LossView {
+        switch_on: crate::solo_rules::live_scripted_loss_host_dies(),
+        charted: loss_charted(),
+        host,
+        loss_map: here,
+        boss_beaten: flag(party_loss::LOSS_BOSS_FLAG),
+        lost_before: flag(party_loss::OPENING_OVER_FLAG) || flag(party_loss::LOSS_EVENT),
+        standing,
+    };
+    let own_alive = crate::solo_rules::player_alive();
+    let covered = party_loss::latch(latched != 0, party_loss::loss_gate(v), own_alive, latched != 0 && latched != load);
+    let masked = party_loss::mask(v, covered);
+    LOSS_LATCHED.store(if covered && masked { load } else { 0 }, Ordering::Relaxed);
+    if covered && masked && v.boss_beaten {
+        LOSS_WON.store(load, Ordering::Relaxed);
+    }
+    LOSS_MASKED.store(masked, Ordering::Relaxed);
+    if masked != was {
+        LOSS_SAID.store(0, Ordering::Relaxed);
+        if loss_line() {
+            let on = |b: bool| if b { "on" } else { "off" };
             log::info!(
-                "scripted_loss: the load after the veto: map {:#x}, respawn point {}, flags 1020 {} 9021 {} 10010030 {} 10010800 {}{}",
-                own_block().unwrap_or(0),
-                respawn_point(),
-                flag(1020),
-                flag(9021),
-                flag(wipe::LOSS_EVENT),
-                flag(SCRIPTED_LOSS_STORY[0].1),
-                if spent { "; the boss is not beaten: the next Chapel fight this session keeps the game's floor (the loop guard)" } else { "" }
+                "scripted_loss: gate {} (standing by {}, boss {}, 101 {})",
+                on(masked),
+                if by_copy { "copy" } else if by_place { "place" } else { "none" },
+                if v.boss_beaten { "beaten" } else { "not beaten" },
+                on(v.lost_before)
             );
         }
     }
-    if LOSS_FLOOR_SEEN.load(Ordering::Relaxed) && !LOSS_PARAM_LOGGED.swap(true, Ordering::Relaxed) {
-        let row = crate::sdk::with_instance::<SoloParamRepository, _>(|repo| {
-            repo.get::<SpEffectParam>(wipe::LOSS_FLOOR_EFFECT as u32).map(|p| {
-                format!(
-                    "state info {}, change HP rate {}, change HP point {}, condition HP {}, condition HP rate {}, duration {}",
-                    p.state_info(),
-                    p.change_hp_rate(),
-                    p.change_hp_point(),
-                    p.condition_hp(),
-                    p.condition_hp_rate(),
-                    p.effect_endurance()
-                )
-            })
-        })
-        .flatten()
-        .unwrap_or_else(|| "row not read".to_string());
-        log::info!("scripted_loss: floor effect {} param (R1): {row}", wipe::LOSS_FLOOR_EFFECT);
+    let immortal = host_immortal();
+    if let Some(on) = party_loss::floor_write(armed, masked, own_alive == Some(true), immortal) {
+        write_immortality(on);
+        if loss_line() {
+            log::info!("scripted_loss: floor {} with the gate", if on { "on" } else { "off" });
+        }
+    }
+    if host && let Some(on) = immortal {
+        let shown = if on { 2 } else { 1 };
+        if IMMORTAL_SHOWN.swap(shown, Ordering::Relaxed) != shown && loss_line() {
+            log::info!("scripted_loss: host immortality {}", if on { "on" } else { "off" });
+        }
     }
 }
 
@@ -2528,16 +2549,8 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
         // The world owner's death in a scripted loss plays the story on (review 2026-12-03, test 2's log: the Grafted
         // Scion's loss cutscene came only after the hold let go): never held. docs/plans/2026-12-08/13 decision 5: its
         // line once per death (build 24 wrote it on 8 frames in a row), with the reason line's budget.
-        // Spec 2026-12-09/06 (`scripted_loss_host_dies`): a host whose floor was vetoed dies like the guest: held.
-        if lobby() != Some(LobbyState::Client)
-            && scripted_loss_here()
-            && floor_vetoed()
-            && LOSS_DEATH_LOGGED.swap(crate::world_load::seq().wrapping_add(1), Ordering::Relaxed) != crate::world_load::seq().wrapping_add(1)
-            && loss_line()
-        {
-            log::info!("scripted_loss: the host's real death in the scripted loss (floor 4290 vetoed) - held like any boss death while a partner fights on");
-        }
-        if lobby() != Some(LobbyState::Client) && scripted_loss_here() && !floor_vetoed() {
+        // Spec 2026-12-28/05: not while another player stands in that fight: then it is held like any boss death.
+        if lobby() != Some(LobbyState::Client) && !loss_masked() && story_loss_here() {
             if skip_line(Skip::ScriptedLoss) {
                 log::info!("boss_rules: died in a scripted loss (map {:#x}) — the game's own story runs, not held", own_block().unwrap_or(0));
             }
@@ -2552,7 +2565,7 @@ fn gate_start(regs: *mut Registers, ori: usize) -> usize {
         let dead_at = DEAD_AT.try_lock().ok().and_then(|t| *t);
         *early = Some(Early {
             since: Instant::now(),
-            defeats: BOSS_DEFEATS.load(Ordering::Relaxed),
+            defeats: if dead_at.is_some() { DEAD_DEFEATS.load(Ordering::Relaxed) } else { BOSS_DEFEATS.load(Ordering::Relaxed) },
             rests: partner_rests(),
             partner_missing_since: None,
             spectating: false,
@@ -3938,31 +3951,61 @@ mod tests {
     fn the_death_watchdog_reports_once() {
         let mut d = OwnDeath::new();
         let t0 = Instant::now();
-        assert_eq!(d.watchdog(3, false, false, t0, false), None);
+        assert_eq!(d.watchdog(3, false, false, t0, false, false), None);
         d.own_call(3, t0);
-        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(9), false), None);
-        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(10), false), Some(Duration::from_secs(10)));
-        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(20), false), None);
+        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(9), false, false), None);
+        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(10), false, false), Some(Duration::from_secs(10)));
+        assert_eq!(d.watchdog(3, false, false, t0 + Duration::from_secs(20), false, false), None);
         // Held for a while: the time starts again when the hold ends.
         let mut h = OwnDeath::new();
         h.own_call(3, t0);
-        assert_eq!(h.watchdog(3, true, false, t0 + Duration::from_secs(30), false), None);
-        assert_eq!(h.watchdog(3, false, false, t0 + Duration::from_secs(35), false), None);
-        assert_eq!(h.watchdog(3, false, false, t0 + Duration::from_secs(40), false), Some(Duration::from_secs(40)));
+        assert_eq!(h.watchdog(3, true, false, t0 + Duration::from_secs(30), false, false), None);
+        assert_eq!(h.watchdog(3, false, false, t0 + Duration::from_secs(35), false, false), None);
+        assert_eq!(h.watchdog(3, false, false, t0 + Duration::from_secs(40), false, false), Some(Duration::from_secs(40)));
         // A load ends it.
         let mut l = OwnDeath::new();
         l.own_call(3, t0);
-        assert_eq!(l.watchdog(4, false, false, t0 + Duration::from_secs(11), false), None);
-        assert_eq!(l.watchdog(3, false, false, t0 + Duration::from_secs(12), false), None);
+        assert_eq!(l.watchdog(4, false, false, t0 + Duration::from_secs(11), false, false), None);
+        assert_eq!(l.watchdog(3, false, false, t0 + Duration::from_secs(12), false, false), None);
         // HP back above the floor ends it.
         let mut r = OwnDeath::new();
         r.own_call(3, t0);
-        assert_eq!(r.watchdog(3, false, true, t0 + Duration::from_secs(11), false), None);
+        assert_eq!(r.watchdog(3, false, true, t0 + Duration::from_secs(11), false, false), None);
         // Spec 2026-12-07c/05 (decision 8): with every other player down it waits 20 s.
         let mut w = OwnDeath::new();
         w.own_call(3, t0);
-        assert_eq!(w.watchdog(3, false, false, t0 + Duration::from_secs(10), true), None);
-        assert_eq!(w.watchdog(3, false, false, t0 + Duration::from_secs(20), true), Some(Duration::from_secs(20)));
+        assert_eq!(w.watchdog(3, false, false, t0 + Duration::from_secs(10), true, false), None);
+        assert_eq!(w.watchdog(3, false, false, t0 + Duration::from_secs(20), true, false), Some(Duration::from_secs(20)));
+    }
+
+    /// Live 2026-12-10, a visitor's death: 6 s of dying, then the chain at 6.0, 7.5, 10.8 and the reload at 14.1 s, with the host
+    /// up again at 12 s. Nothing was stuck.
+    #[test]
+    fn a_moving_death_chain_is_not_stuck() {
+        use unseamless_core::death_restart::{CHAIN_IDS, CHAIN_MOVES};
+        let (t0, ms) = (Instant::now(), Duration::from_millis);
+        let mut trace = OwnDeathTrace::default();
+        let mut d = OwnDeath::new();
+        d.own_call(3, t0);
+        for at in (0..14_100).step_by(100).map(ms) {
+            for (id, sent) in CHAIN_IDS.iter().zip([6_000, 7_500, 10_800]) {
+                if at >= ms(sent) {
+                    trace.note_send(*id, at);
+                }
+            }
+            assert_eq!(d.watchdog(3, false, false, t0 + at, false, trace.moved_within(CHAIN_MOVES, at)), None, "{at:?}");
+        }
+        // The same chain with no step for six seconds is.
+        assert!(!trace.moved_within(CHAIN_MOVES, ms(16_800)));
+        assert!(d.watchdog(3, false, false, t0 + ms(16_800), false, false).is_some());
+        // Everybody was down once: the long wait stays for this death, and a new death starts without it.
+        let mut w = OwnDeath::new();
+        w.own_call(3, t0);
+        assert_eq!(w.watchdog(3, false, false, t0 + ms(5_000), true, false), None);
+        assert_eq!(w.watchdog(3, false, false, t0 + ms(12_000), false, false), None);
+        assert!(w.watchdog(3, false, false, t0 + ms(20_000), false, false).is_some());
+        w.own_call(4, t0 + ms(30_000));
+        assert!(w.watchdog(4, false, false, t0 + ms(40_000), false, false).is_some());
     }
 
     /// Every scripted-loss map has its story row (boss flag, post-loss grace), and the rows agree with the moves.
@@ -3974,6 +4017,10 @@ mod tests {
             assert!(SCRIPTED_LOSS_MOVES.iter().any(|(from, _)| *from == block));
         }
         assert_eq!(SCRIPTED_LOSS_STORY[0], (0x0A01_0000, 10_010_800, 18_002_020));
+        // The party's rule for that loss is about the same map, boss and next map, and lets go when a held death does.
+        assert_eq!((SCRIPTED_LOSS_BLOCKS, SCRIPTED_LOSS_STORY[0].1), ([party_loss::LOSS_MAP], party_loss::LOSS_BOSS_FLAG));
+        assert_eq!(SCRIPTED_LOSS_MOVES[0].1, party_loss::ARRIVAL_MAP);
+        assert_eq!(PARTNER_GONE, party_loss::MISSING_COUNTS);
     }
 
     /// Spec 2026-12-06/07: a talk's owner is the boss when a bar slot holds its handle now, or when it was one of the

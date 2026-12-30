@@ -375,7 +375,7 @@ pub fn on_warp_requested(alive: bool, caller: usize) {
     if !alive || FOLLOWING.swap(false, Ordering::Relaxed) {
         return;
     }
-    second_load_check();
+    second_load_check(caller);
     let Some(lobby) = in_session() else { return };
     if !crate::solo_rules::live_follow_travel() {
         return;
@@ -881,17 +881,23 @@ fn follow(offer: &Offer, lobby: LobbyState) {
 }
 
 /// A warp of this game's own, soon after it followed the host to the same map: a second load (this game's copy of the
-/// script came later than the wait). Logged so a test names the script's trip; nothing is changed.
-fn second_load_check() {
+/// script came later than the wait). Logged so a test names the script's trip; nothing is changed. The player's own trip on the
+/// map is no such load (spec 2026-12-28/11).
+fn second_load_check(caller: usize) {
     let Some((at, block)) = LAST_FOLLOW.lock().ok().and_then(|l| *l) else { return };
     let base = BASE.load(Ordering::Relaxed);
     let gm = if base == 0 { 0 } else { peek::<usize>(base + GAME_MAN_OFFSET) };
-    if gm >= 0x10000 && at.elapsed() <= SECOND_LOAD_WINDOW && peek::<u32>(gm + 0x14) == block {
+    if gm >= 0x10000 && second_load(caller, at.elapsed(), peek::<u32>(gm + 0x14) == block) {
         log::warn!(
             "travel: this game warps to block {block:#x} by itself {:.1} s after following the host there — a second load",
             at.elapsed().as_secs_f32()
         );
     }
+}
+
+/// Whether a warp that begins `since` after this game followed the host is a script's second load (pure).
+fn second_load(caller: usize, since: std::time::Duration, same_block: bool) -> bool {
+    caller != GRACE_TRIP_CALLER && same_block && since <= SECOND_LOAD_WINDOW
 }
 
 /// How long a living guest waits before it takes the host's trip along: longer when the host's flags were applied
@@ -904,6 +910,16 @@ fn follow_wait(since_host_flag: Option<std::time::Duration>) -> std::time::Durat
 mod follow_wait_tests {
     use super::*;
     use std::time::Duration;
+
+    /// Live 2026-12-10: two trips of the player's own on the map, to the grace it stood at, were called a second load.
+    #[test]
+    fn a_map_trip_is_no_second_load() {
+        let soon = Duration::from_secs(5);
+        assert!(!second_load(GRACE_TRIP_CALLER, soon, true));
+        assert!(second_load(0x59_0000, soon, true));
+        assert!(!second_load(0x59_0000, soon, false), "another place");
+        assert!(!second_load(0x59_0000, SECOND_LOAD_WINDOW + Duration::from_secs(1), true));
+    }
 
     #[test]
     fn a_trip_right_after_the_hosts_flags_waits_for_this_games_own_script() {

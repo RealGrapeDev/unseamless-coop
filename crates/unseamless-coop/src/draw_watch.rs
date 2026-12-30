@@ -448,28 +448,25 @@ fn handler_hook(regs: *mut Registers, ori: usize) -> usize {
 /// original and the event advances as after a run.
 const HANDLER_DONE: usize = 1;
 
-/// The running instruction, if it is a 2004[12] in a session with switch `scripted_loss_host_dies` on: (event id,
-/// entity, enabled). Reads through `door_watch::readable_always` only after the cheap checks (game thread).
-fn immortality_args(event: usize) -> Option<(u32, u32, u8)> {
-    if !crate::solo_rules::live_scripted_loss_host_dies() || !crate::world_mirror::in_session() {
-        return None;
-    }
+/// The running instruction, if it is a 2004[12] of the Chapel's immortality event: (event id, entity, enabled). Its memory
+/// checks are `door_watch::readable_always` (outside the budget) and run for that one event only (three instructions a load).
+fn immortality_args(event: usize) -> Option<(u32, u32, bool)> {
+    use unseamless_core::party_loss::{IMMORTALITY_BANK, IMMORTALITY_EVENT, IMMORTALITY_INDEX};
     let (id, _) = crate::door_watch::event_of(event)?;
-    // Only in the Chapel (the memory checks below are OS calls; elsewhere no 2004 instruction pays them).
-    if !crate::boss_rules::scripted_loss_map_now() {
+    if id != IMMORTALITY_EVENT {
         return None;
     }
     let readable = |addr: usize, len: usize| crate::door_watch::readable_always(addr, len);
     let (ins, bank, index) = current_instruction(event, readable)?;
-    if bank != unseamless_core::wipe::IMMORTALITY_BANK || index != unseamless_core::wipe::IMMORTALITY_INDEX {
+    if (bank, index) != (IMMORTALITY_BANK, IMMORTALITY_INDEX) {
         return None;
     }
     let list = instruction_args(event, ins, 2, readable)?;
-    Some((id, list.first().copied()?, list.get(1).map_or(0, |w| *w as u8)))
+    Some((id, list.first().copied()?, list.get(1).is_some_and(|w| *w as u8 != 0)))
 }
 
 /// The bank 2004 handler (live switch `presence_diff` only, in a session; else the original alone): its index 5 lines
-/// and enables; and (spec 2026-12-09b/02) the Chapel's immortality on the host skipped.
+/// and enables; and (spec 2026-12-28/05) the Chapel's immortality, skipped while another player stands in that fight.
 fn chr_hook(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };

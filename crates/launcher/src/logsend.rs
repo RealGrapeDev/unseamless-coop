@@ -967,6 +967,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
+    /// The render log lies beside the mod's own and is sent with it (spec 2026-12-28/17); one of another start is not.
+    #[test]
+    fn the_render_log_is_sent_too() {
+        let folder = temp_folder("render");
+        std::fs::create_dir_all(folder.join("logs")).unwrap();
+        for name in ["render_tune-10-4242.log", "unseamless_coop-10-4242.log", "render_tune-9-31.log"] {
+            std::fs::write(folder.join("logs").join(name), "[     3.54] light boxes: marks 1 -> 0\n").unwrap();
+        }
+        let staged = stage(&folder, 4242, Some("a made-up password")).unwrap();
+        assert_eq!(staged.names, ["logs/render_tune-10-4242.log", "logs/unseamless_coop-10-4242.log"]);
+        assert_eq!((staged.withheld, staged.key_mismatch), (0, 0));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// Spec 2026-12-07b/04 item 4: the names the mod log's name lines name are masked in every staged copy (the
     /// launcher log too), keyed like the mod's tags; the originals keep them. Made-up names only.
     #[test]

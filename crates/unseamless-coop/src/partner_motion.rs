@@ -27,12 +27,19 @@
 //! 2 or more already gives N frames). A log-only hook at the move's snap test (`0x1403D4056`, rdi = the manipulator)
 //! counts the jumps.
 //!
-//! 2026-12-09 (docs/plans/2026-12-09/11-a-riding-partner-looks-right.md decision 3, live switch `rider_no_snap`, PORT
-//! item 168): a rider copy snapped on about 2/3 of its updates while riding (the horse it is linked to moves at the
-//! horse copy's own pace, the rider's samples at ours). A second hook inside the chase's apply, where the error's length
-//! is computed and the time base is about to be read (`0x1403D659B`), gives a rider in the saddle of an active horse copy
-//! (`horse_watch` names them each frame) a time base of at least error / 18 m/s ([`motion::rider_time_base`]), so the
-//! implied speed stays under the game's snap speed. No position is written. A 5 s riding line says what it did.
+//! 2026-12-09 (docs/plans/2026-12-09/11-a-riding-partner-looks-right.md decision 3, live switch `rider_no_snap`, PORT item
+//! 168; the rule since docs/plans/2026-12-28/10 decision 3): a seated rider is hung on its horse's saddle by the game every
+//! frame, so what the player sees moving is the horse copy. A second hook inside the player chase's apply, where the error's
+//! length is computed and the time base is about to be read (`0x1403D659B`), gives such a rider (`horse_watch` names them
+//! each frame) a time base of 1.9 s ([`motion::rider_time_base`]), so its own chase hardly pulls it off the saddle.
+//!
+//! 2026-12-28 (docs/plans/2026-12-28/10-the-ridden-horse-moves-without-jumps.md, live switch `horse_no_jump`, PORT item 195):
+//! at every-frame records the enemy chase's jump rule allowed a horse copy (limit 16 m/s) 0.53 m instead of the 1.33 m of
+//! the game's own pace, less than a gallop with one late record. On entry to the enemy apply, another player's ridden horse
+//! ([`set_ridden`]) gets a time base that closes the error at 22 m/s at most and a limit of 40 m/s ([`motion::horse_time_base`]);
+//! every other floored enemy copy keeps the jump distance of the game's own pace ([`motion::enemy_time_base`]). The error is
+//! the one the apply computes a few instructions later on the same thread: the record's place (rdx) + the copy's ChrIns
+//! +0x80 - its place. No position is written. A 5 s line per ridden horse says how evenly its copy moved.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -193,6 +200,15 @@ const ENEMY_SNAP_PROLOGUE: [u8; 16] = [0x80, 0xBF, 0x00, 0x01, 0x00, 0x00, 0x00,
 /// The NetAIManipulator's time since its last record and its jump-to-target flag (its owner is at +0xA8 too).
 const ENEMY_TIME: usize = 0x104;
 const ENEMY_SNAP: usize = 0x100;
+/// Its jump limit (m/s; NpcParam +0x90, written at its creation `0x1403D3013` and read only by the apply `0x1403D4848`:
+/// every function of the class read, 2.7.2.0).
+const ENEMY_LIMIT: usize = 0xA0;
+/// A 0x04 record's word for a place on a moving platform (i16 at +0x30; under 0: the plain place at +0).
+const RECORD_PLATFORM: usize = 0x30;
+/// The Network manipulator's target (what the player chase follows), and the ChrIns byte that says that a copy's last target
+/// was a place on a moving platform.
+const MANIP_TARGET: usize = 0xE0;
+const CHR_ON_PLATFORM: usize = 0x364;
 static ENEMY_FLOOR_HOOKED: AtomicBool = AtomicBool::new(false);
 /// The enemy chase's window counters (every enemy copy; enemy_sync's 5 s line takes them): applies, the time base at each
 /// apply in frames (1, 2, 3+, before the floor) at update mode 0 or 1 and, apart (review 2026-12-07: research 4's
@@ -400,7 +416,7 @@ fn install_rider_chase(base: usize) {
         Ok(h) => {
             std::mem::forget(h);
             let on = if crate::solo_rules::live_rider_no_snap() { "on" } else { "off" };
-            log::info!("partner_motion: the chase's time base read hooked at {site:#x} (riders on an active horse never snap: {on})");
+            log::info!("partner_motion: the chase's time base read hooked at {site:#x} (riders in the saddle rest on it: {on})");
         }
         Err(e) => log::warn!("partner_motion: the chase's time base read hook failed: {e:?} - riders snap as in build 25"),
     }
@@ -431,12 +447,24 @@ pub(crate) fn set_riders(riders: &[(usize, u64)]) {
     }
 }
 
+/// The other players' horses somebody is on (raw nodes 3 to 8), per [`REMOTE_HORSES`] slot.
+static RIDDEN: [AtomicBool; 8] = [const { AtomicBool::new(false) }; 8];
+
+/// `horse_watch`, each frame (game thread, after [`set_remote_horses`]): the horses (handles) a remote rider is jumping on,
+/// riding or jumping off here.
+pub(crate) fn set_ridden(horses: &[u64]) {
+    for (slot, handle) in RIDDEN.iter().zip(&REMOTE_HORSES) {
+        let h = handle.load(Ordering::Relaxed);
+        slot.store(h != 0 && horses.contains(&h), Ordering::Relaxed);
+    }
+}
+
 fn is_rider(chr: usize) -> bool {
     chr >= 0x10000 && RIDERS.iter().any(|r| r.load(Ordering::Relaxed) == chr)
 }
 
-/// Inside the chase's apply (decision 3): a rider in the saddle of an active horse copy, in the per-frame apply, gets a
-/// time base of at least error / 18 m/s. Cheap: atomics, a few reads, one write at most.
+/// Inside the chase's apply: a rider in the saddle of an active horse copy, in the per-frame apply, gets a time base of
+/// 1.9 s (spec 2026-12-28/10 decision 3). Cheap: atomics, a few reads, one write at most.
 fn on_rider_chase(regs: *mut ilhook::x64::Registers) {
     // SAFETY: ilhook's saved registers at the site (read only).
     let r = unsafe { &*regs };
@@ -531,6 +559,114 @@ fn riding_tick() {
     *w = RideWindow { started: Instant::now(), dist_sum: 0.0, dist_n: 0, dist_max: 0.0, horse: horse_handle };
 }
 
+/// Per [`REMOTE_HORSES`] slot, for the pair line (taken by it): jumps, records that came after 3 frames or more, the longest
+/// gap between two (ms).
+static HORSE_JUMPS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static HORSE_LATE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static HORSE_GAP_MS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+/// The pair lines of a session.
+const PAIR_LINES_MAX: u32 = 240;
+static PAIR_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// One ridden horse copy's 5 s window: its steps, measured without the map's origin shifts (place - ChrIns +0x80).
+struct PairWindow {
+    handle: u64,
+    started: Instant,
+    last: Option<[f32; 3]>,
+    steps: Vec<f32>,
+}
+
+static PAIR_WINDOWS: Mutex<[Option<PairWindow>; 8]> = Mutex::new([const { None }; 8]);
+
+/// The pair line (pure): `steps` of the frames in which the horse moved.
+fn pair_text(steps: &[f32], jumps: u32, late: u32, gap_ms: u32) -> String {
+    let n = steps.len().max(1) as f32;
+    let mean = steps.iter().sum::<f32>() / n;
+    let spread = (steps.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n).sqrt();
+    let max = steps.iter().copied().fold(0.0f32, f32::max);
+    format!(
+        "riding pair: horse jumps {jumps}, horse step mean {mean:.3} spread {spread:.3} max {max:.2}, late records {late}, longest gap {gap_ms} ms"
+    )
+}
+
+/// Each frame: every remote horse somebody is on, its step; every 5 s of a ride in which it moved, a pair line.
+fn pair_tick() {
+    let Ok(mut windows) = PAIR_WINDOWS.try_lock() else { return };
+    for (i, w) in windows.iter_mut().enumerate() {
+        let handle = REMOTE_HORSES[i].load(Ordering::Relaxed);
+        let take = || (HORSE_JUMPS[i].swap(0, Ordering::Relaxed), HORSE_LATE[i].swap(0, Ordering::Relaxed), HORSE_GAP_MS[i].swap(0, Ordering::Relaxed));
+        if !RIDDEN[i].load(Ordering::Relaxed) || w.as_ref().is_some_and(|w| w.handle != handle) {
+            *w = None;
+            continue;
+        }
+        // Its modules are read only while its active bit is set.
+        let Some(horse) = crate::horse_watch::chr_by_handle(handle).filter(|h| peek::<u8>(h + CHR_FLAGS_1C8) & 0x10 != 0) else { continue };
+        let Some(pos) = chr_position(horse) else { continue };
+        let w = w.get_or_insert_with(|| {
+            let _ = take();
+            PairWindow { handle, started: Instant::now(), last: None, steps: Vec::new() }
+        });
+        let at: [f32; 3] = std::array::from_fn(|k| pos[k] - peek::<f32>(horse + CHR_CHUNK + 4 * k));
+        if let Some(last) = w.last.replace(at) {
+            let step = dist(last, at);
+            if step.is_finite() && step > STILL && w.steps.len() < 4096 {
+                w.steps.push(step);
+            }
+        }
+        if w.started.elapsed().as_secs_f32() < WINDOW {
+            continue;
+        }
+        let (jumps, late, gap) = take();
+        if w.steps.iter().sum::<f32>() > 1.0 && crate::door_watch::take_line(&PAIR_LINES, PAIR_LINES_MAX, "partner_motion: riding pair lines") {
+            log::info!("{}", pair_text(&w.steps, jumps, late, gap));
+        }
+        w.started = Instant::now();
+        w.steps.clear();
+    }
+}
+
+/// This frame's number (the tick's), and per [`REMOTES`] / [`REMOTE_HORSES`] slot the last target a chase was given with the
+/// frame it was given in (0: none, or on a moving platform), for `horse_watch`'s anchor. The frame is written last.
+static FRAME: AtomicU32 = AtomicU32::new(1);
+
+struct Target {
+    at: [AtomicU32; 3],
+    frame: AtomicU32,
+}
+
+impl Target {
+    const fn new() -> Self {
+        Self { at: [const { AtomicU32::new(0) }; 3], frame: AtomicU32::new(0) }
+    }
+
+    fn set(&self, at: Option<[f32; 3]>) {
+        self.frame.store(0, Ordering::Relaxed);
+        if let Some(at) = at {
+            for (slot, v) in self.at.iter().zip(at) {
+                slot.store(v.to_bits(), Ordering::Relaxed);
+            }
+            self.frame.store(FRAME.load(Ordering::Relaxed), Ordering::Release);
+        }
+    }
+
+    fn get(&self) -> (u32, [f32; 3]) {
+        let frame = self.frame.load(Ordering::Acquire);
+        (frame, std::array::from_fn(|i| f32::from_bits(self.at[i].load(Ordering::Relaxed))))
+    }
+}
+
+static RIDER_TARGETS: [Target; 8] = [const { Target::new() }; 8];
+static HORSE_TARGETS: [Target; 8] = [const { Target::new() }; 8];
+
+/// Where the last frame's messages put a remote rider and its horse, when both got one in that same frame (so both are in the
+/// same coordinates), and that frame's number.
+pub(crate) fn fresh_targets(rider: usize, horse: u64) -> Option<([f32; 3], [f32; 3], u32)> {
+    let i = REMOTES.iter().position(|r| rider >= 0x10000 && r.load(Ordering::Relaxed) == rider)?;
+    let (rf, r) = RIDER_TARGETS[i].get();
+    let (hf, h) = HORSE_TARGETS[remote_horse_slot(horse)?].get();
+    (rf != 0 && rf == hf && FRAME.load(Ordering::Relaxed).wrapping_sub(rf) <= 1).then_some((r, h, rf))
+}
+
 /// The enemy copy's record apply (its time base floor) and the move's snap test (the snap count), byte-checked. The
 /// switch is read at every apply.
 fn install_enemy_chase(base: usize) {
@@ -592,9 +728,10 @@ fn install_enemy_chase(base: usize) {
     }
 }
 
-/// On entry to the enemy copy's record apply (from the manipulator's update only), in a session: the time base is
-/// floored for a copy updated every frame ([`enemy_floored_at`]), and the window counters move. Cheap: atomics and four
-/// reads; one write at most.
+/// On entry to the enemy copy's record apply (from the manipulator's update only; rcx = the manipulator, rdx = the record),
+/// in a session: a remote player's ridden horse gets its own time base and limit, any other copy the floor (when updated
+/// every frame, [`enemy_floored_at`]) and the game's own jump distance; the window counters move. Cheap: atomics, a dozen
+/// reads, two writes at most.
 fn on_enemy_apply(regs: *mut ilhook::x64::Registers) {
     // SAFETY: ilhook's saved registers of this call (read only).
     let r = unsafe { &*regs };
@@ -615,13 +752,47 @@ fn on_enemy_apply(regs: *mut ilhook::x64::Registers) {
     let t = peek::<f32>(field);
     let ewma = f32::from_bits(DT_EWMA.load(Ordering::Relaxed));
     ENEMY_APPLIES.fetch_add(1, Ordering::Relaxed);
-    // Spec 2026-12-08/03 F4: another player's horse (its FieldInsHandle at +8) follows the game's own chase rule when its
-    // records come at the game's own pace; one sent every frame (a build 24 peer's fast sync) keeps the floor.
-    if let Some(slot) = remote_horse_slot(peek::<u64>(owner + 8)) {
+    let new_rule = crate::solo_rules::live_horse_no_jump();
+    let slot = remote_horse_slot(peek::<u64>(owner + 8));
+    // Where the apply will send the copy (`0x1403D4540`): nothing for a record on a moving platform.
+    let record = r.rdx as usize;
+    let target = (record >= 0x10000 && (new_rule || slot.is_some()) && peek::<i16>(record + RECORD_PLATFORM) < 0)
+        .then(|| std::array::from_fn::<f32, 3, _>(|i| peek::<f32>(record + 4 * i) + peek::<f32>(owner + CHR_CHUNK + 4 * i)));
+    let error = target.and_then(|to| chr_position(owner).map(|at| dist(to, at)));
+    let bucket = motion::frames_bucket(t, ewma) - 1;
+    let write = |new: f32| {
+        if new.to_bits() != t.to_bits() {
+            // SAFETY: the time field of the manipulator the game passed in, read just above; the function reads it next.
+            unsafe { (field as *mut f32).write_volatile(new) };
+            ENEMY_FLOORS.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    if let Some(slot) = slot {
         let now = crate::net_watch::mono_ms();
         let prev = HORSE_APPLY_MS[slot].swap(now + 1, Ordering::Relaxed);
         note_horse_apply(slot, now);
+        HORSE_TARGETS[slot].set(target);
         let since = (prev != 0).then(|| Duration::from_millis(now.saturating_sub(prev - 1)));
+        // Spec 2026-12-28/10 decision 1: a horse somebody is on never jumps over a late record.
+        let ridden = RIDDEN[slot].load(Ordering::Relaxed);
+        let chase = (new_rule && ridden).then(|| motion::horse_time_base(error, t, ewma));
+        horse_limit(manip, slot, chase.is_some_and(|c| c.raised));
+        if ridden {
+            if bucket == 2 {
+                HORSE_LATE[slot].fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(gap) = since {
+                HORSE_GAP_MS[slot].fetch_max(gap.as_millis().min(60_000) as u32, Ordering::Relaxed);
+            }
+        }
+        if let Some(chase) = chase {
+            ENEMY_AT_FRAMES[bucket].fetch_add(1, Ordering::Relaxed);
+            HORSE_FLOOR_KEPT.fetch_add(1, Ordering::Relaxed);
+            write(chase.time);
+            return;
+        }
+        // Spec 2026-12-08/03 F4: a horse nobody is on follows the game's own chase rule when its records come at the game's
+        // own pace; one sent every frame (a build 24 peer's fast sync) keeps the floor.
         if crate::solo_rules::live_horse_copy_vanilla_sync() {
             if flip::remote_horse_floor_off(since) {
                 HORSE_FLOOR_OFF.fetch_add(1, Ordering::Relaxed);
@@ -630,18 +801,40 @@ fn on_enemy_apply(regs: *mut ilhook::x64::Registers) {
             HORSE_FLOOR_KEPT.fetch_add(1, Ordering::Relaxed);
         }
     }
-    let bucket = motion::frames_bucket(t, ewma) - 1;
-    if !enemy_floored_at(peek::<i32>(owner + CHR_OMISSION)) {
-        ENEMY_SLOW_AT_FRAMES[bucket].fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    ENEMY_AT_FRAMES[bucket].fetch_add(1, Ordering::Relaxed);
+    let floored = enemy_floored_at(peek::<i32>(owner + CHR_OMISSION));
+    let counts = if floored { &ENEMY_AT_FRAMES } else { &ENEMY_SLOW_AT_FRAMES };
+    counts[bucket].fetch_add(1, Ordering::Relaxed);
     let frames = motion::floor_frames(crate::solo_rules::live_smooth_enemy(), crate::solo_rules::live_smooth_partner_more());
-    let floored = motion::chase_time(t, ewma, frames);
-    if floored.to_bits() != t.to_bits() {
-        // SAFETY: the time field of the manipulator the game passed in, read just above; the function reads it next.
-        unsafe { (field as *mut f32).write_volatile(floored) };
-        ENEMY_FLOORS.fetch_add(1, Ordering::Relaxed);
+    if new_rule {
+        // Decision 2. A copy at a slower update mode has its N frames as its time already: no floor, but its jump distance
+        // shrinks with our every-frame records all the same.
+        write(motion::enemy_time_base(error, t, ewma, peek::<f32>(manip + ENEMY_LIMIT), if floored { frames } else { frames.min(1) }));
+    } else if floored {
+        write(motion::chase_time(t, ewma, frames));
+    }
+}
+
+/// Another player's horse copy's jump limit: raised for this record, or the game's own again (only the apply reads the
+/// field, so putting it back at the next record is in time; a copy that gets none any more is gone or parked).
+fn horse_limit(manip: usize, slot: usize, raise: bool) {
+    let at = manip + ENEMY_LIMIT;
+    let now = peek::<f32>(at);
+    let new = if raise {
+        if now != motion::HORSE_LIMIT {
+            HORSE_LIMIT_WAS[slot].store(now.to_bits(), Ordering::Relaxed);
+        }
+        motion::HORSE_LIMIT
+    } else if now == motion::HORSE_LIMIT {
+        match f32::from_bits(HORSE_LIMIT_WAS[slot].load(Ordering::Relaxed)) {
+            was if was > 0.0 => was,
+            _ => motion::HORSE_GAME_LIMIT,
+        }
+    } else {
+        now
+    };
+    if new.to_bits() != now.to_bits() {
+        // SAFETY: the limit field of the NetAI manipulator the game passed in, read just above and by the apply next.
+        unsafe { (at as *mut f32).write_volatile(new) };
     }
 }
 
@@ -654,6 +847,9 @@ fn on_enemy_snap(regs: *mut ilhook::x64::Registers) {
     let manip = unsafe { (*regs).rdi } as usize;
     if manip >= 0x10000 && peek::<u8>(manip + ENEMY_SNAP) != 0 {
         ENEMY_SNAPS.fetch_add(1, Ordering::Relaxed);
+        if let Some(slot) = remote_horse_slot(peek::<u64>(peek::<usize>(manip + MANIP_OWNER) + 8)) {
+            HORSE_JUMPS[slot].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -738,8 +934,15 @@ fn on_chase_done(regs: *mut ilhook::x64::Registers) {
     if SESSION_OK.load(Ordering::Relaxed) {
         // SAFETY: as below (read only).
         let manip = unsafe { (*regs).rdi } as usize;
-        if manip >= 0x10000 && peek::<u8>(manip + MANIP_SNAP) != 0 && is_rider(peek::<usize>(manip + MANIP_OWNER)) {
-            RIDER_SNAPS.fetch_add(1, Ordering::Relaxed);
+        if manip >= 0x10000 {
+            let owner = peek::<usize>(manip + MANIP_OWNER);
+            if peek::<u8>(manip + MANIP_SNAP) != 0 && is_rider(owner) {
+                RIDER_SNAPS.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(i) = REMOTES.iter().position(|r| owner >= 0x10000 && r.load(Ordering::Relaxed) == owner) {
+                let plain = peek::<u8>(owner + CHR_ON_PLATFORM) == 0;
+                RIDER_TARGETS[i].set(plain.then(|| std::array::from_fn(|k| peek::<f32>(manip + MANIP_TARGET + 4 * k))));
+            }
         }
     }
     let flips = crate::solo_rules::live_copy_flip_watch();
@@ -927,8 +1130,14 @@ pub(crate) fn anim_id(chr: usize) -> i32 {
     if chr < 0x10000 || !REMOTES.iter().any(|r| r.load(Ordering::Relaxed) == chr) {
         return -1;
     }
-    // SAFETY: one of this frame's other players at load status 4 and active (its modules are wired), game thread.
-    chr_state(unsafe { &*(chr as *const ChrIns) }).1.0
+    anim_of_active(chr).0
+}
+
+/// The current animation (id, elapsed ms) of an active character: the caller has just seen its active bit (its modules are
+/// wired), on the game thread.
+pub(crate) fn anim_of_active(chr: usize) -> (i32, u32) {
+    // SAFETY: as above.
+    chr_state(unsafe { &*(chr as *const ChrIns) }).1
 }
 
 /// [`anim_id`] as text (`?` when unknown).
@@ -1202,6 +1411,8 @@ static CHASE_SNAPS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 /// position (+0x80); the same fields `horse_watch` charts and pins.
 const CHR_WORDS: usize = 0x30;
 const CHR_CHUNK: usize = 0x80;
+/// The flag byte whose bit 0x10 says that a character is active.
+const CHR_FLAGS_1C8: usize = 0x1c8;
 
 /// One flip line from the session's budget.
 pub(crate) fn flip_line() -> bool {
@@ -1217,6 +1428,7 @@ pub(crate) fn set_remote_horses(handles: &[u64]) {
             HORSE_COUNT_FROM_MS[i].store(0, Ordering::Relaxed);
             HORSE_COUNT[i].store(0, Ordering::Relaxed);
             HORSE_RATE[i].store(0, Ordering::Relaxed);
+            HORSE_LIMIT_WAS[i].store(0, Ordering::Relaxed);
         }
     }
 }
@@ -1226,6 +1438,8 @@ pub(crate) fn set_remote_horses(handles: &[u64]) {
 static HORSE_COUNT: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static HORSE_COUNT_FROM_MS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static HORSE_RATE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+/// The jump limit a horse copy had before it was raised (f32 bits; 0 = not raised since the slot was set).
+static HORSE_LIMIT_WAS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 const HORSE_RATE_WINDOW_MS: u64 = 2000;
 /// The other players' horse applies left off the floor (paced) and kept on it (sent every frame), for the 5 s line.
 static HORSE_FLOOR_OFF: AtomicU32 = AtomicU32::new(0);
@@ -1265,7 +1479,7 @@ pub(crate) fn horse_apply_rate(handle: u64) -> Option<f32> {
 pub(crate) fn remote_horse_floor_text() -> Option<String> {
     let off = HORSE_FLOOR_OFF.swap(0, Ordering::Relaxed);
     let kept = HORSE_FLOOR_KEPT.swap(0, Ordering::Relaxed);
-    (off + kept > 0).then(|| format!("; other players' horses: {off} applies at the game's own pace (no floor), {kept} sent every frame (floored)"))
+    (off + kept > 0).then(|| format!("; other players' horses: {off} applies at the game's own pace (no floor), {kept} floored (sent every frame, or ridden)"))
 }
 
 /// The slot of another player's horse, by its FieldInsHandle.
@@ -1407,7 +1621,7 @@ pub(crate) fn copy_flipping(chr: usize) -> Option<bool> {
     Some(c.watch.flipping(f.started.elapsed()))
 }
 
-fn chr_position(chr: usize) -> Option<[f32; 3]> {
+pub(crate) fn chr_position(chr: usize) -> Option<[f32; 3]> {
     if chr < 0x10000 {
         return None;
     }
@@ -1591,10 +1805,12 @@ fn flip_tick() {
 
 /// Call every frame on the game thread.
 pub fn tick() {
+    FRAME.store(FRAME.load(Ordering::Relaxed).wrapping_add(1).max(1), Ordering::Relaxed);
     let _ = std::panic::catch_unwind(refresh_chase_inputs);
     let _ = std::panic::catch_unwind(events_tick);
     let _ = std::panic::catch_unwind(flip_tick);
     let _ = std::panic::catch_unwind(riding_tick);
+    let _ = std::panic::catch_unwind(pair_tick);
     let _ = std::panic::catch_unwind(|| {
         let Ok(mut guard) = METER.try_lock() else { return };
         let Some((pos, omission)) = partner_position() else {
@@ -1690,6 +1906,59 @@ mod tests {
         assert_eq!(ENEMY_APPLY_RETURN_OFFSET, 0x3D_3D52);
         const { assert!(ENEMY_UPDATE_OFFSET < ENEMY_APPLY_RETURN_OFFSET && ENEMY_APPLY_RETURN_OFFSET < ENEMY_SNAP_OFFSET) };
         assert_eq!((ENEMY_TIME, ENEMY_SNAP), (0x104, 0x100));
+        // The place the apply compares with is the physics module's +0x70 (`0x14045E9D0`), what [`chr_position`] reads.
+        assert_eq!(std::mem::offset_of!(eldenring::cs::CSChrPhysicsModule, position), 0x70);
+        assert_eq!(CHR_CHUNK, std::mem::offset_of!(ChrIns, chunk_position));
+    }
+
+    /// Spec 2026-12-28/10: a horse copy's jump limit is raised only while it is ridden and is the game's own again after.
+    #[test]
+    fn a_ridden_horses_limit_goes_back() {
+        let mut manip = vec![0u64; 0x40];
+        let at = manip.as_mut_ptr() as usize;
+        let limit = |v: Option<f32>| {
+            let p = (at + ENEMY_LIMIT) as *mut f32;
+            // SAFETY: inside this test's own buffer.
+            unsafe {
+                if let Some(v) = v {
+                    p.write(v);
+                }
+                p.read()
+            }
+        };
+        limit(Some(15.0));
+        horse_limit(at, 7, false);
+        assert_eq!(limit(None), 15.0, "never raised: never written");
+        horse_limit(at, 7, true);
+        horse_limit(at, 7, true);
+        assert_eq!(limit(None), motion::HORSE_LIMIT);
+        horse_limit(at, 7, false);
+        assert_eq!(limit(None), 15.0);
+        // The slot was given to another horse meanwhile: the game's own number for every Torrent.
+        horse_limit(at, 7, true);
+        HORSE_LIMIT_WAS[7].store(0, Ordering::Relaxed);
+        horse_limit(at, 7, false);
+        assert_eq!(limit(None), motion::HORSE_GAME_LIMIT);
+    }
+
+    /// The targets count only when both were given in the same frame, the last one.
+    #[test]
+    fn a_target_on_a_platform_or_of_another_frame_is_not_fresh() {
+        let t = Target::new();
+        assert_eq!(t.get().0, 0);
+        t.set(Some([1.0, 2.0, 3.0]));
+        assert_eq!(t.get(), (FRAME.load(Ordering::Relaxed), [1.0, 2.0, 3.0]));
+        t.set(None);
+        assert_eq!(t.get().0, 0, "a moving platform: no plain place");
+    }
+
+    #[test]
+    fn the_pair_line_shows_how_evenly_the_horse_moved() {
+        assert_eq!(
+            pair_text(&[0.2, 0.2, 0.2, 0.2], 0, 3, 50),
+            "riding pair: horse jumps 0, horse step mean 0.200 spread 0.000 max 0.20, late records 3, longest gap 50 ms"
+        );
+        assert!(pair_text(&[0.1, 0.3], 2, 0, 0).contains("horse jumps 2, horse step mean 0.200 spread 0.100 max 0.30"));
     }
 
     /// Spec 2026-12-09/11 decision 3: the rider hook sits inside the chase's apply (`0x1403D62B0`..`0x1403D6711`), after

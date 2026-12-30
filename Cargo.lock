@@ -99,6 +99,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "cpu-sampler"
+version = "0.12.0"
+dependencies = [
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -475,6 +482,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "offline-kit"
+version = "0.12.0"
+dependencies = [
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -604,6 +618,29 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "render-tune"
+version = "0.12.0"
+dependencies = [
+ "cpu-sampler",
+ "eldenring",
+ "fromsoftware-shared",
+ "offline-kit",
+ "serde",
+ "sha2",
+ "toml",
+ "unseamless-core",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "render-tune-dll"
+version = "0.12.0"
+dependencies = [
+ "render-tune",
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "rustversion"
@@ -955,6 +992,7 @@ dependencies = [
  "ilhook",
  "log",
  "pelite",
+ "render-tune",
  "simplelog",
  "thiserror 2.0.18",
  "unseamless-core",

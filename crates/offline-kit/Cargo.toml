@@ -1,0 +1,55 @@
+[package]
+name = "offline-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Takes a snapshot of our own running game and replays its CPU functions offline (own PC, offline, private)."
+publish = false
+default-run = "replay"
+
+[lib]
+name = "offline_kit"
+
+[features]
+# The in-game DLL uses `default-features = false`: only the signal, the call recorder and the frame log.
+default = ["tools"]
+tools = [
+    "windows/Win32_Storage_FileSystem",
+    "windows/Win32_System_IO",
+    "windows/Win32_System_Ioctl",
+    "windows/Win32_System_Kernel",
+    "windows/Win32_System_ProcessStatus",
+    "windows/Win32_System_SystemInformation",
+    "windows/Win32_System_LibraryLoader",
+    "windows/Win32_System_Diagnostics_ProcessSnapshotting",
+    "windows/Win32_Security_Cryptography",
+]
+# Only the test target: a D3D12 device with mapped upload memory, to see how write-combined memory behaves.
+dummy-gpu = ["windows/Win32_Graphics_Direct3D", "windows/Win32_Graphics_Direct3D12", "windows/Win32_Graphics_Dxgi_Common"]
+
+[dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
+
+[[bin]]
+name = "snapshot"
+required-features = ["tools"]
+
+[[bin]]
+name = "replay"
+required-features = ["tools"]
+
+[[bin]]
+name = "dummy"
+required-features = ["tools"]
+
+# Stand-ins for a rewritten game function, one right and one with a planted one-bit fault.
+[[example]]
+name = "dummy_replacement"
+crate-type = ["cdylib"]

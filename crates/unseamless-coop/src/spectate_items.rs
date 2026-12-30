@@ -1566,6 +1566,12 @@ fn finish_pouch_capture(hud: usize) {
     }
 }
 
+/// Whether this player's own pouch panel is open, as its HUD step last showed it (its button is held).
+pub(crate) fn own_pouch_open() -> bool {
+    let fresh = now_ms().saturating_sub(OWN_POUCH_AT_MS.load(Ordering::Relaxed)) <= CAPTURE_FRESH.as_millis() as u64;
+    fresh && OWN_POUCH.try_lock().is_ok_and(|o| o.is_some_and(|m| m.held))
+}
+
 /// The slot formatter's entry, inside a HUD step on this thread: a capture reads the game's own descriptor for one of
 /// the four slots or the two ammo slots (item id and count); a swap gives that call the kept descriptor, "usable" and
 /// the watched FP (an ammo slot only when the watched player's ammo is shown). Every other call is left as it is.
@@ -1907,7 +1913,7 @@ mod tests {
             crate::spirit_share::KIND_SPIRIT_RECORD,
             crate::solo_rules::KIND_REST_STORY,
             crate::solo_rules::KIND_REST_STORY_ANSWER,
-            crate::boss_start::KIND_DISTANCE_START,
+            crate::progress::KIND_DISTANCE_START_RETIRED,
         ];
         assert_eq!(KIND_POUCH, 76);
         assert!(!others.contains(&KIND_POUCH));

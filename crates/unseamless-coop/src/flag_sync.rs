@@ -33,8 +33,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use eldenring::cs::{
     BonfireWarpParam, CSSessionManager, GameAreaParam, GameDataMan, ItemLotParam_enemy, ItemLotParam_map, LobbyState,
@@ -43,6 +43,7 @@ use eldenring::cs::{
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
 use unseamless_core::protocol::progress_kind;
 use unseamless_core::roundtable;
+use unseamless_core::story_class::{self, Whose};
 
 use crate::solo_rules::Live;
 
@@ -53,6 +54,8 @@ mod melina_share;
 // Spec 2026-12-09b/07 (PORT item 176): horse_watch's whistle line.
 pub(crate) use melina_share::{whistle_flags_text, whistle_given_text};
 mod npc_steps;
+mod own_hand_ins;
+mod story_repair;
 
 pub(crate) use grace_gift::note_grace_talk_esd;
 pub(crate) use home_pending::save_started;
@@ -87,6 +90,9 @@ const GAME_MAN_OFFSET: usize = 0x1_43d7_09a8 - 0x1_4000_0000;
 const RET_ITEM_PICKUP: usize = 0x56_4488;
 const RET_CHR_DEAD: usize = 0x3F_D09A;
 const RET_NET_RECEIVED: [usize; 4] = [0x5D_3876, 0xC9_CC0A, 0xC9_CD1D, 0x5C_EBEF];
+/// Two of them write the answer to this game's own claim of a map block (its flags on, its flags off): that block is
+/// loading here, whether the loaded list names it yet or not.
+const RET_BLOCK_ANSWER: [usize; 2] = [0xC9_CC0A, 0xC9_CD1D];
 /// The talk script's give-item command (talk command 104) calling `0x14055DC70` -> `0x140564170`.
 const RET_TALK_GIVE_ITEM: usize = 0xEA_A689;
 /// EMEVD AwardItemLot (2003[4]/[36]).
@@ -145,7 +151,8 @@ const KIND_GIFT: u8 = 5;
 const KIND_STORY: u8 = 8;
 /// The same, turned off (an NPC's quest state moving on clears the old state).
 const KIND_STORY_OFF: u8 = 9;
-/// A map block's event-script flag that stayed on for [`WORLD_SETTLE`] (a lift, a bridge, an NPC moved).
+/// A map block's event-script flag that stayed on for [`WORLD_SETTLE`] (a lift, a bridge, an NPC moved), or one the script
+/// set as networked, at once ([`networked_now`]; its off goes as [`KIND_STORY_OFF`]).
 const KIND_WORLD: u8 = 10;
 /// A grace the host's event script turned off (Ashen Capital: Leyndell's graces 71100-71110), docs/WORLD-CHANGES-PLAN.md
 /// fix 2: turned off on a guest that has settled in that world, in its own save too.
@@ -190,6 +197,12 @@ const PROOF_MAX_LINES: usize = 5000;
 /// both byte-checked as direct calls to the setter by [`check_return_sites`]). The second is also
 /// `npc_steps::RET_BATCH_NET`; the two constants stay separate.
 const RET_EMEVD_NET: [usize; 2] = [0x56_D262, 0x56_D3FC];
+/// An event that ended: the game turns the flag of the event's own number on (static `0x1405844E0`, the set at `0x140584574`;
+/// live 2026-12-10: every NPC step script a guest's game ends at its first world test leaves its number on, 4619 and 4933 ...).
+/// Each game's own bookkeeping, never a quest step (docs/plans/2026-12-28/13).
+const RET_EVENT_ENDED: usize = 0x58_4579;
+const EVENT_ENDED_CALL_OFFSET: usize = 0x1_4058_456e - 0x1_4000_0000;
+const EVENT_ENDED_CALL_PROLOGUE: [u8; 11] = [0x41, 0xB0, 0x01, 0x48, 0x8B, 0xCF, 0xE8, 0x97, 0xEE, 0x04, 0x00];
 
 /// When a flag from each other game was last applied here (travel: a host's trip that follows its own flag changes may
 /// be one this game's copy of the same script also makes).
@@ -220,7 +233,12 @@ const TRANSIENT_SEED: [u32; 58] = [
 #[derive(Default)]
 struct Learned {
     loaded: bool,
+    /// Seen turning on twice in a run (this one or an earlier one). What it decides: [`listed`].
     transient: HashSet<u32>,
+    /// Never shared whatever sets them ([`melina_share::seed_extra`]).
+    never: HashSet<u32>,
+    /// Flags a talk script turned on in this run.
+    talk: HashSet<u32>,
     /// How many times each flag turned on this run.
     ons: HashMap<u32, u32>,
     /// Map block flags waiting to settle: id -> when it turned on.
@@ -360,6 +378,9 @@ fn learn_note(id: u32, old: bool, on: bool, caller: usize, tag_kind: u8) {
     if id == 0 || on == old || !in_session() {
         return;
     }
+    if !RET_NET_RECEIVED.contains(&caller) {
+        npc_steps::changed(id, old);
+    }
     if batch_off(on, caller) {
         let frame = npc_steps::frame();
         let _ = with_learned(|l| note_batch_off(l, id, frame));
@@ -474,6 +495,7 @@ fn with_learned<R>(f: impl FnOnce(&mut Learned) -> R) -> Option<R> {
         l.transient.extend(TRANSIENT_SEED);
         // The grace conversation's flags (live switch `melina_share`, chosen here once a run): never shared.
         l.transient.extend(melina_share::seed_extra());
+        l.never.extend(melina_share::seed_extra());
         // docs/plans/2026-12-07c/08-world-mirror-npcs.md decision 5: build 23's file learned re-asserted manager flags
         // (10009514, 3269) for good; its entries outside the NPC quest and spot groups are carried over once.
         if let Some((kept, left)) = crate::logger::active_log_dir().and_then(|d| d.parent().and_then(carry_old)) {
@@ -482,7 +504,13 @@ fn with_learned<R>(f: impl FnOnce(&mut Learned) -> R) -> Option<R> {
             );
         }
         if let Some(text) = transient_file().and_then(|p| std::fs::read_to_string(p).ok()) {
-            l.transient.extend(text.lines().filter_map(|v| v.trim().parse::<u32>().ok()));
+            let ids: Vec<u32> = text.lines().filter_map(|v| v.trim().parse::<u32>().ok()).collect();
+            let ignored = ids.iter().filter(|id| story_class::never_learned(**id)).count();
+            log::info!(
+                "flag_sync: transient list: {} read, {ignored} ignored (NPC quest blocks and boss-story flags are never temporary; live switch story_flags_kept)",
+                ids.len()
+            );
+            l.transient.extend(ids);
         }
     }
     Some(f(l))
@@ -493,6 +521,8 @@ fn with_learned<R>(f: impl FnOnce(&mut Learned) -> R) -> Option<R> {
 enum LearnOn {
     /// The batch setter's off of the same id in the same frame came first: the flag never changed; not counted.
     Reasserted,
+    /// Not a flag that can be learned (`learnable` false): nothing noted.
+    NotCounted,
     Counted,
     /// The second on of the run: temporary from now on.
     NowTransient,
@@ -508,11 +538,14 @@ fn note_batch_off(l: &mut Learned, id: u32, frame: u32) {
 
 /// Count an "on" of `id` in frame `frame` (pure apart from `l`): after the batch setter's off of the same id in the same
 /// frame it is a re-assert (an NPC manager's "range off, then one on": H 02:12:43, 10009514), not a second on; else the
-/// second on of the run makes the flag transient.
-fn learn_on(l: &mut Learned, id: u32, frame: u32) -> LearnOn {
+/// second on of the run makes the flag transient. Only a `learnable` one is counted ([`learnable`]).
+fn learn_on(l: &mut Learned, id: u32, frame: u32, learnable: bool) -> LearnOn {
     let off = l.batch_offs.remove(&id);
     if unseamless_core::world_mirror::reasserted(off.is_some(), off == Some(frame)) {
         return LearnOn::Reasserted;
+    }
+    if !learnable {
+        return LearnOn::NotCounted;
     }
     let n = l.ons.entry(id).or_insert(0);
     *n += 1;
@@ -527,11 +560,16 @@ fn learn_on(l: &mut Learned, id: u32, frame: u32) -> LearnOn {
 /// A flag turned on in this game: counts it; the second time in a run it becomes transient (kept in the
 /// file). Returns whether the on is not shared: the flag is transient, or the on only re-asserted it (the batch setter's
 /// off of the same id in this frame: nothing changed, so neither the on nor that off is shared; the off npc_steps holds
-/// is dropped).
-fn note_on(id: u32) -> bool {
+/// is dropped). `talk`: a talk script set it.
+fn note_on(id: u32, talk: bool) -> bool {
     let frame = npc_steps::frame();
+    let kept = crate::solo_rules::live_story_flags_kept();
     with_learned(|l| {
-        match learn_on(l, id, frame) {
+        if talk {
+            l.talk.insert(id);
+        }
+        let learnable = learnable(l, id, kept);
+        match learn_on(l, id, frame, learnable) {
             LearnOn::Reasserted => {
                 npc_steps::drop_off(id);
                 if crate::door_watch::take_line(&REASSERT_LINES, REASSERT_LINES_MAX, "flag_sync: re-asserted flags") {
@@ -548,15 +586,96 @@ fn note_on(id: u32) -> bool {
                     }
                 }
             }
-            LearnOn::Counted => {}
+            LearnOn::Counted | LearnOn::NotCounted => {}
         }
-        l.transient.contains(&id)
+        listed(l, id, kept)
     })
     .unwrap_or(true)
 }
 
+/// Whether a second "on" of `id` proves it temporary (pure; docs/plans/2026-12-28/13 decision 3): not for a flag a talk set, nor
+/// for an NPC's quest block or a boss's story flag. The learner is from the time when an "off" was not shared; those all are.
+/// `kept`: live switch `story_flags_kept`; off, everything is learned (builds 21-28).
+fn learnable(l: &Learned, id: u32, kept: bool) -> bool {
+    !kept || !(l.talk.contains(&id) || story_class::never_learned(id))
+}
+
+/// Whether the learned list keeps `id` from being shared (pure): a flag that cannot be learned is on it only from an older
+/// build's file, or for good because it is never shared ([`Learned::never`]).
+fn listed(l: &Learned, id: u32, kept: bool) -> bool {
+    l.never.contains(&id) || (l.transient.contains(&id) && learnable(l, id, kept))
+}
+
 fn is_transient(id: u32) -> bool {
-    with_learned(|l| l.transient.contains(&id)).unwrap_or(true)
+    let kept = crate::solo_rules::live_story_flags_kept();
+    with_learned(|l| listed(l, id, kept)).unwrap_or(true)
+}
+
+/// Whether a flag is never shared in either direction, whatever the learned list says (npc_steps.rs' received steps).
+fn never_shared(id: u32) -> bool {
+    if crate::solo_rules::live_story_flags_kept() {
+        with_learned(|l| l.never.contains(&id)).unwrap_or(true)
+    } else {
+        is_transient(id)
+    }
+}
+
+/// Whose flag `id` is by the shop table and the hand-ins (docs/plans/2026-12-28/13 decisions 1 and 2). With `story_flags_kept`
+/// off every flag of the table is the player's own (builds 23-28).
+fn whose_in(t: &Tables, id: u32, kept: bool) -> Whose {
+    let named = t.per_player.contains(&id);
+    if kept {
+        story_class::whose(id, t.shop_stock.contains(&id), named)
+    } else if named {
+        Whose::Own
+    } else {
+        Whose::NoShopFlag
+    }
+}
+
+/// [`whose_in`] with the live tables (None: not built yet, or busy).
+fn whose(id: u32) -> Option<Whose> {
+    let kept = crate::solo_rules::live_story_flags_kept();
+    with_tables(|t| whose_in(t, id, kept))
+}
+
+/// Whether a flag only the host's NPC step scripts read (`story_class::for_step_scripts`) goes out from here (pure): a guest's own
+/// script or talk asks the host's scripts to look again, or says at which grace this player sits. The host's own stays: no
+/// other game runs those scripts, and one of these flags flips many times a second there (4318, 2026-12-07). Nor does the
+/// "off" of a restart flag say anything: only the script itself clears it.
+fn tells_the_host(id: u32, on: bool, class: Class, settled: bool, world: u8) -> bool {
+    let by_guest = world != 0 && (class == Class::Talk || (class == Class::Emevd && settled));
+    by_guest && (on || !story_class::restart_flag(id))
+}
+
+/// A guest's word to the host's NPC step scripts arrives: set as it is, whatever those scripts did with the flag a moment ago
+/// (they clear it every time they start). On a guest: refused, it runs none of them.
+fn step_script_word(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) -> bool {
+    if !matches!(e.kind, KIND_STORY | KIND_STORY_OFF)
+        || !story_class::for_step_scripts(e.id)
+        || !crate::solo_rules::live_story_flags_kept()
+    {
+        return false;
+    }
+    let on = e.kind == KIND_STORY;
+    let taken = lobby == Some(LobbyState::Host) && flag_value(e.id) != Some(on) && set_flag_to(e.id, on);
+    if capped(&STEP_SCRIPT_LOGS, 60) {
+        let what = if taken { "given to this game's NPC step scripts" } else { "nothing to do here" };
+        log::info!("flag_sync: flag {} {} from {} - {what}", e.id, on_off(on), e.who);
+    }
+    true
+}
+
+/// A flag of this player's own by the shop table ([`whose`]), with the switch on (off: builds 23-28 sent one that an event script
+/// turned on, and the other game refused it).
+fn own_shop_flag(id: u32) -> bool {
+    crate::solo_rules::live_story_flags_kept() && whose(id).is_some_and(Whose::is_own)
+}
+
+/// A gesture's or a tutorial's "this player has it" (docs/plans/2026-12-28/13 decision 4), or the time this player let pass at its
+/// grace, by its name; None with the switch off.
+fn own_thing(id: u32) -> Option<&'static str> {
+    story_class::own_thing(id).filter(|_| crate::solo_rules::live_story_flags_kept())
 }
 
 /// A story / quest flag this game may share: set by a talk script, or by an event script under 10
@@ -567,7 +686,8 @@ fn story_flag(id: u32, class: Class) -> bool {
     let by_script = class == Class::Talk || (class == Class::Emevd && id < 10_000_000 && settled_in_world());
     by_script
         && crate::solo_rules::live_story_flags()
-        && !with_tables(|t| t.per_player.contains(&id)).unwrap_or(true)
+        && !whose(id).is_none_or(Whose::is_own)
+        && own_thing(id).is_none()
         && !is_transient(id)
         // NPC gifts, key and event items (400/700/710/720xxx) stay each player's own (solo_feel.rs personal flags).
         && !crate::solo_feel::personal_flag(id)
@@ -579,6 +699,7 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 static APPLYING: AtomicBool = AtomicBool::new(false);
 static FLAG_LOGS: AtomicU32 = AtomicU32::new(0);
 static HELD_BACK: AtomicU32 = AtomicU32::new(0);
+static STEP_SCRIPT_LOGS: AtomicU32 = AtomicU32::new(0);
 const FLAG_LOG_MAX: u32 = 20_000;
 
 /// When this game last set an ObjAct flag on itself (`[Object]`: its own door use, or the game's replay of the other
@@ -601,8 +722,10 @@ struct Tables {
     bosses: HashSet<u32>,
     loot: HashSet<u32>,
     /// Per-player flags by the owner's rules: merchant stock and Bell Bearings (ShopLineupParam and its
-    /// recipe table: stock and release flags).
+    /// recipe table: stock and release flags). Which of them are the story's after all: [`whose_in`].
     per_player: HashSet<u32>,
+    /// The stock flags among them.
+    shop_stock: HashSet<u32>,
     /// Boss reward lots: their `getItemFlagId` -> the lot (a lot holding a remembrance: EquipParamGoods
     /// `goodsType` [`GOODS_TYPE_REMEMBRANCE`]).
     remembrances: HashMap<u32, u32>,
@@ -748,24 +871,29 @@ fn with_tables<R>(f: impl FnOnce(&Tables) -> R) -> Option<R> {
             t.loot.remove(&0);
             for (_, row) in repo.rows::<ShopLineupParam>() {
                 t.per_player.insert(row.event_flag_for_stock());
+                t.shop_stock.insert(row.event_flag_for_stock());
                 t.per_player.insert(row.event_flag_for_release());
             }
             for (_, row) in repo.rows::<ShopLineupParam_Recipe>() {
                 t.per_player.insert(row.event_flag_for_stock());
+                t.shop_stock.insert(row.event_flag_for_stock());
                 t.per_player.insert(row.event_flag_for_release());
             }
             t.per_player.remove(&0);
+            t.shop_stock.remove(&0);
             t
         })?;
         if built.graces.is_empty() {
             return None;
         }
         log::info!(
-            "flag_sync: tables ready — {} graces, {} boss flags, {} loot flags, {} per-player shop flags",
+            "flag_sync: tables ready — {} graces, {} boss flags, {} loot flags, {} shop flags ({} the story's, {} hand-ins)",
             built.graces.len(),
             built.bosses.len(),
             built.loot.len(),
-            built.per_player.len()
+            built.per_player.len(),
+            built.per_player.iter().filter(|id| whose_in(&built, **id, true) == Whose::Story).count(),
+            built.per_player.iter().filter(|id| whose_in(&built, **id, true) == Whose::HandIn).count()
         );
         // Static data question of the pickup write (see `pickup_kept`): an item flag whose id passes the game's own
         // flag-list filter would be carried to the other game by the home setter.
@@ -1074,8 +1202,26 @@ fn classify(id: u32, kind: u8, ret: usize) -> Class {
     }
 }
 
+/// Whether a set comes from the game's flag packets (pure), not from the answer about a block this game asked for.
+fn from_flag_packet(caller: usize) -> bool {
+    RET_NET_RECEIVED.contains(&caller) && !RET_BLOCK_ANSWER.contains(&caller)
+}
+
 fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
-    // SAFETY: ilhook entry registers (read only).
+    // Spec 2026-12-28/03 decision 1 (live switch `temp_flags_follow_map`): the game's own sync turns a temporary flag on
+    // for a map the host is in and this guest has not loaded: the original gets the state "off".
+    // SAFETY: ilhook entry registers; r8b is the setter's state argument, written before the original reads it.
+    unsafe {
+        let r = &mut *regs;
+        if r.r8 as u8 != 0
+            && r.rsp != 0
+            && from_flag_packet(peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)))
+            && catch_unwind(|| crate::temp_life::refuse(peek::<u32>(r.rdx as usize))).unwrap_or(false)
+        {
+            r.r8 &= !0xff;
+        }
+    }
+    // SAFETY: as above (read only from here).
     let r = unsafe { &*regs };
     // docs/plans/2026-12-06/09-summon-signs-probe.md: a watched sign flag's value before the set (one load when none is
     // watched).
@@ -1104,7 +1250,14 @@ fn gate_set_flag(regs: *mut Registers, ori: usize) -> usize {
     let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
     let applying = APPLYING.load(Ordering::Relaxed);
     let home = HOME_WRITING.load(Ordering::Relaxed);
+    // docs/plans/2026-12-28/08 (`rest_lock_guard`): who turns the rest scene's lock on and off.
+    if set_id == crate::rest_lock::LOCK_FLAG && !home {
+        let _ = catch_unwind(|| crate::rest_lock::note(set_on));
+    }
     let _ = catch_unwind(|| temp_note(set_id, set_on, caller, applying, home));
+    if set_on {
+        let _ = catch_unwind(|| crate::temp_life::note_on(set_id));
+    }
     // docs/plans/2026-12-08/11: a co-op write still waiting for a save, changed here since by something else.
     let _ = catch_unwind(|| home_pending::setter_change(set_id, applying, caller));
     if let Some((id, Some(old))) = before {
@@ -1346,6 +1499,31 @@ fn after_set(r: &Registers, id: u32, old: bool) {
         }
         return;
     }
+    // "This game's own player entered the boss fight" (docs/plans/2026-12-28/06): each game sets its own, so it is not shared
+    // and not written home. A script that sets it for every game at once (a networked set) stays as it is.
+    if !RET_EMEVD_NET.contains(&ret) && crate::fight_mark::own_flag(id) {
+        return;
+    }
+    // An NPC step script that ended (spec 2026-12-28/13): the event's own number, not a step.
+    if ret == RET_EVENT_ENDED && story_class::npc_block(id) && crate::solo_rules::live_story_flags_kept() {
+        return;
+    }
+    // What only the host's NPC step scripts read (the same spec, Review): never a step, never a guest's own world's.
+    if story_class::for_step_scripts(id) && crate::solo_rules::live_story_flags_kept() {
+        if tells_the_host(id, state, class, settled_in_world(), world_type()) && crate::solo_rules::live_story_flags() {
+            if capped(&STEP_SCRIPT_LOGS, 60) {
+                log::info!("flag_sync: flag {id} {} - told to the host's NPC step scripts", on_off(state));
+            }
+            crate::progress::report(if state { KIND_STORY } else { KIND_STORY_OFF }, id, own_name());
+        }
+        return;
+    }
+    // Spec 2026-12-28/13 decision 2: an item handed to a merchant counts for the player who handed it over.
+    // (By the id alone: the tables may be busy, and the item is gone already.)
+    if story_class::hand_in(id) && crate::solo_rules::live_story_flags_kept() {
+        own_hand_ins::handed(id, state, class == Class::Talk);
+        return;
+    }
     if guest_story_choice(id) {
         // Its own world gets it (the same gates as below); the host's world never does.
         if keep_for_own_world(id) && settled_in_world() {
@@ -1376,6 +1554,13 @@ fn after_set(r: &Registers, id: u32, old: bool) {
         if class == Class::Grace && kind == 2 && world_type() == 0 && settled_in_world() && crate::solo_rules::live_world_changes() {
             log::info!("flag_sync: an event script turned grace {id} off in this world — the guests turn it off too");
             crate::progress::report(KIND_GRACE_OFF, id, own_name());
+            return;
+        }
+        // Spec 2026-12-28/04 decision 6: a networked map flag's off goes like its on.
+        if networked_now(id, class, ret, settled_in_world()) {
+            if ret != RET_EMEVD_NET[1] || !npc_steps::hold_networked_off(id, ret) {
+                send_networked(id, false);
+            }
             return;
         }
         // Only story / quest flags are shared off as well (an NPC's old quest state cleared). With NPC steps (npc_steps.rs)
@@ -1439,7 +1624,22 @@ fn after_set(r: &Registers, id: u32, old: bool) {
         }
         return;
     }
-    let transient = matches!(class, Class::Emevd | Class::Talk) && note_on(id);
+    // Spec 2026-12-28/04 decision 6 (live switch `networked_flags_now`): sent at the change, on and off, so neither the 20 s
+    // nor the learned temporary list applies.
+    if networked_now(id, class, ret, settled_in_world()) && !npc_steps::in_batch(id) {
+        send_networked(id, true);
+        return;
+    }
+    let transient = matches!(class, Class::Emevd | Class::Talk) && note_on(id, class == Class::Talk);
+    // Spec 2026-12-28/13 decision 4: the gesture or the note itself came to this player only (or the time it let pass).
+    if matches!(class, Class::Emevd | Class::Talk)
+        && let Some(thing) = own_thing(id)
+    {
+        if capped(&OWN_FLAG_LOGS, 20) {
+            log::info!("flag_sync: {id} is a thing this player owns ({thing}) - not shared");
+        }
+        return;
+    }
     let sync_kind = match class {
         Class::Grace => progress_kind::GRACE,
         // A door or lever only once this player has settled in the world: an instant join (no load) runs the
@@ -1455,26 +1655,31 @@ fn after_set(r: &Registers, id: u32, old: bool) {
         }
         Class::Death => KIND_DEATH,
         _ if !transient && story_flag(id, class) => {
-            // Part of a step (offs of its group this frame or the last): sent whole at the frame's end.
+            if whose(id) == Some(Whose::Story) && capped(&STORY_RELEASE_LOGS, 60) {
+                log::info!("flag_sync: story flag {id} (also a shop release) shared");
+            }
+            // Sent at the frame's end, as a step when it is part of one (offs of its group this frame or the last).
             let home = settled_in_world() && (keep_for_own_world(id) || (3_100..5_000).contains(&id));
             if npc_steps::step_on(id, false, home) {
                 return;
             }
             KIND_STORY
         }
-        // (The story arm above took the story case, so `story_ok` is false here.)
+        // (The story arm above took the story case, so `story_ok` is false here. A shop mark of this player's own, 11109785, is
+        // no map state either: spec 2026-12-28/13.)
         Class::Emevd
-            if matches!(
-                emevd_share(
-                    id,
-                    false,
-                    transient,
-                    settled_in_world(),
-                    crate::solo_rules::live_world_flags(),
-                    switch_on(Live::MapFlagsOnly)
-                ),
-                Share::World
-            ) =>
+            if !own_shop_flag(id)
+                && matches!(
+                    emevd_share(
+                        id,
+                        false,
+                        transient,
+                        settled_in_world(),
+                        crate::solo_rules::live_world_flags(),
+                        switch_on(Live::MapFlagsOnly)
+                    ),
+                    Share::World
+                ) =>
         {
             // A map block's event flag: shared only once it has stayed on (see world_flags_tick); a step it makes waits
             // with it.
@@ -1518,8 +1723,11 @@ fn after_set(r: &Registers, id: u32, old: bool) {
 /// as well"; live switch `melina_share_guest_first`): a guest's own acceptance of Melina's offer carries 951 / 953 to the
 /// host inside its Melina bundle (progress kind 35, melina_share.rs), for the bundle's listed ids only; as a story flag
 /// (kind 8 / 9) they still never reach the host ([`host_refuses_story`]).
+///
+/// The "seen" flag of the other scene a guest has for itself (event 3041, docs/plans/2026-12-28/07) stays its own the same way:
+/// the host gets that scene at its own rest.
 fn guest_story_choice(id: u32) -> bool {
-    id < 1_000 && world_type() != 0 && crate::solo_rules::live_story_choices()
+    (id < 1_000 || id == unseamless_core::own_scene::SEEN_FLAG) && world_type() != 0 && crate::solo_rules::live_story_choices()
 }
 
 /// A host never takes a main-story flag from a guest (an older guest build may still send one), nor the trip flag of one
@@ -1601,6 +1809,17 @@ fn gate_award_lot(regs: *mut Registers, ori: usize) -> usize {
     // SAFETY: ilhook entry registers (read only).
     let r = unsafe { &*regs };
     let lot = r.rdx as u32;
+    // The helper's thank-you after a boss is not this co-op's (spec 2026-12-28/02 decision 5): a guest gets the host's
+    // reward, through its copy.
+    if !APPLYING.load(Ordering::Relaxed)
+        && catch_unwind(|| {
+            let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
+            crate::leave_lock::role_reward(lot, caller, lobby() == Some(LobbyState::Client) || world_type() != 0)
+        })
+        .unwrap_or(false)
+    {
+        return 0;
+    }
     if !APPLYING.load(Ordering::Relaxed)
         && crate::solo_rules::live_items_both()
         && catch_unwind(|| crate::items_both::award_is_double(lot)).unwrap_or(false)
@@ -1614,6 +1833,13 @@ fn gate_award_lot(regs: *mut Registers, ori: usize) -> usize {
                 melina_share::award_skipped(lot, caller);
             }));
         }
+        // Spec 2026-12-28/11: this player has it, the others may not (the host is elsewhere, or never took it).
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let caller = if r.rsp != 0 { peek::<usize>(r.rsp as usize).wrapping_sub(BASE.load(Ordering::Relaxed)) } else { 0 };
+            if caller == RET_EMEVD_AWARD && in_session() && crate::solo_rules::live_flag_sync() {
+                crate::items_both::event_lot_skipped(lot);
+            }
+        }));
         return 0;
     }
     // The grace talk in this game's own world never gives Melina's whistle a second time once a bundle's take gave it
@@ -1807,15 +2033,33 @@ pub(crate) fn set_flag_quiet_view(id: u32, on: bool) -> bool {
     crate::world_mirror::writable_here(id / 1000) && set_flag_quiet(id, on)
 }
 
-/// An item-lot pickup or shop flag (each player's own; unknown tables: treated as one).
+/// temp_life.rs' write of a map's temporary flag: quiet (no packet, nothing reported), and for the digits a guest reads
+/// from its view of the host's world only when the group is such a view. Returns whether it wrote.
+pub(crate) fn set_temp(id: u32, on: bool) -> bool {
+    if unseamless_core::temp_flags::VIEW_DIGITS.contains(&(id / 1000 % 10)) && !crate::world_mirror::writable_here(id / 1000) {
+        return false;
+    }
+    temp_write(id, on);
+    true
+}
+
+/// An item-lot pickup, a hand-in or a shop flag that is each player's own (unknown tables: treated as one).
 pub(crate) fn loot_or_shop(id: u32) -> bool {
-    with_tables(|t| t.loot.contains(&id) || t.per_player.contains(&id)).unwrap_or(true)
+    let kept = crate::solo_rules::live_story_flags_kept();
+    with_tables(|t| t.loot.contains(&id) || whose_in(t, id, kept).is_own()).unwrap_or(true)
 }
 
 /// A flag this guest keeps its own (world_mirror.rs never mirrors it): Melina's acceptance and grace talk flags
-/// (melina_share), the main story's choices ([`guest_story_choice`]) and ending requests.
+/// (melina_share), the main story's choices ([`guest_story_choice`]), ending requests, its own "entered the boss fight"
+/// (fight_mark), the time it let pass at a grace and the grace it sits at ([`own_thing`], [`step_script_word`]). A restart flag is
+/// mirrored: the host's "off" lets this game's scripts ask again.
 pub(crate) fn mirror_kept(id: u32) -> bool {
-    melina_share::mirror_keeps(id) || crate::ending::is_request(id) || guest_story_choice(id)
+    melina_share::mirror_keeps(id)
+        || crate::ending::is_request(id)
+        || guest_story_choice(id)
+        || crate::fight_mark::own_flag(id)
+        || own_thing(id).is_some()
+        || (story_class::for_step_scripts(id) && !story_class::restart_flag(id) && crate::solo_rules::live_story_flags_kept())
 }
 
 /// Write a flag into this game (the game's own setter, tagged as ours).
@@ -1942,6 +2186,8 @@ pub fn tick() {
         held_tick(lobby);
         reset_tick(lobby);
         own_world_tick(lobby);
+        own_hand_ins::tick(lobby);
+        story_repair::tick(lobby);
         era_tick();
         track_load();
         world_flags_tick();
@@ -1957,12 +2203,13 @@ fn world_flags_tick() {
     if !in_session() {
         return;
     }
+    let kept = crate::solo_rules::live_story_flags_kept();
     let due: Vec<u32> = with_learned(|l| {
         let due: Vec<u32> = l.settling.iter().filter(|(_, t)| !still_settling(t.elapsed())).map(|(id, _)| *id).collect();
         for id in &due {
             l.settling.remove(id);
         }
-        due.into_iter().filter(|id| !l.transient.contains(id)).collect()
+        due.into_iter().filter(|id| !listed(l, *id, kept)).collect()
     })
     .unwrap_or_default();
     if due.is_empty() || !crate::solo_rules::live_world_flags() {
@@ -1976,21 +2223,49 @@ fn world_flags_tick() {
         if !net_home && game_syncs(id) {
             continue;
         }
-        let (send, home) = settled_actions(flag_value(id) == Some(true), true, world_type() != 0);
-        if let Some(step) = step {
-            if send {
-                npc_steps::send_settled(step);
-            }
-            continue;
-        }
-        if send {
-            crate::progress::report(KIND_WORLD, id, own_name());
-        }
-        // A guest's own change to the host's world: keep it for its own world too.
-        if home {
-            home_write(id, true);
-        }
+        share_settled(id, step);
     }
+}
+
+/// A map flag that is no longer waiting goes to the other players (with its NPC step, if it was a part of one), if it is still on.
+fn share_settled(id: u32, step: Option<npc_steps::Step>) {
+    let (send, home) = settled_actions(flag_value(id) == Some(true), true, world_type() != 0);
+    if let Some(step) = step {
+        if send {
+            npc_steps::send_settled(step);
+        }
+        return;
+    }
+    if send {
+        crate::progress::report(KIND_WORLD, id, own_name());
+    }
+    // A guest's own change to the host's world: keep it for its own world too.
+    if home {
+        home_write(id, true);
+    }
+}
+
+/// The flags a script on this guest turned on for a deed whose reward it is about to give (docs/plans/2026-12-28/11 decision 3):
+/// one that still waits to settle goes now, so that a host that comes here finds the enemy dead. Returns the ones that went.
+/// (A boss's flag went at once already; a learned temporary one is not sent, as at the end of its wait.)
+pub(crate) fn deed_flags_now(ids: &[u32]) -> Vec<u32> {
+    if !in_session() || !crate::solo_rules::live_world_flags() {
+        return Vec::new();
+    }
+    let kept = crate::solo_rules::live_story_flags_kept();
+    let waiting: Vec<u32> = with_learned(|l| {
+        let waits = |id: &u32| l.settling.contains_key(id) && !listed(l, *id, kept);
+        let ids: Vec<u32> = ids.iter().copied().filter(waits).collect();
+        for id in &ids {
+            l.settling.remove(id);
+        }
+        ids
+    })
+    .unwrap_or_default();
+    for id in &waiting {
+        share_settled(*id, npc_steps::settled(*id));
+    }
+    waiting
 }
 
 fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
@@ -2009,15 +2284,28 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         log::info!("flag_sync: story flag {} from {} not applied — the main story goes host -> guest only", e.id, e.who);
         return;
     }
+    // Another player's own "entered the boss fight" (an older build shares it, docs/plans/2026-12-28/06): not this player's.
+    if matches!(e.kind, KIND_WORLD | KIND_STORY_OFF) && crate::fight_mark::own_flag(e.id) {
+        log::info!("flag_sync: entered flag {} from another player refused - each game sets its own", e.id);
+        return;
+    }
     // A flag that is each player's own, sent as a story or map flag (an older build's map-flag arm had no id test).
-    if matches!(e.kind, KIND_STORY | KIND_STORY_OFF | KIND_WORLD) && switch_on(Live::MapFlagsOnly) {
-        let per_player = with_tables(|t| t.per_player.contains(&e.id)).unwrap_or(false);
-        if let Some(why) = refuses_misfiled(e.kind, e.id, crate::solo_feel::personal_flag(e.id), per_player) {
-            if capped(&MISFILED_LOGS, 40) {
-                log::info!("flag_sync: {} flag {} from {} refused — {why}", kind_name(e.kind), e.id, e.who);
-            }
-            return;
+    if matches!(e.kind, KIND_STORY | KIND_STORY_OFF | KIND_WORLD)
+        && switch_on(Live::MapFlagsOnly)
+        && let Some(why) = refuses_misfiled(e.kind, e.id, crate::solo_feel::personal_flag(e.id), own_thing(e.id), whose(e.id))
+    {
+        if capped(&MISFILED_LOGS, 40) {
+            log::info!("flag_sync: {} flag {} from {} refused — {why}", kind_name(e.kind), e.id, e.who);
         }
+        return;
+    }
+    if step_script_word(e, lobby) {
+        return;
+    }
+    // A temporary flag of a map this guest has not loaded, while the host is in that map (spec 2026-12-28/03): neither
+    // here nor in the own world.
+    if matches!(e.kind, KIND_OBJECT | KIND_BOSS | KIND_DEATH | KIND_WORLD) && lobby == Some(LobbyState::Client) && crate::temp_life::refuse(e.id) {
+        return;
     }
     match e.kind {
         progress_kind::GRACE => {
@@ -2189,9 +2477,9 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         // forced enemy sync (live switch `scene_busy_pause`).
         crate::cutscene_watch::KIND_SCENE_BUSY => crate::cutscene_watch::on_scene_busy(e.from, e.id, lobby),
         // docs/plans/2026-12-09b/11 (append-only, kinds 70-71): a guest's rest at one of Melina's first-meeting graces,
-        // and the host's answer to it (live switch `guest_rest_story`).
+        // (a build 27 guest asks; docs/plans/2026-12-28/07 needs no answer, so one meant for such a guest ends here).
         crate::solo_rules::KIND_REST_STORY => crate::solo_rules::on_rest_story(e.from, e.id, &e.who),
-        crate::solo_rules::KIND_REST_STORY_ANSWER => crate::solo_rules::on_rest_story_answer(e.id, &e.who),
+        crate::solo_rules::KIND_REST_STORY_ANSWER => {}
         crate::instant_join::KIND_REST => crate::instant_join::on_rest(&e.who),
         crate::ending::KIND_ENDING => crate::ending::on_host_ending(e.id, &e.who),
         crate::grace_map::KIND_GRACE_MAP => crate::grace_map::on_host_group(e.id, &e.who),
@@ -2245,8 +2533,8 @@ fn apply(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) {
         crate::spirit_share::KIND_SPIRIT_RECORD => crate::spirit_share::on_record(e.from, &e.who),
         // Spec 06 after its review (append-only, kind 69): the host's spirit slot for one guest.
         crate::features::summons::KIND_SPIRIT_SLOT => crate::features::summons::on_slot(e.id, &e.who),
-        // docs/plans/2026-12-09/02 (append-only, kind 72): a guest's distance start word, or the host's refusal of one.
-        crate::boss_start::KIND_DISTANCE_START => crate::boss_start::on_distance_word(e.from, e.id, &e.who),
+        // docs/plans/2026-12-28/04 (kind 72, retired): an older guest's distance start word; this game reads its copy itself.
+        crate::progress::KIND_DISTANCE_START_RETIRED => {}
         // Another game's own boss kill: its felled banner type for a player here that was not near (spec
         // 2026-12-08/09 decision 6).
         crate::game_banner::KIND_BOSS_BANNER => crate::game_banner::on_kill_word(e.from, e.id, &e.who),
@@ -2632,6 +2920,7 @@ static HELD_UNREAD_LOGS: AtomicU32 = AtomicU32::new(0);
 static HELD_OUTCOME_LOGS: AtomicU32 = AtomicU32::new(0);
 static MISFILED_LOGS: AtomicU32 = AtomicU32::new(0);
 static OWN_FLAG_LOGS: AtomicU32 = AtomicU32::new(0);
+static STORY_RELEASE_LOGS: AtomicU32 = AtomicU32::new(0);
 static SYNCED_ITEM_LOGS: AtomicU32 = AtomicU32::new(0);
 static RESEND_LOGS: AtomicU32 = AtomicU32::new(0);
 static PICKUP_LOGS: AtomicU32 = AtomicU32::new(0);
@@ -2725,6 +3014,9 @@ fn check_return_sites(base: usize) {
     }
     if !resend {
         log::warn!("flag_sync: the event scripts' networked flag set calls moved; re-sends are not logged");
+    }
+    if !code_reads(base + EVENT_ENDED_CALL_OFFSET, &EVENT_ENDED_CALL_PROLOGUE) {
+        log::warn!("flag_sync: the set of an ended event's flag moved; an NPC step script that ends may be told to the other players");
     }
     if items && resend {
         log::info!("flag_sync: the setter's 7 call sites read as expected (network receive x4, item award, networked event set x2)");
@@ -2858,6 +3150,36 @@ fn decode_is(who: &str) -> Option<(bool, &str)> {
     }
 }
 
+/// Whether a flag set is one the script means for every game at once and the game does not carry (pure): an event script's
+/// networked set ([`RET_EMEVD_NET`]) of a map-block flag whose digit the game's own flag list leaves out ([`volatile_synced`]).
+fn networked_uncarried(id: u32, class: Class, ret: usize) -> bool {
+    class == Class::Emevd && RET_EMEVD_NET.contains(&ret) && id >= 10_000_000 && !volatile_synced(id)
+}
+
+/// Whether such a set goes out at the change here. Not while the scripts' start-up burst settles after a load or a reset, and
+/// not for a group of flags of which one is on at a time: those go as one step (npc_steps).
+fn networked_now(id: u32, class: Class, ret: usize, settled: bool) -> bool {
+    networked_uncarried(id, class, ret)
+        && settled
+        && crate::solo_rules::live_networked_flags_now()
+        && crate::solo_rules::live_world_flags()
+        && !npc_steps::grouped(id)
+}
+
+static NETWORKED_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// Send a networked map flag as it is now (and keep a guest's own change to the host's world in its own world too).
+fn send_networked(id: u32, on: bool) {
+    let _ = with_learned(|l| l.settling.remove(&id));
+    if crate::door_watch::take_line(&NETWORKED_LINES, 400, "flag_sync: networked flags sent at once") {
+        log::info!("flag_sync: networked flag {id} {} sent at once", on_off(on));
+    }
+    crate::progress::report(if on { KIND_WORLD } else { KIND_STORY_OFF }, id, own_name());
+    if keep_for_own_world(id) {
+        home_write(id, on);
+    }
+}
+
 /// A settled map flag: `(send it, write it into a guest's own world)`. Whether the game's own sync ever carried the id
 /// is not an input.
 fn settled_actions(still_on: bool, in_session: bool, guest_world: bool) -> (bool, bool) {
@@ -2883,7 +3205,7 @@ fn emevd_share(id: u32, story_ok: bool, transient: bool, settled: bool, world_on
 }
 
 /// Why a flag another game sent as a story or map flag is refused (each player's own, or not a map flag at all).
-fn refuses_misfiled(kind: u8, id: u32, personal: bool, per_player: bool) -> Option<&'static str> {
+fn refuses_misfiled(kind: u8, id: u32, personal: bool, thing: Option<&'static str>, whose: Option<Whose>) -> Option<&'static str> {
     if kind == KIND_WORLD && id < 10_000_000 {
         return Some("not a map flag");
     }
@@ -2893,7 +3215,14 @@ fn refuses_misfiled(kind: u8, id: u32, personal: bool, per_player: bool) -> Opti
     if personal {
         return Some("an item flag group that is each player's own");
     }
-    per_player.then_some("a per-player shop flag")
+    if thing.is_some() {
+        return Some("a gesture, a tutorial or a time of day each player has for itself");
+    }
+    match whose {
+        Some(Whose::HandIn) => Some("an item each player hands in for itself"),
+        Some(Whose::Own) => Some("a per-player shop flag"),
+        _ => None,
+    }
 }
 
 /// A map flag this young may still be momentary (live: non-seed flags went off 6-19 s after turning on): not carried.
@@ -2910,7 +3239,7 @@ fn reset_cleared(id: u32) -> bool {
 /// The filter of the game's own list of flag changes to send (`0x1405CC240`, static): thousands digit 2, 3 or 5, and
 /// the id 10,000-59,999 or at least 100,000. A write with the setter's 5th argument set (the home setter always) puts
 /// such an id on that list.
-fn volatile_synced(id: u32) -> bool {
+pub(crate) fn volatile_synced(id: u32) -> bool {
     ((10_000..60_000).contains(&id) || id >= 100_000) && matches!((id / 1000) % 10, 2 | 3 | 5)
 }
 
@@ -3195,6 +3524,9 @@ fn held_answered(e: &crate::progress::ProgressEvent) {
     };
     let here = flag_value(f.id);
     match ask_verdict(f.want, answer, here, own_scripts_lately(f.id).is_some()) {
+        Answer::Apply if f.want && crate::temp_life::refuse(f.id) => {
+            held_outcome(6, || format!("{}: its map is not loaded here any more - nothing done", f.id));
+        }
         Answer::Apply => {
             set_flag_to(f.id, f.want);
             if let Ok(mut m) = LAST_APPLIED.lock() {
@@ -3608,7 +3940,12 @@ fn temp_answered(e: &crate::progress::ProgressEvent, lobby: Option<LobbyState>) 
         if host_on {
             on.push(id);
         }
-        let touched = temp_touched(id).is_some_and(|(t, _)| t > at);
+        // A flag about this guest alone (its presence in a map, temp_life.rs; its place in a boss fight, fight_mark.rs) is not
+        // the host's to change, and a flag of a map left since is not turned on again.
+        let touched = temp_touched(id).is_some_and(|(t, _)| t > at) || crate::temp_life::present(id) || crate::fight_mark::own_flag(id);
+        if host_on && crate::temp_life::refuse(id) {
+            continue;
+        }
         let here = flag_value(id);
         match after_answer(host_on, here, touched) {
             Fix::On => {
@@ -4206,6 +4543,26 @@ mod drift_tests {
         assert_eq!(settled_actions(false, true, false), (false, false));
     }
 
+    /// Spec 2026-12-28/04 decision 6: Gostoc's 10009500 (2003[69], digit 9) and a lift's 10000510 go at the change; the
+    /// digits the game's own sync carries, plain sets, talk and global flags do not.
+    #[test]
+    fn a_networked_digit_9_flag_goes_at_once() {
+        let [single, batch] = RET_EMEVD_NET;
+        assert!(networked_uncarried(10_009_500, Class::Emevd, single));
+        assert!(networked_uncarried(10_000_510, Class::Emevd, batch));
+        for carried in [10_002_731, 10_003_734, 10_005_250, 1_042_365_210] {
+            assert!(!networked_uncarried(carried, Class::Emevd, single), "{carried}: the game's own sync sends it");
+        }
+        assert!(!networked_uncarried(10_009_500, Class::Emevd, 0x56_D19A), "2003[66] keeps the 20 s path");
+        assert!(!networked_uncarried(10_009_355, Class::Talk, single));
+        assert!(!networked_uncarried(9_020, Class::Emevd, single), "not a map flag");
+        // An NPC's group stays one step.
+        assert!(npc_steps::grouped(10_009_514) && !npc_steps::grouped(10_009_500));
+        // Not in the settle window.
+        assert!(networked_now(10_009_500, Class::Emevd, single, true));
+        assert!(!networked_now(10_009_500, Class::Emevd, single, false));
+    }
+
     #[test]
     fn an_event_flag_under_eight_digits_is_never_a_map_flag() {
         // The host's key-item flag and a quest flag the story rule refused: no map flag with the switch, one without.
@@ -4220,11 +4577,41 @@ mod drift_tests {
         assert_eq!(emevd_share(10_012_805, false, false, false, true, true), Share::No);
         assert_eq!(emevd_share(10_012_805, false, false, true, false, true), Share::No);
 
-        assert_eq!(refuses_misfiled(KIND_WORLD, 710_000, false, false), Some("not a map flag"));
-        assert!(refuses_misfiled(KIND_STORY, 710_000, true, false).is_some());
-        assert!(refuses_misfiled(KIND_STORY_OFF, 100_050, false, true).is_some());
-        assert_eq!(refuses_misfiled(KIND_WORLD, 1_042_362_217, false, false), None);
-        assert_eq!(refuses_misfiled(KIND_BOSS, 710_000, true, true), None);
+        let no = Some(Whose::NoShopFlag);
+        assert_eq!(refuses_misfiled(KIND_WORLD, 710_000, false, None, no), Some("not a map flag"));
+        assert!(refuses_misfiled(KIND_STORY, 710_000, true, None, no).is_some());
+        assert!(refuses_misfiled(KIND_STORY_OFF, 100_050, false, None, Some(Whose::Own)).is_some());
+        assert_eq!(refuses_misfiled(KIND_WORLD, 1_042_362_217, false, None, no), None);
+        assert_eq!(refuses_misfiled(KIND_BOSS, 710_000, true, None, Some(Whose::Own)), None);
+        // Spec 2026-12-28/13: a boss's story flag is taken, a hand-in, a gesture and a tutorial never.
+        assert_eq!(refuses_misfiled(KIND_STORY, 9_101, false, None, Some(Whose::Story)), None);
+        assert_eq!(refuses_misfiled(KIND_WORLD, 1_038_419_270, false, None, Some(Whose::Story)), None);
+        assert!(refuses_misfiled(KIND_STORY, 11_109_712, false, None, Some(Whose::HandIn)).is_some_and(|why| why.contains("hands in")));
+        assert!(refuses_misfiled(KIND_STORY, 60_835, false, Some("gesture"), no).is_some_and(|why| why.contains("gesture")));
+        // Tables not built yet: taken, as before.
+        assert_eq!(refuses_misfiled(KIND_STORY, 9_101, false, None, None), None);
+    }
+
+    /// Spec 2026-12-28/13 decisions 1 and 2, with the live tables' shape: the switch off is builds 23-28.
+    #[test]
+    fn a_boss_story_flag_is_the_storys_and_a_stock_flag_the_players() {
+        let t = Tables {
+            per_player: [9_101, 67_000, 100_150, 11_109_745, 1_037_469_300].into(),
+            shop_stock: [67_000, 100_150].into(),
+            ..Tables::default()
+        };
+        for (id, on, off) in [
+            (9_101, Whose::Story, Whose::Own),
+            (67_000, Whose::Own, Whose::Own),
+            (100_150, Whose::Own, Whose::Own),
+            (11_109_745, Whose::HandIn, Whose::Own),
+            (1_037_469_300, Whose::HandIn, Whose::Own),
+            // In no shop row.
+            (11_109_882, Whose::HandIn, Whose::NoShopFlag),
+            (9_100, Whose::NoShopFlag, Whose::NoShopFlag),
+        ] {
+            assert_eq!((whose_in(&t, id, true), whose_in(&t, id, false)), (on, off), "{id}");
+        }
     }
 
     #[test]
@@ -4232,6 +4619,15 @@ mod drift_tests {
         assert!(still_settling(Duration::from_secs(3)));
         assert!(still_settling(Duration::from_millis(19_900)));
         assert!(!still_settling(Duration::from_secs(20)));
+    }
+
+    /// Spec 2026-12-28/03: only the flag packets' sets may be refused; the answer about a claimed block never.
+    #[test]
+    fn only_a_flag_packet_can_be_refused() {
+        assert!(from_flag_packet(0x5D_3876) && from_flag_packet(0x5C_EBEF));
+        assert!(!RET_BLOCK_ANSWER.iter().any(|r| from_flag_packet(*r)));
+        assert!(RET_BLOCK_ANSWER.iter().all(|r| RET_NET_RECEIVED.contains(r)));
+        assert!(!from_flag_packet(RET_EMEVD_NET[0]) && !from_flag_packet(0), "this game's own scripts");
     }
 
     #[test]
@@ -4701,23 +5097,94 @@ mod tests {
     #[test]
     fn note_on_skips_a_same_frame_reassert() {
         let mut l = Learned { loaded: true, ..Learned::default() };
-        assert_eq!(learn_on(&mut l, 10_009_514, 1), LearnOn::Counted);
+        assert_eq!(learn_on(&mut l, 10_009_514, 1, true), LearnOn::Counted);
         note_batch_off(&mut l, 10_009_514, 7);
-        assert_eq!(learn_on(&mut l, 10_009_514, 7), LearnOn::Reasserted);
+        assert_eq!(learn_on(&mut l, 10_009_514, 7, true), LearnOn::Reasserted);
         assert!(!l.transient.contains(&10_009_514));
         assert!(l.batch_offs.is_empty());
         // An off in one frame and the on in the next: a real second on.
         note_batch_off(&mut l, 10_009_514, 8);
-        assert_eq!(learn_on(&mut l, 10_009_514, 9), LearnOn::NowTransient);
+        assert_eq!(learn_on(&mut l, 10_009_514, 9, true), LearnOn::NowTransient);
         assert!(l.transient.contains(&10_009_514));
-        assert_eq!(learn_on(&mut l, 3269, 9), LearnOn::Counted);
-        assert_eq!(learn_on(&mut l, 3269, 10), LearnOn::NowTransient);
+        assert_eq!(learn_on(&mut l, 3269, 9, true), LearnOn::Counted);
+        assert_eq!(learn_on(&mut l, 3269, 10, true), LearnOn::NowTransient);
         // The batch offs stay bounded.
         for id in 0..BATCH_OFFS_MAX as u32 {
             note_batch_off(&mut l, id, 11);
         }
         note_batch_off(&mut l, 99_999, 12);
         assert_eq!(l.batch_offs.len(), 1);
+    }
+
+    /// Live 2026-12-10, H 23:03:47: Gostoc's 10009549 went on a second time because the talk had switched it on and off, and
+    /// was "temporary" from then on, for every later character too; so was the NPC flag 3187.
+    #[test]
+    fn a_talk_flag_is_never_learned() {
+        let mut l = Learned { loaded: true, ..Learned::default() };
+        l.talk.insert(10_009_549);
+        for frame in 1..5 {
+            let on = learnable(&l, 10_009_549, true);
+            assert_eq!(learn_on(&mut l, 10_009_549, frame, on), LearnOn::NotCounted);
+            let on = learnable(&l, 3_187, true);
+            assert_eq!(learn_on(&mut l, 3_187, frame, on), LearnOn::NotCounted);
+        }
+        assert!(l.transient.is_empty() && !listed(&l, 10_009_549, true) && !listed(&l, 3_187, true));
+        // A step's "off, then on" of one frame is still told apart from a change.
+        note_batch_off(&mut l, 3_187, 9);
+        assert_eq!(learn_on(&mut l, 3_187, 9, false), LearnOn::Reasserted);
+        // The switch off: learned, as before.
+        assert!(learnable(&l, 10_009_549, false) && learnable(&l, 3_187, false));
+    }
+
+    #[test]
+    fn a_map_flag_is_still_learned() {
+        let mut l = Learned { loaded: true, ..Learned::default() };
+        for (frame, want) in [(1, LearnOn::Counted), (2, LearnOn::NowTransient), (3, LearnOn::Counted)] {
+            let on = learnable(&l, 1_042_362_217, true);
+            assert_eq!(learn_on(&mut l, 1_042_362_217, frame, on), want);
+        }
+        assert!(listed(&l, 1_042_362_217, true) && listed(&l, 1_042_362_217, false));
+    }
+
+    /// An older build's file: NPC quest flags and boss-story flags in it say nothing; Melina's grace talk stays out for good.
+    #[test]
+    fn the_old_list_loses_npc_and_boss_story_ids() {
+        let mut l = Learned { loaded: true, ..Learned::default() };
+        l.transient.extend([3_187, 4_705, 9_101, 551, 10_002_703, 1_042_379_208, 9_000]);
+        l.never.insert(9_000);
+        for id in [3_187, 4_705, 9_101] {
+            assert!(!listed(&l, id, true) && listed(&l, id, false), "{id}");
+        }
+        for id in [551, 10_002_703, 1_042_379_208, 9_000] {
+            assert!(listed(&l, id, true), "{id}");
+        }
+        // A talk of this run set two of them: they are not temporary; the grace talk's still is not shared.
+        l.talk.extend([1_042_379_208, 10_002_703, 9_000]);
+        assert!(!listed(&l, 1_042_379_208, true) && !listed(&l, 10_002_703, true) && listed(&l, 9_000, true));
+    }
+
+    /// The ended event's own number is told by its call site, not by its id: 3187 itself comes from the steps' setter.
+    /// Host log 2026-12-07: 4318 came on 2,302 times (event 4842 sets it, the step script 4319 clears it at its start).
+    #[test]
+    fn a_restart_flag_is_only_a_guests_word_to_the_host() {
+        for on in [true, false] {
+            assert!(!tells_the_host(4_318, on, Class::Emevd, true, 0), "the host's own never goes out");
+            assert!(!tells_the_host(4_828, on, Class::Talk, true, 0));
+            assert!(tells_the_host(4_828, on, Class::Talk, false, 1), "the grace a guest sits at, and that it left");
+        }
+        assert!(tells_the_host(4_318, true, Class::Emevd, true, 1));
+        assert!(!tells_the_host(4_318, false, Class::Emevd, true, 1));
+        assert!(!tells_the_host(4_318, true, Class::Emevd, false, 1), "the start-up burst");
+        assert!(!tells_the_host(4_318, true, Class::NetSynced, true, 1), "the host's own, carried by the game");
+        // The time a player lets pass at its grace is refused from another game, a step is not.
+        assert!(refuses_misfiled(KIND_STORY, 4_821, false, story_class::own_thing(4_821), None).is_some());
+        assert_eq!(refuses_misfiled(KIND_STORY, 3_191, false, story_class::own_thing(3_191), None), None);
+    }
+
+    #[test]
+    fn an_ended_event_is_no_quest_step() {
+        assert!(!RET_EMEVD_NET.contains(&RET_EVENT_ENDED) && !RET_NET_RECEIVED.contains(&RET_EVENT_ENDED));
+        assert_eq!(EVENT_ENDED_CALL_OFFSET + EVENT_ENDED_CALL_PROLOGUE.len(), RET_EVENT_ENDED);
     }
 
     /// Review fix (decision 3): the world mirror's "own script" is this game's event scripts only; a talk script's or an

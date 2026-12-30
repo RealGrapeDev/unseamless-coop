@@ -24,7 +24,7 @@
 //!    (0x43) bring each block's flags, asset states and kills;
 //! 4. once every block's tracker node reads ready (`0x140C932A0`), or after [`BLOCKS_MAX`], a world reset
 //!    on this game (`0x1405F48C0`, as a rest at a grace) and, through the side channel ([`KIND_REST`]), on
-//!    the host's.
+//!    the host's (there it waits for the host's own scene, as a rest's reset does).
 //!
 //! Live switch `instant_join` (with it off, a join loads as before).
 
@@ -356,6 +356,7 @@ fn frame() {
                     std::mem::transmute::<usize, extern "win64" fn(usize, *const u32)>(f(base, "block load notice"))(sm, b);
                 }
             }
+            crate::temp_life::joined(&blocks);
             let ids: Vec<String> = blocks.iter().map(|b| format!("{b:#x}")).collect();
             log::info!("instant_join: {} loaded blocks handed to the host: {}", blocks.len(), ids.join(" "));
             *g = Some(Stage::Blocks { blocks, since: Instant::now() });
@@ -388,16 +389,20 @@ fn frame() {
             // join-time table is missing or has gaps.
             crate::solo_rules::owners_after_instant_join();
             rest(base, "this game's instant join");
+            // No load made the event proxy again: an earlier leave's bits would make this session's own loss unhandled.
+            crate::leave_lock::after_in_place(crate::leave_lock::InPlace::Join);
         }
     }
 }
 
-/// A world reset, as a rest at a grace does (no load; characters re-created over a few frames).
-pub(crate) fn rest(base: usize, why: &str) {
+/// A world reset, as a rest at a grace does (no load; characters re-created over a few frames). Whether it ran.
+pub(crate) fn rest(base: usize, why: &str) -> bool {
     if base == 0 || !READY.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
-    // net_watch's settle clock starts again at every world reset (the fast network period waits 10 s after it).
+    // The short network tick first (it must not see this reset as done yet), then net_watch's settle clock starts again
+    // (the fast network period waits 10 s after a join's reset).
+    crate::net_watch::note_world_reset();
     crate::net_watch::world_reset_seen(why);
     let budget = global(base, WCM_BUDGET_GLOBAL);
     // flag_sync samples its seen temp map flags around the reset (does the call itself clear them?).
@@ -413,14 +418,16 @@ pub(crate) fn rest(base: usize, why: &str) {
     crate::flag_sync::world_reset_now();
     crate::flag_sync::after_world_reset(false);
     log::info!("instant_join: world reset ({why})");
+    true
 }
 
-/// From flag_sync's receiver: the guest's instant join is done; rest here too (host only).
+/// From flag_sync's receiver: the guest's instant join is done; rest here too (host only), as soon as this game's own scene,
+/// rest event, load or map exit is over (solo_rules' waiting reset; spec 2026-12-28/08).
 pub fn on_rest(from_name: &str) {
     let base = BASE.load(Ordering::Relaxed);
     let host = session(base).is_some_and(|(_, l, p)| l == LobbyState::Host && p == 6);
     if !host || !crate::solo_rules::live_instant_join() {
         return;
     }
-    rest(base, &format!("{from_name}'s instant join"));
+    crate::solo_rules::join_reset(base, from_name);
 }

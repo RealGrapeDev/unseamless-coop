@@ -789,6 +789,18 @@ fn gate_read(regs: *mut Registers, ori: usize) -> usize {
         let r = &*regs;
         (r.rcx as usize, r.rdx as usize, r.r8 as u32, r.r9 as usize, r.get_stack(5) as u32, r.get_stack(6) as u8, r.get_stack(0) as usize)
     };
+    // Spec 2026-12-28/07 (`scene_net_drain`): the game's own read gets the effect messages scene_drain read away for it during
+    // a scene first, then the queue again. They were counted when they were read.
+    let ours = crate::scene_drain::ours();
+    if !ours
+        && let Some(len) = catch_unwind(AssertUnwindSafe(|| {
+            crate::scene_drain::hand_back(|| peek::<u64>(member + MEMBER_STEAM_ID), kind, buf, size)
+        }))
+        .ok()
+        .flatten()
+    {
+        return len as usize;
+    }
     // SAFETY: the byte-checked original, called with its own arguments.
     let len = unsafe { std::mem::transmute::<usize, ReadFn>(ori)(mgr, member, kind, buf, size, flag) };
     // Spec 2026-12-07b/04 item 1 (`hook_timing`): this hook's own part, timed until it returns.
@@ -858,8 +870,15 @@ fn gate_read(regs: *mut Registers, ori: usize) -> usize {
     if is_wanted_list(len, kind) {
         let _ = catch_unwind(|| crate::join_speed::wanted_list_read(member));
     }
-    // Spec 2026-12-07/01 (`combat_watch`): this read's thread, and a 0x04 read's records for the watched enemies.
+    if ours && len != 0 {
+        let _ = catch_unwind(AssertUnwindSafe(|| crate::scene_drain::took(peek::<u64>(member + MEMBER_STEAM_ID), kind, buf, len)));
+    }
+    // Spec 2026-12-07/01 (`combat_watch`): this read's thread, and a 0x04 read's records for the watched enemies (not
+    // scene_drain's own reads: nobody applies those).
     let _ = catch_unwind(|| {
+        if ours {
+            return;
+        }
         if len != 0 && (kind & 0xff) as u8 == SYNC_RECORDS {
             crate::combat_watch::on_sync_read(buf, len, len.min(size));
         } else {
@@ -941,6 +960,7 @@ pub fn install(base: usize) {
     match unsafe { crate::hook::place_retn("net_trace: READ_OFFSET", read, gate_read, CallbackOption::None, HookFlags::empty()) } {
         Ok(h) => {
             std::mem::forget(h);
+            crate::scene_drain::read_hooked();
             log::info!("net_trace: the session's per-member read hooked at {read:#x}");
         }
         Err(e) => log::warn!("net_trace: read hook failed: {e:?}"),

@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use ilhook::x64::{CallbackOption, HookFlags, Registers};
-use unseamless_core::saves::{coop_save_path, isolates_saves, wide_has_vanilla_suffix};
+use unseamless_core::saves::{coop_save_path, isolates_saves, settings_copy_path, wide_has_vanilla_suffix, wide_is_settings_file};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::core::s;
 
@@ -100,6 +100,26 @@ static LOGGED_REDIRECTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mut
 /// opens its save (well before the title/load screen, which is the first save read). The `ext` is
 /// captured into the resident detour.
 pub unsafe fn install(ext: &str) -> Result<(), HookError> {
+    // SAFETY: the caller's contract.
+    unsafe { install_with(ext, false) }
+}
+
+/// [`install`] for a profiling session: the graphics settings file goes to a copy too (`GraphicsConfig.<ext>.xml`), so
+/// what is changed in the menu for the session stays in it.
+///
+/// # Safety
+/// As [`install`].
+#[cfg(feature = "profile-session")]
+pub unsafe fn install_for_session(ext: &str) -> Result<(), HookError> {
+    // SAFETY: the caller's contract.
+    unsafe { install_with(ext, true) }
+}
+
+/// The settings file is redirected as well (only in a profiling session). Written before the hooks are placed.
+static SETTINGS_TOO: AtomicBool = AtomicBool::new(false);
+
+unsafe fn install_with(ext: &str, settings: bool) -> Result<(), HookError> {
+    SETTINGS_TOO.store(settings, Ordering::Relaxed);
     if !isolates_saves(ext) {
         log::info!("co-op saves: isolation off (save.file_extension = {ext:?}); using vanilla .sl2");
         return Ok(());
@@ -206,7 +226,8 @@ unsafe fn redirect_arg(regs: *mut Registers, second: bool, api: &str, ext: &str)
         return; // no NUL in range — don't touch a path we can't bound
     };
     let wide = unsafe { std::slice::from_raw_parts(ptr, len) };
-    if !wide_has_vanilla_suffix(wide) {
+    let settings = cfg!(feature = "profile-session") && SETTINGS_TOO.load(Ordering::Relaxed) && wide_is_settings_file(wide);
+    if !settings && !wide_has_vanilla_suffix(wide) {
         return;
     }
     // Suffix hit: now it's worth converting and asking the tested core for the exact rewrite. A
@@ -217,7 +238,7 @@ unsafe fn redirect_arg(regs: *mut Registers, second: bool, api: &str, ext: &str)
         log::warn!("co-op saves: a .sl2-suffixed path wasn't valid UTF-16; left untouched");
         return;
     };
-    let Some(coop) = coop_save_path(&path, ext) else {
+    let Some(coop) = (if settings { settings_copy_path(&path, ext) } else { coop_save_path(&path, ext) }) else {
         return;
     };
 
