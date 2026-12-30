@@ -1,0 +1,66 @@
+serial = 29
+label = "build 29: build 29: guest and gate fixes, Scion, Torrent, boss fogs, render fixes"
+game_version = "2.7.2.0"
+trusted_keys = ["45435331200000000c5f55393ce38c765119eaf9a3bcdc69391c0ec396220d18181bd7cd50f65cf0d8ff4050b56177c58066b0b2008f41dadd0f57d69f4416a44eadec5d1cb4d83a", "454353312000000058cbbd93ffa3600435f96a260b21f0e5d44f86b3ea5c8efbfeeb1d5647b236075e7c8343049343ebd9aa6f19bb384efbda01df7525842f1fd254d726513ed0d2"]
+
+[[file]]
+name = "unseamless_coop.dll"
+sha256 = "01fa5859564697923c3acd798a2b5cfd12abef558508f94b3dba23dd43391393"
+size = 5836800
+
+[[file]]
+name = "unseamless_launcher.exe"
+sha256 = "32148e68bca777d2d76b4f7c86a44b37714347fbda6bb02e4619b5c7b54a7d7d"
+size = 923136
+
+[[file]]
+name = "THIRD-PARTY-NOTICES.txt"
+sha256 = "24209c7b80bdaedd5593971a6825795bc873aba5e21722cdef461e64db41313c"
+size = 317624
+
+[settings.set.debug]
+auto_session = "join"
+enabled = true
+forward_to_host = true
+heap_check = false
+level = "debug"
+overlay = false
+
+[settings.set.debug.probes]
+drive_add_peer_joiner = false
+drive_establish_handler = false
+drive_join = true
+drive_session_established = false
+instrument_host_accept = true
+instrument_type5_recv = true
+join_attempts = 6
+join_dest_from_host = true
+join_force_poll_after = 0
+join_keep_blob_gate = true
+join_keep_poll = true
+join_set_established_bit = true
+join_set_online_bit = true
+join_swallow_fail = true
+join_type_fix = -1
+join_write_identity = true
+land_socket_holder = true
+presence_probe = true
+register_peer_connection = false
+send_type5 = false
+session_probe = false
+snapshot_secs = 30
+stand_up_transport = true
+suppress_leave = true
+suppress_syn = true
+symmetric_peer = false
+
+[settings.set.gameplay]
+bypass_session_create_gate = true
+enable_offline_multiplayer = true
+solo_rules = true
+stay_connected = true
+
+[settings.sealed]
+salt = "e5d4283bd36319a4a4e4356cca188b47"
+nonce = "a49dfce3af7a1165ac4b1a61"
+data = "d2d08ff3120d7176018ba5e79520b18c5046373c9bcdd591cd63acf875af073ce3cce6685cc7d53e52e2f39cc9e4c3243985d027a1d252e24923ebd8e2f64638ce5433f2bd12259b589abe6017bb102ac8e9509a3b90f77d5ee1689fb965adb1bcc054abda0f9de6adb49290713d6c1cc52990737d0f2233ae14fb4ccb382ea59e16915d2906b230111399b421b18ef3735a099b5ebdbfb8408b"
